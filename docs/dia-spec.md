@@ -373,16 +373,19 @@ recording: of three unpinned tabs, the two unselected close and the selected one
   second line or buttons is the 16 × 10 pt card. Both use the HUD material with `toast_fill`, a hairline
   `popover_border` and the card shadow. New Tab Created (`plus.square.on.square`, 3.5 s, held while pointed at) is
   pressed whole: it switches to the tab, and it leaves as soon as that tab is shown or closed. Copied toasts show
-  `checkmark.circle.fill`, as Dia's do. Both icons are drawn on with paths, after Dia's `ToastLinkCopiedIconView` and
-  `ToastTabCreatedIconView` (`popovers/toast_motion.rs`), timed from the first visible frame:
-  - Copied: the filled circle grows from a dot at 180 ms over 120 ms (ease-out, no overshoot); eight dots burst out
-    from 380 ms and are gone by 600 ms; the check is drawn as a stroke cut out of the circle, from its short arm to
-    the end of its long arm, from 430 to 600 ms.
-  - New Tab Created: the front square is drawn as a stroke from its bottom centre both ways, meeting at its top-right
-    corner (80 to 310 ms); it holds; at 430 ms the plus and the square behind scale in over 80 ms, and seven sparkles
-    burst from the corner and fade by 800 ms. Dia draws its own badge icon; ours keeps our glyph with Dia's timing.
-  - Once an icon settles (640 ms, 800 ms) the real glyph fades in over the drawn one in 40 ms, so a toast at rest is
-    the static icon.
+  `checkmark.circle.fill`, as Dia's do. Both icons animate after Dia's `ToastLinkCopiedIconView` and
+  `ToastTabCreatedIconView` (`popovers/toast_motion.rs`), timed from the first visible frame. Every frame shows parts
+  of the real SF Symbol raster, clipped or scaled, never a redrawn copy, so the last moving frame is the resting glyph
+  pixel for pixel (`crates/ardia-app/tests/toast_icons.rs`, at 1x and 2x, light and dark):
+  - Copied: the filled circle (`circle.fill`) grows from a dot at 180 ms over 120 ms (ease-out, no overshoot); eight
+    dots burst out from 380 ms and are gone by 600 ms; from 430 to 600 ms a sweep across the circle swaps
+    `circle.fill` for `checkmark.circle.fill`, so the check's cut-out appears from its short arm to the end of its
+    long arm, paced along the stroke.
+  - New Tab Created: the front square is revealed from its bottom centre both ways, meeting at its top-right corner
+    (80 to 310 ms); it holds; at 430 ms the plus scales in and the square behind fades in over 80 ms, and seven
+    sparkles burst from the corner and fade by 800 ms. Dia draws its own badge icon; ours keeps our glyph with Dia's
+    timing. The reveal clips the glyph to bands of the front square, snapped to whole points so they tile without
+    seams.
 
   With Reduce Motion a toast appears in its slot and leaves at once, with the static icon. The 10 pt rise, 0.96 scale
   and `springs.bouncy` arrival were removed on 2026-11-19 (the owner's review of 0.2.47-nightly.6).

@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::msg::Msg;
-use crate::popovers::toast_motion::{self, IconMotion, Pose};
+use crate::popovers::toast_motion::{self, IconMotion, NewTabRegions, Pose, Region};
 use crate::primitives::a11y::Accessible;
 use crate::primitives::icons::{Icon, symbol_icon};
 use crate::primitives::sheets::{
@@ -557,37 +557,140 @@ fn toast_glyph_of(
     let color = c.p.icon;
     let age = (now - toast.created_at - late).max(0) as f32;
     let motion = icon_motion(toast).filter(|motion| !still && motion.running(age));
-    let glyph = symbol_icon(symbol, fallback, TOAST_ICON, color);
-    let Some(motion) = motion else {
-        return Some(toast_glyph(glyph).into_any_element());
+    Some(toast_icon_frame(
+        symbol,
+        fallback,
+        color,
+        motion.map(|motion| (motion, age)),
+    ))
+}
+
+pub fn toast_icon_frame(
+    symbol: SharedString,
+    fallback: Icon,
+    color: Hsla,
+    motion: Option<(IconMotion, f32)>,
+) -> AnyElement {
+    let Some((motion, age)) = motion else {
+        return glyph_layer(symbol, fallback, color).into_any_element();
     };
-    let cutout = Hsla {
-        a: 1.0,
-        ..c.p.toast_fill
+    let layers = match motion {
+        IconMotion::Copied => copied_layers(symbol, fallback, color, age),
+        IconMotion::NewTab => new_tab_layers(symbol, fallback, color, age),
     };
-    Some(
-        toast_glyph(div().opacity(motion.static_opacity(age)).child(glyph))
-            .relative()
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let drawn = toast_motion::Canvas::new(bounds, TOAST_ICON, TOAST_ICON_BOX);
-                        match motion {
-                            IconMotion::Copied => {
-                                toast_motion::paint_copied(window, &drawn, age, color, cutout)
-                            }
-                            IconMotion::NewTab => {
-                                toast_motion::paint_new_tab(window, &drawn, age, color)
-                            }
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
+    div()
+        .relative()
+        .flex_none()
+        .size(px(TOAST_ICON_BOX))
+        .children(layers)
+        .into_any_element()
+}
+
+fn glyph_layer(symbol: SharedString, fallback: Icon, color: Hsla) -> gpui::Div {
+    toast_glyph(symbol_icon(symbol, fallback, TOAST_ICON, color))
+}
+
+fn whole(layer: gpui::Div) -> AnyElement {
+    layer.absolute().left_0().top_0().into_any_element()
+}
+
+fn clipped(region: Region, layer: gpui::Div) -> gpui::Div {
+    let region = region.snapped(crate::scale::current());
+    div()
+        .absolute()
+        .left(px(region.x))
+        .top(px(region.y))
+        .w(px(region.w))
+        .h(px(region.h))
+        .overflow_hidden()
+        .child(layer.absolute().left(px(-region.x)).top(px(-region.y)))
+}
+
+fn burst(paint: impl Fn(&mut Window, &toast_motion::Canvas) + 'static) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint(
+                window,
+                &toast_motion::Canvas::new(bounds, TOAST_ICON, TOAST_ICON_BOX),
+            )
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+fn copied_layers(symbol: SharedString, fallback: Icon, color: Hsla, age: f32) -> Vec<AnyElement> {
+    let frame = toast_motion::copied_frame(age);
+    let disc = || glyph_layer(toast_motion::COPIED_DISC.into(), fallback, color);
+    let mut layers = Vec::with_capacity(3);
+    if frame.check >= 1.0 {
+        layers.push(whole(glyph_layer(symbol, fallback, color)));
+    } else if frame.check > 0.0 {
+        let sweep = toast_motion::copied_sweep(TOAST_ICON, TOAST_ICON_BOX, frame.check);
+        layers.push(
+            clipped(
+                Region::span(0.0, 0.0, sweep, TOAST_ICON_BOX),
+                glyph_layer(symbol, fallback, color),
             )
             .into_any_element(),
-    )
+        );
+        layers.push(
+            clipped(
+                Region::span(sweep, 0.0, TOAST_ICON_BOX, TOAST_ICON_BOX),
+                disc(),
+            )
+            .into_any_element(),
+        );
+    } else if frame.circle > 0.0 {
+        layers.push(
+            div()
+                .absolute()
+                .inset_0()
+                .scale(frame.circle)
+                .child(disc())
+                .into_any_element(),
+        );
+    }
+    layers.push(burst(move |window, drawn| {
+        toast_motion::paint_copied_dots(window, drawn, age, color)
+    }));
+    layers
+}
+
+fn new_tab_layers(symbol: SharedString, fallback: Icon, color: Hsla, age: f32) -> Vec<AnyElement> {
+    let frame = toast_motion::new_tab_frame(age);
+    let regions = NewTabRegions::new(TOAST_ICON, TOAST_ICON_BOX);
+    let glyph = || glyph_layer(symbol.clone(), fallback, color);
+    let mut layers = Vec::with_capacity(11);
+    if frame.badge >= 1.0 {
+        layers.push(whole(glyph()));
+    } else {
+        layers.extend(
+            regions
+                .outline(frame.outline)
+                .into_iter()
+                .map(|region| clipped(region, glyph()).into_any_element()),
+        );
+        if frame.badge > 0.0 {
+            layers.push(
+                clipped(regions.inside(), glyph())
+                    .scale(frame.badge)
+                    .into_any_element(),
+            );
+            layers.extend(regions.behind().into_iter().map(|region| {
+                clipped(region, glyph())
+                    .opacity(frame.badge)
+                    .into_any_element()
+            }));
+        }
+    }
+    let sparkles_at = regions.sparkle_centre();
+    layers.push(burst(move |window, drawn| {
+        toast_motion::paint_new_tab_sparkles(window, drawn, age, color, sparkles_at)
+    }));
+    layers
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

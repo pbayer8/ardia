@@ -1,7 +1,4 @@
-use gpui::{
-    Bounds, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, StrokeOptions, Window,
-    point, px,
-};
+use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px};
 
 use crate::primitives::tokens::Curve;
 
@@ -27,8 +24,6 @@ pub const NEW_TAB_BADGE_MS: f32 = 80.0;
 pub const NEW_TAB_SPARKLES: usize = 7;
 pub const NEW_TAB_SPARKLE_MS: f32 = 290.0;
 pub const NEW_TAB_SETTLED: f32 = 800.0;
-
-pub const HANDOFF_MS: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -82,15 +77,6 @@ impl IconMotion {
             IconMotion::Copied => COPIED_SETTLED,
             IconMotion::NewTab => NEW_TAB_SETTLED,
         }
-    }
-
-    pub fn static_opacity(self, age_ms: f32) -> f32 {
-        let settled = self.settled_ms();
-        progress(age_ms, settled - HANDOFF_MS, HANDOFF_MS)
-    }
-
-    pub fn drawn_opacity(self, age_ms: f32) -> f32 {
-        if self.running(age_ms) { 1.0 } else { 0.0 }
     }
 
     pub fn running(self, age_ms: f32) -> bool {
@@ -180,56 +166,134 @@ pub fn partial(points: &[(f32, f32)], fraction: f32) -> Polyline {
     out
 }
 
-pub fn rounded_square(
+pub const COPIED_DISC: &str = "circle.fill";
+pub const CHECK: [(f32, f32); 3] = [(-0.193, 0.027), (-0.063, 0.207), (0.18, -0.18)];
+const CHECK_HOLE_X: (f32, f32) = (-0.25, 0.25);
+
+pub fn copied_sweep(point: f32, size: f32, check: f32) -> f32 {
+    let (from, to) = CHECK_HOLE_X;
+    let start = CHECK[0].0;
+    let end = CHECK[CHECK.len() - 1].0;
+    let tip = partial(&CHECK, check).last().map_or(start, |tip| tip.0);
+    let along = ((tip - start) / (end - start)).clamp(0.0, 1.0);
+    size / 2.0 + point * (from + (to - from) * along)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Region {
+    pub fn span(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Region {
+            x: left,
+            y: top,
+            w: (right - left).max(0.0),
+            h: (bottom - top).max(0.0),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0.0 || self.h <= 0.0
+    }
+
+    pub fn snapped(self, unit: f32) -> Self {
+        let snap = |value: f32| (value * unit).round() / unit;
+        Region::span(
+            snap(self.x),
+            snap(self.y),
+            snap(self.x + self.w),
+            snap(self.y + self.h),
+        )
+    }
+}
+
+const SYMBOL_RASTER_POINT: f32 = 150.0;
+const NEW_TAB_IMAGE: (f32, f32) = (193.0, 180.0);
+const NEW_TAB_FRONT: (f32, f32, f32, f32) = (51.0, 48.0, 178.0, 171.0);
+const NEW_TAB_RING: f32 = 22.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewTabRegions {
+    size: f32,
+    point: f32,
     left: f32,
     top: f32,
     right: f32,
     bottom: f32,
-    radius: f32,
-) -> (Polyline, Polyline) {
-    let corner = |cx: f32, cy: f32, from: f32| -> Polyline {
-        (0..=6)
-            .map(|step| {
-                let angle = from + std::f32::consts::FRAC_PI_2 * step as f32 / 6.0;
-                (cx + radius * angle.cos(), cy + radius * angle.sin())
-            })
-            .collect()
-    };
-    let mid = (left + right) / 2.0;
-    let quarter = std::f32::consts::FRAC_PI_2;
-    let mut clockwise = vec![(mid, bottom)];
-    clockwise.extend(
-        corner(right - radius, bottom - radius, 0.0)
-            .into_iter()
-            .rev(),
-    );
-    clockwise.extend(
-        corner(right - radius, top + radius, -quarter)
-            .into_iter()
-            .rev()
-            .take(4),
-    );
-    let mut counter = vec![(mid, bottom)];
-    counter.extend(corner(left + radius, bottom - radius, quarter));
-    counter.extend(corner(left + radius, top + radius, 2.0 * quarter));
-    counter.extend(
-        corner(right - radius, top + radius, 3.0 * quarter)
-            .into_iter()
-            .take(4),
-    );
-    (clockwise, counter)
+    ring: f32,
 }
 
-pub const CHECK: [(f32, f32); 3] = [(-0.193, 0.02), (-0.053, 0.18), (0.193, -0.193)];
-pub const CHECK_STROKE: f32 = 0.077;
-pub const CIRCLE_RADIUS: f32 = 0.5;
-pub const GLYPH_STROKE: f32 = 0.08;
-pub const FRONT: (f32, f32, f32, f32) = (-0.237, -0.227, 0.497, 0.46);
-pub const FRONT_RADIUS: f32 = 0.09;
-pub const BACK: (f32, f32, f32, f32) = (-0.47, -0.46, 0.23, 0.227);
-pub const PLUS_CENTRE: (f32, f32) = (0.13, 0.117);
-pub const PLUS_ARM: f32 = 0.18;
-pub const GLYPH_CENTRE: (f32, f32) = (0.0, 0.0);
+impl NewTabRegions {
+    pub fn new(point: f32, size: f32) -> Self {
+        let unit = point / SYMBOL_RASTER_POINT;
+        let (wide, high) = NEW_TAB_IMAGE;
+        let x0 = (size - wide * unit) / 2.0;
+        let y0 = (size - high * unit) / 2.0;
+        let (left, top, right, bottom) = NEW_TAB_FRONT;
+        NewTabRegions {
+            size,
+            point,
+            left: x0 + left * unit,
+            top: y0 + top * unit,
+            right: x0 + right * unit,
+            bottom: y0 + bottom * unit,
+            ring: NEW_TAB_RING * unit,
+        }
+    }
+
+    pub fn outline(&self, fraction: f32) -> Vec<Region> {
+        let (l, t, r, b, s) = (self.left, self.top, self.right, self.bottom, self.ring);
+        let fraction = fraction.clamp(0.0, 1.0);
+        let mid = (l + r) / 2.0;
+        let half = mid - l;
+        let side = b - s - t;
+        let top_run = r - l - 2.0 * s;
+        let clockwise = fraction * (half + side);
+        let counter = fraction * (half + side + top_run);
+        let mut out = vec![
+            Region::span(mid, b - s, mid + clockwise.min(half), b),
+            Region::span(mid - counter.min(half), b - s, mid, b),
+            Region::span(r - s, b - s - (clockwise - half).clamp(0.0, side), r, b - s),
+            Region::span(l, b - s - (counter - half).clamp(0.0, side), l + s, b - s),
+            Region::span(
+                l + s,
+                t,
+                l + s + (counter - half - side).clamp(0.0, top_run),
+                t + s,
+            ),
+        ];
+        out.retain(|region| !region.is_empty());
+        out
+    }
+
+    pub fn inside(&self) -> Region {
+        let s = self.ring;
+        Region::span(self.left + s, self.top + s, self.right - s, self.bottom - s)
+    }
+
+    pub fn behind(&self) -> Vec<Region> {
+        let z = self.size;
+        vec![
+            Region::span(0.0, 0.0, z, self.top),
+            Region::span(0.0, self.top, self.left, z),
+            Region::span(self.right, self.top, z, z),
+            Region::span(self.left, self.bottom, self.right, z),
+        ]
+    }
+
+    pub fn sparkle_centre(&self) -> (f32, f32) {
+        let half = self.size / 2.0;
+        (
+            (self.right - self.ring / 2.0 - half) / self.point,
+            (self.top + self.ring / 2.0 - half) / self.point,
+        )
+    }
+}
 
 pub struct Canvas {
     pub centre: Point<Pixels>,
@@ -250,25 +314,6 @@ impl Canvas {
             self.centre.x + px(x * self.unit),
             self.centre.y + px(y * self.unit),
         )
-    }
-
-    fn stroke(&self, window: &mut Window, points: &[(f32, f32)], width: f32, color: Hsla) {
-        if points.len() < 2 {
-            return;
-        }
-        let mut path = PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
-            line_width: width * self.unit,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..StrokeOptions::default()
-        }));
-        path.move_to(self.at(points[0]));
-        for next in &points[1..] {
-            path.line_to(self.at(*next));
-        }
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
     }
 
     fn disc(&self, window: &mut Window, centre: (f32, f32), radius: f32, color: Hsla) {
@@ -328,110 +373,40 @@ struct Ring {
     to_angle: f32,
 }
 
-pub fn paint_copied(window: &mut Window, canvas: &Canvas, age_ms: f32, ink: Hsla, cutout: Hsla) {
+pub fn paint_copied_dots(window: &mut Window, canvas: &Canvas, age_ms: f32, ink: Hsla) {
     let frame = copied_frame(age_ms);
-    let fade = IconMotion::Copied.drawn_opacity(age_ms);
-    if fade <= 0.0 {
-        return;
-    }
-    let ink = ink.opacity(fade);
-    canvas.disc(window, GLYPH_CENTRE, CIRCLE_RADIUS * frame.circle, ink);
-    if frame.check > 0.0 {
-        canvas.stroke(
-            window,
-            &partial(&CHECK, frame.check),
-            CHECK_STROKE,
-            cutout.opacity(fade),
-        );
-    }
-    let full = std::f32::consts::TAU;
+    let top = -std::f32::consts::FRAC_PI_2;
     canvas.ring(
         window,
-        GLYPH_CENTRE,
+        (0.0, 0.0),
         COPIED_DOTS,
         Ring {
-            radius: CIRCLE_RADIUS + 0.12 + 0.22 * frame.dots_out,
+            radius: 0.62 + 0.22 * frame.dots_out,
             dot: 0.045,
-            alpha: frame.dots_alpha * fade,
-            from_angle: -std::f32::consts::FRAC_PI_2,
-            to_angle: -std::f32::consts::FRAC_PI_2
-                + full * (COPIED_DOTS - 1) as f32 / COPIED_DOTS as f32,
+            alpha: frame.dots_alpha,
+            from_angle: top,
+            to_angle: top + std::f32::consts::TAU * (COPIED_DOTS - 1) as f32 / COPIED_DOTS as f32,
         },
         ink,
     );
 }
 
-pub fn paint_new_tab(window: &mut Window, canvas: &Canvas, age_ms: f32, ink: Hsla) {
+pub fn paint_new_tab_sparkles(
+    window: &mut Window,
+    canvas: &Canvas,
+    age_ms: f32,
+    ink: Hsla,
+    centre: (f32, f32),
+) {
     let frame = new_tab_frame(age_ms);
-    let fade = IconMotion::NewTab.drawn_opacity(age_ms);
-    if fade <= 0.0 {
-        return;
-    }
-    let ink = ink.opacity(fade);
-    let (left, top, right, bottom) = FRONT;
-    let (clockwise, counter) = rounded_square(left, top, right, bottom, FRONT_RADIUS);
-    canvas.stroke(
-        window,
-        &partial(&clockwise, frame.outline),
-        GLYPH_STROKE,
-        ink,
-    );
-    canvas.stroke(window, &partial(&counter, frame.outline), GLYPH_STROKE, ink);
-    if frame.badge > 0.0 {
-        let badge = ink.opacity(frame.badge.min(1.0));
-        let arm = PLUS_ARM * frame.badge;
-        let (plus_x, plus_y) = PLUS_CENTRE;
-        canvas.stroke(
-            window,
-            &[(plus_x - arm, plus_y), (plus_x + arm, plus_y)],
-            GLYPH_STROKE,
-            badge,
-        );
-        canvas.stroke(
-            window,
-            &[(plus_x, plus_y - arm), (plus_x, plus_y + arm)],
-            GLYPH_STROKE,
-            badge,
-        );
-        let (b_left, b_top, b_right, b_bottom) = BACK;
-        let gap = GLYPH_STROKE * 1.6;
-        let grow = |from: (f32, f32), to: (f32, f32)| {
-            (
-                from.0 + (to.0 - from.0) * frame.badge,
-                from.1 + (to.1 - from.1) * frame.badge,
-            )
-        };
-        let corner = (b_left, b_top);
-        let back = [
-            grow(corner, (b_left, b_bottom)),
-            corner,
-            grow(corner, (b_right, b_top)),
-        ];
-        canvas.stroke(window, &back[..2], GLYPH_STROKE, badge);
-        canvas.stroke(window, &back[1..], GLYPH_STROKE, badge);
-        if frame.badge >= 1.0 {
-            canvas.stroke(
-                window,
-                &[(b_right, b_top), (b_right, top - gap)],
-                GLYPH_STROKE,
-                badge,
-            );
-            canvas.stroke(
-                window,
-                &[(b_left, b_bottom), (left - gap, b_bottom)],
-                GLYPH_STROKE,
-                badge,
-            );
-        }
-    }
     canvas.ring(
         window,
-        (right, top),
+        centre,
         NEW_TAB_SPARKLES,
         Ring {
             radius: 0.12 + 0.3 * frame.sparkles_out,
             dot: 0.045,
-            alpha: frame.sparkles_alpha * fade,
+            alpha: frame.sparkles_alpha,
             from_angle: -std::f32::consts::PI * 1.1,
             to_angle: std::f32::consts::PI * 0.35,
         },
@@ -491,17 +466,8 @@ mod tests {
             0.0
         );
         assert_eq!(copied_frame(COPIED_CHECK_AT + COPIED_CHECK_MS).check, 1.0);
-        assert_eq!(
-            IconMotion::Copied.drawn_opacity(COPIED_SETTLED - 1.0),
-            1.0,
-            "the drawn icon stays whole under the glyph fading in, so the icon never dims"
-        );
-        assert_eq!(IconMotion::Copied.drawn_opacity(COPIED_SETTLED), 0.0);
-        assert_eq!(
-            IconMotion::Copied.static_opacity(COPIED_SETTLED - HANDOFF_MS),
-            0.0
-        );
-        assert_eq!(IconMotion::Copied.static_opacity(COPIED_SETTLED), 1.0);
+        assert!(COPIED_CHECK_AT + COPIED_CHECK_MS <= COPIED_SETTLED);
+        assert!(COPIED_DOTS_AT + COPIED_DOTS_MS <= COPIED_SETTLED);
         assert!(!IconMotion::Copied.running(COPIED_SETTLED));
         let mut previous = 0.0;
         for ms in (0..=700).step_by(5) {
@@ -540,12 +506,103 @@ mod tests {
             partial(&line, 0.5),
             vec![(0.0, 0.0), (3.0, 0.0), (3.0, 0.5)]
         );
-        let (clockwise, counter) = rounded_square(-1.0, -1.0, 1.0, 1.0, 0.25);
-        let end = |points: &Polyline| *points.last().expect("points");
-        let (a, b) = (end(&clockwise), end(&counter));
+    }
+
+    fn area(regions: &[Region]) -> f32 {
+        regions.iter().map(|region| region.w * region.h).sum()
+    }
+
+    fn overlap(a: &Region, b: &Region) -> f32 {
+        let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+        let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+        w.max(0.0) * h.max(0.0)
+    }
+
+    #[test]
+    fn the_new_tab_regions_tile_the_icon_box_once_the_outline_is_drawn() {
+        for (point, size) in [(15.0, 20.0), (15.0 * 1.25, 25.0)] {
+            let regions = NewTabRegions::new(point, size);
+            let mut all = regions.outline(1.0);
+            all.push(regions.inside());
+            all.extend(regions.behind());
+            assert!(
+                (area(&all) - size * size).abs() < 1e-3,
+                "the parts cover the box: {}",
+                area(&all)
+            );
+            for (index, a) in all.iter().enumerate() {
+                assert!(a.x >= 0.0 && a.y >= 0.0);
+                assert!(a.x + a.w <= size + 1e-4 && a.y + a.h <= size + 1e-4);
+                for b in &all[index + 1..] {
+                    assert!(overlap(a, b) < 1e-4, "{a:?} overlaps {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapped_regions_land_on_whole_scaled_points_and_still_tile_the_box() {
+        for unit in [1.0, 1.25, 1.5] {
+            let regions = NewTabRegions::new(15.0, 20.0);
+            let mut all: Vec<Region> = regions.outline(1.0);
+            all.push(regions.inside());
+            all.extend(regions.behind());
+            let all: Vec<Region> = all.into_iter().map(|region| region.snapped(unit)).collect();
+            for region in &all {
+                for edge in [region.x, region.y, region.w, region.h] {
+                    let scaled = edge * unit;
+                    assert!(
+                        (scaled - scaled.round()).abs() < 1e-3,
+                        "{region:?} at {unit}"
+                    );
+                }
+            }
+            assert!((area(&all) - 400.0).abs() < 1e-2, "{unit}: {}", area(&all));
+            for (index, a) in all.iter().enumerate() {
+                for b in &all[index + 1..] {
+                    assert!(overlap(a, b) < 1e-4, "{a:?} overlaps {b:?} at {unit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_tab_outline_grows_from_the_bottom_centre_to_the_top_right() {
+        let regions = NewTabRegions::new(15.0, 20.0);
+        assert!(regions.outline(0.0).is_empty());
+        let mut previous = 0.0;
+        for step in 1..=20 {
+            let now = area(&regions.outline(step as f32 / 20.0));
+            assert!(now > previous, "it only grows, at step {step}");
+            previous = now;
+        }
+        let start = regions.outline(0.05);
+        let bottom = start.iter().map(|region| region.y).fold(f32::MAX, f32::min);
+        assert!(bottom > 15.0, "it starts on the bottom edge: {start:?}");
+        let inside = regions.inside();
+        let (x0, y0) = ((20.0 - 19.3) / 2.0, (20.0 - 18.0) / 2.0);
         assert!(
-            (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01,
-            "both halves meet at the top right: {a:?} {b:?}"
+            inside.x < x0 + 8.0
+                && inside.x + inside.w > x0 + 14.8
+                && inside.y < y0 + 7.3
+                && inside.y + inside.h > y0 + 14.1,
+            "the plus, measured from the 150 pt raster, sits inside: {inside:?}"
         );
+    }
+
+    #[test]
+    fn the_copied_sweep_crosses_the_check_hole_left_to_right() {
+        let at = |check: f32| copied_sweep(15.0, 20.0, check);
+        assert!(
+            at(0.0) <= 10.0 - 0.233 * 15.0,
+            "nothing of the hole shows yet"
+        );
+        assert!(at(1.0) >= 10.0 + 0.247 * 15.0, "all of the hole shows");
+        let mut previous = at(0.0);
+        for step in 1..=20 {
+            let now = at(step as f32 / 20.0);
+            assert!(now >= previous);
+            previous = now;
+        }
     }
 }
