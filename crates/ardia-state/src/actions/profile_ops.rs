@@ -223,6 +223,8 @@ impl Tx<'_> {
             self.out
                 .changes
                 .note(Topics::HISTORY | Topics::BOOKMARKS, false);
+        } else if let Some(history) = Arc::make_mut(&mut self.s.history).get_mut(&engine) {
+            Arc::make_mut(history).forget_tab_visits_for(id);
         }
         let closed = self.closed_mut();
         closed.tabs.retain(|c| c.tab.profile_id != *id);

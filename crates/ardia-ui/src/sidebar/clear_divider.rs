@@ -279,6 +279,25 @@ fn actions_divider(c: &Chrome) -> AnyElement {
         .into_any_element()
 }
 
+pub(crate) fn divider_line(color: Hsla) -> gpui::Div {
+    div()
+        .flex_1()
+        .h(px(1.))
+        .overflow_hidden()
+        .child(dashes(color))
+}
+
+pub(crate) fn divider_frame(id: &'static str, height: f32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .group(DIVIDER_GROUP)
+        .flex_none()
+        .h(px(height))
+        .px(px(PADDING))
+        .flex()
+        .items_center()
+}
+
 pub fn clear_divider(c: &Chrome, profile: &ardia_state::ProfileId, clearable: usize) -> AnyElement {
     let height = c.look.text_size.clear_divider_height();
     let clear = c.state.settings.show_clear_button && clearable > 0;
@@ -290,18 +309,11 @@ pub fn clear_divider(c: &Chrome, profile: &ardia_state::ProfileId, clearable: us
     let key = c.window.id.as_str().to_owned();
     let redraw = crate::window::panes::redraw_part();
     let hovered = crate::sidebar::row_look::is_hovered(&key, DIVIDER_GROUP);
-    div()
-        .id("clear-divider")
+    divider_frame("clear-divider", height)
         .on_hover(move |hovered, window, cx| {
             crate::sidebar::row_look::set_hovered(&key, DIVIDER_GROUP, *hovered, redraw, window, cx)
         })
         .debug_selector(|| "clear-divider".into())
-        .group(DIVIDER_GROUP)
-        .flex_none()
-        .h(px(height))
-        .px(px(PADDING))
-        .flex()
-        .items_center()
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
             emit.send(
@@ -318,13 +330,7 @@ pub fn clear_divider(c: &Chrome, profile: &ardia_state::ProfileId, clearable: us
                     .child(fold_button(c, collapsed)),
             )
         })
-        .child(
-            div()
-                .flex_1()
-                .h(px(1.))
-                .overflow_hidden()
-                .child(dashes(c.p.divider)),
-        )
+        .child(divider_line(c.p.divider))
         .when(tidy || clear, |this| {
             this.child(
                 reveal_when(div().flex_none(), hovered)

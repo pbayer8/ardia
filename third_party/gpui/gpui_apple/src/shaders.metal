@@ -1009,7 +1009,7 @@ vertex NativeViewVertexOutput native_view_vertex(
                      : 0u;
   return NativeViewVertexOutput{
       to_device_position_impl(clipped.position, viewport_size),
-      native_view.opacity, rounded,
+      native_view.opacity, native_view.exterior_hole ? 2u : rounded,
       float4(native_view.bounds.origin.x, native_view.bounds.origin.y,
              native_view.bounds.size.width, native_view.bounds.size.height),
       float4(radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left)};
@@ -1032,7 +1032,8 @@ fragment float4 native_view_fragment(
   radii.bottom_right = input.hole_radii.z;
   radii.bottom_left = input.hole_radii.w;
   float distance = quad_sdf(pass_position(input.position, pass_origin), bounds, radii);
-  return float4(0., 0., 0., input.opacity * saturate(0.5 - distance));
+  float coverage = input.rounded == 2u ? saturate(0.5 + distance) : saturate(0.5 - distance);
+  return float4(0., 0., 0., input.opacity * coverage);
 }
 
 struct GroupVertexOutput {

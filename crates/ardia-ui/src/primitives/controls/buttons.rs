@@ -1382,6 +1382,7 @@ pub struct PushButton {
     disabled: bool,
     handles_keyboard: bool,
     p: Palette,
+    glass: Option<crate::look::Look>,
     on_click: Option<ClickHandler>,
 }
 
@@ -1396,6 +1397,7 @@ impl PushButton {
             disabled: false,
             handles_keyboard: true,
             p: *p,
+            glass: None,
             on_click: None,
         }
     }
@@ -1412,6 +1414,13 @@ impl PushButton {
 
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
+        self
+    }
+
+    pub(crate) fn glass(mut self, look: &crate::look::Look) -> Self {
+        if crate::look::liquid_glass_available() {
+            self.glass = Some(look.clone());
+        }
         self
     }
 
@@ -1440,7 +1449,9 @@ impl RenderOnce for PushButton {
         let kind = self.kind;
         let look = push_look(&self.p, kind);
         let link = kind == ButtonKind::Link;
-        let swaps = look.border;
+        let glass = self.glass.as_ref().filter(|_| !link);
+        let border = glass.is_none() && look.border;
+        let swaps = border || glass.is_some();
         let focus = self
             .handles_keyboard
             .then(|| keyboard_focus(&self.id, enabled, window, cx));
@@ -1453,16 +1464,31 @@ impl RenderOnce for PushButton {
             |hovered, pressed| enabled && swaps && (hovered || pressed),
             false,
         );
-        let corner = radius::control();
-        let layers: Vec<Div> = match (look.rest, kind) {
-            (Some(rest), ButtonKind::Primary) => {
+        let corner = if glass.is_some() {
+            self.height / 2.
+        } else {
+            radius::control()
+        };
+        let layers: Vec<Div> = match (glass, look.rest, kind) {
+            (Some(glass), _, _) => {
+                use crate::primitives::glass::{GlassState, control_glass};
+                let state = if enabled && shown.pressed {
+                    GlassState::Pressed
+                } else if enabled && shown.hovered {
+                    GlassState::Lit
+                } else {
+                    GlassState::Rest
+                };
+                vec![control_glass(glass, corner, state)]
+            }
+            (None, Some(rest), ButtonKind::Primary) => {
                 let fill = match look.pressed {
                     Some(pressed) if shown.pressed && enabled => pressed,
                     _ => rest,
                 };
                 vec![fill_layer(fill, corner)]
             }
-            (Some(rest), _) => {
+            (None, Some(rest), _) => {
                 let swap = if shown.pressed {
                     look.pressed.unwrap_or(rest)
                 } else {
@@ -1470,7 +1496,7 @@ impl RenderOnce for PushButton {
                 };
                 hover_swap(shown, rest, swap, corner)
             }
-            (None, _) => Vec::new(),
+            (None, None, _) => Vec::new(),
         };
         let underline = link && enabled && shown.hovered;
         let body = div()
@@ -1482,7 +1508,7 @@ impl RenderOnce for PushButton {
             .gap(px(space::XS))
             .when(!link, |this| {
                 this.h(px(self.height))
-                    .px(px(space::ML + if look.border { BORDER_WIDTH } else { 0.0 }))
+                    .px(px(space::ML + if swaps { BORDER_WIDTH } else { 0.0 }))
             })
             .children(layers)
             .text_size(px(TypeSize::Body.points()))
@@ -1500,7 +1526,7 @@ impl RenderOnce for PushButton {
                 )))
             })
             .child(div().relative().child(self.label.clone()))
-            .when(look.border, |this| {
+            .when(border, |this| {
                 this.child(border_layer(self.p.control_border, BORDER_WIDTH, corner))
             });
         let on_click = self

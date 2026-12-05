@@ -91,6 +91,16 @@ fn painted_with(
     } else {
         Vec::new()
     };
+    paint_row(row, fill, glow, hoverable, fade)
+}
+
+pub(crate) fn paint_row(
+    row: gpui::Stateful<gpui::Div>,
+    fill: RowFill,
+    glow: Vec<gpui::BoxShadow>,
+    hoverable: bool,
+    fade: Option<f32>,
+) -> gpui::Stateful<gpui::Div> {
     let faded_hover = match (fade, fill.hover, hoverable) {
         (Some(level), Some(hover), true) if level > 0.0 => Some(hover.opacity(level)),
         _ => None,
@@ -141,7 +151,17 @@ pub fn row_base(
     indent: f32,
     hoverable: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let row = div()
+    let row = row_frame(id, indent);
+    painted(
+        row,
+        c,
+        row_look::row_fill(c, selected, secondary && !selected),
+        hoverable,
+    )
+}
+
+pub(crate) fn row_frame(id: ElementId, indent: f32) -> gpui::Stateful<gpui::Div> {
+    div()
         .id(id)
         .group(ROW_GROUP)
         .relative()
@@ -152,13 +172,7 @@ pub fn row_base(
         .rounded(px(row_look::chrome_radius()))
         .flex()
         .items_center()
-        .gap(px(TITLE_GAP));
-    painted(
-        row,
-        c,
-        row_look::row_fill(c, selected, secondary && !selected),
-        hoverable,
-    )
+        .gap(px(TITLE_GAP))
 }
 
 pub fn holds_selection(c: &Chrome, tab: &TabId) -> bool {
@@ -326,7 +340,17 @@ fn title_element_with(c: &Chrome, tab: &Tab, active: bool, title: SharedString) 
             },
         );
     }
-    let color = if marks.dim_title {
+    row_title(title, color, size, height, marks.dim_title)
+}
+
+pub(crate) fn row_title(
+    title: SharedString,
+    color: gpui::Hsla,
+    size: f32,
+    height: f32,
+    dimmed: bool,
+) -> AnyElement {
+    let color = if dimmed {
         color.opacity(SLEEPING_TITLE_OPACITY)
     } else {
         color
@@ -878,18 +902,13 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
     );
     let drops = DropContext::new(c);
     let split_half = drag::split_half(c, &tab.id);
-    let row = div()
-        .id(row_id("tab", tab.id.as_str()))
+    let row = row_frame(row_id("tab", tab.id.as_str()), indent)
         .a11y_button(title.clone())
         .aria_selected(active)
         .debug_selector({
             let id = tab.id.clone();
             move || format!("tab-row:{}", id.as_str())
         })
-        .group(ROW_GROUP)
-        .relative()
-        .flex_none()
-        .h(px(sidebar::row_height()))
         .when(active, |row| {
             row.child(crate::onboarding::tour::probe(
                 c.window.id.clone(),
@@ -906,13 +925,7 @@ pub fn tab_row(c: &Chrome, tab: &Arc<Tab>, depth: usize) -> AnyElement {
                 stand_in: drag_motion::row_room(c.window.id.as_str(), &tab.id)
                     .is_some_and(|room| room.hidden),
             }
-        }))
-        .pl(px(sidebar::ROW_CONTENT_LEFT + indent))
-        .pr(px(sidebar::ROW_TRAILING))
-        .rounded(px(row_look::chrome_radius()))
-        .flex()
-        .items_center()
-        .gap(px(TITLE_GAP));
+        }));
     let (fade, fading) = row_look::hover_fade(c.window.id.as_str(), tab.id.as_str());
     let defer_pick = c.layout.peek.is_some() || holds_selection(c, &tab.id);
     let row = painted_with(
@@ -1779,21 +1792,39 @@ pub fn list_end_gap(c: &Chrome) -> Option<AnyElement> {
     })
 }
 
-pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
-    let p = *c.p;
-    let tokens = row_look::tokens_of(c);
-    let quiet = row_look::quiet(c);
-    let emit = c.emit.clone();
-    let hover = if quiet {
-        tokens.quiet_hover
-    } else {
-        p.tab_hover
-    };
-    let pressed = if quiet {
-        tokens.quiet_pressed
-    } else {
-        p.tab_pressed
-    };
+pub(crate) fn new_tab_frame(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .group("new-tab-row")
+        .relative()
+        .flex_none()
+        .h(px(sidebar::row_height()))
+        .flex()
+        .items_center()
+        .rounded(px(row_look::chrome_radius()))
+}
+
+pub(crate) fn new_tab_menu_slot() -> gpui::Div {
+    div()
+        .absolute()
+        .right(px(sidebar::ROW_TRAILING))
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+}
+
+pub(crate) fn new_tab_button(
+    id: &'static str,
+    look: &crate::look::Look,
+    tokens: row_look::SidebarTokens,
+    quiet: bool,
+    show_menu: bool,
+    size: f32,
+    title_size: f32,
+) -> gpui::Stateful<gpui::Div> {
+    let p = &look.p;
+    let plus = look.points(if quiet { 10. } else { 13. });
     let label_ink = if quiet {
         p.text_tab.alpha(tokens.quiet_faint_text)
     } else {
@@ -1814,6 +1845,70 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
     } else {
         tokens.new_tab_icon
     };
+    div()
+        .id(id)
+        .flex_1()
+        .h_full()
+        .pl(px(sidebar::ROW_CONTENT_LEFT))
+        .pr(px(new_tab_press_right(show_menu)))
+        .rounded(px(row_look::chrome_radius()))
+        .flex()
+        .items_center()
+        .gap(px(TITLE_GAP))
+        .child(
+            div()
+                .flex_none()
+                .size(px(size))
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .group_hover("new-tab-row", |s| s.opacity(0.))
+                        .child(icon(Icon::Plus, plus, plus_ink)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.)
+                        .group_hover("new-tab-row", |s| s.opacity(1.))
+                        .child(icon(Icon::Plus, plus, plus_hover)),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(title_size))
+                .text_color(label_ink)
+                .group_hover("new-tab-row", move |s| s.text_color(hover_ink))
+                .whitespace_nowrap()
+                .child("New Tab"),
+        )
+}
+
+pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
+    let p = *c.p;
+    let tokens = row_look::tokens_of(c);
+    let quiet = row_look::quiet(c);
+    let emit = c.emit.clone();
+    let hover = if quiet {
+        tokens.quiet_hover
+    } else {
+        p.tab_hover
+    };
+    let pressed = if quiet {
+        tokens.quiet_pressed
+    } else {
+        p.tab_pressed
+    };
     let show_tab_menu_button = c.state.settings.show_tab_menu_button;
     let end_sidebar = c.layout.sidebar.map(|r| (r.x, r.w));
     let cross_window = c.window.id.clone();
@@ -1830,8 +1925,6 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
     let redraw = crate::window::panes::redraw_part();
     let (new_tab_fade, new_tab_fading) = row_look::hover_fade(&hover_key, "new-tab-row");
     let row_hovered = row_look::is_hovered(&hover_key, "new-tab-row");
-    let size = row_look::icon_size(c);
-    let plus = if quiet { c.points(10.) } else { c.points(13.) };
     div()
         .id("new-tab-wrap")
         .flex_none()
@@ -1882,14 +1975,11 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
         .children(drag::edge_glow(c))
         .children(crate::sidebar::selected_pill::selected_row_pill(c))
         .child(
-            div()
-                .id("new-tab-row")
+            new_tab_frame("new-tab-row")
                 .debug_selector(|| "new-tab-row".into())
                 .on_hover(move |hovered, window, cx| {
                     row_look::set_hovered(&hover_key, "new-tab-row", *hovered, redraw, window, cx)
                 })
-                .group("new-tab-row")
-                .relative()
                 .children(crate::sidebar::paint_log::probe(|| {
                     crate::sidebar::paint_log::Probe {
                         mark: crate::sidebar::paint_log::Mark::NewTabRow,
@@ -1900,133 +1990,81 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
                         stand_in: false,
                     }
                 }))
-                .flex_none()
-                .h(px(sidebar::row_height()))
-                .flex()
-                .items_center()
-                .rounded(px(row_look::chrome_radius()))
                 .child(
-                    div()
-                        .id("new-tab-press")
-                        .a11y_button("New Tab")
-                        .flex_1()
-                        .h_full()
-                        .pl(px(sidebar::ROW_CONTENT_LEFT))
-                        .pr(px(new_tab_press_right(show_tab_menu_button)))
-                        .rounded(px(row_look::chrome_radius()))
-                        .flex()
-                        .items_center()
-                        .gap(px(TITLE_GAP))
-                        .when(new_tab_fade > 0.0, |d| d.bg(hover.opacity(new_tab_fade)))
-                        .when(new_tab_fading, |d| d.child(frame_pump()))
-                        .active(move |style| style.bg(pressed))
-                        .tooltip(tooltip(new_tab_tooltip(c).into(), c.p))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            hover_card::dismiss(&new_tab_key, window, cx)
-                        })
-                        .on_click({
-                            let emit = c.emit.clone();
-                            move |event, window, cx| {
-                                let msg = if event.modifiers().alt {
-                                    Msg::command("openSplitPane")
-                                } else {
-                                    Msg::command("newTab")
-                                };
-                                emit.send(msg, window, cx);
-                            }
-                        })
-                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    new_tab_button(
+                        "new-tab-press",
+                        c.look,
+                        tokens,
+                        quiet,
+                        show_tab_menu_button,
+                        row_look::icon_size(c),
+                        row_look::title_size(c),
+                    )
+                    .a11y_button("New Tab")
+                    .when(new_tab_fade > 0.0, |d| d.bg(hover.opacity(new_tab_fade)))
+                    .when(new_tab_fading, |d| d.child(frame_pump()))
+                    .active(move |style| style.bg(pressed))
+                    .tooltip(tooltip(new_tab_tooltip(c).into(), c.p))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        hover_card::dismiss(&new_tab_key, window, cx)
+                    })
+                    .on_click({
+                        let emit = c.emit.clone();
+                        move |event, window, cx| {
+                            let msg = if event.modifiers().alt {
+                                Msg::command("openSplitPane")
+                            } else {
+                                Msg::command("newTab")
+                            };
+                            emit.send(msg, window, cx);
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        move |event, window, cx| {
                             cx.stop_propagation();
                             emit.send(
                                 Msg::Menu(Some((MenuTarget::NewTab, event.position))),
                                 window,
                                 cx,
                             );
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(size))
-                                .relative()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .group_hover("new-tab-row", |s| s.opacity(0.))
-                                        .child(icon(Icon::Plus, plus, plus_ink)),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .opacity(0.)
-                                        .group_hover("new-tab-row", |s| s.opacity(1.))
-                                        .child(icon(Icon::Plus, plus, plus_hover)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(row_look::title_size(c)))
-                                .text_color(label_ink)
-                                .group_hover("new-tab-row", move |s| s.text_color(hover_ink))
-                                .whitespace_nowrap()
-                                .child("New Tab"),
-                        ),
+                        },
+                    ),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(sidebar::ROW_TRAILING))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .when(show_tab_menu_button, |this| {
-                            this.child(
-                                div()
-                                    .when(quiet, |d| {
-                                        d.opacity(0.).group_hover("new-tab-row", |s| s.opacity(1.))
+                .child(new_tab_menu_slot().when(show_tab_menu_button, |this| {
+                    this.child(
+                        div()
+                            .when(quiet, |d| {
+                                d.opacity(0.).group_hover("new-tab-row", |s| s.opacity(1.))
+                            })
+                            .child(
+                                IconButton::new("new-tab-overflow", Icon::ChevronDown, c.p)
+                                    .glyph(10.)
+                                    .square(
+                                        row_look::CLOSE_BOX,
+                                        crate::sidebar::row_look::close_radius(),
+                                    )
+                                    .color(if row_hovered {
+                                        p.text_secondary
+                                    } else {
+                                        p.text_tertiary
                                     })
-                                    .child(
-                                        IconButton::new("new-tab-overflow", Icon::ChevronDown, c.p)
-                                            .glyph(10.)
-                                            .square(
-                                                row_look::CLOSE_BOX,
-                                                crate::sidebar::row_look::close_radius(),
-                                            )
-                                            .color(if row_hovered {
-                                                p.text_secondary
-                                            } else {
-                                                p.text_tertiary
-                                            })
-                                            .fills(p.toolbar_hover, p.toolbar_pressed)
-                                            .tooltip("Open and recently closed tabs", c.p)
-                                            .on_click({
-                                                let emit = c.emit.clone();
-                                                move |event, window, cx| {
-                                                    let at = event.position();
-                                                    emit.send(
-                                                        Msg::Menu(Some((
-                                                            MenuTarget::SidebarOverflow,
-                                                            at,
-                                                        ))),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                    ),
-                            )
-                        }),
-                ),
+                                    .fills(p.toolbar_hover, p.toolbar_pressed)
+                                    .tooltip("Open and recently closed tabs", c.p)
+                                    .on_click({
+                                        let emit = c.emit.clone();
+                                        move |event, window, cx| {
+                                            let at = event.position();
+                                            emit.send(
+                                                Msg::Menu(Some((MenuTarget::SidebarOverflow, at))),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                            ),
+                    )
+                })),
         )
         .into_any_element()
 }

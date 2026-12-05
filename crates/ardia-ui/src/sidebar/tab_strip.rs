@@ -1,3 +1,5 @@
+pub(crate) mod faces;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,19 +9,16 @@ use ardia_state::actions::{Action, GroupPatch};
 use ardia_state::tabs::Tab;
 use ardia_state::{GroupId, TabId, WindowId};
 use gpui::{
-    AnyElement, FontWeight, Hsla, IntoElement, MouseButton, ParentElement, ScrollHandle,
-    SharedString, Styled, TextRun, canvas, div, linear_color_stop, linear_gradient, point,
-    prelude::*,
+    AnyElement, Hsla, IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString, Styled,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
 };
 
 use crate::msg::{MenuTarget, Msg};
 use crate::primitives::controls::{IconButton, tooltip};
 use crate::primitives::fade_label::fade_label;
 use crate::primitives::favicon::render_favicon;
-use crate::primitives::glass::{GlassState, control_glass};
-use crate::primitives::glass_states::{
-    GLASS_CONTROL_GROUP, GlassBacking, GlassStates, stateful_glass,
-};
+use crate::primitives::glass::GlassState;
+use crate::primitives::glass_states::{GLASS_CONTROL_GROUP, GlassBacking, GlassStates};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::theme_bridge::hsla;
 use crate::sidebar::strip_layout::*;
@@ -70,22 +69,8 @@ fn measure_probe(texts: Vec<(String, f32)>) -> AnyElement {
     }
     canvas(
         move |_, window, _| {
-            let mut font = window.text_style().font();
-            font.weight = FontWeight::SEMIBOLD;
             for (text, size) in &missing {
-                let run = TextRun {
-                    len: text.len(),
-                    font: font.clone(),
-                    color: gpui::black(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let width = window
-                    .text_system()
-                    .shape_line(SharedString::from(text.clone()), px(*size), &[run], None)
-                    .width;
-                let width = (crate::scale::points(width) * 2.0).ceil() / 2.0;
+                let width = faces::measured_width(text, *size, window);
                 MEASURED.with(|m| m.borrow_mut().insert((text.clone(), size.to_bits()), width));
             }
             window.request_animation_frame();
@@ -108,20 +93,14 @@ fn group_name(c: &Chrome, id: &GroupId) -> String {
     })
 }
 
-fn group_tint(c: &Chrome, id: &GroupId) -> (Option<Hsla>, bool) {
-    let color = c.state.group(id.as_str()).and_then(|g| g.color);
-    let bare = matches!(color, Some(ardia_state::groups::GroupColor::NoColor));
-    (
-        crate::sidebar::group_list::group_tint(color).map(hsla),
-        bare,
+fn group_face(c: &Chrome, id: &GroupId) -> faces::GroupFace {
+    let name = group_name(c, id);
+    let width = measured(&name, 12.0);
+    faces::GroupFace::new(
+        name,
+        c.state.group(id.as_str()).and_then(|g| g.color),
+        width,
     )
-}
-
-fn folder_chip_width(c: &Chrome, id: &GroupId) -> f32 {
-    let label = measured(&group_name(c, id), 12.0)
-        .unwrap_or(0.0)
-        .min(FOLDER_TITLE_MAX);
-    FOLDER_PAD_LEFT + GROUP_ICON + FOLDER_TITLE_GAP + label + 4.0 + 9.0 + FOLDER_PAD_RIGHT
 }
 
 fn strip_group_icon(c: &Chrome, id: &GroupId, open: bool, tint: Option<Hsla>) -> AnyElement {
@@ -175,22 +154,15 @@ fn strip_group_icon(c: &Chrome, id: &GroupId, open: bool, tint: Option<Hsla>) ->
             .child(face)
             .into_any_element();
     }
-    let theme = &c.look.theme;
-    let palette = group_list::folder_art::cached_palette(
-        group_list::group_tint(group.and_then(|g| g.color)),
-        c.look.dark,
-        theme.power_up_color.unwrap_or(theme.roles.accent),
-        c.state.settings.folder_style,
-        &theme.window_tint,
-    );
     let shown = id.clone();
     div()
         .debug_selector(move || format!("strip-group-folder:{shown}:{open}"))
-        .child(group_list::folder_art(
+        .child(faces::folder_icon(
             row_id("strip-group-folder", id.as_str()),
             open,
-            GROUP_ICON,
-            palette,
+            group.and_then(|g| g.color),
+            c.state.settings.folder_style,
+            c.look,
         ))
         .into_any_element()
 }
@@ -201,11 +173,20 @@ fn site_band(c: &Chrome, tab: &Tab) -> Option<Hsla> {
 }
 
 fn selected_shape(c: &Chrome, width: f32, band: Option<Hsla>) -> AnyElement {
+    strip_selection(c.p, width, band, floating())
+}
+
+pub(crate) fn strip_selection(
+    p: &crate::look::Palette,
+    width: f32,
+    band: Option<Hsla>,
+    floating: bool,
+) -> AnyElement {
     SelectedShape {
-        p: *c.p,
+        p: *p,
         width,
         band,
-        floating: floating(),
+        floating,
     }
     .into_any_element()
 }
@@ -348,13 +329,13 @@ fn selected_shape_on(
         .into_any_element()
 }
 
-fn item_row(
-    c: &Chrome,
+pub(crate) fn item_row(
+    p: &crate::look::Palette,
     id: SharedString,
     hoverable: bool,
     inset: Option<f32>,
 ) -> gpui::Stateful<gpui::Div> {
-    let p = *c.p;
+    let p = *p;
     div()
         .id(id)
         .absolute()
@@ -1077,7 +1058,7 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
     );
     let renaming = c.renaming_tab(&tab.id);
     let row = item_row(
-        c,
+        c.p,
         SharedString::from(format!("strip-row:{}", tab.id)),
         !active,
         inset,
@@ -1164,24 +1145,17 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
     })
     .when(!compact && !renaming, |this| {
         this.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .ml(px(CHIP_LABEL_GAP))
-                .debug_selector({
-                    let id = tab.id.clone();
-                    move || format!("strip-title:{id}")
-                })
-                .child(
-                    fade_label(
-                        crate::sidebar::strip_modes::short_title(&c.window.id, &tab.id)
-                            .map(SharedString::from)
-                            .unwrap_or_else(|| tab_title(tab)),
-                        ink,
-                        12.,
-                    )
-                    .fade_width(title_fade(width)),
-                ),
+            faces::tab_title(
+                crate::sidebar::strip_modes::short_title(&c.window.id, &tab.id)
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| tab_title(tab)),
+                ink,
+                width,
+            )
+            .debug_selector({
+                let id = tab.id.clone();
+                move || format!("strip-title:{id}")
+            }),
         )
     })
     .when(closing, |this| {
@@ -1363,7 +1337,7 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
         .when(active, |this| this.child(selected_shape(c, width, band)))
         .child(
             item_row(
-                c,
+                c.p,
                 SharedString::from(format!("strip-split-row:{first}")),
                 !active,
                 Some(0.0),
@@ -1384,52 +1358,23 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
 
 fn folder_member(c: &Chrome, id: &GroupId, tabs: &[TabId], tab_width: f32) -> AnyElement {
     let p = *c.p;
-    let (tint, bare) = group_tint(c, id);
+    let folder = group_face(c, id);
     let holding = tabs.iter().find(|t| c.is_active(t)).cloned();
-    let label = group_name(c, id);
-    let ink = if holding.is_some() {
-        p.text
-    } else {
-        p.text_tab
-    };
-    let rest = tint.map_or(
-        if bare {
-            gpui::transparent_black()
-        } else {
-            p.pinned_resting
-        },
-        |t| t.opacity(0.22),
-    );
-    let hover = tint.map_or(p.tab_hover, |t| t.opacity(0.3));
     let menu_emit = c.emit.clone();
     let menu_group = id.clone();
     let actions_emit = c.emit.clone();
     let actions_group = id.clone();
-    let face = div()
-        .id(SharedString::from(format!("strip-folder:{id}")))
+    let face = folder
+        .folder(
+            SharedString::from(format!("strip-folder:{id}")),
+            holding.is_some(),
+            strip_group_icon(c, id, false, folder.tint()),
+            &p,
+        )
         .debug_selector({
             let id = id.clone();
             move || format!("strip-folder:{id}")
         })
-        .absolute()
-        .left_0()
-        .top(px(MID - FOLDER_HEIGHT / 2.0))
-        .h(px(FOLDER_HEIGHT))
-        .pl(px(FOLDER_PAD_LEFT))
-        .pr(px(FOLDER_PAD_RIGHT))
-        .flex()
-        .items_center()
-        .rounded(px(8.))
-        .border(px(CHIP_HAIRLINE))
-        .border_color(if bare {
-            gpui::transparent_black()
-        } else {
-            p.pinned_resting_stroke
-        })
-        .bg(rest)
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(p.tab_pressed))
-        .tooltip(tooltip(format!("{label}\nShow Folder").into(), c.p))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |event, window, cx| {
             ardia_telemetry::counts::count("tab_strip_folder_menu_opens");
@@ -1453,24 +1398,8 @@ fn folder_member(c: &Chrome, id: &GroupId, tabs: &[TabId], tab_width: f32) -> An
                 window,
                 cx,
             )
-        })
-        .child(strip_group_icon(c, id, false, tint))
-        .child(
-            div()
-                .ml(px(FOLDER_TITLE_GAP))
-                .max_w(px(FOLDER_TITLE_MAX))
-                .truncate()
-                .text_size(px(crate::primitives::tokens::type_size::small()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ink)
-                .child(SharedString::from(label)),
-        )
-        .child(
-            div()
-                .ml(px(4.))
-                .child(icon(Icon::ChevronDown, 8., ink.alpha(0.6))),
-        );
-    let chip = folder_chip_width(c, id);
+        });
+    let chip = folder.folder_width();
     let held = holding.and_then(|t| c.state.tab(t.as_str()).cloned());
     div()
         .flex_none()
@@ -1596,7 +1525,7 @@ fn strip_group(c: &Chrome, g: GroupView, ctx: &StripCtx, measures: &Measures) ->
     let id = g.id;
     let chip = g.chip;
     let members = g.members;
-    let (tint, bare) = group_tint(c, id);
+    let face = group_face(c, id);
     let expanded = !g.collapsed;
     let shown = members.iter().position(|m| m.holds(&ctx.active));
     let widths: Vec<f32> = members
@@ -1618,30 +1547,8 @@ fn strip_group(c: &Chrome, g: GroupView, ctx: &StripCtx, measures: &Measures) ->
     let moving = (open - if expanded { 1.0 } else { 0.0 }).abs() > 1e-3
         || (width - layout.width).abs() > 0.25;
     let tuck = (!expanded).then(|| tuck_target(c, id)).flatten();
-    let rest = tint.map_or(
-        if bare {
-            gpui::transparent_black()
-        } else {
-            p.pinned_resting
-        },
-        |t| t.opacity(GROUP_TRAY_ALPHA),
-    );
-    let hover = tint.map_or(
-        Hsla {
-            a: (p.pinned_resting.a + 0.02).min(1.0),
-            ..p.pinned_resting
-        },
-        |t| t.opacity(GROUP_TRAY_HOVER_ALPHA),
-    );
-    let divider = if p.dark {
-        gpui::white().opacity(0.16)
-    } else {
-        gpui::black().opacity(0.12)
-    };
+    let divider = faces::group_divider(&p);
     let fill_group = SharedString::from(format!("strip-group-chip:{id}"));
-    let name = group_name(c, id);
-    let natural = measured(&name, 12.0);
-    let name_width = natural.map_or(0.0, |n| n.min(GROUP_TITLE_MAX) + GROUP_NAME_INSET * 2.0);
     let toggle_emit = c.emit.clone();
     let toggle_id = id.clone();
     let menu_emit = c.emit.clone();
@@ -1746,166 +1653,120 @@ fn strip_group(c: &Chrome, g: GroupView, ctx: &StripCtx, measures: &Measures) ->
         .w(px(width))
         .h(px(STRIP_HEIGHT))
         .when(moving, |this| this.overflow_hidden())
-        .child(
-            div()
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("strip-group-fill:{id}")
-                })
-                .absolute()
-                .left_0()
-                .top(px(ITEM_TOP))
-                .w(px(width))
-                .h(px(ITEM_HEIGHT))
-                .rounded(px(tab_radius()))
-                .border(px(CHIP_HAIRLINE))
-                .border_color(if bare {
-                    gpui::transparent_black()
-                } else {
-                    p.pinned_resting_stroke
-                })
-                .bg(rest)
-                .group_hover(fill_group.clone(), move |s| s.bg(hover)),
-        )
+        .child(face.tray(width, fill_group.clone(), &p).debug_selector({
+            let id = id.clone();
+            move || format!("strip-group-fill:{id}")
+        }))
         .when(open > 0.0 && !members.is_empty(), |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .opacity(open)
-                    .left(px(chip + 0.75))
-                    .top(px(MID - 7.5))
-                    .w(px(0.5))
-                    .h(px(15.))
-                    .bg(divider),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .opacity(open)
-                    .left(px(width - TAIL_EXPANDED + 2.25))
-                    .top(px(ITEM_TOP))
-                    .h(px(ITEM_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .child(div().w(px(0.5)).h(px(GROUP_DIVIDER_LENGTH)).bg(divider))
-                    .when_some(group_close(c, id), |this, (symbol, tip, msg)| {
-                        let (hover, pressed) = (p.tab_hover, p.tab_pressed);
-                        this.child(
-                            div()
-                                .id(SharedString::from(format!("strip-group-close:{id}")))
-                                .size(px(24.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(move |s| s.bg(hover))
-                                .active(move |s| s.bg(pressed))
-                                .tooltip(tooltip(tip.into(), c.p))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(c.emit.click(msg))
-                                .child(
-                                    crate::primitives::icons::symbol_icon(
-                                        symbol,
-                                        Icon::XMark,
-                                        9.,
-                                        p.icon,
-                                    )
-                                    .weight(crate::icon_picker::symbols::SymbolWeight::Semibold),
-                                ),
-                        )
-                    }),
-            )
+            this.child(faces::header_divider(chip, divider).opacity(open))
+                .child(
+                    div()
+                        .absolute()
+                        .opacity(open)
+                        .left(px(width - TAIL_EXPANDED + 2.25))
+                        .top(px(ITEM_TOP))
+                        .h(px(ITEM_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(0.5)).h(px(GROUP_DIVIDER_LENGTH)).bg(divider))
+                        .when_some(group_close(c, id), |this, (symbol, tip, msg)| {
+                            let (hover, pressed) = (p.tab_hover, p.tab_pressed);
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("strip-group-close:{id}")))
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |s| s.bg(hover))
+                                    .active(move |s| s.bg(pressed))
+                                    .tooltip(tooltip(tip.into(), c.p))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(c.emit.click(msg))
+                                    .child(
+                                        crate::primitives::icons::symbol_icon(
+                                            symbol,
+                                            Icon::XMark,
+                                            9.,
+                                            p.icon,
+                                        )
+                                        .weight(
+                                            crate::icon_picker::symbols::SymbolWeight::Semibold,
+                                        ),
+                                    ),
+                            )
+                        }),
+                )
         })
         .children(shown_members)
         .child(
-            div()
-                .id(SharedString::from(format!("strip-group:{id}")))
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("strip-group:{id}")
-                })
-                .on_drop(group_drop(c, id))
-                .group(fill_group)
-                .absolute()
-                .left_0()
-                .top(px(ITEM_TOP))
-                .w(px(chip))
-                .h(px(ITEM_HEIGHT))
-                .pl(px(GROUP_CHIP_PAD_LEFT))
-                .pr(px(GROUP_CHIP_PAD_RIGHT))
-                .flex()
-                .items_center()
-                .tooltip(tooltip(
-                    if expanded {
-                        "Collapse Group"
-                    } else {
-                        "Expand Group"
-                    }
-                    .into(),
-                    c.p,
-                ))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    ardia_telemetry::counts::count("tab_strip_group_toggles");
-                    toggle_emit.send(
-                        Msg::Store(Action::UpdateGroup {
-                            group: toggle_id.clone(),
-                            patch: GroupPatch {
-                                collapsed: Some(expanded),
-                                ..GroupPatch::default()
-                            },
-                        }),
-                        window,
-                        cx,
-                    )
-                })
-                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                    cx.stop_propagation();
-                    menu_emit.send(
-                        Msg::Menu(Some((MenuTarget::Group(menu_id.clone()), event.position))),
-                        window,
-                        cx,
-                    )
-                })
-                .child(strip_group_icon(c, id, expanded, tint))
-                .child(
-                    div()
-                        .ml(px(GROUP_TITLE_GAP - GROUP_NAME_INSET))
-                        .w(px(name_width))
-                        .px(px(GROUP_NAME_INSET))
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if shown.is_some() { p.text } else { p.text_tab })
-                        .truncate()
-                        .child(SharedString::from(name)),
+            face.header(
+                SharedString::from(format!("strip-group:{id}")),
+                fill_group,
+                chip,
+                expanded,
+                shown.is_some(),
+                strip_group_icon(c, id, expanded, face.tint()),
+                &p,
+            )
+            .debug_selector({
+                let id = id.clone();
+                move || format!("strip-group:{id}")
+            })
+            .on_drop(group_drop(c, id))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                ardia_telemetry::counts::count("tab_strip_group_toggles");
+                toggle_emit.send(
+                    Msg::Store(Action::UpdateGroup {
+                        group: toggle_id.clone(),
+                        patch: GroupPatch {
+                            collapsed: Some(expanded),
+                            ..GroupPatch::default()
+                        },
+                    }),
+                    window,
+                    cx,
                 )
-                .when_some(
-                    crate::sidebar::strip_drag::into_group_preview(
-                        &c.window.id,
-                        id,
-                        crate::sidebar::motion_clock::now(),
-                    ),
-                    |this, (shown_ring, _)| {
-                        let tokens = crate::sidebar::row_look::tokens_of(c);
-                        let (alpha, y, blur) = crate::sidebar::tab_row::GROUP_LIFT;
-                        this.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .debug_selector(|| "strip-into-group-ring".into())
-                                .rounded(px(tab_radius()))
-                                .border(px(crate::sidebar::tab_row::GROUP_RING_WIDTH))
-                                .border_color(tokens.drop_mark)
-                                .bg(tokens.folder_drop_fill)
-                                .shadow(vec![crate::primitives::controls::shadow(
-                                    gpui::Hsla::black().opacity(alpha),
-                                    y,
-                                    blur,
-                                )])
-                                .opacity(shown_ring),
-                        )
-                    },
+            })
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                menu_emit.send(
+                    Msg::Menu(Some((MenuTarget::Group(menu_id.clone()), event.position))),
+                    window,
+                    cx,
+                )
+            })
+            .when_some(
+                crate::sidebar::strip_drag::into_group_preview(
+                    &c.window.id,
+                    id,
+                    crate::sidebar::motion_clock::now(),
                 ),
+                |this, (shown_ring, _)| {
+                    let tokens = crate::sidebar::row_look::tokens_of(c);
+                    let (alpha, y, blur) = crate::sidebar::tab_row::GROUP_LIFT;
+                    this.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .debug_selector(|| "strip-into-group-ring".into())
+                            .rounded(px(tab_radius()))
+                            .border(px(crate::sidebar::tab_row::GROUP_RING_WIDTH))
+                            .border_color(tokens.drop_mark)
+                            .bg(tokens.folder_drop_fill)
+                            .shadow(vec![crate::primitives::controls::shadow(
+                                gpui::Hsla::black().opacity(alpha),
+                                y,
+                                blur,
+                            )])
+                            .opacity(shown_ring),
+                    )
+                },
+            ),
         )
         .into_any_element()
 }
@@ -1919,23 +1780,39 @@ pub fn strip_ring_width(setting: ardia_state::settings::SelectedTopApp) -> f32 {
     }
 }
 
-fn strip_glass_ring(c: &Chrome, tab: &Tab, outline: bool) -> Vec<AnyElement> {
+fn strip_glass_ring(c: &Chrome, tab: &Tab) -> Vec<AnyElement> {
     use crate::sidebar::pinned_grid::{
-        glass_ring, glass_selection, icon_theme, selected_tile_look, sized_glass_hue, top_app_look,
+        glass_ring, glass_selection, icon_theme, selected_tile_look, top_app_look,
     };
     let setting = c.state.settings.shown_selected_top_app();
     let theme = icon_theme(c, tab);
     let look = glass_ring(
-        glass_selection(top_app_look(selected_tile_look(theme, c), setting, c.p)),
+        glass_selection(top_app_look(
+            selected_tile_look(theme, c.look),
+            setting,
+            c.p,
+        )),
         theme,
     );
+    dock_ring(setting, theme, look, c.p.dark)
+}
+
+pub(crate) fn dock_ring(
+    setting: ardia_state::settings::SelectedTopApp,
+    theme: ardia_theme::IconTheme,
+    look: crate::sidebar::pinned_grid::TileLook,
+    dark: bool,
+) -> Vec<AnyElement> {
+    let outline = setting == ardia_state::settings::SelectedTopApp::Outline;
     let radius = pinned_face_radius();
     let width = PINNED_CELL - PINNED_FACE_INSET * 2.0;
     let height = ITEM_HEIGHT - 1.0 - PINNED_FACE_INSET * 2.0;
     let stroke = strip_ring_width(setting);
     let mut out = Vec::new();
     if !outline {
-        out.push(sized_glass_hue(theme, width, height, radius, c.p.dark));
+        out.push(crate::sidebar::pinned_grid::sized_glass_hue(
+            theme, width, height, radius, dark,
+        ));
     }
     if let Some((color, _)) = look.ring.filter(|_| stroke > 0.0) {
         out.push(
@@ -1978,13 +1855,12 @@ fn dock_face_glyph(c: &Chrome, tab: &Tab, active: bool) -> AnyElement {
         tokens.quiet_text
     };
     let id = tab.id.clone();
-    div()
-        .debug_selector(move || format!("strip-pin-letters:{id}"))
-        .text_size(px(dock_letter_size()))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(c.p.text_tab.opacity(alpha))
-        .child(crate::sidebar::tile_letters::tile_letters_of(tab))
-        .into_any_element()
+    faces::dock_letter(
+        crate::sidebar::tile_letters::tile_letters_of(tab),
+        c.p.text_tab.opacity(alpha),
+    )
+    .debug_selector(move || format!("strip-pin-letters:{id}"))
+    .into_any_element()
 }
 
 fn dock_face_unread(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
@@ -2003,32 +1879,11 @@ fn dock_face_unread(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
 }
 
 fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
-    let p = *c.p;
     let glass = c.look.glass;
     let outline =
         c.state.settings.shown_selected_top_app() == ardia_state::settings::SelectedTopApp::Outline;
-    let width = dock_width(ids.len());
     let all_cells = dock_cells(c, ids);
-    div()
-        .flex_none()
-        .mt(px(ITEM_TOP))
-        .mr(px(DOCK_GAP - GAP))
-        .w(px(width))
-        .h(px(ITEM_HEIGHT))
-        .rounded(px(tab_radius()))
-        .map(|this| {
-            if glass {
-                this.relative()
-                    .child(control_glass(c.look, tab_radius(), GlassState::Rest))
-            } else {
-                this.bg(p.pinned_resting)
-                    .border(px(CHIP_HAIRLINE))
-                    .border_color(p.pinned_resting_stroke)
-            }
-        })
-        .flex()
-        .items_center()
-        .gap(px(PINNED_SPACING))
+    faces::dock(ids.len(), c.look, c.p, GlassBacking::Native)
         .on_drag_move(dock_moved::<TabDrag>(c))
         .on_drag_move(dock_moved::<FolderCellDrag>(c))
         .on_drop({
@@ -2069,61 +1924,41 @@ fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
                 ));
             }
             let active = c.is_active(id);
-            let face = div()
-                .id(row_id("strip-pin", id.as_str()))
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("strip-pin:{id}")
-                })
-                .absolute()
-                .left(px(PINNED_FACE_INSET))
-                .top(px(PINNED_FACE_INSET))
-                .w(px(PINNED_CELL - PINNED_FACE_INSET * 2.0))
-                .h(px(ITEM_HEIGHT - 1.0 - PINNED_FACE_INSET * 2.0))
-                .rounded(px(pinned_face_radius()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(glass, |this| {
-                    this.group(GLASS_CONTROL_GROUP).child(stateful_glass(
-                        c.look,
-                        pinned_face_radius(),
-                        dock_face_glass(active, outline),
-                        GlassBacking::Native,
+            let face = faces::dock_face(
+                row_id("strip-pin", id.as_str()),
+                GLASS_CONTROL_GROUP.into(),
+                active,
+                dock_face_glass(active, outline),
+                c.look,
+                c.p,
+                GlassBacking::Native,
+            )
+            .debug_selector({
+                let id = id.clone();
+                move || format!("strip-pin:{id}")
+            })
+            .when(glass && active, |this| {
+                this.children(strip_glass_ring(c, tab))
+            })
+            .child(crate::media::tab_badges::with_badges(
+                c,
+                tab,
+                FAVICON,
+                dock_face_glyph(c, tab, active),
+            ))
+            .when(
+                crate::sidebar::tile_letters::open_tab(c.window.id.as_str()).as_ref() == Some(id),
+                |this| {
+                    this.child(crate::sidebar::tile_letters::anchor_probe(
+                        c.window.id.as_str(),
+                        id,
                     ))
-                })
-                .when(glass && active, |this| {
-                    this.children(strip_glass_ring(c, tab, outline))
-                })
-                .when(!glass && active, |this| this.bg(p.pinned_selected_fill))
-                .when(!glass && !active, |this| {
-                    this.hover(move |s| s.bg(p.tab_hover))
-                        .active(move |s| s.bg(p.tab_pressed))
-                })
-                .child(crate::media::tab_badges::with_badges(
-                    c,
-                    tab,
-                    FAVICON,
-                    dock_face_glyph(c, tab, active),
-                ))
-                .when(
-                    crate::sidebar::tile_letters::open_tab(c.window.id.as_str()).as_ref()
-                        == Some(id),
-                    |this| {
-                        this.child(crate::sidebar::tile_letters::anchor_probe(
-                            c.window.id.as_str(),
-                            id,
-                        ))
-                    },
-                );
+                },
+            );
             let face =
                 press_handlers_in(c, tab, face, Some((index, cells))).on_drop(folder_cell_drop(c));
             Some(dock_slot(
-                div()
-                    .flex_none()
-                    .relative()
-                    .w(px(PINNED_CELL))
-                    .h(px(ITEM_HEIGHT - 1.0))
+                faces::dock_cell()
                     .child(face)
                     .children(dock_face_unread(c, tab))
                     .into_any_element(),
@@ -2248,23 +2083,11 @@ pub fn folder_members(c: &Chrome, folder: &str) -> Vec<Arc<Tab>> {
 }
 
 fn strip_mosaic(c: &Chrome, members: &[Arc<Tab>]) -> AnyElement {
-    let side = STRIP_MOSAIC_PAD * 2.0 + STRIP_MOSAIC_CELL * 2.0 + STRIP_MOSAIC_GAP;
-    div()
-        .w(px(side))
-        .h(px(side))
-        .p(px(STRIP_MOSAIC_PAD))
-        .flex()
-        .flex_wrap()
-        .content_center()
-        .justify_center()
-        .gap(px(STRIP_MOSAIC_GAP))
-        .children(members.iter().take(4).map(|tab| {
-            div()
-                .flex_none()
-                .size(px(STRIP_MOSAIC_CELL))
-                .child(render_favicon(&c.favicon(tab), STRIP_MOSAIC_CELL, c.p))
-        }))
-        .into_any_element()
+    faces::mosaic(
+        members
+            .iter()
+            .map(|tab| render_favicon(&c.favicon(tab), STRIP_MOSAIC_CELL, c.p)),
+    )
 }
 
 #[derive(Clone)]
@@ -2318,23 +2141,11 @@ fn mosaic_of(
     favicons: &[crate::primitives::favicon::Favicon],
     p: &crate::look::Palette,
 ) -> AnyElement {
-    let side = STRIP_MOSAIC_PAD * 2.0 + STRIP_MOSAIC_CELL * 2.0 + STRIP_MOSAIC_GAP;
-    div()
-        .w(px(side))
-        .h(px(side))
-        .p(px(STRIP_MOSAIC_PAD))
-        .flex()
-        .flex_wrap()
-        .content_center()
-        .justify_center()
-        .gap(px(STRIP_MOSAIC_GAP))
-        .children(favicons.iter().take(4).map(|favicon| {
-            div()
-                .flex_none()
-                .size(px(STRIP_MOSAIC_CELL))
-                .child(render_favicon(favicon, STRIP_MOSAIC_CELL, p))
-        }))
-        .into_any_element()
+    faces::mosaic(
+        favicons
+            .iter()
+            .map(|icon| render_favicon(icon, STRIP_MOSAIC_CELL, p)),
+    )
 }
 
 fn dock_folder_cell(
@@ -2356,7 +2167,6 @@ fn dock_folder_cell(
         p,
     };
     let window_key = c.window.id.as_str().to_owned();
-    let glass = c.look.glass;
     let members = folder_members(c, &folder.id);
     let label = crate::sidebar::folders::folder_label(folder);
     let group = SharedString::from(format!("strip-dock-folder:{}", folder.id));
@@ -2364,82 +2174,56 @@ fn dock_folder_cell(
     let menu_emit = c.emit.clone();
     let click_folder = folder.id.clone();
     let menu_folder = folder.id.clone();
-    let face = div()
-        .id(SharedString::from(format!(
-            "strip-dock-folder-face:{}",
-            folder.id
-        )))
-        .debug_selector(|| "strip-dock-folder".into())
-        .group(group.clone())
-        .absolute()
-        .left(px(PINNED_FACE_INSET))
-        .top(px(PINNED_FACE_INSET))
-        .w(px(PINNED_CELL - PINNED_FACE_INSET * 2.0))
-        .h(px(ITEM_HEIGHT - 1.0 - PINNED_FACE_INSET * 2.0))
-        .rounded(px(pinned_face_radius()))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(glass, |this| {
-            this.child(crate::primitives::glass_states::stateful_glass_in(
-                group.clone(),
-                c.look,
-                pinned_face_radius(),
-                GlassStates::ROW,
-                GlassBacking::Native,
-            ))
+    let face = faces::dock_face(
+        SharedString::from(format!("strip-dock-folder-face:{}", folder.id)),
+        group,
+        false,
+        GlassStates::ROW,
+        c.look,
+        &p,
+        GlassBacking::Native,
+    )
+    .debug_selector(|| "strip-dock-folder".into())
+    .tooltip(tooltip(format!("{label}\nShow Folder").into(), c.p))
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(move |event, window, cx| {
+        click_emit.send(
+            Msg::Menu(Some((
+                MenuTarget::TileFolder(click_folder.clone()),
+                event.position(),
+            ))),
+            window,
+            cx,
+        );
+    })
+    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+        cx.stop_propagation();
+        menu_emit.send(
+            Msg::Menu(Some((
+                MenuTarget::TileFolderActions(menu_folder.clone()),
+                event.position,
+            ))),
+            window,
+            cx,
+        );
+    })
+    .on_drag(drag_payload_cell, move |_, _, window, cx| {
+        let (x, _) = crate::scale::logical_point(window.mouse_position());
+        crate::sidebar::dock_drag::begin(&window_key, index, cells.clone(), true, x);
+        let window = window_key.clone();
+        let window_id = WindowId::new(window.as_str());
+        cx.new(|_| DockGhost {
+            window,
+            window_id,
+            inner: None,
         })
-        .when(!glass, |this| {
-            this.hover(move |s| s.bg(p.tab_hover))
-                .active(move |s| s.bg(p.tab_pressed))
-        })
-        .tooltip(tooltip(format!("{label}\nShow Folder").into(), c.p))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |event, window, cx| {
-            click_emit.send(
-                Msg::Menu(Some((
-                    MenuTarget::TileFolder(click_folder.clone()),
-                    event.position(),
-                ))),
-                window,
-                cx,
-            );
-        })
-        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            cx.stop_propagation();
-            menu_emit.send(
-                Msg::Menu(Some((
-                    MenuTarget::TileFolderActions(menu_folder.clone()),
-                    event.position,
-                ))),
-                window,
-                cx,
-            );
-        })
-        .on_drag(drag_payload_cell, move |_, _, window, cx| {
-            let (x, _) = crate::scale::logical_point(window.mouse_position());
-            crate::sidebar::dock_drag::begin(&window_key, index, cells.clone(), true, x);
-            let window = window_key.clone();
-            let window_id = WindowId::new(window.as_str());
-            cx.new(|_| DockGhost {
-                window,
-                window_id,
-                inner: None,
-            })
-        })
-        .on_drop(folder_cell_drop(c))
-        .child(div().relative().child(strip_mosaic(c, &members)));
-    div()
-        .flex_none()
-        .relative()
-        .w(px(PINNED_CELL))
-        .h(px(ITEM_HEIGHT - 1.0))
-        .child(face)
-        .into_any_element()
+    })
+    .on_drop(folder_cell_drop(c))
+    .child(div().relative().child(strip_mosaic(c, &members)));
+    faces::dock_cell().child(face).into_any_element()
 }
 
 fn new_tab_buttons(c: &Chrome, count: Option<AnyElement>) -> AnyElement {
-    let p = *c.p;
     let hint = crate::keybindings::hint(c.state, "newTab");
     let tip = format!(
         "{} — ⌥-click to open in Split View",
@@ -2471,11 +2255,7 @@ fn new_tab_buttons(c: &Chrome, count: Option<AnyElement>) -> AnyElement {
                 .debug_selector(|| "strip-new-tab".into())
                 .on_mouse_down(MouseButton::Right, menu(c.emit.clone()))
                 .child(
-                    IconButton::new("strip-new-tab-button", Icon::Plus, c.p)
-                        .square(ITEM_HEIGHT, tab_radius())
-                        .glyph(NEW_TAB_ICON)
-                        .color(p.text_secondary)
-                        .fills(p.tab_hover, p.tab_pressed)
+                    faces::new_tab_button("strip-new-tab-button", c.p)
                         .tooltip(tip, c.p)
                         .on_click(move |event, w, cx| {
                             let msg = if event.modifiers().alt {
@@ -2502,11 +2282,7 @@ fn new_tab_buttons(c: &Chrome, count: Option<AnyElement>) -> AnyElement {
                     .items_center()
                     .on_mouse_down(MouseButton::Right, menu(c.emit.clone()))
                     .child(
-                        IconButton::new("strip-overflow-button", Icon::ChevronDown, c.p)
-                            .square(OVERFLOW_BOX, overflow_radius())
-                            .glyph(OVERFLOW_GLYPH)
-                            .color(p.text_tertiary)
-                            .fills(p.tab_hover, p.tab_pressed)
+                        faces::overflow_button("strip-overflow-button", c.p)
                             .tooltip("Open and recently closed tabs", c.p)
                             .on_click(move |event, w, cx| {
                                 ardia_telemetry::counts::count("tab_strip_overflow_opens");
@@ -2724,14 +2500,8 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
             }
         }
     }
-    let group_chip = |id: &GroupId| {
-        group_chip_width(
-            group_chip_frame(),
-            measured(&group_name(c, id), 12.0),
-            GROUP_TITLE_MAX,
-        )
-    };
-    let folder_chip = |id: &GroupId| folder_chip_width(c, id);
+    let group_chip = |id: &GroupId| group_face(c, id).header_width();
+    let folder_chip = |id: &GroupId| group_face(c, id).folder_width();
     let room_for_new_tab = new_tab_room(c.state.settings.show_tab_menu_button);
     let flare = if frame.floating { 0.0 } else { FLARE };
     let left = frame.left;

@@ -95,6 +95,35 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub(super) fn record_tab_visit(
+        &mut self,
+        id: &TabId,
+        engine: PageEngine,
+        profile: ProfileId,
+        url: String,
+        title: String,
+        favicon: Option<String>,
+    ) -> Result<(), ActionError> {
+        let Some(tab) = self
+            .s
+            .tabs
+            .get(id)
+            .filter(|t| t.profile_id == profile && !t.history_transient() && !t.is_incognito())
+        else {
+            return Ok(());
+        };
+        if !self.s.settings.history_time_machine {
+            return self.record_visit(profile, url, title, favicon);
+        }
+        let mut visit = timeline_visit(self.s, tab, self.now, engine, false);
+        visit.title = title;
+        visit.url = url.clone();
+        visit.favicon = favicon.clone();
+        self.history_mut(&profile)
+            .record_tab_visit(&url, visit, favicon.as_deref());
+        Ok(())
+    }
+
     pub(super) fn remove_history(
         &mut self,
         profile: ProfileId,
@@ -112,10 +141,7 @@ impl Tx<'_> {
         profile: ProfileId,
         urls: Vec<String>,
     ) -> Result<(), ActionError> {
-        let history = self.history_mut(&profile);
-        for url in &urls {
-            history.remove(url);
-        }
+        self.history_mut(&profile).remove_pages(&urls);
         self.edit_typed_redirects(&profile, |list, engine| list.remove_urls(engine, &urls));
         Ok(())
     }
@@ -153,7 +179,7 @@ impl Tx<'_> {
         if profile.is_incognito() {
             return Ok(());
         }
-        *self.history_mut(&profile) = crate::history::History::from_entries(entries);
+        self.history_mut(&profile).replace_entries(entries);
         Ok(())
     }
 
@@ -211,5 +237,456 @@ impl Tx<'_> {
         self.s.air_traffic = Arc::new(config);
         self.out.changes.note(Topics::AIR_TRAFFIC, false);
         Ok(())
+    }
+}
+
+fn tab_placement(s: &BrowserState, tab: &Tab) -> crate::history::TabPlacement {
+    let groups = s.group_of(tab.id.as_str()).map_or_else(Vec::new, |leaf| {
+        crate::groups::ancestors(&s.groups, leaf.id.as_str())
+            .into_iter()
+            .rev()
+            .filter_map(|id| s.groups.get(&id))
+            .chain(std::iter::once(leaf))
+            .map(|g| crate::history::HistoryGroup {
+                id: g.id.to_string(),
+                name: g.name.clone(),
+                color: g.color.map(|color| color.key().to_owned()),
+                pinned: g.pinned,
+                collapsed: Some(g.collapsed),
+            })
+            .collect()
+    });
+    crate::history::TabPlacement {
+        window: tab.window_id.clone(),
+        active: Some(s.windows.get(&tab.window_id).and_then(|w| w.active_tab()) == Some(&tab.id)),
+        asleep: Some(tab.page.is_asleep() || tab.live.discarded),
+        pinned: tab.is_pinned(),
+        tile: tab.pin.as_ref().is_some_and(|pin| pin.is_tile()),
+        groups,
+        tile_folder: history_tile_folder(tab.pin.as_ref()),
+        order: s.profile_index(&tab.window_id, &tab.profile_id, &tab.id),
+    }
+}
+
+fn history_tile_folder(pin: Option<&TabPin>) -> Option<crate::history::HistoryTileFolder> {
+    pin.and_then(TabPin::folder)
+        .map(|folder| crate::history::HistoryTileFolder {
+            id: folder.id.clone(),
+            name: folder.name.clone(),
+        })
+}
+
+fn timeline_visit(
+    s: &BrowserState,
+    tab: &Tab,
+    at: Millis,
+    engine: PageEngine,
+    observation: bool,
+) -> crate::history::TabVisit {
+    let opener = tab
+        .link_opener_id
+        .as_ref()
+        .or(tab.opener_id.as_ref())
+        .and_then(|id| s.tabs.get(id))
+        .filter(|source| source.profile_id == tab.profile_id)
+        .map(|source| (source.id.clone(), source.profile_generation));
+    let (opened_at, opening_recorded) = tab.history_start(at).unwrap_or((at, false));
+    crate::history::TabVisit {
+        profile: tab.profile_id.clone(),
+        tab: tab.id.clone(),
+        generation: tab.profile_generation,
+        opener,
+        opening_recorded,
+        opened_at,
+        at,
+        title: if observation {
+            tab.display_title()
+        } else {
+            tab.title.clone()
+        },
+        url: tab.url.clone(),
+        favicon: tab.favicon.clone(),
+        placement: tab_placement(s, tab),
+        engine,
+        observation,
+        moves: Vec::new(),
+        ended: None,
+    }
+}
+
+fn timeline_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file:")
+}
+
+pub(super) fn seed_timeline_tabs(s: &mut BrowserState, now: Millis) {
+    let unobserved: Vec<_> = s
+        .tabs
+        .iter()
+        .filter(|(_, tab)| !tab.is_incognito() && tab.history_start(now).is_none())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !unobserved.is_empty() {
+        let tabs = Arc::make_mut(&mut s.tabs);
+        for id in unobserved {
+            if let Some(tab) = tabs.get_mut(&id) {
+                Arc::make_mut(tab).observe_profile(now);
+            }
+        }
+    }
+    let mut tabs: Vec<_> = s
+        .windows
+        .values()
+        .flat_map(|w| &w.tab_ids)
+        .filter_map(|id| s.tabs.get(id))
+        .filter(|t| {
+            !t.is_incognito()
+                && !t.history_transient()
+                && !s
+                    .history_of(&t.profile_id)
+                    .is_some_and(|h| h.passive_capture_blocked(&t.profile_id))
+                && (timeline_url(&t.url) || s.in_pinned_container(t.id.as_str()))
+        })
+        .map(|t| {
+            (
+                s.engine_profile(&t.profile_id),
+                timeline_visit(
+                    s,
+                    t,
+                    now,
+                    crate::engines::tab_engine(s, t.id.as_str()),
+                    true,
+                ),
+                true,
+            )
+        })
+        .collect();
+    for (entries, outcome) in [
+        (&s.closed.tabs, "Closed"),
+        (&s.closed.cleaned_tabs, "Archived"),
+    ] {
+        for entry in entries.iter() {
+            let Some(id) = entry.tab_id.as_ref() else {
+                continue;
+            };
+            let tab = &entry.tab;
+            if tab.profile_id.is_incognito()
+                || tab.extra.get("historyTransient") == Some(&serde_json::Value::Bool(true))
+                || s.history_of(&tab.profile_id)
+                    .is_some_and(|h| h.initialized(&tab.profile_id))
+                || !timeline_url(&tab.url)
+                || entry.pinned_tile
+                || s.tabs.contains_key(id)
+                || !(1..=now).contains(&entry.closed_at)
+                || !s.profiles.contains_key(&tab.profile_id)
+            {
+                continue;
+            }
+            let (opened_at, opening_recorded) = tab
+                .history_start(entry.closed_at)
+                .unwrap_or((entry.closed_at, false));
+            let visit = crate::history::TabVisit {
+                profile: tab.profile_id.clone(),
+                tab: id.clone(),
+                generation: 0,
+                opener: None,
+                opened_at,
+                opening_recorded,
+                at: entry.closed_at,
+                observation: true,
+                title: tab.title.clone(),
+                url: tab.url.clone(),
+                favicon: tab.favicon.clone(),
+                engine: tab.engine.unwrap_or_default(),
+                ended: Some((entry.closed_at, Some(outcome))),
+                moves: Vec::new(),
+                placement: crate::history::TabPlacement {
+                    window: entry.window_id.clone(),
+                    active: None,
+                    asleep: None,
+                    pinned: tab.pin.is_some(),
+                    tile: tab.pin.as_ref().is_some_and(|p| p.is_tile()),
+                    order: entry.profile_index,
+                    groups: entry
+                        .parents
+                        .iter()
+                        .rev()
+                        .chain(&entry.group)
+                        .map(|g| crate::history::HistoryGroup {
+                            id: g.id.to_string(),
+                            name: g.name.clone(),
+                            color: g.color.map(|color| color.key().to_owned()),
+                            pinned: g.pinned,
+                            collapsed: None,
+                        })
+                        .collect(),
+                    tile_folder: history_tile_folder(tab.pin.as_ref()),
+                },
+            };
+            tabs.push((s.engine_profile(&tab.profile_id), visit, false));
+        }
+    }
+    tabs.sort_by_key(|(_, v, _)| v.at);
+    let profiles: Vec<_> = s
+        .profiles
+        .keys()
+        .filter(|p| !p.is_incognito())
+        .map(|p| (s.engine_profile(p), p.clone()))
+        .collect();
+    let histories = Arc::make_mut(&mut s.history);
+    for (key, profile) in profiles {
+        Arc::make_mut(histories.entry(key).or_default()).initialize_profile(profile);
+    }
+    for (engine, visit, live_pin) in tabs {
+        Arc::make_mut(histories.entry(engine).or_default()).observe_tab(visit, live_pin);
+    }
+}
+
+pub(super) fn timeline_tab_changes(
+    prev: &BrowserState,
+    next: &mut BrowserState,
+    now: Millis,
+    out: &mut Outcome,
+) {
+    if !Arc::ptr_eq(&prev.profiles, &next.profiles) {
+        next.remember_history_folders(prev);
+        let moves: Vec<_> = next
+            .profiles
+            .keys()
+            .filter(|p| !p.is_incognito() && prev.profiles.contains_key(*p))
+            .filter_map(|id| {
+                let before = prev.engine_profile(id);
+                let after = next.engine_profile(id);
+                (before != after).then(|| (id.clone(), before, after))
+            })
+            .collect();
+        let histories = Arc::make_mut(&mut next.history);
+        for (id, before, after) in moves {
+            if let Some(source) = histories.get_mut(&before) {
+                let local = Arc::make_mut(source).take_profile(&id);
+                Arc::make_mut(histories.entry(after).or_default()).adopt_profile(&id, local);
+                out.changes.note(Topics::HISTORY, false);
+            }
+        }
+    }
+    if !Arc::ptr_eq(&prev.tabs, &next.tabs) {
+        for id in &out.changes.tabs {
+            if let Some(before) = prev.tabs.get(id)
+                && next
+                    .tabs
+                    .get(id)
+                    .is_some_and(|tab| tab.profile_id != before.profile_id)
+                && let Some(tab) = Arc::make_mut(&mut next.tabs).get_mut(id)
+            {
+                Arc::make_mut(tab).observe_profile(now);
+            }
+        }
+    }
+    if prev.settings.history_time_machine != next.settings.history_time_machine {
+        if next.settings.history_time_machine {
+            seed_timeline_tabs(next, now);
+        } else {
+            for history in Arc::make_mut(&mut next.history).values_mut() {
+                if history.has_tab_visits() {
+                    Arc::make_mut(history).pause_recording(now);
+                }
+            }
+        }
+        out.changes.note(Topics::HISTORY, false);
+        return;
+    }
+    if !next.settings.history_time_machine {
+        return;
+    }
+    let mut affected = HashSet::new();
+    if !Arc::ptr_eq(&prev.groups, &next.groups) {
+        for (id, group) in prev.groups.iter() {
+            if next.groups.get(id).is_none_or(|n| !Arc::ptr_eq(n, group)) {
+                affected.extend(group.tab_ids.iter().cloned());
+            }
+        }
+        for (id, group) in next.groups.iter() {
+            if prev
+                .groups
+                .get(id)
+                .is_none_or(|old| !Arc::ptr_eq(old, group))
+            {
+                affected.extend(group.tab_ids.iter().cloned());
+            }
+        }
+    }
+    if !Arc::ptr_eq(&prev.windows, &next.windows) {
+        for (id, old) in prev.windows.iter() {
+            let Some(window) = next.windows.get(id) else {
+                affected.extend(old.tab_ids.iter().cloned());
+                continue;
+            };
+            if Arc::ptr_eq(old, window) {
+                continue;
+            }
+            if old.active_tab() != window.active_tab() {
+                affected.extend(
+                    old.active_tab()
+                        .into_iter()
+                        .chain(window.active_tab())
+                        .cloned(),
+                );
+            }
+            if old.tab_ids != window.tab_ids {
+                for (index, tab) in old.tab_ids.iter().enumerate() {
+                    if window.tab_ids.get(index) != Some(tab) {
+                        affected.insert(tab.clone());
+                    }
+                }
+                affected.extend(
+                    window
+                        .tab_ids
+                        .iter()
+                        .filter(|tab| !prev.tabs.contains_key(*tab))
+                        .cloned(),
+                );
+            }
+        }
+        for (id, window) in next.windows.iter() {
+            if !prev.windows.contains_key(id) {
+                affected.extend(window.tab_ids.iter().cloned());
+            }
+        }
+    }
+    for id in &out.changes.tabs {
+        if prev.tabs.get(id).is_none_or(|old| {
+            next.tabs.get(id).is_none_or(|t| {
+                t.profile_id != old.profile_id
+                    || t.window_id != old.window_id
+                    || t.profile_generation != old.profile_generation
+                    || (t.page.is_asleep() || t.live.discarded)
+                        != (old.page.is_asleep() || old.live.discarded)
+                    || t.pin != old.pin
+            })
+        }) {
+            affected.insert(id.clone());
+        }
+    }
+    let mut changes = HashMap::<ProfileId, Vec<_>>::new();
+    let mut pins = Vec::new();
+    for id in &affected {
+        if let Some(tab) = next.tabs.get(id)
+            && !tab.is_incognito()
+            && !tab.history_transient()
+            && !next
+                .history_of(&tab.profile_id)
+                .is_some_and(|h| h.passive_capture_blocked(&tab.profile_id))
+            && (next.in_pinned_container(id.as_str())
+                || timeline_url(&tab.url)
+                    && prev.tabs.get(id).is_none_or(|old| {
+                        (old.page.is_asleep() || old.live.discarded)
+                            != (tab.page.is_asleep() || tab.live.discarded)
+                    }))
+        {
+            let engine = next.engine_profile(&tab.profile_id);
+            if !next
+                .history
+                .get(&engine)
+                .is_some_and(|h| h.has_current_tab_page(tab))
+                && !prev.tabs.get(id).is_some_and(|old| {
+                    old.profile_id == tab.profile_id
+                        && old.profile_generation == tab.profile_generation
+                        && tab_placement(prev, old) == tab_placement(next, tab)
+                })
+            {
+                pins.push((
+                    engine,
+                    timeline_visit(
+                        next,
+                        tab,
+                        now,
+                        crate::engines::tab_engine(next, id.as_str()),
+                        true,
+                    ),
+                ));
+            }
+        }
+        let Some(old) = prev.tabs.get(id) else {
+            continue;
+        };
+        if old.is_incognito()
+            || old.history_transient()
+            || !next
+                .history_of(&old.profile_id)
+                .is_some_and(|history| history.has_tab_visits())
+        {
+            continue;
+        }
+        let live = next.tabs.get(id).filter(|t| {
+            t.profile_id == old.profile_id && t.profile_generation == old.profile_generation
+        });
+        if let Some(t) = live
+            && !next
+                .history_of(&t.profile_id)
+                .is_some_and(|h| h.can_place_current_page(t))
+        {
+            continue;
+        }
+        let placement = live.map(|t| tab_placement(next, t));
+        if placement
+            .as_ref()
+            .is_some_and(|p| p == &tab_placement(prev, old))
+        {
+            continue;
+        }
+        let outcome =
+            if next.tabs.contains_key(id) {
+                None
+            } else if next
+                .closed
+                .cleaned_tabs
+                .iter()
+                .any(|e| e.closed_at == now && e.tab_id.as_ref() == Some(id))
+            {
+                Some("Archived")
+            } else if (out.closed_windows.contains(&old.window_id)
+                && !prev.in_pinned_container(id.as_str())
+                && !crate::tab_share::shared_elsewhere(prev, old))
+                || next
+                    .closed
+                    .tabs
+                    .iter()
+                    .any(|e| e.closed_at == now && !e.pinned_tile && e.tab_id.as_ref() == Some(id))
+                || next.closed.windows.iter().any(|w| {
+                    w.closed_at == now && w.tabs.iter().any(|t| t.tab_id.as_ref() == Some(id))
+                })
+                || next
+                    .closed
+                    .groups
+                    .iter()
+                    .chain(&next.closed.deleted_groups)
+                    .any(|g| {
+                        g.closed_at == now
+                            && g.tab_ids
+                                .as_ref()
+                                .is_some_and(|tabs| tabs.iter().any(|t| t == id.as_str()))
+                    })
+            {
+                Some("Closed")
+            } else {
+                None
+            };
+        changes.entry(old.profile_id.clone()).or_default().push((
+            id.clone(),
+            old.profile_generation,
+            placement,
+            outcome,
+        ));
+    }
+    for (profile, entries) in changes {
+        let key = next.engine_profile(&profile);
+        if let Some(history) = Arc::make_mut(&mut next.history).get_mut(&key) {
+            Arc::make_mut(history).record_tab_changes(&profile, entries, now);
+            out.changes.note(Topics::HISTORY, false);
+        }
+    }
+    for (engine, pin) in pins {
+        Arc::make_mut(Arc::make_mut(&mut next.history).entry(engine).or_default())
+            .observe_tab(pin, true);
+        out.changes.note(Topics::HISTORY, false);
     }
 }

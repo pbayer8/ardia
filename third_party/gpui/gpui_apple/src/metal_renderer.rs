@@ -2489,6 +2489,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 content_mask: native_view.content_mask,
                 opacity: erased_opacity(native_view.opacity),
                 hole_corner_radii: native_view.hole_corner_radii,
+                exterior_hole: u32::from(native_view.exterior_hole),
             }
         }))?,
     })
@@ -2729,6 +2730,7 @@ pub struct NativeViewBounds {
     pub content_mask: ContentMask<ScaledPixels>,
     pub opacity: f32,
     pub hole_corner_radii: Corners<ScaledPixels>,
+    pub exterior_hole: u32,
 }
 
 fn erased_opacity(opacity: f32) -> f32 {

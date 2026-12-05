@@ -50,6 +50,8 @@ icons! {
     SidebarLeft => "sidebar.left", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"10.5\" rx=\"2.5\"/><path d=\"M6 2.75v10.5M3.6 5.4h.9M3.6 7.4h.9\"/>";
     ChevronLeft => "chevron.left", "<path d=\"M10 2.75 4.75 8 10 13.25\"/>";
     ChevronRight => "chevron.right", "<path d=\"M6 2.75 11.25 8 6 13.25\"/>";
+    ChevronLeftDouble => "chevron.left.2", "<path d=\"M7 3.5 2.5 8 7 12.5m6-9L8.5 8l4.5 4.5\"/>";
+    ChevronRightDouble => "chevron.right.2", "<path d=\"m3 3.5 4.5 4.5L3 12.5m6-9 4.5 4.5L9 12.5\"/>";
     ChevronDown => "chevron.down", "<path d=\"M3.25 5.75 8 10.5l4.75-4.75\"/>";
     ChevronUp => "chevron.up", "<path d=\"M3.25 10.25 8 5.5l4.75 4.75\"/>";
     Reload => "arrow.clockwise", "<path d=\"M13.5 8A5.5 5.5 0 1 1 8 2.5c1.54 0 3.02.62 4.12 1.68l1.38 1.32\"/><path d=\"M13.5 2.25V5.5h-3.25\"/>";

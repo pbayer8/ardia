@@ -437,12 +437,57 @@ impl<'a> Tx<'a> {
                 self.close_tabs_recording(&tabs, false, false);
                 Ok(())
             }
+            Action::NewTransientTab { window, tab } => {
+                let id = self.new_tab(&window, tab)?;
+                if let Some(t) = self.tab_mut(&id) {
+                    t.extra
+                        .insert("historyTransient".into(), serde_json::Value::Bool(true));
+                }
+                Ok(())
+            }
             Action::ForgetTabs { tabs } => {
+                let mut owners = HashMap::<ProfileId, HashSet<TabId>>::new();
+                for id in &tabs {
+                    if let Some(tab) = self
+                        .s
+                        .tabs
+                        .get(id)
+                        .filter(|t| !t.is_incognito() && !t.history_transient())
+                    {
+                        owners
+                            .entry(tab.profile_id.clone())
+                            .or_default()
+                            .insert(id.clone());
+                    }
+                }
+                for (profile, ids) in owners {
+                    self.history_mut(&profile).forget_tabs(&profile, &ids);
+                }
                 self.close_tabs_recording(&tabs, false, false);
                 Ok(())
             }
             Action::ReopenClosed { window } => self.reopen(window.as_ref()),
             Action::RestoreClosed { id, window } => self.restore_entry(&id, window.as_ref()),
+            Action::PutBackHistoryTab {
+                window,
+                profile,
+                source,
+                url,
+                title,
+                favicon,
+                placement,
+            } => self.put_back_history_tab(
+                &window,
+                &placement,
+                source,
+                NewTab {
+                    profile: Some(profile),
+                    url: Some(url),
+                    ..NewTab::default()
+                },
+                title,
+                favicon,
+            ),
             Action::ClearRecentlyClosed { window } => {
                 self.clear_recently_closed(window.as_ref());
                 Ok(())
@@ -722,6 +767,89 @@ impl<'a> Tx<'a> {
                 title,
                 favicon,
             } => self.record_visit(profile, url, title, favicon),
+            Action::UpdateHistoryTabMetadata {
+                tab,
+                profile,
+                url,
+                title,
+                favicon,
+            } => {
+                let Some(listed) = self.s.tabs.get(&tab).filter(|t| {
+                    t.profile_id == profile && !t.is_incognito() && !t.history_transient()
+                }) else {
+                    return Ok(());
+                };
+                let generation = listed.profile_generation;
+                if self
+                    .s
+                    .history_of(&profile)
+                    .is_some_and(|h| h.get(&url).is_some())
+                {
+                    self.history_mut(&profile).update_tab_metadata(
+                        &profile,
+                        &tab,
+                        generation,
+                        &url,
+                        title.as_deref(),
+                        favicon.as_deref(),
+                    );
+                }
+                Ok(())
+            }
+            Action::RecordTabVisit {
+                tab,
+                engine,
+                profile,
+                url,
+                title,
+                favicon,
+            } => self.record_tab_visit(&tab, engine, profile, url, title, favicon),
+            Action::ImportTimelineSnapshots {
+                profile,
+                snapshots,
+                deletion_version,
+            } => {
+                if self.s.settings.history_time_machine
+                    && !profile.is_incognito()
+                    && self.s.profiles.contains_key(&profile)
+                    && self
+                        .s
+                        .history_of(&profile)
+                        .map_or(deletion_version == 0, |h| {
+                            h.deletion_version() == deletion_version
+                                && h.can_import_layout(&profile)
+                        })
+                {
+                    let at = self.now;
+                    self.history_mut(&profile)
+                        .import_layout(profile, snapshots, at);
+                }
+                Ok(())
+            }
+            Action::ClearChromiumHistory { profile } => {
+                if !profile.is_incognito() && self.s.profiles.contains_key(&profile) {
+                    self.history_mut(&profile).clear_chromium();
+                }
+                Ok(())
+            }
+            Action::SetTimelineVisits {
+                profile,
+                visits,
+                deletion_version,
+            } => {
+                if self.s.exclusive_timeline_history(&profile)
+                    && self.s.settings.history_time_machine
+                    && self
+                        .s
+                        .history_of(&profile)
+                        .map_or(0, |h| h.deletion_version())
+                        == deletion_version
+                {
+                    self.history_mut(&profile)
+                        .set_chromium_visits(profile, visits);
+                }
+                Ok(())
+            }
             Action::RemoveHistory { profile, url } => self.remove_history(profile, url),
             Action::RemoveHistoryPages { profile, urls } => {
                 self.remove_history_pages(profile, urls)
@@ -749,6 +877,22 @@ impl<'a> Tx<'a> {
                     counts_visit,
                 },
             ),
+            Action::MergeEngineHistory {
+                profile,
+                entries,
+                deletion_version,
+            } => {
+                if !profile.is_incognito()
+                    && self
+                        .s
+                        .history_of(&profile)
+                        .map_or(0, |h| h.deletion_version())
+                        == deletion_version
+                {
+                    self.history_mut(&profile).merge_engine(entries);
+                }
+                Ok(())
+            }
             Action::ReplaceHistory { profile, entries } => self.replace_history(profile, entries),
             Action::AddBookmark {
                 profile,
@@ -822,6 +966,9 @@ impl BrowserState {
         tx.mirror_pins(&empty, &HashSet::new());
         tx.mirror_top_apps(&empty, &authored_pins);
         tx.activate_shown_at_load();
+        if self.settings.history_time_machine {
+            library::seed_timeline_tabs(&mut self, now);
+        }
         self
     }
 
@@ -919,6 +1066,7 @@ impl BrowserState {
         if crate::pin_tables::settle_pin_tables(next, prev) {
             out.changes.note(Topics::PINS, false);
         }
+        library::timeline_tab_changes(prev, next, now, &mut out);
         out.counts.extend(shown_change_counts(next, prev));
         (self, out)
     }

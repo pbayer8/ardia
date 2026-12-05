@@ -56,6 +56,7 @@ pub struct BrowserState {
     pub last_profile_id: Option<ProfileId>,
     pub downloads: Arc<DownloadList>,
     pub history: Arc<IndexMap<String, Arc<History>>>,
+    pub history_folder_owners: Arc<std::collections::BTreeMap<String, Option<ProfileId>>>,
     pub bookmarks: Arc<IndexMap<String, Arc<BookmarkTree>>>,
     pub typed_redirects: Arc<TypedRedirects>,
     pub air_traffic: Arc<AirTrafficConfig>,
@@ -772,6 +773,90 @@ impl BrowserState {
         }
     }
 
+    pub(crate) fn remember_history_folders(&mut self, previous: &BrowserState) {
+        let mut folders = Vec::new();
+        if !Arc::ptr_eq(&self.history_folder_owners, &previous.history_folder_owners) {
+            folders.extend(
+                previous
+                    .history_folder_owners
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+        for state in [previous, &*self] {
+            for p in state.profiles.values().filter(|p| !p.id.is_incognito()) {
+                let actual = crate::profiles::history_folder_key(
+                    &crate::profiles::chromium_profile_folder(&p.engine_profile()),
+                );
+                let original = crate::profiles::chromium_profile_folder(
+                    if p.id.as_str() == crate::ids::DEFAULT_PROFILE_ID {
+                        ""
+                    } else {
+                        p.id.as_str()
+                    },
+                );
+                folders.push((
+                    actual.clone(),
+                    (crate::profiles::history_folder_key(&original) == actual)
+                        .then(|| p.id.clone()),
+                ));
+            }
+            for orphan in &state.persisted.orphaned_profile_data {
+                folders.push((
+                    crate::profiles::history_folder_key(&crate::profiles::chromium_profile_folder(
+                        orphan,
+                    )),
+                    None,
+                ));
+            }
+        }
+        for (folder, who) in folders {
+            if self.history_folder_owners.get(&folder) == Some(&None)
+                || self.history_folder_owners.get(&folder) == Some(&who)
+            {
+                continue;
+            }
+            let verified = if self.history_folder_owners.contains_key(&folder) {
+                None
+            } else {
+                who
+            };
+            Arc::make_mut(&mut self.history_folder_owners).insert(folder, verified);
+        }
+    }
+
+    pub fn exclusive_timeline_history(&self, profile: &ProfileId) -> bool {
+        if profile.is_incognito() || !self.profiles.contains_key(profile) {
+            return false;
+        }
+        let folder = crate::profiles::history_folder_key(
+            &crate::profiles::chromium_profile_folder(&self.engine_profile(profile)),
+        );
+        if self.history_folder_owners.contains_key("*")
+            || self
+                .history_folder_owners
+                .get(&folder)
+                .is_some_and(|owner| owner.as_ref() != Some(profile))
+        {
+            return false;
+        }
+        let own = crate::profiles::chromium_profile_folder(
+            if profile.as_str() == crate::ids::DEFAULT_PROFILE_ID {
+                ""
+            } else {
+                profile.as_str()
+            },
+        );
+        crate::profiles::history_folder_key(&own) == folder
+            && !self.profiles.keys().any(|other| {
+                other != profile
+                    && !other.is_incognito()
+                    && crate::profiles::history_folder_key(
+                        &crate::profiles::chromium_profile_folder(&self.engine_profile(other)),
+                    ) == folder
+            })
+    }
+
     pub fn history_of(&self, profile: &ProfileId) -> Option<&Arc<History>> {
         self.history.get(&self.engine_profile(profile))
     }
@@ -973,7 +1058,10 @@ impl BrowserState {
                 self.tabs
                     .values()
                     .filter(|t| {
-                        saved.contains(&t.window_id) && public(&t.profile_id) && !t.live.peek
+                        saved.contains(&t.window_id)
+                            && public(&t.profile_id)
+                            && !t.live.peek
+                            && !t.history_transient()
                     })
                     .map(|t| to_json(&**t))
                     .collect(),

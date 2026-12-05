@@ -230,6 +230,18 @@ impl DataDir {
 
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), PersistError> {
+        self.write_document(name, bytes, false)
+    }
+
+    pub(crate) fn write_private_atomic(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), PersistError> {
+        self.write_document(name, bytes, true)
+    }
+
+    fn write_document(&self, name: &str, bytes: &[u8], private: bool) -> Result<(), PersistError> {
         ardia_profile::strict::blocking(ardia_profile::strict::Blocking::File);
         let target = self.path(name)?;
         fs::create_dir_all(&self.root)?;
@@ -239,10 +251,16 @@ impl DataDir {
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let staged = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            #[cfg(not(unix))]
+            let _ = private;
+            let mut file = options.open(&temp)?;
             file.write_all(bytes)?;
             file.sync_all()
         })()

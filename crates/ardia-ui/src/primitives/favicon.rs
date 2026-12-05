@@ -425,6 +425,16 @@ pub fn resolve_page_favicon(
     resolve_tab_favicon(favicon, page, false, host, profile)
 }
 
+pub fn for_surface(favicon: Favicon, dark: bool, glass: bool) -> Favicon {
+    match favicon {
+        Favicon::Template {
+            inker: FaviconInker::DarkClassic(image),
+            ..
+        } if dark && !glass => Favicon::Image(image),
+        icon => icon,
+    }
+}
+
 pub const LETTER_TILE_RATIO: f32 = 14.0 / 16.0;
 pub const LETTER_TILE_RADIUS: f32 = 0.32;
 pub const LETTER_GLYPH_SCALE: f32 = 0.64;

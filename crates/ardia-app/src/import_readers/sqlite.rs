@@ -17,6 +17,7 @@ const SQLITE_INTERRUPT: c_int = 9;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
 const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 const SQLITE_NULL: c_int = 5;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
@@ -418,6 +419,87 @@ impl Snapshot {
         });
         if set != SQLITE_OK || store != Some(2) {
             return Err(format!("Couldn't keep {name} in memory"));
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn live_read_only(source: &Path) -> Result<Snapshot, String> {
+        let sidecar = |suffix| {
+            let mut path = source.as_os_str().to_owned();
+            path.push(suffix);
+            PathBuf::from(path)
+        };
+        let wal = sidecar("-wal");
+        let journal = sidecar("-journal");
+        let dir = source.parent().ok_or("Missing history folder")?;
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return Err("History folder unavailable".into());
+        }
+        let shm = sidecar("-shm");
+        let stamp = || -> Result<_, String> {
+            let mut stamps = Vec::with_capacity(4);
+            for path in [source, &wal, &journal, &shm] {
+                let value = match std::fs::symlink_metadata(path) {
+                    Ok(m) if m.is_file() => {
+                        #[cfg(unix)]
+                        let identity = {
+                            use std::os::unix::fs::MetadataExt;
+                            if m.nlink() != 1 {
+                                return Err("Ambiguous history file".into());
+                            }
+                            (m.dev(), m.ino())
+                        };
+                        #[cfg(not(unix))]
+                        let identity = (0u64, 0u64);
+                        Some((m.len(), m.modified().map_err(|e| e.to_string())?, identity))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    _ => return Err("History file unavailable".into()),
+                };
+                stamps.push(value);
+            }
+            Ok(stamps)
+        };
+        let before = stamp()?;
+        let path = CString::new(source.as_os_str().as_encoded_bytes())
+            .map_err(|_| "Invalid database path")?;
+        let mut db = std::ptr::null_mut();
+        let opened = unsafe {
+            sqlite3_open_v2(
+                path.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW,
+                std::ptr::null(),
+            )
+        };
+        if opened == SQLITE_OK {
+            let snapshot = Snapshot { db, dir: None };
+            unsafe { sqlite3_busy_timeout(db, 40) };
+            if snapshot.query("PRAGMA temp_store=MEMORY", |_| true).is_ok()
+                && snapshot.query("BEGIN", |_| true).is_ok()
+                && snapshot
+                    .query("SELECT name FROM sqlite_master LIMIT 1", |_| true)
+                    .is_ok()
+            {
+                if before.first() == stamp()?.first() {
+                    return Ok(snapshot);
+                }
+                return Err("History changed during open".into());
+            }
+        } else {
+            unsafe { sqlite3_close(db) };
+        }
+        if before[2].is_some_and(|(length, ..)| length > 0) {
+            use std::io::Read;
+            let (mut file, _) = super::open_regular(&journal).map_err(|e| e.to_string())?;
+            let mut header = [0u8; 8];
+            if file.read_exact(&mut header).is_err() || header != [0; 8] {
+                return Err("History transaction in progress".into());
+            }
+        }
+        let snapshot = Self::in_memory(source, 128 * 1024 * 1024)?;
+        if before != stamp()? {
+            return Err("History changed during read".into());
         }
         Ok(snapshot)
     }

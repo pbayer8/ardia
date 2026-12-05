@@ -231,7 +231,7 @@ impl Adapter for HistoryAdapter {
                 &self.cx,
                 &self.profile,
                 "ac_history_delete_urls",
-                json!({ "urls": plan.remove }),
+                json!({ "urls": history.urls_for_removal(&plan.remove) }),
             );
             if removed.is_none() {
                 log::warn!("[sync] the engine didn't remove synced history pages");
@@ -241,9 +241,8 @@ impl Adapter for HistoryAdapter {
         let profile = self.profile.clone();
         let updates = plan.updates;
         data_engine::edit_state(&self.cx, move |state| {
-            merged_state(state, &profile, &updates)
-        });
-        true
+            Some(merged_state(state, &profile, &updates).unwrap_or_else(|| state.clone()))
+        })
     }
 }
 
@@ -311,7 +310,7 @@ pub fn plan_apply(
                 );
             }
             None => {
-                if old.is_some_and(|o| o.last_visit >= since) {
+                if old.is_none_or(|o| o.last_visit >= since) {
                     plan.remove.push(url.to_owned());
                     plan.updates.insert(url.to_owned(), None);
                 }
@@ -370,7 +369,14 @@ pub fn merged_state(
     }
     let mut list: Vec<HistoryEntry> = by_url.into_values().collect();
     list.sort_by_key(|e| std::cmp::Reverse(e.last_visit));
-    let next_history = History::from_entries(list);
+    let mut next_history = current.with_entries(list);
+    let erased: Vec<_> = updates
+        .iter()
+        .filter_map(|(url, update)| update.is_none().then_some(url))
+        .collect();
+    if !erased.is_empty() {
+        next_history.remove_pages(&erased);
+    }
     if next_history == *current {
         return None;
     }

@@ -1,11 +1,18 @@
+pub(crate) mod journal;
+
+use crate::ids::{ProfileId, TabId, WindowId};
 use crate::json;
 use crate::model::Millis;
 use crate::omnibox::suggest::{PageRow, page_key};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
 
 pub const MAX_ENTRIES: usize = 100_000;
 pub const MAX_VISIT_TIMES: usize = 50;
+const MAX_TAB_VISITS: usize = 4_096;
 const DAY_MS: i64 = 86_400_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,17 +66,372 @@ impl HistoryEntry {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct History {
-    entries: IndexMap<String, HistoryEntry>,
+    entries: Arc<IndexMap<Arc<str>, HistoryEntry>>,
+    tab_visits: Arc<VecDeque<AttributedVisit>>,
+    layouts: Arc<HashMap<ProfileId, Vec<HistoryLayoutSnapshot>>>,
+    initialized: Arc<HashSet<ProfileId>>,
+    redacted: Arc<HashSet<ProfileId>>,
+    journal_epochs: Arc<HashMap<ProfileId, u64>>,
+    chromium_visits: Arc<Vec<ChromiumVisit>>,
+    chromium_owner: Option<ProfileId>,
+    deletion_version: u64,
+    aliases: Arc<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AttributedVisit {
+    page: Arc<str>,
+    visit: Arc<TabVisit>,
+    #[serde(default, alias = "live_pin_observation")]
+    live_observation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabVisit {
+    pub url: String,
+    pub favicon: Option<String>,
+    pub engine: crate::model::PageEngine,
+    pub observation: bool,
+    pub opening_recorded: bool,
+    pub profile: ProfileId,
+    pub tab: TabId,
+    pub generation: u64,
+    pub opener: Option<(TabId, u64)>,
+    pub opened_at: Millis,
+    pub at: Millis,
+    pub title: String,
+    pub placement: TabPlacement,
+    pub moves: Vec<(Millis, Option<TabPlacement>)>,
+    #[serde(default, deserialize_with = "read_tab_end")]
+    pub ended: Option<(Millis, Option<&'static str>)>,
+}
+
+fn read_tab_end<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<(Millis, Option<&'static str>)>, D::Error> {
+    Option::<(Millis, Option<String>)>::deserialize(d)?
+        .map(|(at, reason)| {
+            let reason = match reason.as_deref() {
+                None => None,
+                Some("Closed") => Some("Closed"),
+                Some("Archived") => Some("Archived"),
+                _ => return Err(serde::de::Error::custom("unknown tab outcome")),
+            };
+            Ok((at, reason))
+        })
+        .transpose()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryLayoutSnapshot {
+    pub at: Millis,
+    pub complete: bool,
+    pub tabs: Vec<HistoryLayoutTab>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryLayoutTab {
+    pub tab: TabId,
+    #[serde(default)]
+    pub profile_since: Option<Millis>,
+    #[serde(default)]
+    pub generation: u64,
+    pub created_at: Option<Millis>,
+    pub url: String,
+    pub pin_home: Option<String>,
+    pub title: String,
+    pub placement: TabPlacement,
+}
+
+impl TabVisit {
+    fn limit_moves(&mut self) {
+        if self.moves.len() > 256 {
+            let first = self.moves[0].0;
+            self.moves.drain(..self.moves.len() - 255);
+            self.moves.insert(0, (first, None));
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryGroup {
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+    pub collapsed: Option<bool>,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryTileFolder {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabPlacement {
+    pub window: WindowId,
+    pub active: Option<bool>,
+    pub asleep: Option<bool>,
+    pub pinned: bool,
+    pub tile: bool,
+    pub groups: Vec<HistoryGroup>,
+    pub tile_folder: Option<HistoryTileFolder>,
+    pub order: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChromiumVisit {
+    pub page: String,
+    pub url: String,
+    pub id: i64,
+    pub tab: Option<i64>,
+    pub window: Option<i64>,
+    pub opener: Option<i64>,
+    pub at: Millis,
+    pub duration: Millis,
+    pub grouped_at_visit: Option<bool>,
+}
+
+fn merge_history_entry(existing: &mut HistoryEntry, incoming: HistoryEntry) {
+    let mut visit_times = std::mem::take(&mut existing.visit_times);
+    visit_times.extend(incoming.visit_times);
+    visit_times.sort_unstable();
+    visit_times.dedup();
+    let over = visit_times.len().saturating_sub(MAX_VISIT_TIMES);
+    visit_times.drain(..over);
+    existing.visits = existing
+        .visits
+        .max(incoming.visits)
+        .max(u32::try_from(visit_times.len()).unwrap_or(u32::MAX));
+    existing.visit_times = visit_times;
+    if incoming.last_visit > existing.last_visit {
+        existing.url = incoming.url;
+        existing.last_visit = incoming.last_visit;
+        if !incoming.title.is_empty() {
+            existing.title = incoming.title;
+        }
+        if incoming.favicon.is_some() {
+            existing.favicon = incoming.favicon;
+        }
+    } else {
+        if existing.title.is_empty() && !incoming.title.is_empty() {
+            existing.title = incoming.title;
+        }
+        if existing.favicon.is_none() && incoming.favicon.is_some() {
+            existing.favicon = incoming.favicon;
+        }
+    }
+}
+
+pub fn merged_history(engine: Vec<HistoryEntry>, kept: &[HistoryEntry]) -> Vec<HistoryEntry> {
+    let mut by_page: std::collections::HashMap<String, HistoryEntry> =
+        std::collections::HashMap::new();
+    for entry in engine.into_iter().chain(kept.iter().cloned()) {
+        let key = page_key(&entry.url);
+        match by_page.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                merge_history_entry(occupied.get_mut(), entry);
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(entry);
+            }
+        }
+    }
+    let mut list: Vec<HistoryEntry> = by_page.into_values().collect();
+    list.sort_by_key(|entry| std::cmp::Reverse(entry.last_visit));
+    list
 }
 
 impl History {
     pub fn from_entries(entries: impl IntoIterator<Item = HistoryEntry>) -> Self {
         let mut history = History::default();
         for entry in entries {
-            history.entries.insert(page_key(&entry.url), entry);
+            Arc::make_mut(&mut history.entries).insert(page_key(&entry.url).into(), entry);
         }
         history.trim();
         history
+    }
+
+    pub fn replace_entries(&mut self, entries: impl IntoIterator<Item = HistoryEntry>) {
+        *self = self.with_entries(entries);
+    }
+
+    pub fn with_entries(&self, entries: impl IntoIterator<Item = HistoryEntry>) -> Self {
+        let mut next = Self::from_entries(entries);
+        next.tab_visits = Arc::clone(&self.tab_visits);
+        next.layouts = Arc::clone(&self.layouts);
+        next.initialized = Arc::clone(&self.initialized);
+        next.redacted = Arc::clone(&self.redacted);
+        next.journal_epochs = Arc::clone(&self.journal_epochs);
+        next.deletion_version = self.deletion_version;
+        next.chromium_owner = self.chromium_owner.clone();
+        next.chromium_visits = Arc::clone(&self.chromium_visits);
+        next.aliases = self.aliases.clone();
+        let removed = self.entries.iter().any(|(key, page)| {
+            next.entries.get(key).is_none_or(|after| {
+                !has_time(after, page.last_visit)
+                    || page.visit_times.iter().any(|at| !has_time(after, *at))
+            })
+        });
+        if removed {
+            let missing = self
+                .entries
+                .iter()
+                .filter(|(key, before)| {
+                    next.entries.get(*key).is_none_or(|after| {
+                        !has_time(after, before.last_visit)
+                            || before.visit_times.iter().any(|at| !has_time(after, *at))
+                    })
+                })
+                .map(|(key, _)| key.to_string())
+                .collect();
+            next.remove_layout_pages(&missing);
+            next.deletion_version = next.deletion_version.wrapping_add(1);
+            Arc::make_mut(&mut next.aliases)
+                .retain(|key, _| next.entries.contains_key(key.as_str()));
+            Arc::make_mut(&mut next.chromium_visits).retain(|v| {
+                next.entries
+                    .get(v.page.as_str())
+                    .is_some_and(|page| has_time(page, v.at))
+            });
+            let retained = Arc::clone(&next.entries);
+            next.retain_tab_evidence(None, |v| {
+                (!v.visit.observation || !missing.contains(v.page.as_ref()))
+                    && self.entries.get(&v.page).is_none_or(|old| {
+                        retained.get(&v.page).is_some_and(|new| {
+                            v.visit.observation
+                                || !has_time(old, v.visit.at)
+                                || has_time(new, v.visit.at)
+                        })
+                    })
+            });
+        }
+        next.prune_tab_visits();
+        next
+    }
+
+    pub fn chromium_visits(
+        &self,
+        owner: Option<&ProfileId>,
+    ) -> impl Iterator<Item = (&HistoryEntry, &ChromiumVisit)> {
+        let visits = if owner.is_some() && owner == self.chromium_owner.as_ref() {
+            self.chromium_visits.as_slice()
+        } else {
+            &[]
+        };
+        visits.iter().filter_map(|visit| {
+            let page = self.entries.get(visit.page.as_str())?;
+            has_time(page, visit.at).then_some((page, visit))
+        })
+    }
+
+    pub fn can_import_layout(&self, profile: &ProfileId) -> bool {
+        !profile.is_incognito()
+            && !self.passive_capture_blocked(profile)
+            && !self.layouts.contains_key(profile)
+    }
+
+    pub fn layout_snapshots(
+        &self,
+        profile: &ProfileId,
+    ) -> impl Iterator<Item = &HistoryLayoutSnapshot> {
+        self.layouts.get(profile).into_iter().flatten()
+    }
+
+    pub(crate) fn import_layout(
+        &mut self,
+        profile: ProfileId,
+        mut snapshots: Vec<HistoryLayoutSnapshot>,
+        now: Millis,
+    ) {
+        snapshots.retain(|s| (1..=now).contains(&s.at));
+        snapshots.sort_by_key(|s| (s.at, !s.complete));
+        snapshots.dedup_by_key(|s| s.at);
+        let mut remaining = MAX_TAB_VISITS;
+        for s in snapshots.iter_mut().rev() {
+            if s.tabs.len() > remaining {
+                s.complete = false;
+            }
+            s.tabs.truncate(remaining);
+            remaining -= s.tabs.len();
+        }
+        let over = snapshots.len().saturating_sub(128);
+        snapshots.drain(..over);
+        Arc::make_mut(&mut self.layouts).insert(profile, snapshots);
+    }
+
+    pub(crate) fn passive_capture_blocked(&self, profile: &ProfileId) -> bool {
+        self.deletion_version != 0 || self.redacted.contains(profile)
+    }
+
+    pub(crate) fn initialized(&self, profile: &ProfileId) -> bool {
+        self.initialized.contains(profile) || self.deletion_version != 0
+    }
+
+    pub(crate) fn initialize_profile(&mut self, profile: ProfileId) {
+        Arc::make_mut(&mut self.initialized).insert(profile);
+    }
+
+    pub(crate) fn pause_recording(&mut self, at: Millis) {
+        let mut seen = HashSet::new();
+        for row in Arc::make_mut(&mut self.tab_visits).iter_mut().rev() {
+            let v = &row.visit;
+            if seen.insert((v.profile.clone(), v.tab.clone(), v.generation))
+                && v.ended.is_none()
+                && v.at < at
+                && v.moves.last().is_none_or(|(t, p)| *t <= at && p.is_some())
+            {
+                let v = Arc::make_mut(&mut row.visit);
+                v.moves.push((at, None));
+                v.limit_moves();
+            }
+        }
+    }
+
+    pub fn deletion_version(&self) -> u64 {
+        self.deletion_version
+    }
+
+    pub fn set_chromium_visits(&mut self, owner: ProfileId, records: Vec<ChromiumVisit>) {
+        self.chromium_owner = Some(owner);
+        self.chromium_visits = Arc::new(records);
+    }
+
+    pub fn merge_engine(&mut self, engine: Vec<HistoryEntry>) {
+        let kept: Vec<_> = self.entries().cloned().collect();
+        let exact: Vec<_> = engine.iter().chain(&kept).map(|e| e.url.clone()).collect();
+        let merged = Self::from_entries(merged_history(engine, &kept));
+        self.entries = merged.entries;
+        let aliases = Arc::make_mut(&mut self.aliases);
+        for url in exact {
+            let key = page_key(&url);
+            if let Some(page) = self.entries.get(key.as_str()).filter(|e| e.url != url) {
+                let forms = aliases.entry(key).or_default();
+                forms.insert(page.url.clone());
+                forms.insert(url);
+            }
+        }
+    }
+
+    pub fn urls_for_removal(&self, urls: &[String]) -> Vec<String> {
+        let keys: std::collections::HashSet<_> = urls.iter().map(|url| page_key(url)).collect();
+        let mut exact: std::collections::BTreeSet<_> = urls.iter().cloned().collect();
+        for key in &keys {
+            if let Some(page) = self.entries.get(key.as_str()) {
+                exact.insert(page.url.clone());
+            }
+            if let Some(aliases) = self.aliases.get(key) {
+                exact.extend(aliases.iter().cloned());
+            }
+        }
+        exact.extend(
+            self.chromium_visits
+                .iter()
+                .filter(|v| keys.contains(&v.page))
+                .map(|v| v.url.clone()),
+        );
+        exact.into_iter().collect()
     }
 
     pub fn len(&self) -> usize {
@@ -81,22 +443,31 @@ impl History {
     }
 
     pub fn get(&self, url: &str) -> Option<&HistoryEntry> {
-        self.entries.get(&page_key(url))
+        self.entries.get(page_key(url).as_str())
     }
 
     pub fn record_visit(&mut self, url: &str, title: &str, favicon: Option<&str>, at: Millis) {
         if url.is_empty() || crate::omnibox::url::is_javascript_url(url) {
             return;
         }
-        let key = page_key(url);
-        let entry = self.entries.entry(key).or_insert_with(|| HistoryEntry {
-            url: url.to_owned(),
-            title: String::new(),
-            favicon: None,
-            visits: 0,
-            last_visit: at,
-            visit_times: Vec::new(),
-        });
+        let key: Arc<str> = page_key(url).into();
+        if let Some(before) = self.entries.get(&key).filter(|page| page.url != url) {
+            let forms = Arc::make_mut(&mut self.aliases)
+                .entry(key.to_string())
+                .or_default();
+            forms.insert(before.url.clone());
+            forms.insert(url.to_owned());
+        }
+        let entry = Arc::make_mut(&mut self.entries)
+            .entry(key)
+            .or_insert_with(|| HistoryEntry {
+                url: url.to_owned(),
+                title: String::new(),
+                favicon: None,
+                visits: 0,
+                last_visit: at,
+                visit_times: Vec::new(),
+            });
         entry.url = url.to_owned();
         if !title.is_empty() {
             entry.title = title.to_owned();
@@ -112,38 +483,490 @@ impl History {
         self.trim();
     }
 
-    pub fn set_title(&mut self, url: &str, title: &str) -> bool {
-        match self.entries.get_mut(&page_key(url)) {
-            Some(entry) if entry.title != title => {
-                entry.title = title.to_owned();
-                true
+    pub(crate) fn observe_tab(&mut self, visit: TabVisit, live: bool) {
+        let key = page_key(&visit.url).into();
+        self.push_tab_visit(key, visit, live);
+    }
+
+    pub(crate) fn forget_tabs(&mut self, profile: &ProfileId, ids: &HashSet<TabId>) {
+        self.deletion_version = self.deletion_version.wrapping_add(1);
+        self.retain_tab_evidence(None, |r| {
+            &r.visit.profile != profile || !ids.contains(&r.visit.tab)
+        });
+        for row in Arc::make_mut(&mut self.tab_visits) {
+            if &row.visit.profile == profile
+                && row
+                    .visit
+                    .opener
+                    .as_ref()
+                    .is_some_and(|(id, _)| ids.contains(id))
+            {
+                Arc::make_mut(&mut row.visit).opener = None;
             }
-            _ => false,
+        }
+        for point in Arc::make_mut(&mut self.layouts)
+            .entry(profile.clone())
+            .or_default()
+        {
+            point.tabs.retain(|t| !ids.contains(&t.tab));
         }
     }
 
+    pub(crate) fn take_profile(&mut self, profile: &ProfileId) -> History {
+        let mut local = History {
+            deletion_version: self.deletion_version,
+            ..History::default()
+        };
+        if let Some(epoch) = self.journal_epochs.get(profile) {
+            Arc::make_mut(&mut local.journal_epochs).insert(profile.clone(), *epoch);
+        }
+        local.tab_visits = Arc::new(
+            self.tab_visits
+                .iter()
+                .filter(|r| &r.visit.profile == profile)
+                .cloned()
+                .collect(),
+        );
+        if let Some(layouts) = Arc::make_mut(&mut self.layouts).remove(profile) {
+            Arc::make_mut(&mut local.layouts).insert(profile.clone(), layouts);
+        }
+        if self.initialized(profile) {
+            local.initialize_profile(profile.clone());
+        }
+        if self.passive_capture_blocked(profile) {
+            Arc::make_mut(&mut local.redacted).insert(profile.clone());
+        }
+        self.forget_tab_visits_for(profile);
+        local
+    }
+
+    pub(crate) fn adopt_profile(&mut self, profile: &ProfileId, mut local: History) {
+        self.forget_tab_visits_for(profile);
+        self.deletion_version = self.deletion_version.max(local.deletion_version);
+        if let Some(epoch) = local.journal_epochs.get(profile) {
+            Arc::make_mut(&mut self.journal_epochs).insert(profile.clone(), *epoch);
+        }
+        let rows = Arc::make_mut(&mut self.tab_visits);
+        rows.extend(local.tab_visits.iter().cloned());
+        rows.make_contiguous().sort_by_key(|r| r.visit.at);
+        let over = rows.len().saturating_sub(MAX_TAB_VISITS);
+        rows.drain(..over);
+        if let Some(points) = Arc::make_mut(&mut local.layouts).remove(profile) {
+            Arc::make_mut(&mut self.layouts).insert(profile.clone(), points);
+        }
+        if local.initialized(profile) {
+            self.initialize_profile(profile.clone());
+        }
+        if local.passive_capture_blocked(profile) {
+            Arc::make_mut(&mut self.redacted).insert(profile.clone());
+        }
+    }
+
+    pub(crate) fn update_tab_metadata(
+        &mut self,
+        profile: &ProfileId,
+        tab: &TabId,
+        generation: u64,
+        url: &str,
+        title: Option<&str>,
+        favicon: Option<&str>,
+    ) {
+        let key = page_key(url);
+        let Some(entry) = self.entries.get(key.as_str()) else {
+            return;
+        };
+        let title = title.filter(|title| !title.is_empty());
+        let favicon = favicon.filter(|favicon| !favicon.is_empty());
+        if title.is_some_and(|title| entry.title != title)
+            || favicon.is_some_and(|favicon| entry.favicon.as_deref() != Some(favicon))
+        {
+            let entry = Arc::make_mut(&mut self.entries)
+                .get_mut(key.as_str())
+                .expect("existing history entry");
+            if let Some(title) = title {
+                entry.title = title.to_owned();
+            }
+            if let Some(favicon) = favicon {
+                entry.favicon = Some(favicon.to_owned());
+            }
+        }
+        let Some(index) = self.tab_visits.iter().rposition(|row| {
+            &row.visit.tab == tab
+                && &row.visit.profile == profile
+                && row.visit.generation == generation
+        }) else {
+            return;
+        };
+        let row = &self.tab_visits[index].visit;
+        if row.url == url
+            && row.ended.is_none()
+            && (title.is_some_and(|title| row.title != title)
+                || favicon.is_some_and(|favicon| row.favicon.as_deref() != Some(favicon)))
+        {
+            let row = Arc::make_mut(&mut Arc::make_mut(&mut self.tab_visits)[index].visit);
+            if let Some(title) = title {
+                row.title = title.to_owned();
+            }
+            if let Some(favicon) = favicon {
+                row.favicon = Some(favicon.to_owned());
+            }
+        }
+    }
+
+    pub fn record_tab_visit(&mut self, url: &str, visit: TabVisit, favicon: Option<&str>) {
+        let key = page_key(url);
+        self.record_visit(url, &visit.title, favicon, visit.at);
+        let Some((key, _)) = self.entries.get_key_value(key.as_str()) else {
+            return;
+        };
+        self.push_tab_visit(Arc::clone(key), visit, false);
+    }
+
+    fn push_tab_visit(&mut self, page: Arc<str>, visit: TabVisit, live_observation: bool) {
+        let visits = Arc::make_mut(&mut self.tab_visits);
+        if visits.len() >= MAX_TAB_VISITS {
+            visits.pop_front();
+        }
+        visits.push_back(AttributedVisit {
+            page,
+            visit: Arc::new(visit),
+            live_observation,
+        });
+    }
+
+    pub fn has_tab_visits(&self) -> bool {
+        !self.tab_visits.is_empty()
+    }
+
+    pub(crate) fn record_tab_changes(
+        &mut self,
+        profile: &ProfileId,
+        changes: Vec<(TabId, u64, Option<TabPlacement>, Option<&'static str>)>,
+        at: Millis,
+    ) {
+        for (id, generation, placement, outcome) in changes {
+            let Some(index) = self.tab_visits.iter().rposition(|row| {
+                row.visit.tab == id
+                    && row.visit.generation == generation
+                    && &row.visit.profile == profile
+            }) else {
+                continue;
+            };
+            let saved = Arc::make_mut(&mut Arc::make_mut(&mut self.tab_visits)[index].visit);
+            if let Some(placement) = placement {
+                saved.moves.push((at, Some(placement)));
+                saved.limit_moves();
+            } else {
+                saved.ended = Some((at, outcome));
+            }
+        }
+    }
+
+    fn observation_is_retained(&self, visit: &AttributedVisit, page: &HistoryEntry) -> bool {
+        (page.url == visit.visit.url
+            || self
+                .aliases
+                .get(visit.page.as_ref())
+                .is_some_and(|forms| forms.contains(&visit.visit.url)))
+            && (page.last_visit <= visit.visit.at
+                || page.visit_times.iter().any(|at| *at <= visit.visit.at))
+    }
+
+    fn retained_page(&self, v: &AttributedVisit) -> Option<&HistoryEntry> {
+        self.entries.get(&v.page).filter(|page| {
+            if v.visit.observation {
+                self.observation_is_retained(v, page)
+            } else {
+                has_time(page, v.visit.at)
+            }
+        })
+    }
+
+    fn current_tab_record(&self, tab: &crate::tabs::Tab) -> Option<&AttributedVisit> {
+        self.tab_visits
+            .iter()
+            .rev()
+            .find(|v| {
+                v.visit.tab == tab.id
+                    && v.visit.profile == tab.profile_id
+                    && v.visit.generation == tab.profile_generation
+            })
+            .filter(|v| v.visit.ended.is_none() && v.visit.url == tab.url)
+    }
+
+    pub(crate) fn can_place_current_page(&self, tab: &crate::tabs::Tab) -> bool {
+        self.current_tab_record(tab).is_some_and(|v| {
+            !self.passive_capture_blocked(&tab.profile_id)
+                || v.visit.moves.last().is_none_or(|(_, p)| p.is_some())
+        })
+    }
+
+    pub(crate) fn has_current_tab_page(&self, tab: &crate::tabs::Tab) -> bool {
+        self.current_tab_record(tab).is_some_and(|v| {
+            v.visit.moves.last().is_none_or(|(_, p)| p.is_some())
+                && (!v.visit.observation || v.live_observation || self.retained_page(v).is_some())
+        })
+    }
+
+    pub fn tab_visits(&self) -> impl Iterator<Item = (Option<&HistoryEntry>, &TabVisit)> {
+        self.tab_visits.iter().filter_map(move |v| {
+            let page = self.retained_page(v);
+            (page.is_some() || !v.visit.observation || v.live_observation)
+                .then_some((page, v.visit.as_ref()))
+        })
+    }
+
+    fn prune_tab_visits(&mut self) {
+        let entries = Arc::clone(&self.entries);
+        self.retain_tab_evidence(None, |v| {
+            !v.visit.observation || v.live_observation || entries.contains_key(&v.page)
+        });
+    }
+
+    fn retain_tab_evidence(
+        &mut self,
+        range: Option<Range<Millis>>,
+        keep: impl Fn(&AttributedVisit) -> bool,
+    ) {
+        if range.is_none() && self.tab_visits.iter().all(&keep) {
+            return;
+        }
+        let key = |v: &TabVisit| (v.profile.clone(), v.tab.clone(), v.generation);
+        let mut removed = HashMap::<_, Vec<Millis>>::new();
+        let rows = Arc::make_mut(&mut self.tab_visits);
+        rows.retain(|r| {
+            if keep(r) {
+                return true;
+            }
+            if range.is_none() {
+                removed.entry(key(&r.visit)).or_default().push(r.visit.at);
+            }
+            false
+        });
+        let mut retained = HashMap::<_, Vec<(Millis, usize)>>::new();
+        if !removed.is_empty() {
+            for (i, row) in rows.iter().enumerate() {
+                let id = key(&row.visit);
+                if removed.contains_key(&id) {
+                    retained.entry(id).or_default().push((row.visit.at, i));
+                }
+            }
+        }
+        let mut gaps = HashMap::<usize, Vec<Millis>>::new();
+        for (id, times) in removed {
+            let Some(retained) = retained.get_mut(&id) else {
+                continue;
+            };
+            retained.sort_unstable();
+            for at in times {
+                let stop = retained.partition_point(|(start, _)| *start <= at);
+                if let Some(&(start, i)) = stop.checked_sub(1).and_then(|i| retained.get(i))
+                    && start < at
+                {
+                    gaps.entry(i).or_default().push(at);
+                }
+            }
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            let cut = range.as_ref().filter(|r| {
+                row.visit.at < r.start && row.visit.ended.is_none_or(|(end, _)| end >= r.start)
+            });
+            if cut.is_none() && !gaps.contains_key(&i) {
+                continue;
+            }
+            let v = Arc::make_mut(&mut row.visit);
+            if let Some(cut) = cut {
+                v.moves.retain(|(at, _)| !cut.contains(at));
+                v.moves.push((cut.start, None));
+            }
+            v.moves
+                .extend(gaps.remove(&i).into_iter().flatten().map(|at| (at, None)));
+            v.moves
+                .sort_by_key(|(at, placement)| (*at, placement.is_some()));
+            v.moves.dedup_by(|a, b| a.1.is_none() && b.1.is_none());
+            v.limit_moves();
+        }
+    }
+
+    pub(crate) fn forget_tab_visits_for(&mut self, profile: &ProfileId) {
+        Arc::make_mut(&mut self.tab_visits).retain(|v| &v.visit.profile != profile);
+        Arc::make_mut(&mut self.layouts).remove(profile);
+        Arc::make_mut(&mut self.initialized).remove(profile);
+        Arc::make_mut(&mut self.redacted).remove(profile);
+        Arc::make_mut(&mut self.journal_epochs).remove(profile);
+    }
+
+    pub fn set_title(&mut self, url: &str, title: &str) -> bool {
+        let key = page_key(url);
+        if self
+            .entries
+            .get(key.as_str())
+            .is_none_or(|entry| entry.title == title)
+        {
+            return false;
+        }
+        if let Some(entry) = Arc::make_mut(&mut self.entries).get_mut(key.as_str()) {
+            entry.title = title.to_owned();
+            return true;
+        }
+        false
+    }
+
     pub fn remove(&mut self, url: &str) -> bool {
-        self.entries.shift_remove(&page_key(url)).is_some()
+        self.remove_pages(&[url])
+    }
+
+    pub fn remove_pages(&mut self, urls: &[impl AsRef<str>]) -> bool {
+        self.deletion_version = self.deletion_version.wrapping_add(1);
+        let mut removed = false;
+        let keys: std::collections::HashSet<_> =
+            urls.iter().map(|url| page_key(url.as_ref())).collect();
+        self.remove_layout_pages(&keys);
+        self.retain_tab_evidence(None, |v| !keys.contains(v.page.as_ref()));
+        if self
+            .chromium_visits
+            .iter()
+            .any(|visit| keys.contains(&visit.page))
+        {
+            Arc::make_mut(&mut self.chromium_visits).retain(|visit| !keys.contains(&visit.page));
+        }
+        for key in &keys {
+            Arc::make_mut(&mut self.aliases).remove(key);
+        }
+        for url in urls {
+            removed |= Arc::make_mut(&mut self.entries)
+                .shift_remove(page_key(url.as_ref()).as_str())
+                .is_some();
+        }
+        if removed {
+            self.prune_tab_visits();
+        }
+        removed
+    }
+
+    fn remove_layout_pages(&mut self, keys: &HashSet<String>) {
+        for snapshots in Arc::make_mut(&mut self.layouts).values_mut() {
+            let erased: HashSet<_> = snapshots
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .filter(|t| {
+                    keys.contains(&page_key(&t.url))
+                        || t.pin_home
+                            .as_ref()
+                            .is_some_and(|u| keys.contains(&page_key(u)))
+                })
+                .map(|t| t.tab.clone())
+                .collect();
+            for s in snapshots {
+                s.tabs.retain(|t| !erased.contains(&t.tab));
+            }
+        }
     }
 
     pub fn remove_between(&mut self, from: Millis, to: Millis) -> usize {
+        self.deletion_version = self.deletion_version.wrapping_add(1);
+        Arc::make_mut(&mut self.chromium_visits).retain(|v| !(from..to).contains(&v.at));
+        if from < to {
+            for snapshots in Arc::make_mut(&mut self.layouts).values_mut() {
+                if snapshots
+                    .first()
+                    .zip(snapshots.last())
+                    .is_some_and(|(first, _)| to > first.at)
+                {
+                    snapshots.retain(|s| !(from..to).contains(&s.at));
+                    if !snapshots.is_empty() {
+                        for at in [from, to] {
+                            if at > 0 && !snapshots.iter().any(|s| s.at == at) {
+                                snapshots.push(HistoryLayoutSnapshot {
+                                    at,
+                                    complete: false,
+                                    tabs: Vec::new(),
+                                });
+                            }
+                        }
+                        snapshots.sort_by_key(|s| s.at);
+                        let over = snapshots.len().saturating_sub(128);
+                        snapshots.drain(..over);
+                    }
+                }
+            }
+            self.retain_tab_evidence(Some(from..to), |v| !(from..to).contains(&v.visit.at));
+        }
         let before = self.entries.len();
-        self.entries
-            .retain(|_, e| e.last_visit < from || e.last_visit >= to);
+        Arc::make_mut(&mut self.entries).retain(|_, entry| {
+            if (from..to).contains(&entry.last_visit) {
+                return false;
+            }
+            entry.visit_times.retain(|at| !(from..to).contains(at));
+            true
+        });
+        if !self.aliases.is_empty() {
+            Arc::make_mut(&mut self.aliases)
+                .retain(|key, _| self.entries.contains_key(key.as_str()));
+        }
+        self.prune_tab_visits();
         before - self.entries.len()
     }
 
+    pub(crate) fn clear_chromium(&mut self) {
+        self.deletion_version = self.deletion_version.wrapping_add(1);
+        let mut webkit = HashMap::<Arc<str>, HashSet<Millis>>::new();
+        for r in self
+            .tab_visits
+            .iter()
+            .filter(|r| !r.visit.observation && r.visit.engine == crate::model::PageEngine::Webkit)
+        {
+            webkit.entry(r.page.clone()).or_default().insert(r.visit.at);
+        }
+        Arc::make_mut(&mut self.entries).retain(|key, page| {
+            let Some(times) = webkit.get(key) else {
+                return false;
+            };
+            if times.contains(&page.last_visit) && !page.visit_times.contains(&page.last_visit) {
+                page.visit_times.push(page.last_visit);
+            }
+            page.visit_times.retain(|t| times.contains(t));
+            let Some(&last) = page.visit_times.iter().max() else {
+                return false;
+            };
+            page.last_visit = last;
+            page.visits = page.visit_times.len() as u32;
+            true
+        });
+        self.retain_tab_evidence(None, |r| r.visit.engine == crate::model::PageEngine::Webkit);
+        self.chromium_visits = Arc::default();
+        self.aliases = Arc::default();
+        for points in Arc::make_mut(&mut self.layouts).values_mut() {
+            points.clear();
+        }
+    }
+
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.deletion_version = self.deletion_version.wrapping_add(1);
+        self.chromium_visits = Arc::default();
+        self.aliases = Arc::default();
+        self.entries = Arc::default();
+        for snapshots in Arc::make_mut(&mut self.layouts).values_mut() {
+            snapshots.clear();
+        }
+        self.tab_visits = Arc::default();
     }
 
     fn trim(&mut self) {
         if self.entries.len() <= MAX_ENTRIES {
             return;
         }
-        self.entries
-            .sort_by(|_, a, _, b| b.last_visit.cmp(&a.last_visit));
-        self.entries.truncate(MAX_ENTRIES);
+        Arc::make_mut(&mut self.entries).sort_by(|_, a, _, b| b.last_visit.cmp(&a.last_visit));
+        Arc::make_mut(&mut self.entries).truncate(MAX_ENTRIES);
+        if !self.aliases.is_empty() {
+            Arc::make_mut(&mut self.aliases)
+                .retain(|key, _| self.entries.contains_key(key.as_str()));
+        }
+        self.prune_tab_visits();
+    }
+
+    pub fn entry_at(&self, index: usize) -> Option<&HistoryEntry> {
+        self.entries.get_index(index).map(|(_, entry)| entry)
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &HistoryEntry> {
@@ -184,6 +1007,10 @@ impl History {
         found.truncate(limit);
         found
     }
+}
+
+fn has_time(page: &HistoryEntry, at: Millis) -> bool {
+    page.last_visit == at || page.visit_times.contains(&at)
 }
 
 #[cfg(test)]

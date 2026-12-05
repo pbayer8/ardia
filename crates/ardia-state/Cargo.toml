@@ -19,6 +19,7 @@ zeroize.workspace = true
 url.workspace = true
 percent-encoding = "2"
 idna = "1"
+unicode-normalization = "0.1"
 parking_lot.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 sha2.workspace = true

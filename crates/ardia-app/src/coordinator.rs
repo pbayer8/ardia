@@ -247,11 +247,16 @@ pub struct Bridge {
     pub icon_themes: HashMap<TabId, IconTheme>,
     pub icon_urls: HashMap<TabId, String>,
     pub favicon_pages: HashMap<TabId, String>,
+    pub(crate) history_documents: HashMap<TabId, crate::events_pump::HistoryDocument>,
     pub icons: crate::favicons::IconCache,
     pub backdrops: crate::backdrop::BackdropCache,
     pub readers: crate::reader::ReaderBook,
     pub open_when_done: HashSet<String>,
     pub history_loaded: HashSet<ProfileId>,
+    pub(crate) timeline_reads: HashMap<ProfileId, crate::history_sync::TimelineRead>,
+    pub(crate) timeline_layout_reads: HashMap<ProfileId, (u64, u64)>,
+    pub(crate) timeline_history_changed: HashSet<ProfileId>,
+    pub(crate) next_timeline_read: u64,
     pub downloads_watched: HashSet<String>,
     pub(crate) downloads_relist_pending: HashMap<String, crate::counted::Counted<()>>,
     pub bookmark_sync: crate::bookmark_engine::BookmarkSync,
@@ -1027,6 +1032,7 @@ impl AppCoordinator {
         if self.is_started() && !showing_windows {
             self.run_launch_tail();
             self.tend_readers();
+            self.load_timeline_visits();
             self.load_engine_history();
             self.watch_engine_downloads();
             self.load_engine_bookmarks();

@@ -17,6 +17,30 @@ pub struct PeekBackdrop {
     pub layers: VisualEffectLayers,
 }
 
+pub(crate) fn surface(
+    id: &'static str,
+    backdrop: PeekBackdrop,
+    state: gpui::VisualEffectState,
+    under: gpui::Rgba,
+    corners: gpui::Corners<gpui::Pixels>,
+) -> impl gpui::IntoElement {
+    use gpui::prelude::*;
+    gpui::visual_effect(backdrop.material)
+        .id(id)
+        .debug_selector(move || id.into())
+        .absolute()
+        .inset_0()
+        .rounded_tl(corners.top_left)
+        .rounded_tr(corners.top_right)
+        .rounded_bl(corners.bottom_left)
+        .rounded_br(corners.bottom_right)
+        .state(state)
+        .emphasized(true)
+        .appearance(backdrop.appearance)
+        .layers(backdrop.layers)
+        .bg(under)
+}
+
 pub fn peek_backdrop(
     treatment: &WindowTreatment,
     active: bool,

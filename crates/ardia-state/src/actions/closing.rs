@@ -386,7 +386,7 @@ impl Tx<'_> {
             if record {
                 for id in w.tab_ids.iter().filter(|t| gone.contains(*t)) {
                     let tab = &self.s.tabs[id];
-                    if !tab.url.is_empty() || tab.is_pinned() {
+                    if !tab.history_transient() && (!tab.url.is_empty() || tab.is_pinned()) {
                         closed.push(self.closed_entry(
                             tab,
                             batch.as_deref(),
@@ -631,7 +631,11 @@ impl Tx<'_> {
         }
         let batch = (ids.len() > 1).then(|| self.ids.next("batch"));
         let mut lists: Vec<(Option<WindowId>, Vec<ClosedTab>)> = Vec::new();
-        for tab in ids.iter().filter_map(|id| self.s.tabs.get(id)) {
+        for tab in ids
+            .iter()
+            .filter_map(|id| self.s.tabs.get(id))
+            .filter(|t| !t.history_transient())
+        {
             let kind = self.s.windows.get(&tab.window_id).map(|w| w.kind);
             let entry =
                 self.closed_entry(tab, batch.as_deref(), kind == Some(WindowKind::LittleArdia));

@@ -11,9 +11,8 @@ use ardia_state::windows::WindowKind;
 use ardia_state::{Action, BrowserState, DownloadId, TabId, WindowId};
 use ardia_theme::layout::panel;
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, IntoElement, MouseButton,
-    ObjectFit, ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window, anchored,
-    deferred, div, img, prelude::*,
+    AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, IntoElement, ObjectFit,
+    ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window, div, img, prelude::*,
 };
 
 use super::history_model::{host_label, matches_query};
@@ -960,35 +959,17 @@ fn download_menu_popover(ctx: &Ctx, download: &Download, at: Point<Pixels>) -> A
         rows.push(row.into_any_element());
     }
     let dismiss = ctx.clone();
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .child(
-            div()
-                .id("download-menu-dismiss")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| dismiss.close_menu(cx)),
-        )
-        .child(
-            deferred(
-                anchored()
-                    .position(at)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        popover("download-menu", false, MENU_WIDTH, &p)
-                            .debug_selector(|| "download-menu".into())
-                            .occlude()
-                            .children(rows),
-                    ),
-            )
-            .with_priority(2),
-        )
-        .into_any_element()
+    super::shell::page_menu_layer(
+        "download-menu-dismiss",
+        at,
+        popover("download-menu", false, MENU_WIDTH, &p)
+            .debug_selector(|| "download-menu".into())
+            .occlude()
+            .children(rows)
+            .into_any_element(),
+        move |cx| dismiss.close_menu(cx),
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]

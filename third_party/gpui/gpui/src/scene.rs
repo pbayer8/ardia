@@ -1785,6 +1785,8 @@ pub struct PaintNativeView {
     pub scales_by_layer: bool,
     #[allow(missing_docs)]
     pub hole_corner_radii: Corners<ScaledPixels>,
+    #[allow(missing_docs)]
+    pub exterior_hole: bool,
 }
 
 impl PaintNativeView {
@@ -1809,6 +1811,7 @@ impl PaintNativeView {
             opacity: 1.,
             scales_by_layer: false,
             hole_corner_radii: Corners::default(),
+            exterior_hole: false,
         }
     }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use ardia_state::history::{History, HistoryEntry};
 use ardia_state::omnibox::url::{app_url_origin, display_host, display_url, host_of};
-use chrono::{Datelike, Local, LocalResult, NaiveDate, TimeZone, Timelike};
+use chrono::{Datelike, Local, LocalResult, NaiveDate, TimeDelta, TimeZone, Timelike};
 
 pub const ROW_HEIGHT: f32 = 38.0;
 pub const DAY_HEADER: f32 = 44.0;
@@ -39,22 +39,42 @@ fn local_date(ms: i64) -> Option<NaiveDate> {
     }
 }
 
-pub fn day_start(ms: i64) -> i64 {
-    let Some(date) = local_date(ms) else {
-        return ms;
+fn local_midnight(date: NaiveDate) -> Option<i64> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    let resolve = |offset| {
+        let wall_time = midnight.checked_add_signed(TimeDelta::milliseconds(offset))?;
+        Local
+            .from_local_datetime(&wall_time)
+            .earliest()
+            .map(|at| at.timestamp_millis())
     };
-    date.and_hms_opt(0, 0, 0)
-        .and_then(|midnight| Local.from_local_datetime(&midnight).earliest())
-        .map_or(ms, |at| at.timestamp_millis())
+    if let Some(at) = resolve(0) {
+        return Some(at);
+    }
+    let mut first = 0;
+    let mut last = (1..=48)
+        .map(|hour| hour * 3_600_000)
+        .find(|offset| resolve(*offset).is_some())?;
+    while last - first > 1 {
+        let mid = first + (last - first) / 2;
+        if resolve(mid).is_some() {
+            last = mid;
+        } else {
+            first = mid;
+        }
+    }
+    resolve(last)
 }
 
-fn next_day_start(start: i64) -> i64 {
-    let Some(next) = local_date(start).and_then(|date| date.succ_opt()) else {
-        return start + 86_400_000;
-    };
-    next.and_hms_opt(0, 0, 0)
-        .and_then(|midnight| Local.from_local_datetime(&midnight).earliest())
-        .map_or(start + 86_400_000, |at| at.timestamp_millis())
+pub fn day_start(ms: i64) -> i64 {
+    local_date(ms).and_then(local_midnight).unwrap_or(ms)
+}
+
+pub(crate) fn next_day_start(start: i64) -> i64 {
+    local_date(start)
+        .and_then(|date| date.succ_opt())
+        .and_then(local_midnight)
+        .unwrap_or_else(|| start.saturating_add(86_400_000))
 }
 
 pub fn day_label(start: i64, now: i64) -> String {

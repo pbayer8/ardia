@@ -311,15 +311,21 @@ fn strings(p: &Value, key: &str) -> Option<Vec<String>> {
 fn delete_in_engine(c: &AppCoordinator, groups: Vec<(ProfileId, Vec<String>)>, done: Done) {
     let mut replies = Vec::new();
     for (profile, urls) in groups {
+        let exact = c
+            .store
+            .snapshot()
+            .history_of(&profile)
+            .map(|h| h.urls_for_removal(&urls))
+            .unwrap_or(urls);
         c.dispatch_quietly(Action::RemoveHistoryPages {
             profile: profile.clone(),
-            urls: urls.clone(),
+            urls: exact.clone(),
         });
         if let (Some(engine), Some(dir)) = (c.engine(), c.service_profile_dir(&profile)) {
             replies.push(
                 Services::new(engine.as_ref(), &dir)
                     .history()
-                    .delete_urls(&urls),
+                    .delete_urls(&exact),
             );
         }
     }

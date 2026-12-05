@@ -150,7 +150,7 @@ pub struct WebKitBook {
     probing_video: HashSet<TabId>,
     confirms: HashMap<u64, oneshot::Sender<bool>>,
     next_confirm: u64,
-    visited: HashMap<TabId, String>,
+    visited: HashMap<TabId, (u64, String)>,
     applied_zoom: HashMap<TabId, f64>,
     applied_muted: HashMap<TabId, bool>,
     stores: HashMap<TabId, (String, bool)>,
@@ -690,7 +690,15 @@ impl AppCoordinator {
                         &nav.committed_url,
                     );
                 }
-                self.note_webkit_visit(&tab, &nav);
+                if nav.url == nav.committed_url {
+                    self.note_webkit_visit(
+                        &listed,
+                        generation,
+                        &nav.committed_url,
+                        &nav.title,
+                        false,
+                    );
+                }
                 crate::control_events::note_webkit_navigation(
                     &self.store().snapshot(),
                     &tab,
@@ -737,7 +745,7 @@ impl AppCoordinator {
                 self.note_document_committed_for_file_arms();
                 crate::control_events::note_webkit_commit(&tab);
                 self.note_plugin_webkit_commit(&tab);
-                self.bridge.lock().webkit.visited.remove(&tab);
+                self.note_webkit_visit(&listed, generation, &url, "", true);
                 self.webkit_services_committed(&tab);
             }
             WebKitEvent::PendingLoadEnded => self.finish_webkit_load(&tab),
@@ -937,30 +945,46 @@ impl AppCoordinator {
         self.mark_dirty();
     }
 
-    fn note_webkit_visit(&self, tab: &TabId, nav: &super::WebKitNavigation) {
-        let web = nav.url.starts_with("https://") || nav.url.starts_with("http://");
-        if !web || nav.url != nav.committed_url || nav.title.is_empty() {
+    fn note_webkit_visit(
+        &self,
+        tab: &ardia_state::tabs::Tab,
+        generation: u64,
+        url: &str,
+        title: &str,
+        commit: bool,
+    ) {
+        if tab.is_incognito() || tab.history_transient() {
             return;
         }
-        let state = self.store().snapshot();
-        let Some(listed) = state.tab(tab.as_str()) else {
-            return;
+        let create = {
+            let mut bridge = self.bridge.lock();
+            let previous = bridge.webkit.visited.get(&tab.id);
+            let changed_location =
+                previous.is_some_and(|(gen_id, old)| *gen_id == generation && old != url);
+            if commit || changed_location {
+                bridge
+                    .webkit
+                    .visited
+                    .insert(tab.id.clone(), (generation, url.to_owned()));
+                true
+            } else {
+                false
+            }
         };
-        if listed.is_incognito() {
+        if !create {
+            self.history_title(tab, url, title);
             return;
         }
-        let key = format!("{}\n{}", nav.url, nav.title);
-        let fresh = self.bridge.lock().webkit.visited.get(tab) != Some(&key);
-        if !fresh {
-            return;
+        if url.starts_with("https://") || url.starts_with("http://") {
+            self.dispatch_quietly(Action::RecordTabVisit {
+                engine: PageEngine::Webkit,
+                tab: tab.id.clone(),
+                profile: tab.profile_id.clone(),
+                url: url.to_owned(),
+                title: title.to_owned(),
+                favicon: (tab.url == url).then(|| tab.favicon.clone()).flatten(),
+            });
         }
-        self.bridge.lock().webkit.visited.insert(tab.clone(), key);
-        self.dispatch_quietly(Action::RecordVisit {
-            profile: listed.profile_id.clone(),
-            url: nav.url.clone(),
-            title: nav.title.clone(),
-            favicon: listed.favicon.clone(),
-        });
     }
 
     pub(crate) fn note_engine_event(&self, event: &EngineEvent) {

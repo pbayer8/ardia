@@ -2510,6 +2510,27 @@ fn a_title_is_remembered_under_the_page_it_belongs_to() {
     });
     h.engine.emit(EngineEvent::TitleChanged {
         tab: engine_tab,
+        title: "Uncommitted".into(),
+    });
+    h.pump();
+    assert!(
+        h.state()
+            .history_of(&ProfileId::default_profile())
+            .unwrap()
+            .get("https://second.example/")
+            .is_none()
+    );
+    h.engine
+        .tab_command(
+            engine_tab,
+            TabCommand::LoadUrl {
+                url: "https://second.example/".into(),
+                user_initiated: true,
+            },
+        )
+        .unwrap();
+    h.engine.emit(EngineEvent::TitleChanged {
+        tab: engine_tab,
         title: "Second".into(),
     });
     h.pump();
@@ -2786,10 +2807,15 @@ fn a_page_never_borrows_the_previous_pages_icon_in_history() {
         title: "Iconic".into(),
     });
     h.pump();
-    h.engine.emit(EngineEvent::UrlChanged {
-        tab: engine_tab,
-        url: "https://plain.example/".into(),
-    });
+    h.engine
+        .tab_command(
+            engine_tab,
+            TabCommand::LoadUrl {
+                url: "https://plain.example/".into(),
+                user_initiated: true,
+            },
+        )
+        .unwrap();
     h.pump();
     h.engine.emit(EngineEvent::TitleChanged {
         tab: engine_tab,

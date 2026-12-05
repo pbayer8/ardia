@@ -66,6 +66,7 @@ pub mod global_hotkey;
 pub mod hidden_frames;
 pub mod hidden_pages;
 pub mod hidden_windows;
+mod history_layout;
 pub mod history_sync;
 mod host_idn;
 pub mod hosted_desktop;

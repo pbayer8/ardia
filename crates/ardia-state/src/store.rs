@@ -79,6 +79,7 @@ struct Dirty {
     bookmarks: bool,
     air_traffic: bool,
     typed_redirects: bool,
+    timeline: bool,
 }
 
 impl Dirty {
@@ -89,11 +90,19 @@ impl Dirty {
             bookmarks: changes.topics.intersects(Topics::BOOKMARKS),
             air_traffic: changes.topics.intersects(Topics::AIR_TRAFFIC),
             typed_redirects: changes.topics.intersects(Topics::TYPED_REDIRECTS),
+            timeline: changes
+                .topics
+                .intersects(Topics::HISTORY | Topics::PROFILES),
         }
     }
 
     fn any(self) -> bool {
-        self.session || self.downloads || self.bookmarks || self.air_traffic || self.typed_redirects
+        self.session
+            || self.downloads
+            || self.bookmarks
+            || self.air_traffic
+            || self.typed_redirects
+            || self.timeline
     }
 
     fn union(self, other: Dirty) -> Dirty {
@@ -103,6 +112,7 @@ impl Dirty {
             bookmarks: self.bookmarks || other.bookmarks,
             air_traffic: self.air_traffic || other.air_traffic,
             typed_redirects: self.typed_redirects || other.typed_redirects,
+            timeline: self.timeline || other.timeline,
         }
     }
 }
@@ -150,6 +160,7 @@ struct Shared {
 }
 
 pub struct BrowserStore {
+    journal_dir: Option<DataDir>,
     shared: Arc<Shared>,
     persister: Option<JoinHandle<()>>,
     clock: Box<dyn Fn() -> Millis + Send + Sync>,
@@ -197,6 +208,7 @@ pub fn load_state(
     );
     let mut files = loaded.files;
     files.downloads_aside = refused;
+    files.journals.load(dir, &mut state, now);
     (state, loaded.report, files)
 }
 
@@ -235,6 +247,7 @@ impl BrowserStore {
         clock: impl Fn() -> Millis + Send + Sync + 'static,
     ) -> Self {
         BrowserStore {
+            journal_dir: None,
             shared: Self::with_shared(state, ids, false, None),
             persister: None,
             clock: Box::new(clock),
@@ -250,6 +263,11 @@ impl BrowserStore {
             true,
             Some(Arc::clone(files.dir().fence())),
         );
+        if shared.state.read().settings.history_time_machine {
+            let mut queue = shared.queue.lock();
+            queue.dirty.timeline = true;
+            queue.due = Some(Instant::now() + SAVE_DELAY);
+        }
         let pin_guard = PinGuard::new(Arc::clone(&shared.state.read()));
         let worker = Arc::clone(&shared);
         let persister = std::thread::Builder::new()
@@ -257,6 +275,7 @@ impl BrowserStore {
             .spawn(move || persist_loop(&worker, files, pin_guard))?;
         Ok((
             BrowserStore {
+                journal_dir: Some(dir),
                 shared,
                 persister: Some(persister),
                 clock: Box::new(now_ms),
@@ -329,6 +348,20 @@ impl BrowserStore {
         hook.and_then(|stamp| stamp())
     }
 
+    fn guard_history_deletions(
+        &self,
+        before: &BrowserState,
+        after: &mut BrowserState,
+    ) -> Result<(), ActionError> {
+        if let Some(dir) = &self.journal_dir
+            && let Err(e) = crate::history::journal::guard_deletions(dir, before, after)
+        {
+            *self.shared.last_error.lock() = Some(format!("time machine deletion: {e}"));
+            return Err(ActionError::Invalid("could not save the history deletion"));
+        }
+        Ok(())
+    }
+
     fn committed(&self, next: &BrowserState) {
         for hook in self.shared.commit_hooks.read().iter() {
             hook(next);
@@ -369,10 +402,11 @@ impl BrowserStore {
             if !commits(&state) {
                 return Ok(None);
             }
-            let (next, outcome) = state.reduce(action, now, &self.shared.ids)?;
+            let (mut next, outcome) = state.reduce(action, now, &self.shared.ids)?;
             if outcome.changes.is_empty() {
                 return Ok(Some(outcome));
             }
+            self.guard_history_deletions(&state, &mut next)?;
             let next = Arc::new(next);
             *state = Arc::clone(&next);
             self.committed(&next);
@@ -398,7 +432,10 @@ impl BrowserStore {
             if !self.admits() {
                 return;
             }
-            let next = state.settled_after(&current, now, &self.shared.ids);
+            let mut next = state.settled_after(&current, now, &self.shared.ids);
+            if self.guard_history_deletions(&current, &mut next).is_err() {
+                return;
+            }
             self.install(&mut current, next, stamp);
         }
         self.deliver();
@@ -416,18 +453,24 @@ impl BrowserStore {
             if !Arc::ptr_eq(&current, base) || !self.admits() {
                 return Err(Mismatch);
             }
-            let next = state.settled_after(base, now, &self.shared.ids);
+            let mut next = state.settled_after(base, now, &self.shared.ids);
+            self.guard_history_deletions(&current, &mut next)
+                .map_err(|_| Mismatch)?;
             self.install(&mut current, next, stamp);
         }
         self.deliver();
         Ok(())
     }
 
-    pub fn replace(&self, state: BrowserState) {
+    pub fn replace(&self, mut state: BrowserState) {
         let stamp = self.stamp_now();
         {
             let mut current = self.shared.state.write();
             if !self.admits() {
+                return;
+            }
+            state.remember_history_folders(&current);
+            if self.guard_history_deletions(&current, &mut state).is_err() {
                 return;
             }
             self.install(&mut current, state, stamp);
@@ -530,6 +573,7 @@ impl BrowserStore {
                 bookmarks: true,
                 air_traffic: true,
                 typed_redirects: true,
+                timeline: true,
             },
             SAVE_DELAY,
         );
@@ -852,6 +896,15 @@ fn save_dirty(
                 note(Err(format!("pin backup: {e}")), &mut failed.session);
             }
         }
+    }
+    if dirty.timeline {
+        note(
+            files
+                .journals
+                .save(dir, state, now)
+                .map_err(|e| format!("time machine: {e}")),
+            &mut failed.timeline,
+        );
     }
     if dirty.downloads {
         let kept = if files.downloads_aside {

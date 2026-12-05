@@ -561,9 +561,11 @@ impl AppCoordinator {
         else {
             return;
         };
+        let state = self.store.snapshot();
+        let exact = state.history_of(profile).map(|h| h.urls_for_removal(urls));
         let reply = Services::new(engine.as_ref(), &profile_dir)
             .history()
-            .delete_urls(urls);
+            .delete_urls(exact.as_deref().unwrap_or(urls));
         self.spawn_under(crate::counted::token(), async move {
             if let Err(problem) = reply.await {
                 log::warn!("history pages weren't removed from the engine: {problem}");

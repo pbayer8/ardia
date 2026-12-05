@@ -644,6 +644,9 @@ pub const ROWS: &[Row] = &[
         .keys("all profiles global download location use these settings for every profile per profile"),
     row("general.askWhereToSave", General, "Downloads", "Ask where to save each file", Control::Custom(C::AskWhereToSave))
         .keys("download location save as prompt choose folder"),
+    row("general.historyTimeMachine", General, "Browsing history", "History Time Machine", Toggle("historyTimeMachine"))
+        .explains("Record tab changes on this device and scrub through your browsing history. Turning this off pauses recording.")
+        .keys("history page history timeline traditional history visits tab history replay"),
     row("general.blockAds", General, "Content blocking", "Block ads", Control::Custom(C::BlockCategory))
         .keys("ad blocker adblock ublock origin easylist"),
     row("general.blockTrackers", General, "Content blocking", "Block trackers", Control::Custom(C::BlockCategory))

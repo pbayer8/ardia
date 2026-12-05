@@ -285,7 +285,7 @@ impl LiveHub {
         let state = random_hex(32);
         let url = self.google_consent_url(client_id, &pkce_challenge(&verifier), &state);
         let tab = store
-            .dispatch(Action::NewTab {
+            .dispatch(Action::NewTransientTab {
                 window: window.clone(),
                 tab: NewTab {
                     url: Some(url),

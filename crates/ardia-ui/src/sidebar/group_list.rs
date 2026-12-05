@@ -43,6 +43,38 @@ pub const CHEVRON_BOX: f32 = 10.0;
 pub const SHARED_MARK_GAP: f32 = 4.0;
 const NO_GROUP_ICON: &str = "symbol:square.stack.fill";
 
+pub(crate) fn group_frame(id: gpui::ElementId, padding: f32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .flex_col()
+        .py(px(padding))
+        .rounded(px(sidebar::GROUP_RADIUS))
+}
+
+pub(crate) fn member_column(sides: (f32, f32), top: f32, bottom: f32) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .pt(px(top))
+        .pb(px(bottom))
+        .pl(px(sides.0))
+        .pr(px(sides.1))
+}
+
+pub(crate) fn group_box(fill: Hsla, stroke: Hsla, opacity: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(sidebar::GROUP_RADIUS))
+        .bg(fill)
+        .border(px(sidebar::GROUP_BORDER))
+        .border_color(stroke)
+        .opacity(opacity)
+}
+
 pub fn group_surface(color: Option<GroupColor>, neutral: (Hsla, Hsla)) -> (Hsla, Hsla, bool) {
     if color == Some(GroupColor::NoColor) {
         return (Hsla::transparent_black(), Hsla::transparent_black(), false);
@@ -174,16 +206,32 @@ pub(crate) fn folder_or_icon(
         let favicon = c.resolve_favicon(favicon_of("", None, Some(icon), ""), &c.window.profile_id);
         return render_favicon(&favicon, side, c.p);
     }
-    let theme = &c.look.theme;
+    sidebar_folder(
+        row_id("group-folder", id),
+        c.look,
+        c.state.settings.folder_style,
+        color,
+        open,
+    )
+}
+
+pub(crate) fn sidebar_folder(
+    id: gpui::ElementId,
+    look: &crate::look::Look,
+    style: ardia_state::settings::FolderStyle,
+    color: Option<GroupColor>,
+    open: bool,
+) -> AnyElement {
+    let theme = &look.theme;
     let profile_tint = theme.power_up_color.unwrap_or(theme.roles.accent);
     let palette = folder_art::cached_palette(
         group_tint(color),
-        c.look.dark,
+        look.dark,
         profile_tint,
-        c.state.settings.folder_style,
+        style,
         &theme.window_tint,
     );
-    folder_art(row_id("group-folder", id), open, side, palette).into_any_element()
+    folder_art(id, open, look.icon_points(sidebar::ROW_FAVICON), palette).into_any_element()
 }
 
 fn ghost_folder_art(c: &Chrome, group: &TabGroup) -> Option<crate::sidebar::drag::GhostArt> {
@@ -214,12 +262,9 @@ fn title_measurer(label: SharedString, size: f32, height: f32) -> gpui::Div {
     )
 }
 
-fn title(c: &Chrome, group: &TabGroup, label: SharedString) -> AnyElement {
-    let color = group_title_color(c.look.dark, c.look.high_contrast);
-    let mark = shared_mark(c, group);
-    let height = c.points(18.);
-    let measurer = title_measurer(label.clone(), c.points(13.), height);
-    let shown = fade_label(label, color, c.points(13.))
+pub(crate) fn group_title(label: SharedString, color: Hsla, size: f32, height: f32) -> gpui::Div {
+    let measurer = title_measurer(label.clone(), size, height);
+    let shown = fade_label(label, color, size)
         .weight(FontWeight::MEDIUM)
         .line_height(height)
         .cell_inset();
@@ -250,6 +295,12 @@ fn title(c: &Chrome, group: &TabGroup, label: SharedString) -> AnyElement {
                         .child(shown),
                 ),
         )
+}
+
+fn title(c: &Chrome, group: &TabGroup, label: SharedString) -> AnyElement {
+    let color = group_title_color(c.look.dark, c.look.high_contrast);
+    let mark = shared_mark(c, group);
+    group_title(label, color, c.points(13.), c.points(18.))
         .when_some(mark, |this, mark| {
             let tint = if mark == SharedMark::Error {
                 c.p.destructive
@@ -455,6 +506,20 @@ impl RenderOnce for MeetingLabel {
     }
 }
 
+pub(crate) fn group_header(id: gpui::ElementId) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .group(GROUP_HEADER)
+        .relative()
+        .flex_none()
+        .h(px(sidebar::row_height()))
+        .pl(px(sidebar::ROW_CONTENT_LEFT))
+        .pr(px(sidebar::ROW_TRAILING))
+        .rounded(px(GROUP_INNER_RADIUS))
+        .flex()
+        .items_center()
+}
+
 fn header(c: &Chrome, group: &TabGroup, children: &[Entry], label: SharedString) -> AnyElement {
     let p = *c.p;
     let collapsed = group.collapsed;
@@ -515,20 +580,10 @@ fn header(c: &Chrome, group: &TabGroup, children: &[Entry], label: SharedString)
             crate::sidebar::drag::DropContext::new(c),
         )
     });
-    div()
-        .id(row_id("group", group.id.as_str()))
+    group_header(row_id("group", group.id.as_str()))
         .a11y_button(label.clone())
         .aria_expanded(!collapsed)
         .debug_selector(|| "group-header".into())
-        .group(GROUP_HEADER)
-        .relative()
-        .flex_none()
-        .h(px(sidebar::row_height()))
-        .pl(px(sidebar::ROW_CONTENT_LEFT))
-        .pr(px(sidebar::ROW_TRAILING))
-        .rounded(px(GROUP_INNER_RADIUS))
-        .flex()
-        .items_center()
         .when(!renaming, |this| this.on_click(c.emit.click(toggle)))
         .when_some(
             drag_source,
@@ -1292,6 +1347,16 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+pub(crate) fn disclosure(color: Hsla, open: f32) -> AnyElement {
+    glyphs::turned(
+        glyphs::CHEVRON_DOWN,
+        CHEVRON_BOX,
+        color,
+        -std::f32::consts::FRAC_PI_2 * (1.0 - open),
+    )
+    .into_any_element()
+}
+
 impl RenderOnce for Chevron {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (open, moving) = group_ui(window, cx).open(&self.group, self.open);
@@ -1300,12 +1365,7 @@ impl RenderOnce for Chevron {
         }
         #[cfg(test)]
         CHEVRON_DRAWN.with(|drawn| drawn.borrow_mut().insert(self.group.clone(), open));
-        glyphs::turned(
-            glyphs::CHEVRON_DOWN,
-            CHEVRON_BOX,
-            self.color,
-            -std::f32::consts::FRAC_PI_2 * (1.0 - open),
-        )
+        disclosure(self.color, open)
     }
 }
 
@@ -1398,16 +1458,9 @@ impl RenderOnce for GroupBlock {
         };
         note_fold_deficit(&self.id, &self.ancestors, deficit);
         let fold = (!shown_members.is_empty()).then(|| {
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
+            member_column(self.fold_sides, pad_top, pad_bottom)
                 .when_some(glide_height, |this, height| this.h(px(height)))
                 .when(!gliding, |this| this.gap(px(gap)))
-                .pt(px(pad_top))
-                .pb(px(pad_bottom))
-                .pl(px(self.fold_sides.0))
-                .pr(px(self.fold_sides.1))
                 .children(shown_members.into_iter().zip(shares).map(|(m, share)| {
                     if !gliding {
                         return m.element;
@@ -1446,13 +1499,7 @@ impl RenderOnce for GroupBlock {
         let ancestors = self.ancestors.clone();
         let redraw = crate::window::panes::redraw_part();
         let (fill, stroke) = (self.fill, self.stroke);
-        div()
-            .id(row_id("group-block", self.id.as_str()))
-            .relative()
-            .flex()
-            .flex_col()
-            .py(px(self.pad_y))
-            .rounded(px(sidebar::GROUP_RADIUS))
+        group_frame(row_id("group-block", self.id.as_str()), self.pad_y)
             .drag_over::<TabDrag>(move |style, _, _, _| style.bg(fill).border_color(stroke))
             .on_hover(crate::sidebar::scroll_hold::held_hover(
                 self.window_key.clone(),
@@ -1463,16 +1510,7 @@ impl RenderOnce for GroupBlock {
                 },
             ))
             .when(opacity > 0.0, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(sidebar::GROUP_RADIUS))
-                        .bg(fill)
-                        .border(px(sidebar::GROUP_BORDER))
-                        .border_color(stroke)
-                        .opacity(opacity),
-                )
+                this.child(group_box(fill, stroke, opacity))
             })
             .child(self.header)
             .children(fold)

@@ -358,11 +358,50 @@ impl Element for NativeViewElement {
                 opacity.clamp(0., 1.)
             },
             hole_corner_radii,
+            exterior_hole: false,
         });
     }
 }
 
 impl Window {
+    #[allow(missing_docs)]
+    pub fn expose_backdrop_corners(&mut self, bounds: Bounds<Pixels>, radii: Corners<Pixels>) {
+        self.invalidator.debug_assert_paint();
+        let mut frame = self.snap_bounds(bounds);
+        let mut clip = self.snapped_content_mask().bounds;
+        let mut radii = radii.map(|r| ScaledPixels(r.0 * self.scale_factor()));
+        if let Some(transform) = self.next_frame.scene.paint_transform() {
+            frame = transform.bounds(frame);
+            clip = transform.content_mask(ContentMask { bounds: clip }).bounds;
+            radii = transform.corners(radii);
+        }
+        let limit = frame.size.width.0.min(frame.size.height.0) / 2.;
+        let radii = radii.map(|r| ScaledPixels(r.0.min(limit).max(0.)));
+        let opacity = self.element_opacity();
+        for (r, right, bottom) in [
+            (radii.top_left, false, false),
+            (radii.top_right, true, false),
+            (radii.bottom_left, false, true),
+            (radii.bottom_right, true, true),
+        ] {
+            if r.0 <= 0. {
+                continue;
+            }
+            let origin = crate::point(
+                if right { frame.right() - r } else { frame.left() },
+                if bottom { frame.bottom() - r } else { frame.top() },
+            );
+            let corner = Bounds::new(origin, crate::size(r, r)).intersect(&clip);
+            if !corner.is_empty() {
+                self.next_frame.scene.insert_primitive(PaintNativeView {
+                    exterior_hole: true,
+                    hole_corner_radii: radii,
+                    ..PaintNativeView::cutout(0, frame, ContentMask { bounds: corner }, opacity)
+                });
+            }
+        }
+    }
+
     /// Tells the platform which native view, if any, the focused handle belongs to.
     pub(super) fn sync_native_view_focus(&mut self) {
         self.native_views.retain(|view| view.strong_count() > 0);

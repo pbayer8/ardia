@@ -321,6 +321,26 @@ impl Profile {
     }
 }
 
+pub fn history_folder_key(folder: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    folder
+        .nfkc()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfd()
+        .collect()
+}
+
+pub fn chromium_profile_folder(engine_profile: &str) -> String {
+    if engine_profile.is_empty() {
+        "Default".to_owned()
+    } else if engine_profile == "Default" || engine_profile.starts_with("Profile ") {
+        engine_profile.to_owned()
+    } else {
+        format!("Profile {engine_profile}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

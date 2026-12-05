@@ -94,14 +94,17 @@ impl Tx<'_> {
             .tab_ids
             .iter()
             .filter_map(|t| self.s.tabs.get(t))
-            .filter(|t| !self.s.in_pinned_container(t.id.as_str()))
+            .filter(|t| !t.history_transient() && !self.s.in_pinned_container(t.id.as_str()))
             .filter(|t| !crate::tab_share::shared_elsewhere(self.s, t))
             .cloned()
             .collect();
         let keeps = keeps_last
-            && w.tab_ids
-                .iter()
-                .any(|t| self.s.tabs.get(t).is_some_and(|t| !t.url.is_empty()));
+            && w.tab_ids.iter().any(|t| {
+                self.s
+                    .tabs
+                    .get(t)
+                    .is_some_and(|t| !t.history_transient() && !t.url.is_empty())
+            });
         if !keeps && regular.iter().all(|t| t.url.is_empty()) {
             return None;
         }
@@ -111,7 +114,14 @@ impl Tx<'_> {
             .s
             .groups
             .values()
-            .filter(|g| g.window_id == w.id && !g.pinned)
+            .filter(|g| {
+                g.window_id == w.id
+                    && !g.pinned
+                    && !g
+                        .tab_ids
+                        .iter()
+                        .all(|id| self.s.tabs.get(id).is_some_and(|t| t.history_transient()))
+            })
             .map(|g| ClosedWindowGroup {
                 id: g.id.clone(),
                 name: g.name.clone(),
@@ -141,7 +151,9 @@ impl Tx<'_> {
             .collect();
         let shown = w.active_tab().and_then(|t| self.s.tabs.get(t));
         let active_pin = shown
-            .filter(|t| keeps && self.s.in_pinned_container(t.id.as_str()))
+            .filter(|t| {
+                keeps && !t.history_transient() && self.s.in_pinned_container(t.id.as_str())
+            })
             .map(|t| t.pin_key().to_owned());
         let engine_id = |t: &Tab| {
             if t.page.has_page() {

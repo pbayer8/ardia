@@ -22,6 +22,15 @@ use ardia_ui::UiHost;
 
 pub const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HistoryDocument {
+    tab: EngineTabId,
+    profile: ProfileId,
+    generation: u64,
+    number: i32,
+    url: String,
+}
+
 type Ready = Arc<dyn Fn() + Send + Sync>;
 
 pub struct EngineFeed {
@@ -551,30 +560,116 @@ impl AppCoordinator {
             return update;
         }
         if let EngineEvent::TitleChanged { title, .. } = event {
-            let waiting = batch.waiting_url(&tab);
-            self.record_visit(&tab, title, waiting);
+            let state = self.store.snapshot();
+            if let Some(listed) = state.tabs.get(&tab) {
+                let url = batch.waiting_url(&tab).unwrap_or(&listed.url);
+                self.history_title(listed, url, title);
+            }
+        } else if let EngineEvent::UrlChanged { tab: engine, url } = event {
+            self.chromium_history_commit(&tab, *engine, Some(url));
         }
         Some((tab, update))
     }
 
-    fn record_visit(&self, tab: &TabId, title: &str, waiting_url: Option<&str>) {
+    pub(crate) fn history_title(&self, tab: &ardia_state::tabs::Tab, url: &str, title: &str) {
+        if title.is_empty()
+            || tab.is_incognito()
+            || tab.history_transient()
+            || !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            return;
+        }
+        self.dispatch_quietly(Action::UpdateHistoryTabMetadata {
+            tab: tab.id.clone(),
+            profile: tab.profile_id.clone(),
+            url: url.to_owned(),
+            title: Some(title.to_owned()),
+            favicon: None,
+        });
+    }
+
+    fn chromium_history_commit(&self, id: &TabId, engine: EngineTabId, notified_url: Option<&str>) {
         let state = self.store.snapshot();
-        let Some(tab) = state.tab(tab.as_str()) else {
+        let Some(tab) = state
+            .tabs
+            .get(id)
+            .filter(|t| !t.is_incognito() && !t.history_transient())
+        else {
             return;
         };
-        let url = waiting_url.unwrap_or(&tab.url);
-        let web = url.starts_with("https://") || url.starts_with("http://");
-        if web && !tab.is_incognito() && !title.is_empty() {
+        if let Some(url) = notified_url
+            && self
+                .bridge
+                .lock()
+                .history_documents
+                .get(id)
+                .is_some_and(|doc| {
+                    doc.tab == engine
+                        && doc.profile == tab.profile_id
+                        && doc.generation == tab.profile_generation
+                        && doc.url == url
+                })
+        {
+            return;
+        }
+        let Some(browser) = self.engine() else { return };
+        let Ok(info) = browser.tab_info(engine) else {
+            return;
+        };
+        let (url, title) = if info.committed_url.is_empty() {
+            let Some(entry) = browser
+                .navigation_entries(engine)
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|e| e.committed))
+            else {
+                return;
+            };
+            (entry.url, entry.title)
+        } else {
+            (info.committed_url, info.title)
+        };
+        if url.is_empty() || notified_url.is_some_and(|u| u != url) {
+            return;
+        }
+        let next = HistoryDocument {
+            tab: engine,
+            profile: tab.profile_id.clone(),
+            generation: tab.profile_generation,
+            number: info.committed_document_count,
+            url: url.clone(),
+        };
+        let fresh = {
+            let mut bridge = self.bridge.lock();
+            let old = bridge.history_documents.get(id);
+            if old == Some(&next) {
+                return;
+            }
+            let fresh = notified_url.is_none()
+                || old.is_some_and(|d| {
+                    d.tab == engine
+                        && d.profile == tab.profile_id
+                        && d.generation == tab.profile_generation
+                        && d.number == next.number
+                        && d.url != url
+                });
+            if fresh {
+                bridge.history_documents.insert(id.clone(), next);
+            }
+            fresh
+        };
+        if fresh && (url.starts_with("https://") || url.starts_with("http://")) {
             let own_icon = self
                 .bridge
                 .lock()
                 .favicon_pages
-                .get(&tab.id)
-                .is_some_and(|page| page == url);
-            self.dispatch_quietly(Action::RecordVisit {
+                .get(id)
+                .is_some_and(|page| *page == url);
+            self.dispatch_quietly(Action::RecordTabVisit {
+                engine: ardia_state::model::PageEngine::Chromium,
+                tab: id.clone(),
                 profile: tab.profile_id.clone(),
-                url: url.to_owned(),
-                title: title.to_owned(),
+                url,
+                title,
                 favicon: tab.favicon.clone().filter(|_| own_icon),
             });
         }
@@ -1118,8 +1213,9 @@ impl AppCoordinator {
             | EngineEvent::Responsive { .. } => {}
             EngineEvent::DocumentCommitted { tab } => {
                 self.note_document_committed_for_file_arms();
-                if let Some(tab) = self.state_tab(tab) {
-                    self.capture_document_committed(&tab);
+                if let Some(id) = self.state_tab(tab) {
+                    self.chromium_history_commit(&id, tab, None);
+                    self.capture_document_committed(&id);
                 }
             }
             EngineEvent::PageScroll { .. } | EngineEvent::PageOverscroll { .. } => {
@@ -2270,16 +2366,13 @@ impl AppCoordinator {
     }
 
     pub(crate) fn favicon_for_tab(&self, state_tab: TabId, url: Option<String>) {
-        let page = self
-            .store
-            .snapshot()
-            .tab(state_tab.as_str())
-            .map(|listed| listed.url.clone())
-            .unwrap_or_default();
+        let state = self.store.snapshot();
+        let tab = state.tabs.get(&state_tab);
+        let page = tab.map(|listed| listed.url.clone()).unwrap_or_default();
         self.bridge
             .lock()
             .favicon_pages
-            .insert(state_tab.clone(), page);
+            .insert(state_tab.clone(), page.clone());
         self.dispatch_quietly(Action::UpdatePage {
             tab: state_tab.clone(),
             update: PageUpdate {
@@ -2292,6 +2385,17 @@ impl AppCoordinator {
             self.set_icon_theme(&state_tab, None);
             return;
         };
+        if let Some(tab) = tab.filter(|t| !t.is_incognito() && !t.history_transient())
+            && (page.starts_with("https://") || page.starts_with("http://"))
+        {
+            self.dispatch_quietly(Action::UpdateHistoryTabMetadata {
+                tab: state_tab.clone(),
+                profile: tab.profile_id.clone(),
+                url: page,
+                title: None,
+                favicon: Some(url.clone()),
+            });
+        }
         let already = self.bridge.lock().icon_urls.get(&state_tab) == Some(&url);
         if already {
             return;

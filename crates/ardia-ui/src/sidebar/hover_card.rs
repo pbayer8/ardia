@@ -15,9 +15,10 @@ use gpui::{
     deferred, div, point, prelude::*,
 };
 
+use crate::look::Look;
 use crate::msg::{Emit, Msg};
 use crate::primitives::fade_label::fade_label;
-use crate::primitives::favicon::render_favicon;
+use crate::primitives::favicon::{Favicon, render_favicon};
 use crate::primitives::glass_states::{
     GLASS_CONTROL_GROUP, GlassBacking, GlassStates, stateful_glass,
 };
@@ -810,17 +811,17 @@ fn tile_ink(dark: bool) -> TileInk {
     }
 }
 
-fn tile_fill(tile: gpui::Stateful<gpui::Div>, c: &Chrome) -> gpui::Stateful<gpui::Div> {
+fn tile_fill(tile: gpui::Stateful<gpui::Div>, look: &Look) -> gpui::Stateful<gpui::Div> {
     let tile = tile.relative().rounded(px(TILE_RADIUS));
-    if c.look.glass {
+    if look.glass {
         return tile.group(GLASS_CONTROL_GROUP).child(stateful_glass(
-            c.look,
+            look,
             TILE_RADIUS,
             GlassStates::TILE,
             GlassBacking::Native,
         ));
     }
-    let ink = tile_ink(c.p.dark);
+    let ink = tile_ink(look.p.dark);
     tile.bg(ink.rest)
         .border(px(0.5))
         .border_color(ink.stroke)
@@ -838,26 +839,39 @@ fn action_tile(
 ) -> AnyElement {
     let emit: Emit = c.emit.clone();
     let window_key = c.window.id.as_str().to_owned();
+    card_action(c.look, key, glyph, label, active, move |_, window, cx| {
+        crate::press_telemetry::note_hover_card_press(key == "reset");
+        for msg in &msgs {
+            emit.send(msg.clone(), window, cx);
+        }
+        dismiss(&window_key, window, cx);
+    })
+}
+
+pub(crate) fn card_action(
+    look: &Look,
+    key: &'static str,
+    glyph: Icon,
+    label: &'static str,
+    active: bool,
+    action: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let p = &look.p;
     div()
         .id(key)
         .debug_selector(move || format!("hover-card-{key}"))
         .flex_1()
         .min_w_0()
         .h(px(ACTION_HEIGHT))
-        .map(|this| tile_fill(this, c))
+        .map(|this| tile_fill(this, look))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap(px(ACTION_GAP))
         .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            crate::press_telemetry::note_hover_card_press(key == "reset");
-            for msg in &msgs {
-                emit.send(msg.clone(), window, cx);
-            }
-            dismiss(&window_key, window, cx);
-        })
+        .a11y_button(label)
+        .on_click(action)
         .child(
             div()
                 .w(px(18.))
@@ -865,7 +879,7 @@ fn action_tile(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(glyph, 13., if active { c.p.accent } else { c.p.icon })),
+                .child(icon(glyph, 13., if active { p.accent } else { p.icon })),
         )
         .child(
             div()
@@ -873,7 +887,7 @@ fn action_tile(
                 .line_height(px(crate::primitives::tokens::line_height::tiny()))
                 .relative()
                 .top(px(-CAPTION_RISE))
-                .text_color(c.p.text_secondary)
+                .text_color(p.text_secondary)
                 .whitespace_nowrap()
                 .child(label),
         )
@@ -884,43 +898,18 @@ fn pip_tile(c: &Chrome, tab: &ardia_state::TabId, pip: bool) -> AnyElement {
     let host = Arc::clone(c.host);
     let id = tab.clone();
     let window_key = c.window.id.as_str().to_owned();
-    div()
-        .id("pip")
-        .flex_1()
-        .min_w_0()
-        .h(px(ACTION_HEIGHT))
-        .map(|this| tile_fill(this, c))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(ACTION_GAP))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| {
+    card_action(
+        c.look,
+        "pip",
+        Icon::PictureInPicture,
+        if pip { "Exit PiP" } else { "PiP" },
+        false,
+        move |_, window, cx| {
             crate::press_telemetry::note_hover_card_press(false);
             host.toggle_media_pip(id.clone());
             dismiss(&window_key, window, cx);
-        })
-        .child(
-            div()
-                .w(px(18.))
-                .h(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Icon::PictureInPicture, 13., c.p.icon)),
-        )
-        .child(
-            div()
-                .text_size(px(crate::primitives::tokens::type_size::tiny()))
-                .line_height(px(crate::primitives::tokens::line_height::tiny()))
-                .relative()
-                .top(px(-CAPTION_RISE))
-                .text_color(c.p.text_secondary)
-                .whitespace_nowrap()
-                .child(if pip { "Exit PiP" } else { "PiP" }),
-        )
-        .into_any_element()
+        },
+    )
 }
 
 fn bookmark_of(c: &Chrome, tab: &Tab) -> Option<ardia_state::ids::BookmarkId> {
@@ -1019,53 +1008,28 @@ pub fn tab_card(c: &Chrome, tab: &Tab) -> AnyElement {
     }
     let p = c.p;
     let full_url = c.state.settings.show_full_url_in_tab_hover_menu;
-    let address = card_address(&tab.url, full_url);
     let sleeping = tab.page.is_asleep();
     let pinned_line = (away_from_pin(tab))
         .then(|| tab.pinned_url.clone())
         .flatten()
         .map(|url| format!("Pinned: {}", ardia_state::omnibox::url::display_url(&url)));
-    crate::primitives::controls::hover_card(WIDTH, p)
-        .p(px(PAD))
+    let title = match crate::sidebar::away_title::away_title(tab) {
+        Some(away) => crate::sidebar::away_title::away_label(
+            &away,
+            crate::sidebar::away_title::AwayLabel {
+                color: p.text,
+                size: 13.,
+                weight: FontWeight::MEDIUM,
+                height: 18.,
+                dim_title: false,
+                max_width: WIDTH - 2.0 * PAD - 16.0,
+            },
+        ),
+        None => card_title(tab_title(tab), c.look),
+    };
+    let notes = div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .h(px(HEADER))
-                .flex()
-                .items_center()
-                .gap(px(crate::sidebar::tab_row::TITLE_GAP))
-                .child(render_favicon(&c.favicon(tab), c.look.icon_points(16.), p))
-                .child(match crate::sidebar::away_title::away_title(tab) {
-                    Some(away) => crate::sidebar::away_title::away_label(
-                        &away,
-                        crate::sidebar::away_title::AwayLabel {
-                            color: p.text,
-                            size: 13.,
-                            weight: FontWeight::MEDIUM,
-                            height: 18.,
-                            dim_title: false,
-                            max_width: WIDTH - 2.0 * PAD - 16.0,
-                        },
-                    ),
-                    None => fade_label(tab_title(tab), p.text, 13.)
-                        .weight(FontWeight::MEDIUM)
-                        .line_height(18.)
-                        .into_any_element(),
-                }),
-        )
-        .when(!address.is_empty(), |this| {
-            this.child(
-                div()
-                    .mt(px(row_look::SPACE_XS))
-                    .text_size(px(crate::primitives::tokens::type_size::caption()))
-                    .line_height(px(crate::primitives::tokens::line_height::caption()))
-                    .text_color(p.text_secondary)
-                    .when(full_url, |d| d.line_clamp(2))
-                    .when(!full_url, |d| d.truncate())
-                    .child(address),
-            )
-        })
         .when_some(pinned_line, |this, line| {
             this.child(
                 div()
@@ -1104,12 +1068,68 @@ pub fn tab_card(c: &Chrome, tab: &Tab) -> AnyElement {
                     ),
             )
         })
+        .into_any_element();
+    tab_card_body(
+        c.look,
+        &c.favicon(tab),
+        title,
+        &tab.url,
+        full_url,
+        Some(notes),
+        actions(c, tab),
+    )
+}
+
+pub(crate) fn card_title(title: gpui::SharedString, look: &Look) -> AnyElement {
+    fade_label(title, look.p.text, 13.)
+        .weight(FontWeight::MEDIUM)
+        .line_height(18.)
+        .into_any_element()
+}
+
+pub(crate) fn tab_card_body(
+    look: &Look,
+    favicon: &Favicon,
+    title: AnyElement,
+    url: &str,
+    full_url: bool,
+    notes: Option<AnyElement>,
+    actions: Vec<AnyElement>,
+) -> AnyElement {
+    let p = &look.p;
+    let address = card_address(url, full_url);
+    crate::primitives::controls::hover_card(WIDTH, p)
+        .p(px(PAD))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(HEADER))
+                .flex()
+                .items_center()
+                .gap(px(crate::sidebar::tab_row::TITLE_GAP))
+                .child(render_favicon(favicon, look.icon_points(16.), p))
+                .child(title),
+        )
+        .when(!address.is_empty(), |this| {
+            this.child(
+                div()
+                    .mt(px(row_look::SPACE_XS))
+                    .text_size(px(crate::primitives::tokens::type_size::caption()))
+                    .line_height(px(crate::primitives::tokens::line_height::caption()))
+                    .text_color(p.text_secondary)
+                    .when(full_url, |d| d.line_clamp(2))
+                    .when(!full_url, |d| d.truncate())
+                    .child(address),
+            )
+        })
+        .children(notes)
         .child(
             div()
                 .mt(px(row_look::SPACE_M))
                 .flex()
                 .gap(px(ACTION_GAP))
-                .children(actions(c, tab)),
+                .children(actions),
         )
         .into_any_element()
 }

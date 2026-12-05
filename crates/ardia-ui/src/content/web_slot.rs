@@ -28,6 +28,15 @@ impl SlotCorners {
     }
 }
 
+pub(crate) fn backdrop_corner_cutout(corners: gpui::Corners<gpui::Pixels>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| window.expose_backdrop_corners(bounds, corners),
+    )
+    .absolute()
+    .inset_0()
+}
+
 pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
     let p: &Palette = c.p;
     let url = SharedString::from(display_url(&tab.url));
@@ -135,14 +144,18 @@ pub fn web_slot(
     corners: SlotCorners,
 ) -> AnyElement {
     if let Some(internal) = crate::pages::InternalPage::of(&tab.url)
-        .and_then(|internal| crate::pages::internal_page(c, tab, &internal))
+        .and_then(|internal| crate::pages::internal_page(c, tab, &internal, corners))
     {
         return div()
             .size_full()
+            .relative()
             .rounded_t(px(corners.top))
             .rounded_b(px(corners.bottom))
             .overflow_hidden()
             .child(internal)
+            .when(corners.top > 0. || corners.bottom > 0., |slot| {
+                slot.child(backdrop_corner_cutout(corners.native()))
+            })
             .into_any_element();
     }
     let Some(page) = page else {

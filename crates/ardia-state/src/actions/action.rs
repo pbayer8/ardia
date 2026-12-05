@@ -145,6 +145,10 @@ pub enum Action {
     CloseSyncedTabs {
         tabs: Vec<TabId>,
     },
+    NewTransientTab {
+        window: WindowId,
+        tab: NewTab,
+    },
     ForgetTabs {
         tabs: Vec<TabId>,
     },
@@ -154,6 +158,15 @@ pub enum Action {
     RestoreClosed {
         id: EntryId,
         window: Option<WindowId>,
+    },
+    PutBackHistoryTab {
+        window: WindowId,
+        profile: ProfileId,
+        source: Option<(TabId, u64)>,
+        url: String,
+        title: String,
+        favicon: Option<String>,
+        placement: Box<crate::history::TabPlacement>,
     },
     ClearRecentlyClosed {
         window: Option<WindowId>,
@@ -522,6 +535,34 @@ pub enum Action {
         title: String,
         favicon: Option<String>,
     },
+    UpdateHistoryTabMetadata {
+        tab: TabId,
+        profile: ProfileId,
+        url: String,
+        title: Option<String>,
+        favicon: Option<String>,
+    },
+    RecordTabVisit {
+        tab: TabId,
+        engine: PageEngine,
+        profile: ProfileId,
+        url: String,
+        title: String,
+        favicon: Option<String>,
+    },
+    ImportTimelineSnapshots {
+        profile: ProfileId,
+        snapshots: Vec<crate::history::HistoryLayoutSnapshot>,
+        deletion_version: u64,
+    },
+    ClearChromiumHistory {
+        profile: ProfileId,
+    },
+    SetTimelineVisits {
+        profile: ProfileId,
+        visits: Vec<crate::history::ChromiumVisit>,
+        deletion_version: u64,
+    },
     RemoveHistory {
         profile: ProfileId,
         url: String,
@@ -542,6 +583,11 @@ pub enum Action {
         title: String,
         favicon: Option<String>,
         counts_visit: bool,
+    },
+    MergeEngineHistory {
+        profile: ProfileId,
+        entries: Vec<crate::history::HistoryEntry>,
+        deletion_version: u64,
     },
     ReplaceHistory {
         profile: ProfileId,

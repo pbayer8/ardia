@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::scale::px;
 use ardia_state::history::History;
-use ardia_state::{Action, ProfileId, TabId, WindowId};
+use ardia_state::{Action, BrowserState, ProfileId, TabId, WindowId};
 use ardia_theme::layout::panel;
 use gpui::{
     AnyElement, App, AsyncApp, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
@@ -24,6 +24,7 @@ use super::shell::{PAGE_WIDTH, empty_state, page_frame_with, page_header};
 use crate::host::{ClearBrowsingData, Confirmation, NativeMenuItem, UiHost};
 use crate::look::Palette;
 
+use super::shell::search_style;
 use crate::primitives::controls::{
     ButtonKind, Checkbox, IconButton, MenuRow, PopUp, PushButton, popover, separator,
 };
@@ -31,7 +32,7 @@ use crate::primitives::favicon::{Favicon, favicon_of, render_favicon, resolve_fa
 use crate::primitives::icons::Icon;
 use crate::primitives::list::{Row, group};
 use crate::primitives::sheets::{dialog_actions, dialog_title, panel_surface};
-use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
+use crate::primitives::text_input::{InputEvent, TextInput};
 use crate::primitives::tokens::{SheetSize, radius, shadow, space, type_size};
 use crate::primitives::virtual_list::{self, Align, VirtualItem, virtual_list};
 use crate::window::chrome::Chrome;
@@ -215,14 +216,7 @@ pub struct HistoryUi {
 
 impl HistoryUi {
     fn new(p: &Palette, tab: &TabId, window: &WindowId, cx: &mut Context<Self>) -> Self {
-        let style = InputStyle {
-            text: p.text,
-            placeholder: p.placeholder,
-            caret: p.caret,
-            selection: p.selection,
-            font_size: crate::primitives::tokens::type_size::body(),
-            weight: FontWeight::NORMAL,
-        };
+        let style = search_style(p);
         let search = cx.new(|cx| {
             let mut input = TextInput::new("Search history", cx);
             input.set_style(style, cx);
@@ -338,6 +332,15 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn open_clear_dialog(&self, window: &mut Window, cx: &mut App) {
+        let focus = self.ui.update(cx, |ui, cx| {
+            ui.clear = Some(ClearDialog::default());
+            cx.notify();
+            ui.dialog_focus.clone()
+        });
+        window.focus(&focus, cx);
+    }
+
     fn remove(&self, urls: Vec<String>, cx: &mut App) {
         ardia_telemetry::counts::count("history_removals_by_menu");
         ardia_telemetry::counts::add("history_rows_removed_by_menu", urls.len() as u64);
@@ -438,6 +441,7 @@ pub struct HistoryPage {
     window: WindowId,
     profile: ProfileId,
     history: Option<Arc<History>>,
+    timeline: Option<(BrowserState, super::history_timeline::SnapshotAppearance)>,
     url_query: String,
     active: bool,
     profile_name: Option<String>,
@@ -446,7 +450,12 @@ pub struct HistoryPage {
 }
 
 impl HistoryPage {
-    pub fn new(c: &Chrome, tab: &ardia_state::tabs::Tab, url_query: &str) -> Self {
+    pub fn new(
+        c: &Chrome,
+        tab: &ardia_state::tabs::Tab,
+        url_query: &str,
+        corners: crate::content::web_slot::SlotCorners,
+    ) -> Self {
         let original = if tab.profile_id.is_incognito() {
             tab.profile_id.incognito_original()
         } else {
@@ -460,6 +469,12 @@ impl HistoryPage {
             window: tab.window_id.clone(),
             profile: tab.profile_id.clone(),
             history: c.state.history_of(&tab.profile_id).cloned(),
+            timeline: (c.state.settings.history_time_machine && !tab.is_incognito()).then(|| {
+                (
+                    c.state.clone(),
+                    super::history_timeline::SnapshotAppearance::of(c, corners),
+                )
+            }),
             url_query: url_query.to_owned(),
             active: c.is_active(&tab.id),
             profile_name,
@@ -491,14 +506,24 @@ impl RenderOnce for HistoryPage {
         );
         let url_query = self.url_query.clone();
         let search = ui.read(cx).search.clone();
+        let style = search_style(&p);
+        if search.read(cx).style() != &style {
+            search.update(cx, |input, cx| input.set_style(style, cx));
+        }
         if ui.read(cx).url_query.as_ref() != Some(&url_query) {
             search.update(cx, |input, cx| input.set_text(url_query.clone(), false, cx));
             ui.update(cx, |ui, _| ui.url_query = Some(url_query.clone()));
         }
         let query = search.read(cx).text().to_owned();
-        let key = layout_key(self.history.as_ref(), &query);
+        let show_timeline = self.timeline.is_some();
+        let history = if show_timeline {
+            None
+        } else {
+            self.history.as_ref()
+        };
+        let key = layout_key(history, &query);
         if ui.read(cx).signature.as_ref() != Some(&key) {
-            let entries = entries_newest_first(self.history.as_deref());
+            let entries = entries_newest_first(history.map(Arc::as_ref));
             let layout = Rc::new(layout_history(
                 &entries,
                 &query,
@@ -588,16 +613,8 @@ impl RenderOnce for HistoryPage {
             div()
                 .debug_selector(|| "history-clear-data".into())
                 .child(
-                    PushButton::new("history-clear-data", "Clear Browsing Data…", &p).on_click(
-                        move |_, window, cx| {
-                            let focus = open.ui.read(cx).dialog_focus.clone();
-                            open.ui.update(cx, |ui, cx| {
-                                ui.clear = Some(ClearDialog::default());
-                                cx.notify();
-                            });
-                            window.focus(&focus, cx);
-                        },
-                    ),
+                    PushButton::new("history-clear-data", "Clear Browsing Data…", &p)
+                        .on_click(move |_, window, cx| open.open_clear_dialog(window, cx)),
                 )
                 .into_any_element()
         };
@@ -627,25 +644,6 @@ impl RenderOnce for HistoryPage {
                 });
             })
             .child(search.clone());
-        let header = page_header(
-            "History",
-            Some(header_search.into_any_element()),
-            Some(actions),
-            &p,
-        );
-        let body = if state.layout.rows.is_empty() {
-            empty_state(
-                Icon::History,
-                if query.is_empty() {
-                    "Your browsing history appears here"
-                } else {
-                    "No search results found"
-                },
-                &p,
-            )
-        } else {
-            history_list(&ctx, state)
-        };
         let menu = state.menu.clone().map(|menu| row_menu(&ctx, menu));
         let dialog = state.clear.clone().map(|dialog| {
             clear_dialog(
@@ -667,6 +665,70 @@ impl RenderOnce for HistoryPage {
                     .children(dialog)
                     .into_any_element(),
             ),
+        };
+        if let Some((timeline, appearance)) = self.timeline.as_ref().filter(|_| show_timeline) {
+            let clear = ctx;
+            let tools =
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(div().w(px(148.)).min_w(px(68.)).child(
+                        super::shell::glass_page_search_box(
+                            header_search.into_any_element(),
+                            &p,
+                            appearance.look.surface(),
+                        ),
+                    ))
+                    .child(
+                        IconButton::new("timeline-clear", Icon::Trash, &p)
+                            .square(27., 5.)
+                            .glyph(14.)
+                            .tooltip("Clear browsing data", &p)
+                            .on_click(move |_, window, cx| clear.open_clear_dialog(window, cx)),
+                    );
+            let timeline = super::history_timeline::render(
+                timeline,
+                Arc::clone(&self.host),
+                &self.profile,
+                &self.tab,
+                &self.window,
+                tools.into_any_element(),
+                search.clone(),
+                appearance,
+                p,
+                window,
+                cx,
+            );
+            return div()
+                .id("history-page")
+                .debug_selector(|| "history-page".into())
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(timeline)
+                .children(overlay)
+                .into_any_element();
+        }
+        let header = page_header(
+            "History",
+            Some(header_search.into_any_element()),
+            Some(actions),
+            &p,
+        );
+        let body = if state.layout.rows.is_empty() {
+            empty_state(
+                Icon::History,
+                if query.is_empty() {
+                    "Your browsing history appears here"
+                } else {
+                    "No search results found"
+                },
+                &p,
+            )
+        } else {
+            history_list(&ctx, state)
         };
         page_frame_with("history-page", header, body, overlay)
     }
@@ -793,6 +855,39 @@ pub struct RowView {
     pub resting: Option<String>,
 }
 
+pub(super) fn visit_label(
+    favicon: AnyElement,
+    title: SharedString,
+    site: SharedString,
+    p: &Palette,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(favicon)
+        .child(
+            div()
+                .min_w_0()
+                .flex_shrink(1.)
+                .truncate()
+                .text_size(px(type_size::body()))
+                .text_color(p.text)
+                .child(title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(HOST_MAX_WIDTH))
+                .truncate()
+                .text_size(px(type_size::small()))
+                .text_color(p.text_tertiary)
+                .child(site),
+        )
+}
+
 fn history_row(ctx: &Ctx, layout: &HistoryLayout, at: usize, view: &RowView) -> AnyElement {
     let p = ctx.p;
     let row = &layout.rows[at];
@@ -911,16 +1006,17 @@ fn history_row(ctx: &Ctx, layout: &HistoryLayout, at: usize, view: &RowView) -> 
                                 .child(time_label(row.last_visit)),
                         )
                         .child(
-                            div()
-                                .id(("history-link", at))
-                                .debug_selector(move || format!("history-link-{at}"))
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .cursor_pointer()
-                                .on_click(move |event: &ClickEvent, _, cx| {
+                            visit_label(
+                                render_favicon(&shown, 16., &p),
+                                title.into(),
+                                label.into(),
+                                &p,
+                            )
+                            .id(("history-link", at))
+                            .debug_selector(move || format!("history-link-{at}"))
+                            .cursor_pointer()
+                            .on_click(
+                                move |event: &ClickEvent, _, cx| {
                                     let modifiers = event.modifiers();
                                     if !open.ui.read(cx).selection.selected.is_empty() {
                                         open.toggle(&open_url_of, modifiers.shift, cx);
@@ -933,28 +1029,8 @@ fn history_row(ctx: &Ctx, layout: &HistoryLayout, at: usize, view: &RowView) -> 
                                         false,
                                     );
                                     open.open(&open_url_of, mode);
-                                })
-                                .child(render_favicon(&shown, 16., &p))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_shrink(1.)
-                                        .truncate()
-                                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                                        .text_color(p.text)
-                                        .child(SharedString::from(title)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .max_w(px(HOST_MAX_WIDTH))
-                                        .truncate()
-                                        .text_size(
-                                            px(crate::primitives::tokens::type_size::small()),
-                                        )
-                                        .text_color(p.text_tertiary)
-                                        .child(SharedString::from(label)),
-                                ),
+                                },
+                            ),
                         )
                         .child(
                             div()
@@ -1277,36 +1353,18 @@ fn row_menu(ctx: &Ctx, menu: RowMenu) -> AnyElement {
         .with_priority(3)
     });
     let dismiss = ctx.clone();
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .child(
-            div()
-                .id("history-menu-dismiss")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| close_menu(&dismiss, cx)),
-        )
-        .child(
-            deferred(
-                anchored()
-                    .position(at)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        popover("history-menu", false, MENU_WIDTH, &p)
-                            .debug_selector(|| "history-menu".into())
-                            .occlude()
-                            .children(rows),
-                    ),
-            )
-            .with_priority(2),
-        )
-        .children(submenu)
-        .into_any_element()
+    super::shell::page_menu_layer(
+        "history-menu-dismiss",
+        at,
+        popover("history-menu", false, MENU_WIDTH, &p)
+            .debug_selector(|| "history-menu".into())
+            .occlude()
+            .children(rows)
+            .into_any_element(),
+        move |cx| close_menu(&dismiss, cx),
+    )
+    .children(submenu)
+    .into_any_element()
 }
 
 fn clear_dialog(

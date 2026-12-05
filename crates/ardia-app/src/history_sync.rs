@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use ardia_engine::{ServiceEvent, Services};
 use ardia_state::actions::Action;
 use ardia_state::history::{HistoryEntry, MAX_ENTRIES, MAX_VISIT_TIMES};
@@ -64,54 +62,7 @@ pub fn engine_entries(answer: &Value) -> Vec<HistoryEntry> {
         .collect()
 }
 
-fn merge_history_entry(existing: &mut HistoryEntry, incoming: HistoryEntry) {
-    let mut visit_times = std::mem::take(&mut existing.visit_times);
-    visit_times.extend(incoming.visit_times);
-    visit_times.sort_unstable();
-    visit_times.dedup();
-    let over = visit_times.len().saturating_sub(MAX_VISIT_TIMES);
-    visit_times.drain(..over);
-    existing.visits = existing
-        .visits
-        .max(incoming.visits)
-        .max(u32::try_from(visit_times.len()).unwrap_or(u32::MAX));
-    existing.visit_times = visit_times;
-    if incoming.last_visit > existing.last_visit {
-        existing.url = incoming.url;
-        existing.last_visit = incoming.last_visit;
-        if !incoming.title.is_empty() {
-            existing.title = incoming.title;
-        }
-        if incoming.favicon.is_some() {
-            existing.favicon = incoming.favicon;
-        }
-    } else {
-        if existing.title.is_empty() && !incoming.title.is_empty() {
-            existing.title = incoming.title;
-        }
-        if existing.favicon.is_none() && incoming.favicon.is_some() {
-            existing.favicon = incoming.favicon;
-        }
-    }
-}
-
-pub fn merged_history(engine: Vec<HistoryEntry>, kept: &[HistoryEntry]) -> Vec<HistoryEntry> {
-    let mut by_page: HashMap<String, HistoryEntry> = HashMap::new();
-    for entry in engine.into_iter().chain(kept.iter().cloned()) {
-        let key = ardia_state::omnibox::suggest::page_key(&entry.url);
-        match by_page.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                merge_history_entry(occupied.get_mut(), entry);
-            }
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                vacant.insert(entry);
-            }
-        }
-    }
-    let mut list: Vec<HistoryEntry> = by_page.into_values().collect();
-    list.sort_by_key(|entry| std::cmp::Reverse(entry.last_visit));
-    list
-}
+pub use ardia_state::history::merged_history;
 
 pub(crate) fn event_profile_folder(event: &ServiceEvent) -> &str {
     let named = event
@@ -128,13 +79,17 @@ pub(crate) fn event_profile_folder(event: &ServiceEvent) -> &str {
 }
 
 fn owners_of(state: &BrowserState, event_folder: &str) -> Vec<ProfileId> {
-    let canonical = crate::reconcile::chromium_profile_folder(event_folder);
+    let canonical = ardia_state::profiles::history_folder_key(
+        &crate::reconcile::chromium_profile_folder(event_folder),
+    );
     state
         .profile_order
         .iter()
         .filter(|profile| {
             !profile.is_incognito()
-                && crate::reconcile::canonical_profile_folder(state, profile) == canonical
+                && ardia_state::profiles::history_folder_key(
+                    &crate::reconcile::canonical_profile_folder(state, profile),
+                ) == canonical
         })
         .cloned()
         .collect()
@@ -145,14 +100,324 @@ fn owner_of(state: &BrowserState, event_folder: &str) -> Option<ProfileId> {
     owners_of(state, event_folder).into_iter().next()
 }
 
+fn read_timeline_visits(
+    folder: &std::path::Path,
+) -> Result<Vec<ardia_state::history::ChromiumVisit>, String> {
+    use crate::import_readers::WEBKIT_EPOCH_OFFSET_SECONDS;
+    use crate::import_readers::sqlite::Snapshot;
+    use ardia_state::history::ChromiumVisit;
+    let source = folder.join("History");
+    let db = Snapshot::live_read_only(&source)?;
+    fn columns(db: &Snapshot, name: &str) -> std::collections::HashSet<String> {
+        let mut names = std::collections::HashSet::new();
+        let _ = db.query(&format!("PRAGMA table_info({name})"), |row| {
+            if let Some(name) = row.text("name") {
+                names.insert(name);
+            }
+            true
+        });
+        names
+    }
+    let visit_columns = columns(&db, "visits");
+    let context_columns = columns(&db, "context_annotations");
+    let annotated = context_columns.contains("tab_id") && context_columns.contains("visit_id");
+    let tab = if annotated { "c.tab_id" } else { "NULL" };
+    let grouped = if annotated && context_columns.contains("context_annotation_flags") {
+        "(c.context_annotation_flags & 2)"
+    } else {
+        "NULL"
+    };
+    let window = if annotated && context_columns.contains("window_id") {
+        "c.window_id"
+    } else {
+        "NULL"
+    };
+    let join = if annotated {
+        "LEFT JOIN context_annotations c ON c.visit_id = v.id"
+    } else {
+        ""
+    };
+    let duration = if visit_columns.contains("visit_duration") {
+        "v.visit_duration"
+    } else {
+        "0"
+    };
+    let opener = if visit_columns.contains("opener_visit") {
+        "v.opener_visit"
+    } else {
+        "NULL"
+    };
+    let query = format!("SELECT v.id, u.url, v.visit_time, {duration} AS duration, {opener} AS opener, {tab} AS tab, {window} AS win, {grouped} AS grouped
+        FROM visits v JOIN urls u ON u.id = v.url {join}
+        WHERE u.hidden = 0 AND (v.transition & 536870912) != 0 AND (v.transition & 255) NOT IN (3, 4)
+        AND ({tab} > 0 OR {duration} > 0)
+        ORDER BY v.visit_time DESC LIMIT 100000");
+    let mut records = Vec::new();
+    db.query(&query, |row| {
+        if let Some(url) = row.text("url").filter(|url| is_web_page_url(url))
+            && let Some(id) = row.int("id")
+            && let Some(at) = row
+                .int("visit_time")
+                .map(|t| t / 1000 - WEBKIT_EPOCH_OFFSET_SECONDS * 1000)
+                .filter(|at| *at > 0)
+        {
+            records.push(ChromiumVisit {
+                page: ardia_state::omnibox::suggest::page_key(&url),
+                url,
+                id,
+                at,
+                tab: row.int("tab").filter(|id| *id > 0),
+                window: row.int("win").filter(|id| *id > 0),
+                opener: row.int("opener").filter(|id| *id > 0),
+                duration: row.int("duration").unwrap_or(0).max(0) / 1000,
+                grouped_at_visit: row.int("grouped").map(|grouped| grouped != 0),
+            });
+        }
+        true
+    })?;
+    Ok(records)
+}
+
+pub(crate) struct TimelineRead {
+    ticket: u64,
+    generation: u64,
+    retry: Option<std::time::Instant>,
+}
+
 impl AppCoordinator {
+    fn retry_timeline_read(&self, profile: &ProfileId, ticket: u64) {
+        let wait = std::time::Duration::from_secs(5);
+        {
+            let mut bridge = self.bridge.lock();
+            let Some(read) = bridge.timeline_reads.get_mut(profile) else {
+                return;
+            };
+            if read.ticket != ticket || read.retry.is_some() {
+                return;
+            }
+            read.retry = Some(std::time::Instant::now() + wait);
+        }
+        let weak = self.weak();
+        self.spawn(async move {
+            let _ = crate::counted::sleep_under("history timeline refresh", wait).await;
+            if let Some(me) = weak.upgrade() {
+                me.wake();
+            }
+        });
+    }
+
+    fn load_timeline_layouts(&self, state: &BrowserState) {
+        let Some(root) = &self.config.data_dir else {
+            return;
+        };
+        let inspecting: std::collections::HashSet<_> = state
+            .windows
+            .values()
+            .filter_map(|window| {
+                let tab = state.tabs.get(window.active_tab()?)?;
+                (tab.url.starts_with("ardia://history") && !tab.profile_id.is_incognito())
+                    .then_some(tab.profile_id.clone())
+            })
+            .collect();
+        self.bridge
+            .lock()
+            .timeline_layout_reads
+            .retain(|id, _| inspecting.contains(id));
+        for profile in inspecting {
+            let history = state.history_of(&profile);
+            if history.is_some_and(|h| !h.can_import_layout(&profile)) {
+                continue;
+            }
+            let version = history.map_or(0, |h| h.deletion_version());
+            let generation = {
+                let mut bridge = self.bridge.lock();
+                let generation = bridge.profile_generation(&profile);
+                if bridge.timeline_layout_reads.get(&profile) == Some(&(generation, version)) {
+                    continue;
+                }
+                bridge
+                    .timeline_layout_reads
+                    .insert(profile.clone(), (generation, version));
+                generation
+            };
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let data = ardia_state::persistence::DataDir::new(root.clone());
+            let author = profile.clone();
+            let started = crate::counted::thread_under(
+                "ardia-history-layout",
+                crate::counted::token(),
+                move || {
+                    let snapshots =
+                        crate::history_layout::read(&data, &author, ardia_state::store::now_ms());
+                    let _ = sender.send(snapshots);
+                },
+            );
+            if started.is_err() {
+                self.bridge.lock().timeline_layout_reads.remove(&profile);
+                continue;
+            }
+            let weak = self.weak();
+            self.spawn(async move {
+                let Ok(snapshots) = receiver.await else {
+                    return;
+                };
+                let Some(me) = weak.upgrade() else { return };
+                let current = me.store.snapshot();
+                let valid_request = {
+                    let bridge = me.bridge.lock();
+                    bridge.profile_generation(&profile) == generation
+                        && bridge.timeline_layout_reads.get(&profile)
+                            == Some(&(generation, version))
+                };
+                if !snapshots.is_empty()
+                    && valid_request
+                    && current.settings.history_time_machine
+                    && current.profiles.contains_key(&profile)
+                    && current.history_of(&profile).is_none_or(|h| {
+                        h.can_import_layout(&profile) && h.deletion_version() == version
+                    })
+                {
+                    me.dispatch_quietly(Action::ImportTimelineSnapshots {
+                        profile,
+                        snapshots,
+                        deletion_version: version,
+                    });
+                }
+            });
+        }
+    }
+
+    pub(crate) fn load_timeline_visits(&self) {
+        let state = self.store.snapshot();
+        if !state.settings.history_time_machine {
+            let mut bridge = self.bridge.lock();
+            bridge.timeline_reads.clear();
+            bridge.timeline_layout_reads.clear();
+            return;
+        }
+        self.load_timeline_layouts(&state);
+        let inspecting: std::collections::HashSet<_> = state
+            .windows
+            .values()
+            .filter_map(|window| {
+                let tab = state.tabs.get(window.active_tab()?)?;
+                (tab.url.starts_with("ardia://history")
+                    && state.exclusive_timeline_history(&tab.profile_id))
+                .then_some(&tab.profile_id)
+            })
+            .collect();
+        self.bridge
+            .lock()
+            .timeline_reads
+            .retain(|profile, _| inspecting.contains(profile));
+        for profile in inspecting {
+            let Some(history) = state.history_of(profile) else {
+                continue;
+            };
+            let deletion_version = history.deletion_version();
+            let generation = {
+                let bridge = self.bridge.lock();
+                let generation = bridge.profile_generation(profile);
+                if bridge.timeline_reads.get(profile).is_some_and(|r| {
+                    r.generation == generation
+                        && r.retry.is_none_or(|at| std::time::Instant::now() < at)
+                }) {
+                    continue;
+                }
+                generation
+            };
+            let Some(folder) = self.service_profile_dir(profile) else {
+                continue;
+            };
+            let ticket = {
+                let mut bridge = self.bridge.lock();
+                if bridge.timeline_history_changed.remove(profile) {
+                    bridge.history_loaded.remove(profile);
+                }
+                bridge.next_timeline_read = bridge.next_timeline_read.wrapping_add(1);
+                let ticket = bridge.next_timeline_read;
+                bridge.timeline_reads.insert(
+                    profile.clone(),
+                    TimelineRead {
+                        ticket,
+                        generation,
+                        retry: None,
+                    },
+                );
+                ticket
+            };
+            let me = self.weak();
+            let (send, receive) = futures::channel::oneshot::channel();
+            let source = std::path::PathBuf::from(&folder);
+            let _ = crate::counted::thread_under(
+                "ardia-history-timeline",
+                crate::counted::token(),
+                move || {
+                    let _ = send.send(read_timeline_visits(&source));
+                },
+            );
+            let profile = profile.clone();
+            self.spawn(async move {
+                let result = receive.await;
+                let Some(me) = me.upgrade() else { return };
+                let current = me.store.snapshot();
+                let current_source = current.settings.history_time_machine
+                    && current.exclusive_timeline_history(&profile)
+                    && me.bridge.lock().profile_generation(&profile) == generation
+                    && me.service_profile_dir(&profile).as_deref() == Some(folder.as_str());
+                let current_version = current
+                    .history_of(&profile)
+                    .map_or(0, |h| h.deletion_version());
+                if !me
+                    .bridge
+                    .lock()
+                    .timeline_reads
+                    .get(&profile)
+                    .is_some_and(|r| r.ticket == ticket)
+                {
+                    return;
+                }
+                if !current_source
+                    || !matches!(result, Ok(Ok(_)))
+                    || current_version != deletion_version
+                {
+                    me.retry_timeline_read(&profile, ticket);
+                    return;
+                }
+                if let Ok(Ok(visits)) = result {
+                    me.dispatch_quietly(Action::SetTimelineVisits {
+                        profile,
+                        visits,
+                        deletion_version,
+                    });
+                }
+            });
+        }
+    }
+
     pub(crate) fn load_engine_history(&self) {
         let state = self.store.snapshot();
         for profile in state.profile_order.iter() {
             if profile.is_incognito() || self.engine_profile(profile).is_none() {
                 continue;
             }
-            let started = self.bridge.lock().history_loaded.insert(profile.clone());
+            let started = {
+                let mut bridge = self.bridge.lock();
+                if bridge.timeline_history_changed.contains(profile)
+                    && !bridge.timeline_reads.contains_key(profile)
+                    && state.windows.values().any(|w| {
+                        w.active_tab()
+                            .and_then(|id| state.tabs.get(id))
+                            .is_some_and(|t| {
+                                &t.profile_id == profile && t.url.starts_with("ardia://history")
+                            })
+                    })
+                {
+                    bridge.timeline_history_changed.remove(profile);
+                    bridge.history_loaded.remove(profile);
+                }
+                bridge.history_loaded.insert(profile.clone())
+            };
             if !started {
                 continue;
             }
@@ -162,6 +427,9 @@ impl AppCoordinator {
                 self.bridge.lock().history_loaded.remove(profile);
                 continue;
             };
+            let deletion_version = state
+                .history_of(profile)
+                .map_or(0, |history| history.deletion_version());
             let expected_folder = crate::reconcile::canonical_profile_folder(&state, profile);
             let expected_gen = self.bridge.lock().profile_generation(profile);
             let watch = Services::new(engine.as_ref(), &profile_dir)
@@ -189,13 +457,18 @@ impl AppCoordinator {
                 match answer {
                     Ok(answer) => {
                         let engine = engine_entries(&answer);
-                        let kept: Vec<HistoryEntry> = current_state
+                        if current_state
                             .history_of(&profile)
-                            .map(|history| history.entries().cloned().collect())
-                            .unwrap_or_default();
-                        me.dispatch_quietly(Action::ReplaceHistory {
-                            entries: merged_history(engine, &kept),
+                            .map_or(0, |h| h.deletion_version())
+                            != deletion_version
+                        {
+                            me.bridge.lock().history_loaded.remove(&profile);
+                            return;
+                        }
+                        me.dispatch_quietly(Action::MergeEngineHistory {
+                            entries: engine,
                             profile,
+                            deletion_version,
                         });
                     }
                     Err(problem) => {
@@ -216,6 +489,21 @@ impl AppCoordinator {
         let Some(changes) = event.payload.get("changes").and_then(Value::as_array) else {
             return;
         };
+        if changes
+            .iter()
+            .any(|change| change.get("kind").and_then(Value::as_str) == Some("visit"))
+        {
+            for owner in &owners {
+                let ticket = {
+                    let mut bridge = self.bridge.lock();
+                    bridge.timeline_history_changed.insert(owner.clone());
+                    bridge.timeline_reads.get(owner).map(|r| r.ticket)
+                };
+                if let Some(ticket) = ticket {
+                    self.retry_timeline_read(owner, ticket);
+                }
+            }
+        }
         let mut distinct_owners: Vec<ProfileId> = Vec::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         for profile in &owners {
@@ -231,6 +519,12 @@ impl AppCoordinator {
                 let mut bridge = self.bridge.lock();
                 for profile in &owners {
                     bridge.history_loaded.remove(profile);
+                }
+                drop(bridge);
+                for profile in &distinct_owners {
+                    self.dispatch_quietly(Action::ClearChromiumHistory {
+                        profile: profile.clone(),
+                    });
                 }
                 continue;
             }

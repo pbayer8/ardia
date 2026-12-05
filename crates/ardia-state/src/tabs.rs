@@ -87,14 +87,39 @@ pub struct TabLive {
     pub discarded: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryProfileStart {
+    profile: ProfileId,
+    at: Millis,
+    opened: bool,
+}
+
+impl HistoryProfileStart {
+    fn for_profile(&self, profile: &ProfileId, until: Millis) -> Option<(Millis, bool)> {
+        (&self.profile == profile && (1..=until).contains(&self.at))
+            .then_some((self.at, self.opened))
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn zero_generation(generation: &u64) -> bool {
+    *generation == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tab {
     pub id: TabId,
     pub window_id: WindowId,
     pub profile_id: ProfileId,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "zero_generation")]
     pub profile_generation: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "json::lenient"
+    )]
+    pub history_profile_start: Option<HistoryProfileStart>,
     pub url: String,
     #[serde(default, deserialize_with = "json::lenient")]
     pub title: String,
@@ -257,8 +282,15 @@ impl Tab {
         };
         Tab {
             id,
-            window_id,
+            history_profile_start: (now > 0 && !window_id.as_str().is_empty()).then(|| {
+                HistoryProfileStart {
+                    profile: profile_id.clone(),
+                    at: now,
+                    opened: true,
+                }
+            }),
             profile_id,
+            window_id,
             profile_generation: 0,
             url,
             title: String::new(),
@@ -290,8 +322,23 @@ impl Tab {
     pub(crate) fn move_to_profile(&mut self, profile: ProfileId) {
         if self.profile_id != profile {
             self.profile_id = profile;
-            self.profile_generation += 1;
+            self.profile_generation = self.profile_generation.saturating_add(1);
+            self.history_profile_start = None;
         }
+    }
+
+    pub(crate) fn observe_profile(&mut self, now: Millis) {
+        self.history_profile_start = Some(HistoryProfileStart {
+            profile: self.profile_id.clone(),
+            at: now,
+            opened: false,
+        });
+    }
+
+    pub(crate) fn history_start(&self, now: Millis) -> Option<(Millis, bool)> {
+        self.history_profile_start
+            .as_ref()?
+            .for_profile(&self.profile_id, now)
     }
 
     pub fn apply_snapshot(&mut self, snapshot: TabSnapshot, now: Millis) {
@@ -307,12 +354,16 @@ impl Tab {
         self.engine = snapshot.engine;
         self.tile_letters = snapshot.tile_letters;
         self.reopen_at_pinned_url = snapshot.reopen_at_pinned_url;
-        self.profile_id = snapshot.profile_id;
+        if self.profile_id != snapshot.profile_id {
+            self.profile_id = snapshot.profile_id;
+            self.observe_profile(now);
+        }
         if let Some(last) = snapshot.last_active_at {
             self.last_active_at = last;
             self.restored_at = Some(now);
         }
         self.extra = snapshot.extra;
+        self.extra.remove("historyProfileStart");
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -325,6 +376,10 @@ impl Tab {
 
     pub fn holds_page(&self) -> bool {
         self.page.has_page() || (self.page.is_asleep() && self.live.discarded)
+    }
+
+    pub fn history_transient(&self) -> bool {
+        self.extra.get("historyTransient") == Some(&serde_json::Value::Bool(true))
     }
 
     pub fn is_incognito(&self) -> bool {
@@ -419,6 +474,18 @@ impl Tab {
     }
 
     pub fn snapshot(&self) -> TabSnapshot {
+        let mut extra = Fields::new();
+        if self.history_transient() {
+            extra.insert("historyTransient".into(), serde_json::Value::Bool(true));
+        }
+        if let Some(start) = self
+            .history_profile_start
+            .as_ref()
+            .filter(|start| start.profile == self.profile_id)
+            && let Ok(value) = serde_json::to_value(start)
+        {
+            extra.insert("historyProfileStart".into(), value);
+        }
         TabSnapshot {
             url: self.url.clone(),
             title: self.title.clone(),
@@ -434,7 +501,7 @@ impl Tab {
             reopen_at_pinned_url: self.reopen_at_pinned_url,
             profile_id: self.profile_id.clone(),
             last_active_at: Some(self.last_active_at),
-            extra: Fields::new(),
+            extra,
         }
     }
 
@@ -503,6 +570,12 @@ pub struct TabSnapshot {
 }
 
 impl TabSnapshot {
+    pub(crate) fn history_start(&self, until: Millis) -> Option<(Millis, bool)> {
+        let start: HistoryProfileStart =
+            serde_json::from_value(self.extra.get("historyProfileStart")?.clone()).ok()?;
+        start.for_profile(&self.profile_id, until)
+    }
+
     pub fn row_is_valid(row: &Value) -> bool {
         row.as_object()
             .is_some_and(|f| json::string(f.get("url")) && json::string(f.get("profileId")))

@@ -2,6 +2,9 @@ pub mod bookmarks;
 pub mod downloads;
 pub mod history;
 pub mod history_model;
+mod history_timeline;
+mod history_timeline_graph;
+mod history_timeline_model;
 pub mod links;
 pub mod reader;
 mod shell;
@@ -195,11 +198,12 @@ pub fn internal_page(
     c: &Chrome,
     tab: &ardia_state::tabs::Tab,
     page: &InternalPage,
+    corners: crate::content::web_slot::SlotCorners,
 ) -> Option<AnyElement> {
     Some(match page {
         InternalPage::NewTab => return None,
         InternalPage::History { query } => {
-            history::HistoryPage::new(c, tab, query).into_any_element()
+            history::HistoryPage::new(c, tab, query, corners).into_any_element()
         }
         InternalPage::Bookmarks { query } => {
             bookmarks::BookmarksPage::new(c, tab, query).into_any_element()

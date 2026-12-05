@@ -89,6 +89,16 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         &["download location", "save as", "prompt", "choose folder"],
     ),
     (
+        "general.historyTimeMachine",
+        &[
+            "history page",
+            "history timeline",
+            "traditional history",
+            "tab history",
+            "replay",
+        ],
+    ),
+    (
         "general.blockAds",
         &["ad blocker", "adblock", "ublock origin", "easylist"],
     ),

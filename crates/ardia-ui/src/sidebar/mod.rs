@@ -1999,19 +1999,13 @@ pub fn floating_sidebar(
         )])
         .when(fades, |this| this.opacity(shown).opacity_group())
         .on_hover(move |hovered, window, cx| emit.send(Msg::PeekHover(*hovered), window, cx))
-        .child(
-            gpui::visual_effect(backdrop.material)
-                .id("peek-sidebar-backdrop")
-                .debug_selector(|| "peek-sidebar-backdrop".into())
-                .absolute()
-                .inset_0()
-                .rounded(px(radius))
-                .state(vibrancy_state)
-                .emphasized(true)
-                .appearance(backdrop.appearance)
-                .layers(backdrop.layers)
-                .bg(fallback.under),
-        )
+        .child(peek_backdrop::surface(
+            "peek-sidebar-backdrop",
+            backdrop,
+            vibrancy_state,
+            fallback.under,
+            gpui::Corners::all(px(radius)),
+        ))
         .child(sidebar_body(c))
         .child(
             div()

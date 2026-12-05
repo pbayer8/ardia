@@ -921,6 +921,8 @@ impl AppCoordinator {
         bridge.profile_failures.remove(profile);
         bridge.stale_profile_recoveries.remove(profile);
         bridge.history_loaded.remove(profile);
+        bridge.timeline_reads.remove(profile);
+        bridge.timeline_history_changed.remove(profile);
         bridge.forget_extension_load(profile);
         bridge.settings_services.forget_profile(profile);
         bridge.settings_data.forget_profile(profile);
@@ -2042,6 +2044,7 @@ impl AppCoordinator {
             bridge.icon_themes.remove(tab);
             bridge.icon_urls.remove(tab);
             bridge.favicon_pages.remove(tab);
+            bridge.history_documents.remove(tab);
             bridge.readers.remove(tab);
             bridge.devtools_open.remove(tab);
             bridge.pending_restores.remove(tab);
@@ -2284,15 +2287,7 @@ fn changed_profile(
     })
 }
 
-pub fn chromium_profile_folder(engine_profile: &str) -> String {
-    if engine_profile.is_empty() {
-        "Default".to_owned()
-    } else if engine_profile == "Default" || engine_profile.starts_with("Profile ") {
-        engine_profile.to_owned()
-    } else {
-        format!("Profile {engine_profile}")
-    }
-}
+pub use ardia_state::profiles::chromium_profile_folder;
 
 #[cfg(test)]
 mod little_frame_tests {
