@@ -1,4 +1,3 @@
-mod feedback;
 mod snapshot;
 mod visit_list;
 pub(super) use snapshot::SnapshotAppearance;
@@ -58,14 +57,19 @@ struct TimelineUi {
     first_result_focus: gpui::FocusHandle,
     return_to_search: bool,
     snapshot_window: Option<String>,
-    restored_tabs: HashMap<(WindowId, String, i64), (TabId, u64)>,
-    feedback: Option<Entity<feedback::Feedback>>,
-    show_snapshot: bool,
+    pending_restore: Option<snapshot::PendingRestore>,
     date_menu: Option<Point<Pixels>>,
     graph: Entity<GraphState>,
 }
 
 impl TimelineUi {
+    fn needs_reload(&self, state: &BrowserState, profile: &ProfileId) -> bool {
+        &self.profile != profile
+            || self.history.as_ref().map(Arc::as_ptr) != state.history_of(profile).map(Arc::as_ptr)
+            || !Arc::ptr_eq(&self.profiles, &state.profiles)
+            || !Arc::ptr_eq(&self.closed, &state.closed)
+    }
+
     fn reload(
         &mut self,
         state: &BrowserState,
@@ -93,8 +97,7 @@ impl TimelineUi {
             self.return_to_search = false;
             self.search_scroll = ScrollHandle::new();
             self.snapshot_window = None;
-            self.restored_tabs.clear();
-            self.feedback = None;
+            self.pending_restore = None;
         }
         let Some(&oldest) = self.dates.last() else {
             self.viewport = None;
@@ -311,7 +314,11 @@ fn clock_button(id: &'static str, glyph: Icon, label: &'static str, p: &Palette)
 }
 
 #[derive(Clone)]
-pub(crate) struct TimelineSession(Entity<TimelineUi>);
+pub(crate) struct TimelineSession {
+    ui: Entity<TimelineUi>,
+    history_ui: Entity<super::history::HistoryUi>,
+    tab: TabId,
+}
 
 impl TimelineSession {
     pub(crate) fn prepare(
@@ -319,6 +326,7 @@ impl TimelineSession {
         tab: &TabId,
         profile: &ProfileId,
         owner: &WindowId,
+        p: &Palette,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -350,9 +358,7 @@ impl TimelineSession {
                     first_result_focus: cx.focus_handle().tab_stop(true),
                     return_to_search: false,
                     snapshot_window: None,
-                    restored_tabs: HashMap::new(),
-                    feedback: None,
-                    show_snapshot: true,
+                    pending_restore: None,
                     date_menu: None,
                     graph,
                 };
@@ -361,107 +367,113 @@ impl TimelineSession {
                 ui
             },
         );
-        let saved = ui.read(cx);
-        if &saved.profile != profile
-            || saved.history.as_ref().map(Arc::as_ptr) != state.history_of(profile).map(Arc::as_ptr)
-            || !Arc::ptr_eq(&saved.profiles, &state.profiles)
-            || !Arc::ptr_eq(&saved.closed, &state.closed)
-        {
+        if ui.read(cx).needs_reload(state, profile) {
             ui.update(cx, |ui, cx| ui.reload(state, profile, owner, cx));
         }
-        Self(ui)
+        let icons = &ui.read(cx).live_icons;
+        if icons.tabs.as_ptr() != Arc::as_ptr(&state.tabs) || &icons.profile != profile {
+            ui.update(cx, |ui, _| {
+                ui.live_icons = Rc::new(LiveIcons::from(state, profile))
+            });
+        }
+        Self::sync_playhead(&ui, window, cx);
+        Self {
+            ui,
+            history_ui: super::history::history_ui(p, tab, owner, window, cx),
+            tab: tab.clone(),
+        }
     }
 
-    pub(crate) fn shows_snapshot(&self, cx: &App) -> bool {
-        let ui = self.0.read(cx);
-        ui.show_snapshot && ui.slice.is_some()
+    fn sync_playhead(ui: &Entity<TimelineUi>, window: &mut Window, cx: &mut App) {
+        let now = ardia_state::store::now_ms();
+        let current = ui.read(cx);
+        let at_present = current
+            .viewport
+            .is_some_and(|(_, end)| end >= current.clock_at);
+        if !current.dates.is_empty() && current.clock_at / 60_000 != now / 60_000 {
+            ui.update(cx, |ui, cx| {
+                ui.clock_at = now;
+                let oldest = ui.model.activity.first().copied().unwrap_or(now);
+                ui.graph.update(cx, |graph, _| {
+                    graph.set_history(oldest, now, ui.model.activity.clone());
+                });
+                if at_present {
+                    ui.slice = None;
+                }
+            });
+        }
+        if !ui.read(cx).dates.is_empty() && ui.read(cx).clock.is_none() {
+            ui.update(cx, |ui, cx| {
+                let wait =
+                    std::time::Duration::from_millis((60_000 - now.rem_euclid(60_000)) as u64);
+                ui.clock = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |ui, cx| {
+                        ui.clock = None;
+                        cx.notify();
+                    });
+                }));
+            });
+        }
+        let graph = ui.read(cx).graph.clone();
+        let reduce_motion = cx.reduce_motion();
+        graph.update(cx, |graph, _| graph.advance_focus(window, reduce_motion));
+        if !ui.read(cx).dates.is_empty() {
+            ui.update(cx, |ui, cx| ui.sync_viewport(cx));
+        }
+    }
+
+    pub(super) fn history_ui(&self) -> Entity<super::history::HistoryUi> {
+        self.history_ui.clone()
+    }
+
+    fn view(
+        &self,
+        host: &Arc<dyn UiHost>,
+        owner: &WindowId,
+        look: &Look,
+        cx: &App,
+    ) -> TimelineView {
+        let ui = self.ui.read(cx);
+        TimelineView {
+            ui: self.ui.clone(),
+            host: Arc::clone(host),
+            profile: ui.profile.clone(),
+            tab: self.tab.clone(),
+            window: owner.clone(),
+            p: look.p,
+            glass: look.glass,
+            live_icons: ui.live_icons.clone(),
+            search: self.history_ui.read(cx).search.clone(),
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render(
     session: TimelineSession,
-    state: &BrowserState,
-    host: Arc<dyn UiHost>,
-    profile: &ProfileId,
-    tab: &TabId,
+    slot: crate::content::web_slot::SlotCorners,
+    host: &Arc<dyn UiHost>,
     owner: &WindowId,
     tools: AnyElement,
-    search: Entity<TextInput>,
     appearance: &SnapshotAppearance,
-    p: Palette,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let ui = session.0;
-    let now = ardia_state::store::now_ms();
-    let current = ui.read(cx);
-    let at_present = current
-        .viewport
-        .is_some_and(|(_, end)| end >= current.clock_at);
-    if !current.dates.is_empty() && current.clock_at / 60_000 != now / 60_000 {
-        ui.update(cx, |ui, cx| {
-            ui.clock_at = now;
-            let oldest = ui.model.activity.first().copied().unwrap_or(now);
-            ui.graph.update(cx, |graph, _| {
-                graph.set_history(oldest, now, ui.model.activity.clone());
-            });
-            if at_present {
-                ui.slice = None;
-            }
-        });
-    }
-    if !ui.read(cx).dates.is_empty() && ui.read(cx).clock.is_none() {
-        ui.update(cx, |ui, cx| {
-            let wait = std::time::Duration::from_millis((60_000 - now.rem_euclid(60_000)) as u64);
-            ui.clock = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |ui, cx| {
-                    ui.clock = None;
-                    cx.notify();
-                });
-            }));
-        });
-    }
-    let graph = ui.read(cx).graph.clone();
-    let reduce_motion = cx.reduce_motion();
-    graph.update(cx, |graph, _| graph.advance_focus(window, reduce_motion));
-    if !ui.read(cx).dates.is_empty() {
-        ui.update(cx, |ui, cx| ui.sync_viewport(cx));
-    }
-    let query = search.read(cx).text().trim();
+    let view = session.view(host, owner, appearance.look.surface(), cx);
+    let p = view.p;
+    let ui = &view.ui;
+    let query = view.search.read(cx).text().trim();
     if ui.read(cx).query != query {
         let query = query.to_owned();
         ui.update(cx, |ui, _| ui.set_query(&query));
     }
-    let icons = &ui.read(cx).live_icons;
-    if icons.tabs.as_ptr() != Arc::as_ptr(&state.tabs) || &icons.profile != profile {
-        ui.update(cx, |ui, _| {
-            ui.live_icons = Rc::new(LiveIcons::from(state, profile))
-        });
-    }
-    let live_icons = ui.read(cx).live_icons.clone();
-    let view = TimelineView {
-        ui,
-        host,
-        profile: profile.clone(),
-        tab: tab.clone(),
-        window: owner.clone(),
-        p,
-        glass: appearance.look.glass,
-        live_icons,
-        search,
-    };
     let ui = view.ui.read(cx);
-    let slot = appearance.slot;
-    let toolbar_gap = (appearance.toolbar_gap > 0.)
-        .then(|| div().flex_none().h(px(appearance.toolbar_gap)).w_full());
     let Some(day) = ui.slice.clone() else {
         return div()
             .size_full()
             .flex()
             .flex_col()
-            .children(toolbar_gap)
             .child(
                 div()
                     .relative()
@@ -487,7 +499,6 @@ pub(super) fn render(
     let playhead = ui.playhead;
     let selected = ui.selected.clone();
     let search_open = !ui.query.is_empty();
-    let show_snapshot = ui.show_snapshot;
     let menu_at = ui.date_menu;
     let graph_slice = ui.graph_slice.clone().unwrap_or_else(|| day.clone());
     let graph = ui.graph.clone();
@@ -500,38 +511,7 @@ pub(super) fn render(
     let visible = ui.viewport.unwrap_or((day.start, day.end));
     let look = appearance.look.surface();
     let toolbar = toolbar(&view, look, visible, playhead, &graph, cx);
-    let (mut snapshot, caption) = if show_snapshot {
-        let (rail, caption) = snapshot::render(
-            &view,
-            &day,
-            playhead,
-            selected.as_deref(),
-            appearance,
-            window,
-            cx,
-        );
-        (Some(rail), caption)
-    } else {
-        (None, None)
-    };
-    let heading = history_heading(
-        Some((
-            &view,
-            view.ui.read(cx).summary.as_str(),
-            show_snapshot,
-            crate::content::toolbar::tabs_toggle_icon(state, owner.as_str()),
-        )),
-        tools,
-        &p,
-    );
-    let docked = show_snapshot && !appearance.floating;
-    let content_corners = if docked {
-        appearance.content_corners()
-    } else if show_snapshot {
-        gpui::Corners::all(Pixels::ZERO)
-    } else {
-        slot.native()
-    };
+    let heading = history_heading(Some(&ui.summary), tools, &p);
     let details = selected
         .as_deref()
         .and_then(|id| day.lanes.iter().position(|lane| lane.id == id))
@@ -615,16 +595,9 @@ pub(super) fn render(
         .flex()
         .overflow_hidden()
         .text_color(p.text)
-        .when(show_snapshot && appearance.floating, |root| {
-            root.bg(p.card)
-                .rounded_t(px(slot.top))
-                .rounded_b(px(slot.bottom))
-        })
-        .when(appearance.top, |this| this.flex_col())
-        .when(!appearance.trailing || appearance.top, |this| {
-            this.children(snapshot.take())
-        })
-        .children(toolbar_gap)
+        .bg(p.card)
+        .rounded_t(px(slot.top))
+        .rounded_b(px(slot.bottom))
         .child(
             div()
                 .id("history-timeline-content")
@@ -635,29 +608,10 @@ pub(super) fn render(
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .rounded_tl(content_corners.top_left)
-                .rounded_tr(content_corners.top_right)
-                .rounded_bl(content_corners.bottom_left)
-                .rounded_br(content_corners.bottom_right)
-                .when(docked || !show_snapshot, |page| page.bg(p.card))
-                .children(caption)
                 .child(heading)
                 .child(toolbar)
                 .child(timeline)
-                .children(details)
-                .when(docked, |page| {
-                    page.child(crate::content::web_slot::backdrop_corner_cutout(
-                        content_corners,
-                    ))
-                }),
-        )
-        .children(snapshot)
-        .children(
-            view.ui
-                .read(cx)
-                .feedback
-                .clone()
-                .filter(|feedback| feedback.read(cx).in_layout(state)),
+                .children(details),
         )
         .children(menu_at.map(|at| {
             day_menu(
@@ -671,6 +625,35 @@ pub(super) fn render(
 }
 
 impl TimelineView {
+    fn exit_time_machine(&self, window: &mut Window, cx: &mut App) {
+        use ardia_state::actions::{Action, NewTab};
+        let state = self.host.store().snapshot();
+        let Some(owner) = state.window(self.window.as_str()) else {
+            return;
+        };
+        if owner.active_tab() != Some(&self.tab) || owner.profile_id != self.profile {
+            return;
+        }
+        let previous = owner
+            .tab_ids
+            .iter()
+            .filter_map(|id| state.tab(id.as_str()))
+            .filter(|tab| tab.profile_id == self.profile && !super::shows_timeline(&state, tab))
+            .max_by_key(|tab| tab.last_active_at);
+        let action = match previous {
+            Some(tab) => Action::ActivateTab {
+                tab: tab.id.clone(),
+            },
+            None => Action::NewTab {
+                window: self.window.clone(),
+                tab: NewTab::default(),
+            },
+        };
+        self.host.dispatch(action);
+        window.refresh();
+        cx.stop_propagation();
+    }
+
     fn folder_open(&self, key: &FolderKey, cx: &App) -> bool {
         self.ui.read(cx).graph.read(cx).folder_open(key)
     }
@@ -818,44 +801,10 @@ fn summary((count, visits): (usize, usize)) -> String {
 
 const TIMELINE_LEADING: f32 = space::XXL;
 
-fn history_heading(
-    data: Option<(&TimelineView, &str, bool, Icon)>,
-    tools: AnyElement,
-    p: &Palette,
-) -> AnyElement {
-    let title = div()
-        .flex()
-        .items_center()
+fn history_heading(summary: Option<&str>, tools: AnyElement, p: &Palette) -> AnyElement {
+    let title = super::shell::page_title("Time Machine", p)
         .min_w_0()
-        .gap(px(space::ML))
-        .when_some(data, |title, (view, _, shown, icon)| {
-            let ui = view.ui.clone();
-            title.child(
-                IconButton::new("timeline-snapshot", icon, p)
-                    .selector("timeline-snapshot")
-                    .square(TIMELINE_LEADING, 4.)
-                    .glyph(13.)
-                    .tooltip(
-                        if shown {
-                            "Hide tab snapshot"
-                        } else {
-                            "Show tab snapshot"
-                        },
-                        p,
-                    )
-                    .on_click(move |_, _, cx| {
-                        ui.update(cx, |ui, cx| {
-                            ui.show_snapshot = !ui.show_snapshot;
-                            cx.notify();
-                        })
-                    }),
-            )
-        })
-        .child(
-            super::shell::page_title("Time machine", p)
-                .min_w_0()
-                .truncate(),
-        );
+        .truncate();
     super::shell::page_toolbar()
         .pl(px(TIMELINE_LEADING))
         .justify_between()
@@ -863,7 +812,7 @@ fn history_heading(
             div()
                 .min_w_0()
                 .child(title)
-                .when_some(data, |heading, (_, summary, _, _)| {
+                .when_some(summary, |heading, summary| {
                     heading.child(
                         div()
                             .mt(px(space::XXS))

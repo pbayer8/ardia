@@ -444,6 +444,7 @@ pub struct HistoryPage {
     history: Option<Arc<History>>,
     timeline: Option<(BrowserState, super::history_timeline::SnapshotAppearance)>,
     session: Option<super::TimelineSession>,
+    corners: crate::content::web_slot::SlotCorners,
     url_query: String,
     active: bool,
     profile_name: Option<String>,
@@ -474,15 +475,11 @@ impl HistoryPage {
             timeline: (c.state.settings.history_time_machine && !tab.is_incognito()).then(|| {
                 (
                     c.state.clone(),
-                    super::history_timeline::SnapshotAppearance::of(
-                        c,
-                        slot.corners,
-                        slot.width,
-                        slot.toolbar_gap,
-                    ),
+                    super::history_timeline::SnapshotAppearance::of(c),
                 )
             }),
             session: slot.timeline.cloned(),
+            corners: slot.corners,
             url_query: url_query.to_owned(),
             active: c.is_active(&tab.id),
             profile_name,
@@ -500,18 +497,40 @@ fn layout_key(history: Option<&Arc<History>>, query: &str) -> (usize, String, us
     )
 }
 
+pub(super) fn history_ui(
+    p: &Palette,
+    tab: &TabId,
+    owner: &WindowId,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<HistoryUi> {
+    window.use_keyed_state(
+        ElementId::Name(SharedString::from(format!("history-ui:{tab}"))),
+        cx,
+        |_, cx| HistoryUi::new(p, tab, owner, cx),
+    )
+}
+
 impl RenderOnce for HistoryPage {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.p;
-        let ui = window.use_keyed_state(
-            ElementId::Name(SharedString::from(format!("history-ui:{}", self.tab))),
-            cx,
-            {
-                let tab = self.tab.clone();
-                let owner = self.window.clone();
-                move |_, cx| HistoryUi::new(&p, &tab, &owner, cx)
-            },
-        );
+        let session = self.session.or_else(|| {
+            self.timeline.as_ref().map(|(state, _)| {
+                super::TimelineSession::prepare(
+                    state,
+                    &self.tab,
+                    &self.profile,
+                    &self.window,
+                    &p,
+                    window,
+                    cx,
+                )
+            })
+        });
+        let ui = session
+            .as_ref()
+            .map(super::TimelineSession::history_ui)
+            .unwrap_or_else(|| history_ui(&p, &self.tab, &self.window, window, cx));
         let url_query = self.url_query.clone();
         let search = ui.read(cx).search.clone();
         let style = search_style(&p);
@@ -629,6 +648,14 @@ impl RenderOnce for HistoryPage {
         let search_keys = ctx.clone();
         let header_search = div()
             .w_full()
+            .when(show_timeline, |s| {
+                s.capture_action(
+                    |_: &crate::primitives::text_input::AcceptCompletion, window, cx| {
+                        window.focus_next(cx);
+                        cx.stop_propagation();
+                    },
+                )
+            })
             .capture_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key != "down" {
                     return;
@@ -674,7 +701,7 @@ impl RenderOnce for HistoryPage {
                     .into_any_element(),
             ),
         };
-        if let Some((timeline, appearance)) = self.timeline.as_ref().filter(|_| show_timeline) {
+        if let (Some((_, appearance)), Some(session)) = (&self.timeline, session) {
             let clear = ctx;
             let tools =
                 div()
@@ -696,27 +723,13 @@ impl RenderOnce for HistoryPage {
                             .tooltip("Clear browsing data", &p)
                             .on_click(move |_, window, cx| clear.open_clear_dialog(window, cx)),
                     );
-            let session = self.session.unwrap_or_else(|| {
-                super::TimelineSession::prepare(
-                    timeline,
-                    &self.tab,
-                    &self.profile,
-                    &self.window,
-                    window,
-                    cx,
-                )
-            });
             let timeline = super::history_timeline::render(
                 session,
-                timeline,
-                Arc::clone(&self.host),
-                &self.profile,
-                &self.tab,
+                self.corners,
+                &self.host,
                 &self.window,
                 tools.into_any_element(),
-                search.clone(),
                 appearance,
-                p,
                 window,
                 cx,
             );

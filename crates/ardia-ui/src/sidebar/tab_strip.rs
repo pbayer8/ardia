@@ -1371,6 +1371,7 @@ fn folder_member(c: &Chrome, id: &GroupId, tabs: &[TabId], tab_width: f32) -> An
             strip_group_icon(c, id, false, folder.tint()),
             &p,
         )
+        .tooltip(tooltip(format!("{}\nShow Folder", folder.name).into(), &p))
         .debug_selector({
             let id = id.clone();
             move || format!("strip-folder:{id}")
@@ -1706,11 +1707,19 @@ fn strip_group(c: &Chrome, g: GroupView, ctx: &StripCtx, measures: &Measures) ->
                 SharedString::from(format!("strip-group:{id}")),
                 fill_group,
                 chip,
-                expanded,
                 shown.is_some(),
                 strip_group_icon(c, id, expanded, face.tint()),
                 &p,
             )
+            .tooltip(tooltip(
+                if expanded {
+                    "Collapse Group"
+                } else {
+                    "Expand Group"
+                }
+                .into(),
+                &p,
+            ))
             .debug_selector({
                 let id = id.clone();
                 move || format!("strip-group:{id}")

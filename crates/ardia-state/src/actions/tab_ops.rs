@@ -93,15 +93,7 @@ impl Tx<'_> {
                     self.insertion_index(&w, &tab, spec.background)
                 }
             });
-        Arc::make_mut(&mut self.s.tabs).insert(id.clone(), Arc::new(tab));
-        self.note_tab(&id, Topics::TABS, false);
-        if let Some(w) = self.window_mut(window) {
-            let at = index.min(w.tab_ids.len());
-            w.tab_ids.insert(at, id.clone());
-            w.active_tab_ids
-                .entry(profile.clone())
-                .or_insert_with(|| id.clone());
-        }
+        self.insert_tab_at(tab, index);
         if let Some(opener) = opener {
             self.group_with_opener(&id, &opener, spec.background);
         }
@@ -112,6 +104,20 @@ impl Tx<'_> {
         }
         self.out.tab = Some(id.clone());
         Ok(id)
+    }
+
+    pub(super) fn insert_tab_at(&mut self, tab: Tab, index: usize) {
+        let id = tab.id.clone();
+        if let Some(window) = self.window_mut(&tab.window_id) {
+            let at = index.min(window.tab_ids.len());
+            window.tab_ids.insert(at, id.clone());
+            window
+                .active_tab_ids
+                .entry(tab.profile_id.clone())
+                .or_insert_with(|| id.clone());
+        }
+        Arc::make_mut(&mut self.s.tabs).insert(id.clone(), Arc::new(tab));
+        self.note_tab(&id, Topics::TABS, false);
     }
 
     fn group_with_opener(&mut self, id: &TabId, opener: &TabId, background: bool) {

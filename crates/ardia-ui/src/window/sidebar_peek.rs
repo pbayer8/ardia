@@ -388,11 +388,12 @@ impl BrowserWindowView {
     pub(crate) fn sync_sidebar_edge(
         &mut self,
         layout: &ChromeLayout,
+        takeover: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.sync_empty_window_peek(window, cx);
-        if !(watches_edge(layout) && self.has_sidebar()) {
+        if takeover || !(watches_edge(layout) && self.has_sidebar()) {
             if self.sidebar_edge.sent.take().is_some() {
                 self.host
                     .watch_sidebar_edge(window, self.window_id.clone(), None);

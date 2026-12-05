@@ -8,7 +8,7 @@ use gpui::{
 use super::super::{group_list, strip_layout::*};
 use super::{STRIP_MOSAIC_CELL, STRIP_MOSAIC_GAP, STRIP_MOSAIC_PAD};
 use crate::look::{Look, Palette};
-use crate::primitives::controls::{IconButton, tooltip};
+use crate::primitives::controls::IconButton;
 use crate::primitives::fade_label::fade_label;
 use crate::primitives::glass::GlassState;
 use crate::primitives::glass_states::{GlassBacking, GlassStates, glass_layer, stateful_glass_in};
@@ -110,13 +110,11 @@ impl GroupFace {
             .group_hover(group, move |s| s.bg(hover))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn header(
         &self,
         id: impl Into<ElementId>,
         group: SharedString,
         width: f32,
-        expanded: bool,
         active: bool,
         glyph: AnyElement,
         p: &Palette,
@@ -136,15 +134,6 @@ impl GroupFace {
             .pr(px(GROUP_CHIP_PAD_RIGHT))
             .flex()
             .items_center()
-            .tooltip(tooltip(
-                if expanded {
-                    "Collapse Group"
-                } else {
-                    "Expand Group"
-                }
-                .into(),
-                p,
-            ))
             .child(glyph)
             .child(
                 div()
@@ -185,7 +174,6 @@ impl GroupFace {
             .bg(self.resting(p, 0.22))
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
-            .tooltip(tooltip(format!("{}\nShow Folder", self.name).into(), p))
             .child(glyph)
             .child(
                 div()

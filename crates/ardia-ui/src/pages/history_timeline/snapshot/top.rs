@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{FolderKey, Row, SnapshotAppearance, TimelineView, snapshot_tile_cells};
 use crate::primitives::a11y::Accessible;
-use crate::primitives::controls::{keyboard_focus, tooltip};
+use crate::primitives::controls::keyboard_focus;
 use crate::primitives::glass_states::{GlassBacking, GlassStates};
 use crate::primitives::icons::{Icon, icon};
 use crate::scale::px;
@@ -35,49 +35,36 @@ pub(super) fn render(
     appearance: &SnapshotAppearance,
     rows: &[Row<'_>],
     selected: Option<&str>,
+    available_width: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let p = &appearance.look.p;
-    let floating = appearance.floating;
-    let outer_inset = if floating {
-        tab_strip::PEEK_LEFT + tab_strip::PEEK_BORDER
+    let inner_inset = if appearance.floating {
+        tab_strip::PEEK_PAD
     } else {
-        0.
+        FLARE
     };
-    let inner_inset = if floating { tab_strip::PEEK_PAD } else { FLARE };
-    let width = (appearance.page_width - 2. * (outer_inset + inner_inset)).max(1.);
-    let panel = if floating {
-        tab_strip::peek_frame(&appearance.look)
-            .h(px(tab_strip::PEEK_HEIGHT))
-            .pt(px(tab_strip::PEEK_PAD - ITEM_TOP))
-    } else {
-        div().h(px(STRIP_HEIGHT)).child(appearance.seam(window))
-    }
-    .id("history-tab-snapshot")
-    .debug_selector(|| "history-tab-snapshot".into())
-    .relative()
-    .w_full()
-    .min_w_0()
-    .overflow_hidden();
-    let rail = div().w_full().min_w_0().flex_none().when(floating, |rail| {
-        rail.px(px(tab_strip::PEEK_LEFT))
-            .py(px(tab_strip::PEEK_TOP))
-    });
+    let width = (available_width - 2. * inner_inset).max(1.);
+    let mut strip = div()
+        .id("history-snapshot-top-strip")
+        .debug_selector(|| "history-snapshot-top-strip".into())
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(STRIP_HEIGHT))
+        .px(px(inner_inset))
+        .overflow_x_scroll()
+        .flex();
     if rows.is_empty() {
-        return rail
+        return strip
+            .items_center()
             .child(
-                panel.child(
-                    div()
-                        .relative()
-                        .h(px(STRIP_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .px(px(12.))
-                        .text_size(px(11.))
-                        .text_color(p.text_secondary)
-                        .child("No tab layout recorded at this time"),
-                ),
+                div()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(p.text_secondary)
+                    .child("No tab layout recorded at this time"),
             )
             .into_any_element();
     }
@@ -166,18 +153,7 @@ pub(super) fn render(
     };
     let layout = layout_strip(&entries, &selected_id, width, &measures, fit, None);
     let chip_width = |id: &TabId| layout.tab_width(id, &selected_id, &needs_title);
-    let mut strip = div()
-        .id("history-snapshot-top-strip")
-        .debug_selector(|| "history-snapshot-top-strip".into())
-        .relative()
-        .w_full()
-        .min_w_0()
-        .h(px(STRIP_HEIGHT))
-        .overflow_x_scroll()
-        .flex()
-        .items_start()
-        .gap(px(GAP))
-        .px(px(inner_inset));
+    strip = strip.items_start().gap(px(GAP));
     for entry in entries {
         match entry {
             Entry::Dock(ids) => {
@@ -226,7 +202,7 @@ pub(super) fn render(
                         GlassBacking::Native,
                     )
                     .track_focus(&focus)
-                    .a11y_button(title.clone())
+                    .a11y_button(title)
                     .aria_selected(active)
                     .cursor_pointer()
                     .when(selected && appearance.look.glass, |s| {
@@ -244,12 +220,21 @@ pub(super) fn render(
                     if let Some((folder, members)) = folder {
                         let key = FolderKey::Tile(folder.id.clone());
                         face = face
-                            .tooltip(tooltip(title, p))
                             .aria_expanded(view.folder_open(&key, cx))
                             .child(faces::mosaic(members.iter().map(|r| {
                                 view.favicon(r.visit, tab_strip::STRIP_MOSAIC_CELL, p)
                             })))
-                            .on_click(view.toggle_folder(key));
+                            .map(|face| {
+                                super::hover::attach_group(
+                                    face,
+                                    view,
+                                    appearance,
+                                    &row.meta.window,
+                                    key,
+                                    folders::folder_name(&folder.name).into(),
+                                    cx,
+                                )
+                            });
                     } else {
                         let choose = view.clone();
                         let target = row.lane.id.clone();
@@ -321,20 +306,22 @@ pub(super) fn render(
                     .mr(px(GROUP_MARGIN_RIGHT))
                     .child(face.tray(layout.width, hover_group.clone(), p))
                     .child(
-                        face.header(
-                            key,
-                            hover_group,
-                            header,
-                            !collapsed,
-                            shown.is_some(),
-                            glyph,
-                            p,
-                        )
-                        .a11y_button(face.name.clone())
-                        .aria_expanded(!collapsed)
-                        .track_focus(&focus)
-                        .cursor_pointer()
-                        .on_click(view.toggle_folder(FolderKey::Group(id.to_string()))),
+                        face.header(key, hover_group, header, shown.is_some(), glyph, p)
+                            .a11y_button(face.name.clone())
+                            .aria_expanded(!collapsed)
+                            .track_focus(&focus)
+                            .cursor_pointer()
+                            .map(|header| {
+                                super::hover::attach_group(
+                                    header,
+                                    view,
+                                    appearance,
+                                    &rows[0].meta.window,
+                                    FolderKey::Group(id.to_string()),
+                                    face.name.clone(),
+                                    cx,
+                                )
+                            }),
                     );
                 for (i, member) in members.iter().enumerate() {
                     if collapsed && Some(i) != shown {
@@ -368,6 +355,7 @@ pub(super) fn render(
                                 appearance,
                                 id,
                                 &nested[id],
+                                &rows[0].meta.window,
                                 current,
                                 widths[i],
                                 window,
@@ -386,7 +374,7 @@ pub(super) fn render(
             Entry::Member(_) => {}
         }
     }
-    rail.child(panel.child(strip)).into_any_element()
+    strip.into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,6 +445,7 @@ fn inner_folder(
     style: &SnapshotAppearance,
     id: &GroupId,
     face: &GroupFace,
+    recorded_window: &str,
     active: Option<AnyElement>,
     width: f32,
     window: &mut Window,
@@ -489,7 +478,17 @@ fn inner_folder(
             .a11y_button(face.name.clone())
             .aria_expanded(open)
             .cursor_pointer()
-            .on_click(view.toggle_folder(folder)),
+            .map(|header| {
+                super::hover::attach_group(
+                    header,
+                    view,
+                    style,
+                    recorded_window,
+                    folder,
+                    face.name.clone(),
+                    cx,
+                )
+            }),
         )
         .when_some(active, |s, chip| {
             s.child(

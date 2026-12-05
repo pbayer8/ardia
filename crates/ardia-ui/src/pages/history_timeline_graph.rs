@@ -96,8 +96,8 @@ impl GraphState {
     }
 
     pub(super) fn toggle_snapshot_folder(&mut self, key: &FolderKey, day: &TimelineSlice, at: i64) {
-        self.stop_focus();
         if self.folds.folder_open(key) {
+            self.stop_focus();
             self.folds
                 .toggle(&projection::FoldTarget::Folder(key.clone()));
             if self
@@ -107,11 +107,17 @@ impl GraphState {
             {
                 self.selected_folder = None;
             }
+            self.layout = None;
         } else {
-            self.folds.reveal_folder(day, key, at);
-            self.selected_folder = Some((key.clone(), at));
-            self.focus_on(FocusTarget::Folder(key.clone()), at);
+            self.focus_snapshot_folder(key, day, at);
         }
+    }
+
+    pub(super) fn focus_snapshot_folder(&mut self, key: &FolderKey, day: &TimelineSlice, at: i64) {
+        self.stop_focus();
+        self.folds.reveal_folder(day, key, at);
+        self.selected_folder = Some((key.clone(), at));
+        self.focus_on(FocusTarget::Folder(key.clone()), at);
         self.layout = None;
     }
 

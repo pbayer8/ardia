@@ -30,6 +30,7 @@ mod closing;
 mod folder_looks;
 mod group_moves;
 mod group_ops;
+mod history_restore;
 mod library;
 mod peek;
 mod pin_homes;
@@ -49,7 +50,10 @@ mod top_app_mirror;
 mod window_ops;
 
 use crate::omnibox::url::same_page;
-pub use action::{Action, GroupPatch, GroupPlace, NewTab, PageUpdate, ProfileLane, ProfilePatch};
+pub use action::{
+    Action, GroupPatch, GroupPlace, HistoryRestoreTab, NewTab, PageUpdate, ProfileLane,
+    ProfilePatch,
+};
 use changes::push_unique;
 pub(crate) use changes::settle_cast_popovers;
 pub use changes::{ChangeSet, Topics};
@@ -504,26 +508,13 @@ impl<'a> Tx<'a> {
             }
             Action::ReopenClosed { window } => self.reopen(window.as_ref()),
             Action::RestoreClosed { id, window } => self.restore_entry(&id, window.as_ref()),
-            Action::PutBackHistoryTab {
+            Action::RestoreHistorySnapshot {
                 window,
                 profile,
-                source,
-                url,
-                title,
-                favicon,
-                placement,
-            } => self.put_back_history_tab(
-                &window,
-                &placement,
-                source,
-                NewTab {
-                    profile: Some(profile),
-                    url: Some(url),
-                    ..NewTab::default()
-                },
-                title,
-                favicon,
-            ),
+                history_tab,
+                tabs,
+                close_others,
+            } => self.restore_history_snapshot(&window, &profile, &history_tab, tabs, close_others),
             Action::ClearRecentlyClosed { window } => {
                 self.clear_recently_closed(window.as_ref());
                 Ok(())

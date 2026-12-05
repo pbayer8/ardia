@@ -3382,7 +3382,7 @@ impl BrowserWindowView {
             .page_frame_inset_in(self.window_id.as_str(), full_screen)
     }
 
-    fn compute_layout(&mut self, window: &Window, now: Instant) -> ChromeLayout {
+    fn compute_layout(&mut self, window: &Window, now: Instant, takeover: bool) -> ChromeLayout {
         let (width, height) = crate::scale::logical_size(window.viewport_size());
         let id = self.window_id.as_str();
         let layout = self.state.effective_layout(id);
@@ -3390,20 +3390,29 @@ impl BrowserWindowView {
             .ui
             .sidebar_drag
             .unwrap_or_else(|| self.state.sidebar_width(Some(width)));
-        let computed = chrome_layout(LayoutInput {
+        let shown = self.state.sidebar_shown(id);
+        let mut computed = chrome_layout(LayoutInput {
             width,
             height,
             layout,
             inset: self.inset(window),
             sidebar_width,
             trailing: self.state.sidebar_side(id) == SidebarSide::Right,
-            dock: self.dock.value(now),
-            peek: self.peek.value(now),
+            dock: if takeover {
+                f32::from(shown)
+            } else {
+                self.dock.value(now)
+            },
+            peek: if takeover {
+                f32::from(!shown)
+            } else {
+                self.peek.value(now)
+            },
             compact: self.state.settings.compact_toolbar,
             full_screen: self.window_full_screen(window),
             page_full_screen: self.full_screen_page().is_some(),
             has_sidebar: if layout == EffectiveLayout::TopStrip {
-                self.state.sidebar_shown(id)
+                shown || takeover
             } else {
                 self.has_sidebar()
             },
@@ -3411,6 +3420,33 @@ impl BrowserWindowView {
                 || ardia_theme::theme_look::hides("addressField")
                 || ardia_theme::theme_look::address_field_bottom(),
         });
+        if takeover {
+            if layout != EffectiveLayout::TopStrip {
+                computed.toolbar = 0.;
+                if let Some(bar) = computed.peek {
+                    let gap = computed.frame.peek.left;
+                    let right = computed.card.right();
+                    if computed.trailing {
+                        computed.card.w = (bar.x - gap - computed.card.x).max(0.);
+                    } else {
+                        computed.card.x = bar.right() + gap;
+                        computed.card.w = (right - computed.card.x).max(0.);
+                    }
+                }
+            } else if !shown {
+                use crate::sidebar::tab_strip::{PEEK_HEIGHT, PEEK_LEFT, PEEK_TOP};
+                let strip = Rect::new(
+                    PEEK_LEFT,
+                    PEEK_TOP,
+                    (width - 2. * PEEK_LEFT).max(0.),
+                    PEEK_HEIGHT,
+                );
+                let bottom = computed.card.bottom();
+                computed.card.y = strip.bottom() + PEEK_TOP;
+                computed.card.h = (bottom - computed.card.y).max(0.);
+                computed.strip = Some(strip);
+            }
+        }
         self.layout = Some(computed);
         computed
     }
@@ -3779,7 +3815,6 @@ impl BrowserWindowView {
         natives: &HashMap<TabId, (Option<NativeView>, Option<NativeView>)>,
         slots: Option<&PageSlots>,
         timeline: Option<&crate::pages::TimelineSession>,
-        snapshot_height: f32,
     ) -> AnyElement {
         let Some(active) = chrome.active else {
             return div().into_any_element();
@@ -3838,13 +3873,7 @@ impl BrowserWindowView {
             }
             let slot = crate::pages::InternalSlot {
                 corners,
-                width: rect.w,
-                toolbar_gap: if snapshot_height > 0. {
-                    chrome.layout.toolbar
-                } else {
-                    0.
-                },
-                timeline,
+                timeline: timeline.filter(|_| tab.id == active.id),
             };
             let (page_view, devtools) = natives.get(&tab.id).cloned().unwrap_or((None, None));
             let dt_layout = devtools.as_ref().and_then(|_| {
@@ -3929,21 +3958,7 @@ impl BrowserWindowView {
                         )
                     },
                 )
-                .child({
-                    let content = slot(active, page);
-                    if snapshot_height > 0. {
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .top(px(-snapshot_height - chrome.layout.toolbar))
-                            .child(content)
-                            .into_any_element()
-                    } else {
-                        content
-                    }
-                })
+                .child(slot(active, page))
                 .child(crate::content::split_view::page_drop_targets(
                     chrome,
                     vec![(active.id.clone(), Rect::new(0.0, 0.0, page.w, page.h))],
@@ -4090,7 +4105,26 @@ impl BrowserWindowView {
         self.sync_page_full_screen(window, cx);
         let window_full = self.window_full_screen(window);
         let page_full = self.full_screen_page().is_some();
-        let mut layout = self.compute_layout(window, now);
+        let timeline = state
+            .active_tab(self.window_id.as_str())
+            .filter(|tab| {
+                !page_full
+                    && browser.kind.shows_sidebar()
+                    && crate::pages::shows_timeline(&state, tab)
+            })
+            .map(|tab| {
+                crate::pages::TimelineSession::prepare(
+                    &state,
+                    &tab.id,
+                    &tab.profile_id,
+                    &tab.window_id,
+                    &self.look.surface().p,
+                    window,
+                    cx,
+                )
+            });
+        let takeover = timeline.is_some();
+        let mut layout = self.compute_layout(window, now, takeover);
         crate::sidebar::drag::note_sidebar_shown(
             self.window_id.as_str(),
             layout.sidebar.or(layout.peek).map(|rect| (rect.x, rect.w)),
@@ -4103,10 +4137,10 @@ impl BrowserWindowView {
         if !strip_peek {
             crate::sidebar::tab_strip::reset_peek(&self.window_id);
         }
-        let developer_bar =
-            crate::content::developer_bar::shows(&state, &self.window_id, &layout, page_full);
+        let developer_bar = !takeover
+            && crate::content::developer_bar::shows(&state, &self.window_id, &layout, page_full);
         let plugin_page_bar =
-            (!page_full && !developer_bar && layout.toolbar <= 0.0 && !window_full)
+            (!takeover && !page_full && !developer_bar && layout.toolbar <= 0.0 && !window_full)
                 .then(|| {
                     let tab = state.active_tab(self.window_id.as_str())?;
                     self.host.plugins()?.page_bar(&self.window_id, &tab.id)
@@ -4114,7 +4148,7 @@ impl BrowserWindowView {
                 .flatten();
         let full_toolbar_row = layout.toolbar;
         let toolbar_height =
-            (!page_full && !developer_bar && plugin_page_bar.is_none()).then(|| {
+            (!takeover && !page_full && !developer_bar && plugin_page_bar.is_none()).then(|| {
                 crate::content::auto_hide::toolbar_height(
                     &state,
                     &self.host,
@@ -4156,35 +4190,6 @@ impl BrowserWindowView {
         let share_bar = if page_full { 0.0 } else { share_bar };
         if share_bar > 0.0 {
             layout.toolbar += share_bar;
-            self.layout = Some(layout);
-        }
-        let timeline = state
-            .active_tab(self.window_id.as_str())
-            .filter(|tab| {
-                crate::pages::shows_timeline(&state, tab)
-                    && state.split_of(tab.id.as_str()).is_none()
-            })
-            .map(|tab| {
-                crate::pages::TimelineSession::prepare(
-                    &state,
-                    &tab.id,
-                    &tab.profile_id,
-                    &tab.window_id,
-                    window,
-                    cx,
-                )
-            });
-        let snapshot_height = if layout.strip.is_some()
-            && timeline.as_ref().is_some_and(|ui| ui.shows_snapshot(cx))
-        {
-            crate::sidebar::strip_layout::STRIP_HEIGHT
-        } else {
-            0.
-        };
-        let full_card = layout.card;
-        if snapshot_height > 0. {
-            layout.card.y += snapshot_height;
-            layout.card.h = (layout.card.h - snapshot_height).max(0.);
             self.layout = Some(layout);
         }
         let panel_motion = crate::popovers::side_panel::appear(
@@ -4316,7 +4321,7 @@ impl BrowserWindowView {
             window.request_animation_frame();
         }
         self.drive_peek(&layout, peek_page_of(layout.page(), peek_lift), window, cx);
-        let sidebar_edge = self.sync_sidebar_edge(&layout, window, cx);
+        let sidebar_edge = self.sync_sidebar_edge(&layout, takeover, window, cx);
         let natives = self.attach_natives(&layout, window, cx);
         self.sync_window_title(window);
         crate::content::pane_drag::forget_unless_shown(&self.shown_split_panes(), window, cx);
@@ -4363,7 +4368,11 @@ impl BrowserWindowView {
             .host
             .plugins()
             .is_some_and(|plugins| plugins.popover(&self.window_id).is_some());
-        let modal_occludes = self.confirm_close
+        let restore_dialog = timeline.as_ref().and_then(|session| {
+            session.restore_dialog(&self.host, &self.window_id, &self.look.surface().p, cx)
+        });
+        let modal_occludes = restore_dialog.is_some()
+            || self.confirm_close
             || self.host.extension_install(&self.window_id).is_some()
             || self.host.pin_dialog_open(&self.window_id)
             || crate::sidebar::tab_switcher::is_open(self.window_id.as_str())
@@ -4416,10 +4425,7 @@ impl BrowserWindowView {
             Some((_, sections)) => Rc::clone(sections),
             None => crate::sidebar::model::shared_sections(&state, self.window_id.as_str()),
         };
-        let side_panel_frame = Rect {
-            w: layout.card.w,
-            ..full_card
-        };
+        let side_panel_frame = layout.card;
         let plugin_layer = crate::plugins::plugin_layer(
             &self.host,
             &self.window_id,
@@ -4577,7 +4583,17 @@ impl BrowserWindowView {
             chrome: &sidebar_chrome,
         };
         let pointer = crate::scale::logical_point(window.mouse_position());
-        let sidebar_view = layout.sidebar.map(|rect| {
+        let snapshot_bar = timeline.as_ref().and_then(|session| {
+            let rect = layout.sidebar.or(layout.peek).or(layout.strip)?;
+            Some(session.tab_bar(
+                &chrome,
+                rect,
+                !state.sidebar_shown(self.window_id.as_str()),
+                window,
+                cx,
+            ))
+        });
+        let sidebar_view = layout.sidebar.filter(|_| !takeover).map(|rect| {
             self.sidebar_pane
                 .set_live(rect.contains(pointer.0, pointer.1));
             self.sidebar_pane
@@ -4592,7 +4608,7 @@ impl BrowserWindowView {
                 share_bar,
                 developer_bar,
                 page_bar: plugin_page_bar,
-                collapsed_toolbar: collapsed_toolbar.is_some(),
+                collapsed_toolbar: takeover || collapsed_toolbar.is_some(),
                 share_tab,
             },
             cx,
@@ -4660,6 +4676,23 @@ impl BrowserWindowView {
                 }
             }))
             .on_key_down(cx.listener(Self::tab_into_toast))
+            .when(takeover && !overlay_occludes, |this| {
+                this.on_key_down(|event, window, cx| {
+                    let modifiers = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab"
+                        && !modifiers.control
+                        && !modifiers.platform
+                        && !modifiers.alt
+                    {
+                        if modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .on_key_up(|event, _, _| crate::content::split_empty::note_key_up(&event.keystroke.key))
             .on_action(cx.listener(Self::on_run_command))
             .on_action(cx.listener(Self::on_reserved_command))
@@ -4679,11 +4712,12 @@ impl BrowserWindowView {
                 crate::window::layout::frame_drag_rects(&layout, window_full, page_full),
             ))
             .children(sidebar_view)
-            .when_some(layout.strip, |this, rect| {
+            .when_some(layout.strip.filter(|_| !takeover), |this, rect| {
                 this.child(tab_strip::tab_strip(&chrome.ink(), rect))
             })
             .children(docked_resize.map(&resize_handle))
             .child(card_view)
+            .children(snapshot_bar)
             .child(crate::window::swipe_tracker::swipe_area(
                 Arc::clone(&self.host),
                 self.window_id.clone(),
@@ -4694,7 +4728,6 @@ impl BrowserWindowView {
                     &natives,
                     page_slots.as_ref(),
                     timeline.as_ref(),
-                    snapshot_height,
                 ),
             ))
             .children(
@@ -4817,7 +4850,7 @@ impl BrowserWindowView {
                 this.child(peek_overlay(&chrome, tab, body, shown))
             })
             .children(sidebar_edge)
-            .when_some(layout.peek, |this, rect| {
+            .when_some(layout.peek.filter(|_| !takeover), |this, rect| {
                 this.child(floating_sidebar(
                     &chrome,
                     rect,
@@ -4969,7 +5002,8 @@ impl BrowserWindowView {
                     deferred(close_with_downloads(&chrome, page, active_downloads.max(1)))
                         .with_priority(3),
                 )
-            });
+            })
+            .children(restore_dialog);
         body.into_any_element()
     }
 }

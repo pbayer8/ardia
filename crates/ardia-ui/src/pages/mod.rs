@@ -209,8 +209,6 @@ pub(crate) fn shows_timeline(state: &BrowserState, tab: &ardia_state::tabs::Tab)
 #[derive(Clone, Copy)]
 pub(crate) struct InternalSlot<'a> {
     pub corners: crate::content::web_slot::SlotCorners,
-    pub width: f32,
-    pub toolbar_gap: f32,
     pub timeline: Option<&'a TimelineSession>,
 }
 

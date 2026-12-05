@@ -1,48 +1,38 @@
+mod chrome;
 mod hover;
+mod restore;
+pub(super) use restore::PendingRestore;
 mod top;
 
 use super::super::history_timeline_model::{Lane, Snapshot};
-use super::{FolderKey, TimelineSlice, TimelineView, Visit, date_label, time_label};
+use super::{FolderKey, TimelineSession, TimelineView, Visit};
 use crate::look::{Look, Palette};
 use crate::primitives::a11y::Accessible;
-use crate::primitives::controls::{focus_ring, keyboard_focus, keyboard_only, tooltip};
+use crate::primitives::controls::{focus_ring, keyboard_focus, keyboard_only};
 use crate::primitives::favicon::{Favicon, render_favicon};
 use crate::primitives::glass::pinned_grid_glass_group;
 use crate::primitives::icons::{Icon, icon};
-use crate::primitives::theme_bridge::{themed_fill, vibrancy_under};
 use crate::primitives::tokens::space;
 use crate::scale::px;
 use crate::sidebar::folders::folder_name;
-use crate::sidebar::peek_backdrop;
 use crate::sidebar::{
-    clear_divider, floating_sidebar_border, floating_sidebar_frame, folders, group_list,
-    pinned_grid, row_look, tab_row,
+    clear_divider, floating_sidebar_border, folders, group_list, pinned_grid, row_look, tab_row,
 };
 use crate::window::chrome::Chrome;
-use crate::window::layout::Rect;
+use crate::window::layout::{ARC_FIELD_GAP, Rect};
 use ardia_state::groups::GroupColor;
-use ardia_state::model::{EffectiveLayout, SidebarSide};
+use ardia_state::model::EffectiveLayout;
 use ardia_state::settings::{FolderStyle, MinimalismPinnedIcons};
-use ardia_theme::layout::{PeekFrame, sidebar};
+use ardia_theme::layout::sidebar;
 use gpui::{
-    AnyElement, App, BoxShadow, FontWeight, Hsla, IntoElement, ParentElement, Pixels, SharedString,
-    Styled, Window, div, prelude::*,
+    AnyElement, App, BoxShadow, Hsla, IntoElement, ParentElement, SharedString, Styled, Window,
+    div, prelude::*,
 };
 use std::collections::{BTreeMap, HashMap};
 
 pub(crate) struct SnapshotAppearance {
     pub(crate) look: Look,
-    pub(super) top: bool,
-    pub(super) trailing: bool,
-    pub(super) floating: bool,
-    pub(super) toolbar_gap: f32,
-    pub(super) slot: crate::content::web_slot::SlotCorners,
-    page_radius: f32,
-    peek: PeekFrame,
-    width: f32,
-    page_width: f32,
-    window_size: [f32; 2],
-    resting_peek: Rect,
+    floating: bool,
     tile_style: pinned_grid::TileStyle,
     fade_unloaded: bool,
     dim_sleeping: bool,
@@ -58,37 +48,12 @@ pub(crate) struct SnapshotAppearance {
 }
 
 impl SnapshotAppearance {
-    pub(crate) fn of(
-        c: &Chrome,
-        slot: crate::content::web_slot::SlotCorners,
-        page_width: f32,
-        toolbar_gap: f32,
-    ) -> Self {
+    pub(crate) fn of(c: &Chrome) -> Self {
         let ink = c.ink();
-        let window = c.window.id.as_str();
-        let top = c.state.effective_layout(window) == EffectiveLayout::TopStrip;
-        let trailing = c.state.sidebar_side(window) == SidebarSide::Right;
-        let floating = !c.state.sidebar_shown(window);
-        let peek = c.layout.frame.peek;
-        let side_margins = if floating { 2. * peek.left } else { 0. };
-        let width = c
-            .layout
-            .sidebar_width
-            .min((page_width - 96. - side_margins).max(0.));
         let settings = &c.state.settings;
         Self {
             look: ink.look.clone(),
-            top,
-            trailing,
-            floating,
-            toolbar_gap,
-            slot,
-            page_radius: c.layout.frame.radius,
-            peek,
-            width,
-            page_width,
-            window_size: [c.layout.width, c.layout.height],
-            resting_peek: c.layout.resting_peek(),
+            floating: !c.state.sidebar_shown(c.window.id.as_str()),
             tile_style: pinned_grid::TileStyle::of(&ink),
             fade_unloaded: settings.fade_unloaded_tabs,
             dim_sleeping: settings.strike_sleeping_tabs,
@@ -109,87 +74,6 @@ impl SnapshotAppearance {
             text_size: row_look::title_size(&ink),
             icon_size: row_look::icon_size(&ink),
         }
-    }
-
-    pub(super) fn content_corners(&self) -> gpui::Corners<Pixels> {
-        let mut corners = self.slot.native();
-        let radius = px(self.page_radius);
-        if self.top {
-            if self.toolbar_gap == 0. {
-                corners.top_left = radius;
-                corners.top_right = radius;
-            }
-        } else if self.trailing {
-            corners.top_right = radius;
-            corners.bottom_right = radius;
-        } else {
-            corners.top_left = radius;
-            corners.bottom_left = radius;
-        }
-        corners
-    }
-
-    fn seam(&self, window: &Window) -> gpui::Stateful<gpui::Div> {
-        let stroke = gpui::px(1. / window.scale_factor());
-        div()
-            .id("history-snapshot-seam")
-            .debug_selector(|| "history-snapshot-seam".into())
-            .absolute()
-            .bg(self.look.p.divider)
-            .when(self.top, |line| {
-                line.top_0()
-                    .left(px(space::M))
-                    .right(px(space::M))
-                    .h(stroke)
-            })
-            .when(!self.top, |line| {
-                line.top(px(space::M))
-                    .bottom(px(space::M))
-                    .w(stroke)
-                    .when(self.trailing, |line| line.right_0())
-                    .when(!self.trailing, |line| line.left_0())
-            })
-    }
-
-    fn sidebar_surface(&self, window: &Window) -> gpui::Div {
-        if !self.floating {
-            return div().relative().child(self.seam(window));
-        }
-        let look = self.look.surface();
-        let radius = self.peek.radius;
-        let panel = floating_sidebar_frame(look, radius).relative();
-        let fill = themed_fill(&look.treatment, self.window_size, vibrancy_under(look.dark));
-        if window.composites_visual_effects() {
-            let backdrop = peek_backdrop::peek_backdrop(
-                &look.treatment,
-                crate::window::looks_active(window),
-                self.window_size,
-                self.resting_peek,
-            );
-            let state = if crate::window::keeps_key_look() {
-                gpui::VisualEffectState::Active
-            } else {
-                gpui::VisualEffectState::FollowsWindowActiveState
-            };
-            return panel.child(peek_backdrop::surface(
-                "history-snapshot-backdrop",
-                backdrop,
-                state,
-                fill.under,
-                gpui::Corners::all(px(radius)),
-            ));
-        }
-        let rect = self.resting_peek;
-        let fill = fill.reframed(self.window_size, [rect.x, rect.y], [rect.w, rect.h]);
-        panel
-            .bg(fill.under)
-            .children(fill.layers.iter().map(|layer| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(radius))
-                    .bg(layer.background())
-            }))
     }
 
     pub(super) fn folder(
@@ -214,7 +98,14 @@ struct Row<'a> {
     meta: &'a Snapshot,
 }
 
-impl Row<'_> {
+impl<'a> Row<'a> {
+    fn at(lane: &'a Lane, at: i64) -> Option<Self> {
+        let meta = lane.snapshot_at(at)?;
+        let stop = lane.visits.partition_point(|visit| visit.at <= at);
+        let visit = lane.visits.get(stop.checked_sub(1)?)?;
+        Some(Self { lane, visit, meta })
+    }
+
     fn accessible_title(&self) -> SharedString {
         placement_label(self.meta).map_or_else(
             || self.visit.title.clone().into(),
@@ -252,24 +143,43 @@ pub(super) fn placement_label(meta: &Snapshot) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-pub(super) fn render(
+impl TimelineSession {
+    pub(crate) fn tab_bar(
+        &self,
+        c: &Chrome,
+        rect: Rect,
+        floating: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let view = self.view(c.host, &c.window.id, c.look, cx);
+        let mut appearance = SnapshotAppearance::of(c);
+        appearance.floating = floating;
+        render(&view, &appearance, c, rect, window, cx)
+    }
+}
+
+fn render(
     view: &TimelineView,
-    day: &TimelineSlice,
-    at: i64,
-    selected: Option<&str>,
     appearance: &SnapshotAppearance,
+    c: &Chrome,
+    rect: Rect,
     window: &mut Window,
     cx: &mut App,
-) -> (AnyElement, Option<AnyElement>) {
+) -> AnyElement {
+    let ui = view.ui.read(cx);
+    let day = ui.slice.clone();
+    let at = if day.is_some() {
+        ui.playhead
+    } else {
+        ui.clock_at
+    };
+    let selection = ui.selected.clone();
+    let selected = selection.as_deref();
     let mut rows: Vec<_> = day
-        .lanes
         .iter()
-        .filter_map(|lane| {
-            let meta = lane.snapshot_at(at)?;
-            let stop = lane.visits.partition_point(|visit| visit.at <= at);
-            let visit = lane.visits.get(stop.checked_sub(1)?)?;
-            Some(Row { lane, visit, meta })
-        })
+        .flat_map(|day| &day.lanes)
+        .filter_map(|lane| Row::at(lane, at))
         .collect();
     let mut windows = BTreeMap::new();
     for row in &rows {
@@ -307,92 +217,117 @@ pub(super) fn render(
         selected
     };
     let p = &appearance.look.p;
-    let caption_look = if appearance.top {
-        appearance.look.surface()
+    let top = c.layout.layout == EffectiveLayout::TopStrip;
+    let floating = appearance.floating;
+    let leading = if c.layout.lights.is_some_and(|[x, y]| rect.contains(x, y)) {
+        crate::sidebar::header::INDICATOR_X
     } else {
-        &appearance.look
+        sidebar::INSET
     };
-    let caption_p = &caption_look.p;
-    let recorded = !rows.is_empty() && rows.iter().all(|row| row.lane.reconstructed);
-    let caption = div()
-        .debug_selector(|| "history-snapshot-caption".into())
-        .relative()
-        .flex_none()
-        .px(px(if appearance.top { super::TIMELINE_LEADING } else { 13. }))
-        .pt(px(if appearance.top { 7. } else { space::M }))
-        .pb(px(if appearance.top { 3. } else { 12. }))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(4.))
-        .child(
-            div()
-                .id("history-snapshot-caption")
-                .min_w_0()
-                .when(recorded, |this| this.tooltip(tooltip(
-                    "These tabs come from saved browser history. The data folder can include visits from other profiles that used it.".into(), caption_p
-                )))
-                .when(appearance.top, |this| {
-                    this.flex().items_center().gap(px(5.))
-                })
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(caption_p.text_secondary)
-                        .child("Tabs from"),
-                )
-                .child(
-                    div()
-                        .mt(px(if appearance.top { 0. } else { 2. }))
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(caption_p.text_tab)
-                        .child(format!(
-                            "{} · {}",
-                            date_label(at, "%a, %b %-d"),
-                            time_label(at)
-                        )),
-                ),
+    let row = ardia_theme::layout::toolbar::row(c.state.settings.compact_toolbar);
+    let top_toolbar = top.then(|| {
+        crate::content::toolbar::plan(
+            row,
+            c.layout.card.w,
+            c.layout.frame.radius,
+            c.state.settings.show_sidebar_button,
+            false,
+            0,
         )
-        .when(keys.len() > 1, |this| {
-            let i = window_index.unwrap_or(0);
-            let next = keys[(i + 1) % keys.len()].to_owned();
-            let ui = view.ui.clone();
-            let kind = if recorded { "Recorded window" } else { "Window" };
-            let label = format!("{kind} {} of {}. Show next window", i + 1, keys.len());
-            this.child(
+    });
+    let caption_room = top_toolbar
+        .as_ref()
+        .map_or(rect.w - leading - sidebar::INSET, |plan| {
+            (plan.field_left - 2. * sidebar::INSET).max(0.)
+        });
+    let recorded = !rows.is_empty() && rows.iter().all(|row| row.lane.reconstructed);
+    let caption = chrome::Caption {
+        at,
+        recorded,
+        windows: &keys,
+        selected_window: window_index.unwrap_or(0),
+        room: caption_room,
+    }
+    .render(view, if top { &c.look.surface().p } else { p }, window, cx)
+    .when(top, |s| s.w(px(caption_room)).h_full())
+    .when(!top, |s| {
+        s.h(px(c.layout.header))
+            .pl(px(leading))
+            .pr(px(sidebar::INSET))
+    });
+    let restore = view.restore_snapshot_button(&rows, &appearance.look, top, window, cx);
+    let base = if !floating {
+        div()
+    } else if top {
+        crate::sidebar::tab_strip::peek_frame(&appearance.look)
+    } else {
+        chrome::floating_surface(c, rect, window)
+    };
+    let panel = base
+        .id("history-tab-snapshot")
+        .debug_selector(|| "history-tab-snapshot".into())
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.w))
+        .h(px(rect.h))
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .occlude()
+        .flex();
+    if let Some(plan) = top_toolbar {
+        let end = sidebar::INSET;
+        let restore_width =
+            crate::sidebar::tab_strip::faces::measured_width("Restore Snapshot", 13., window)
+                + 13.
+                + space::XS
+                + 2. * sidebar::INSET;
+        let strip_width = (rect.w - leading - restore_width - end).max(0.);
+        let strip = top::render(view, appearance, &rows, selected, strip_width, window, cx);
+        let panel = panel
+            .items_center()
+            .pl(px(leading))
+            .pr(px(end))
+            .child(strip)
+            .child(
                 div()
-                    .id("history-snapshot-next-window")
-                    .a11y_button(label.clone())
+                    .w(px(restore_width))
                     .flex_none()
-                    .cursor_pointer()
-                    .rounded(px(4.))
-                    .px(px(3.))
-                    .text_size(px(10.))
-                    .text_color(caption_p.text_secondary)
-                    .hover(|s| s.bg(caption_p.tab_hover))
-                    .tooltip(tooltip(label.into(), p))
-                    .child(format!("{} / {}", i + 1, keys.len()))
-                    .on_click(move |_, _, cx| {
-                        ui.update(cx, |ui, cx| {
-                            ui.snapshot_window = Some(next.clone());
-                            cx.notify();
-                        })
-                    }),
-            )
-        })
-        .into_any_element();
-    if appearance.top {
-        return (
-            top::render(view, appearance, &rows, selected, window, cx),
-            Some(caption),
-        );
+                    .flex()
+                    .justify_end()
+                    .child(restore),
+            );
+        let card = c.layout.card;
+        let address_row = div()
+            .absolute()
+            .left(px(card.x))
+            .top(px(card.y))
+            .w(px(card.w))
+            .h(px(row.height))
+            .px(px(sidebar::INSET))
+            .flex()
+            .items_center()
+            .gap(px(sidebar::INSET))
+            .child(caption)
+            .child(div().w(px(plan.field_width)).child(chrome::exit_field(
+                view,
+                &c.surface(),
+                window,
+                cx,
+            )));
+        return div()
+            .absolute()
+            .inset_0()
+            .child(panel)
+            .child(address_row)
+            .into_any_element();
     }
     let sidebar = Sidebar {
         view,
         appearance,
         selected,
+        width: rect.w,
     };
     let tiles = sidebar.tiles(&rows, window, cx);
     let (pins, regular): (Vec<_>, Vec<_>) = rows
@@ -404,6 +339,7 @@ pub(super) fn render(
     let empty = rows.is_empty();
     let mut content = div()
         .id("history-snapshot-scroll")
+        .debug_selector(|| "history-snapshot-scroll".into())
         .relative()
         .flex_1()
         .min_h_0()
@@ -417,7 +353,7 @@ pub(super) fn render(
         content = content.child(
             pinned_grid::grid_frame(
                 "history-snapshot-tiles",
-                appearance.width - 2. * sidebar::INSET,
+                rect.w - 2. * sidebar::INSET,
                 view.host.clone(),
             )
             .flex_none()
@@ -448,45 +384,35 @@ pub(super) fn render(
             })
             .children(list);
     }
-    let panel = appearance
-        .sidebar_surface(window)
-        .id("history-tab-snapshot")
-        .debug_selector(|| "history-tab-snapshot".into())
-        .size_full()
-        .flex()
+    panel
         .flex_col()
-        .min_h_0()
-        .overflow_hidden()
         .child(caption)
+        .child(
+            div()
+                .flex_none()
+                .mx(px(sidebar::INSET))
+                .mb(px(ARC_FIELD_GAP))
+                .child(chrome::exit_field(view, &c.ink(), window, cx)),
+        )
         .child(content)
-        .when(appearance.floating, |panel| {
-            panel.child(floating_sidebar_border(
-                appearance.look.surface(),
-                appearance.peek.radius,
-            ))
-        });
-    let margins = if appearance.floating {
-        2. * appearance.peek.left
-    } else {
-        0.
-    };
-    let rail = div()
-        .w(px(appearance.width + margins))
-        .h_full()
-        .flex_none()
-        .when(appearance.floating, |rail| {
-            rail.px(px(appearance.peek.left))
-                .pt(px(appearance.peek.top))
-                .pb(px(appearance.peek.bottom))
+        .child(
+            div()
+                .flex_none()
+                .mx(px(sidebar::INSET))
+                .my(px(sidebar::INSET))
+                .child(restore),
+        )
+        .when(floating, |s| {
+            s.child(floating_sidebar_border(c.look, c.layout.frame.peek.radius))
         })
-        .child(panel);
-    (rail.into_any_element(), None)
+        .into_any_element()
 }
 
 struct Sidebar<'a> {
     view: &'a TimelineView,
     appearance: &'a SnapshotAppearance,
     selected: Option<&'a str>,
+    width: f32,
 }
 
 impl Sidebar<'_> {
@@ -546,7 +472,7 @@ impl Sidebar<'_> {
                 .child(style.folder(&element_key, color, !collapsed))
                 .child(
                     group_list::group_title(
-                        label.into(),
+                        label.clone().into(),
                         title_ink,
                         style.look.points(13.),
                         style.look.points(18.),
@@ -556,7 +482,17 @@ impl Sidebar<'_> {
                         if collapsed { 0. } else { 1. },
                     )),
                 )
-                .on_click(self.view.toggle_folder(key));
+                .map(|face| {
+                    hover::attach_group(
+                        face,
+                        self.view,
+                        style,
+                        &row.meta.window,
+                        key,
+                        label.into(),
+                        cx,
+                    )
+                });
             let shown: Vec<_> = if collapsed {
                 let selected = members
                     .iter()
@@ -617,7 +553,7 @@ impl Sidebar<'_> {
         let p = &style.look.p;
         let count = cells.len();
         let (_, width) =
-            pinned_grid::pin_grid(count, style.width - 2. * sidebar::INSET, style.balanced);
+            pinned_grid::pin_grid(count, self.width - 2. * sidebar::INSET, style.balanced);
         let glass_group =
             pinned_grid_glass_group(&format!("history:{}:{}", self.view.profile, self.view.tab,));
         let mut tiles = Vec::with_capacity(count);
@@ -687,11 +623,20 @@ impl Sidebar<'_> {
                         false,
                     ))
                 })
-                .a11y_button(label.clone())
+                .a11y_button(label)
                 .aria_expanded(open)
-                .tooltip(tooltip(label.into(), p))
                 .cursor_pointer()
-                .on_click(self.view.toggle_folder(key));
+                .map(|face| {
+                    hover::attach_group(
+                        face,
+                        self.view,
+                        style,
+                        &members[0].meta.window,
+                        key,
+                        name.into(),
+                        cx,
+                    )
+                });
             tiles.push(face.into_any_element());
         }
         tiles

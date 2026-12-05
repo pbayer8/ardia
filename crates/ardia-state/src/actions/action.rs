@@ -69,6 +69,21 @@ impl NewTab {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryRestoreTab {
+    pub source: Option<(TabId, u64)>,
+    pub url: String,
+    pub title: String,
+    pub favicon: Option<String>,
+    pub placement: crate::history::TabPlacement,
+}
+
+impl HistoryRestoreTab {
+    pub fn can_restore_url(url: &str) -> bool {
+        !url.trim().is_empty() && !crate::omnibox::url::is_javascript_url(url)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileLane {
     List(Option<GroupId>),
     Row,
@@ -169,14 +184,12 @@ pub enum Action {
         id: EntryId,
         window: Option<WindowId>,
     },
-    PutBackHistoryTab {
+    RestoreHistorySnapshot {
         window: WindowId,
         profile: ProfileId,
-        source: Option<(TabId, u64)>,
-        url: String,
-        title: String,
-        favicon: Option<String>,
-        placement: Box<crate::history::TabPlacement>,
+        history_tab: TabId,
+        tabs: Vec<HistoryRestoreTab>,
+        close_others: bool,
     },
     ClearRecentlyClosed {
         window: Option<WindowId>,

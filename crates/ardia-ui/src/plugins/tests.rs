@@ -405,7 +405,7 @@ fn history_snapshot_keeps_a_side_panel_at_its_original_height(cx: &mut TestAppCo
     browser.keys(cx, "cmd-y");
     assert!(browser.bounds(cx, "history-tab-snapshot").is_some());
     assert_eq!(extent(cx), before);
-    browser.click(cx, "timeline-snapshot");
+    browser.click(cx, "history-time-machine-exit");
     assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
     assert_eq!(extent(cx), before);
 }
