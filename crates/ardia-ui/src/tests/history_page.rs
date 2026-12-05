@@ -92,7 +92,7 @@ fn shown(
 }
 
 #[gpui::test]
-fn hidden_history_bars_slide_into_the_page_and_back_out(cx: &mut TestAppContext) {
+fn hidden_history_bars_open_in_place_and_slide_out(cx: &mut TestAppContext) {
     use crate::sidebar::motion_clock;
     use std::time::Duration;
 
@@ -109,13 +109,14 @@ fn hidden_history_bars_slide_into_the_page_and_back_out(cx: &mut TestAppContext)
             }
         };
         open_time_machine(&browser, cx);
-        motion_clock::advance(Duration::from_millis(35));
-        browser.redraw(cx);
-        let arriving = position(cx);
-        motion_clock::advance(Duration::from_millis(300));
-        browser.redraw(cx);
         let open = position(cx);
-        assert!(arriving < open, "{layout} {side}: the hidden bar slides in");
+        motion_clock::advance(Duration::from_millis(125));
+        browser.redraw(cx);
+        assert_eq!(
+            position(cx),
+            open,
+            "{layout} {side}: the hidden bar opens in place"
+        );
         browser.click(cx, "history-time-machine-exit");
         assert_eq!(browser.active(), live);
         assert_eq!(position(cx), open);
@@ -131,6 +132,25 @@ fn hidden_history_bars_slide_into_the_page_and_back_out(cx: &mut TestAppContext)
         close_window(browser, cx);
         motion_clock::run_freely();
     }
+}
+
+#[gpui::test]
+fn visits_recorded_with_time_machine_open_draw_the_graph(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    open_time_machine(&browser, cx);
+    assert!(browser.bounds(cx, "history-timeline-graph").is_some());
+    browser.act(
+        cx,
+        Action::ClearHistory {
+            profile: profile(&browser),
+            since: None,
+            until: i64::MAX,
+        },
+    );
+    assert!(browser.bounds(cx, "history-timeline-graph").is_none());
+
+    visit(&browser, cx, "https://arrived.example/", "Arrived");
+    assert!(browser.bounds(cx, "history-timeline-graph").is_some());
 }
 
 #[gpui::test]

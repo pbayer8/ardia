@@ -898,7 +898,10 @@ fn the_shortcut_recorder_rebinds_a_command(cx: &mut TestAppContext) {
             .as_deref(),
         Some("newTab")
     );
-    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-alt-shift-u"));
+    cx.simulate_keystrokes(
+        handle.into(),
+        &crate::tests::support::chord("cmd-alt-shift-u"),
+    );
     cx.run_until_parked();
     let state = host.store().snapshot();
     let map = state.shortcut_map(ardia_state::shortcuts::Platform::current());

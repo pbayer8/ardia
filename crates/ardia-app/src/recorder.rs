@@ -233,8 +233,6 @@ pub fn overlay_fill(kind: OverlayKind, include_pages: bool, picture_fresh: bool)
 
 #[cfg(target_os = "macos")]
 pub use mac::{can_record, close_player, open_player, start};
-#[cfg(target_os = "macos")]
-pub(crate) use mac::{capture_own_composited_pixels, snapshot_pixels};
 
 #[cfg(not(target_os = "macos"))]
 pub fn can_record() -> bool {
@@ -599,64 +597,6 @@ mod mac {
             let image = CgImage(image);
             (!image.0.is_null() && CGImageGetWidth(image.0) > 0).then_some(image)
         }
-    }
-
-    pub(crate) fn capture_own_composited_pixels(
-        window: &AnyObject,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        let bounds = content_screen_rect(window)?;
-        let image = capture_windows(&[window_number(window)], bounds)?;
-        unsafe { image.0.cast::<objc2_core_graphics::CGImage>().as_ref() }.and_then(snapshot_pixels)
-    }
-
-    pub(crate) fn snapshot_pixels(
-        image: &objc2_core_graphics::CGImage,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        let width = objc2_core_graphics::CGImage::width(Some(image));
-        let height = objc2_core_graphics::CGImage::height(Some(image));
-        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
-            return None;
-        }
-        let mut pixels = vec![0; width * height * 4];
-        unsafe {
-            let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if space.is_null() {
-                return None;
-            }
-            let bitmap = CGBitmapContextCreate(
-                pixels.as_mut_ptr().cast(),
-                width,
-                height,
-                8,
-                width * 4,
-                space,
-                ALPHA_PREMULTIPLIED_FIRST | BYTE_ORDER_32_LITTLE,
-            );
-            CGColorSpaceRelease(space);
-            if bitmap.is_null() {
-                return None;
-            }
-            CGContextDrawImage(
-                bitmap,
-                Rect {
-                    origin: Point { x: 0.0, y: 0.0 },
-                    size: Size {
-                        width: width as f64,
-                        height: height as f64,
-                    },
-                },
-                (image as *const objc2_core_graphics::CGImage)
-                    .cast_mut()
-                    .cast(),
-            );
-            CGContextRelease(bitmap);
-        }
-        pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|pixel| pixel[3] >= 128)
-            .then_some((width, height, pixels))
     }
 
     struct CgImage(*mut c_void);

@@ -219,14 +219,11 @@ fn rgba_png(width: usize, height: usize, bytes_per_row: usize, bgra: &[u8]) -> O
 use image::ImageEncoder;
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::own_window_pixels;
-
-#[cfg(target_os = "macos")]
 mod mac {
     use super::*;
     use block2::RcBlock;
+    use objc2::AnyThread;
     use objc2::rc::Retained;
-    use objc2::{AnyThread, ClassType, sel};
     use objc2_app_kit::NSScreen;
     use objc2_core_graphics::{CGDataProvider, CGImage};
     use objc2_foundation::{MainThreadMarker, NSArray, NSError, NSNumber, NSString};
@@ -241,57 +238,6 @@ mod mac {
 
     pub fn allowed() -> bool {
         !background() && unsafe { CGPreflightScreenCaptureAccess() }
-    }
-
-    pub(crate) fn own_window_pixels(number: u32) -> Option<(usize, usize, Vec<u8>)> {
-        SCShareableContent::class()
-            .class_method(sel!(getCurrentProcessShareableContentWithCompletionHandler:))?;
-        let (answer, result) = std::sync::mpsc::sync_channel(1);
-        let ready = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
-            let found = unsafe {
-                content.as_ref().and_then(|content| {
-                    content.windows().iter().find(|window| {
-                        window.windowID() == number
-                            && window
-                                .owningApplication()
-                                .is_some_and(|app| app.processID() as u32 == std::process::id())
-                    })
-                })
-            };
-            let Some(window) = found else {
-                let _ = answer.send(None);
-                return;
-            };
-            let answer = answer.clone();
-            let captured = RcBlock::new(move |image: *mut CGImage, _: *mut NSError| {
-                let pixels = unsafe { image.as_ref() }.and_then(crate::recorder::snapshot_pixels);
-                let _ = answer.send(pixels);
-            });
-            unsafe {
-                let filter = SCContentFilter::initWithDesktopIndependentWindow(
-                    SCContentFilter::alloc(),
-                    &window,
-                );
-                let size = filter.contentRect().size;
-                let scale = f64::from(filter.pointPixelScale());
-                let config = SCStreamConfiguration::new();
-                config.setWidth((size.width * scale).round() as usize);
-                config.setHeight((size.height * scale).round() as usize);
-                config.setIgnoreShadowsSingleWindow(true);
-                config.setShowsCursor(false);
-                SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-                    &filter,
-                    &config,
-                    Some(&captured),
-                );
-            }
-        });
-        unsafe {
-            SCShareableContent::getCurrentProcessShareableContentWithCompletionHandler(&ready);
-        }
-        result
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .ok()?
     }
 
     pub fn request() -> bool {

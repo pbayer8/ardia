@@ -2008,6 +2008,7 @@ pub(crate) fn floating_sidebar_frame(look: &crate::look::Look, radius: f32) -> g
             PEEK_SHADOW_Y,
             PEEK_SHADOW_RADIUS,
         )])
+        .child(crate::content::web_slot::page_hole(radius))
 }
 
 pub(crate) fn floating_sidebar_border(look: &crate::look::Look, radius: f32) -> gpui::Div {
@@ -2055,7 +2056,6 @@ pub fn floating_sidebar(
         .w(px(rect.w))
         .h(px(rect.h))
         .occlude()
-        .child(crate::content::web_slot::page_hole(radius))
         .when(fades, |this| this.opacity(shown).opacity_group())
         .on_hover(move |hovered, window, cx| emit.send(Msg::PeekHover(*hovered), window, cx))
         .on_drop::<crate::bookmarks_bar::BarDrag>(crate::bookmarks_bar::drop_on_floating_sidebar(c))

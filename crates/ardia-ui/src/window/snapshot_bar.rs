@@ -34,11 +34,9 @@ impl SnapshotBarMotion {
         &mut self,
         snapshot: Option<FloatingSnapshot>,
         current: (&ProfileId, EffectiveLayout),
-        live_reveal: impl FnOnce() -> f32,
         reduce: bool,
         now: Instant,
     ) {
-        let entering = snapshot.is_some();
         if self
             .resting
             .as_ref()
@@ -47,35 +45,25 @@ impl SnapshotBarMotion {
             *self = Self::default();
         }
         if let Some(frame) = snapshot {
-            if self.resting.is_none() {
-                self.shown.snap(live_reveal());
-            }
             self.resting = Some(frame);
-        }
-        if self.resting.is_none() {
-            return;
-        }
-        let target = f32::from(entering);
-        if reduce {
-            self.shown.snap(target);
-        } else if self.shown.target() != target {
-            let (duration, curve) = if current.1 == EffectiveLayout::TopStrip {
-                let duration = if entering {
-                    crate::sidebar::tab_strip::PEEK_IN
+            self.shown.snap(1.);
+        } else if reduce {
+            *self = Self::default();
+        } else if self.resting.is_some() {
+            if self.shown.target() != 0. {
+                let (duration, curve) = if current.1 == EffectiveLayout::TopStrip {
+                    (crate::sidebar::tab_strip::PEEK_OUT, Curve::EaseOut)
                 } else {
-                    crate::sidebar::tab_strip::PEEK_OUT
+                    super::sidebar_peek::peek_transition(
+                        false,
+                        current.1 == EffectiveLayout::ArcSidebar,
+                    )
                 };
-                (duration, Curve::EaseOut)
-            } else {
-                super::sidebar_peek::peek_transition(
-                    entering,
-                    current.1 == EffectiveLayout::ArcSidebar,
-                )
-            };
-            self.shown.go(target, duration, curve, now);
-        }
-        if !entering && !self.shown.running(now) {
-            self.resting = None;
+                self.shown.go(0., duration, curve, now);
+            }
+            if !self.shown.running(now) {
+                self.resting = None;
+            }
         }
     }
 

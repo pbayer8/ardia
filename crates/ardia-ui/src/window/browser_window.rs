@@ -113,7 +113,6 @@ pub struct BrowserWindowView {
     slide_frames: Option<crate::window::slide_frames::SlideFrames>,
     pub(crate) peek: Motion,
     snapshot_bar_motion: super::snapshot_bar::SnapshotBarMotion,
-    time_machine_transition: super::time_machine_transition::Transition,
     pub(crate) peek_motion: crate::content::peek_motion::PeekDriver,
     pub(crate) capture: crate::window::capture::CaptureUi,
     pub(crate) sidebar_edge: crate::window::sidebar_peek::SidebarEdge,
@@ -404,7 +403,6 @@ impl BrowserWindowView {
             slide_frames: None,
             peek: Motion::rest(0.0),
             snapshot_bar_motion: Default::default(),
-            time_machine_transition: Default::default(),
             peek_motion: Default::default(),
             capture: crate::window::capture::CaptureUi::new(cx.focus_handle()),
             sidebar_edge,
@@ -787,17 +785,6 @@ impl BrowserWindowView {
             return;
         }
         let changed = !Arc::ptr_eq(&next, &self.state);
-        if changed {
-            self.time_machine_transition.begin(
-                &self.state,
-                &next,
-                &self.window_id,
-                &self.host,
-                window,
-                self.layout.is_some() && !cx.reduce_motion(),
-            );
-            self.follow_time_machine_transition(window, cx);
-        }
         if changed
             && self
                 .active_tab()
@@ -809,9 +796,20 @@ impl BrowserWindowView {
         {
             window.focus(&self.focus, cx);
         }
-        let library_only = changed && self.state.same_apart_from_library(&next);
-        let tab_details_only =
-            changed && !library_only && crate::window::panes::page_details_only(&self.state, &next);
+        let redraw_history = topics.contains(Topics::HISTORY)
+            && !Arc::ptr_eq(&self.state.history, &next.history)
+            && next.active_tab(self.window_id.as_str()).is_some_and(|tab| {
+                use crate::pages::InternalPage;
+                matches!(
+                    InternalPage::of(&tab.url),
+                    Some(InternalPage::History { .. } | InternalPage::TimeMachine)
+                )
+            });
+        let can_keep_parts = changed && !redraw_history;
+        let library_only = can_keep_parts && self.state.same_apart_from_library(&next);
+        let tab_details_only = can_keep_parts
+            && !library_only
+            && crate::window::panes::page_details_only(&self.state, &next);
         let shown_before = changed.then(|| self.shown_page_ids());
         self.state = next;
         self.applied_revision = self.applied_revision.max(revision);
@@ -1022,30 +1020,11 @@ impl BrowserWindowView {
         }
     }
 
-    fn follow_time_machine_transition(&mut self, window: &Window, cx: &Context<Self>) {
-        if !self.time_machine_transition.request_frame() {
-            return;
-        }
-        let view = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = view.update(cx, |view, cx| {
-                view.time_machine_transition.advance(
-                    crate::sidebar::motion_clock::now(),
-                    cx.reduce_motion(),
-                    view.host.as_ref(),
-                    window,
-                );
-                view.follow_time_machine_transition(window, cx);
-            });
-        });
-    }
-
     fn release(&mut self, cx: &mut App) {
         if self.removed {
             return;
         }
         self.removed = true;
-        self.time_machine_transition = Default::default();
         crate::window::forget::forget_window(&self.window_id, cx);
         self.focus_watch.clear();
         self.natives.release_all(self.gpui_window, cx);
@@ -4111,8 +4090,7 @@ impl BrowserWindowView {
     fn page_content(
         &self,
         chrome: &Chrome,
-        native_page: Rect,
-        glide: crate::content::auto_hide::PageGlide,
+        (native_page, overhang): (Rect, f32),
         natives: &HashMap<TabId, (Option<NativeView>, Option<NativeView>)>,
         slots: Option<&PageSlots>,
         timeline: Option<&crate::pages::TimelineSession>,
@@ -4299,11 +4277,10 @@ impl BrowserWindowView {
                         )
                     },
                 )
-                .when(glide.overhang > 0.0, |this| this.overflow_hidden())
+                .when(overhang > 0.0, |this| this.overflow_hidden())
                 .child({
-                    let held = crate::content::auto_hide::held_page(page, glide.overhang);
-                    let held_native =
-                        crate::content::auto_hide::held_page(native_page, glide.overhang);
+                    let held = crate::content::auto_hide::held_page(page, overhang);
+                    let held_native = crate::content::auto_hide::held_page(native_page, overhang);
                     div()
                         .id("page-held")
                         .debug_selector(|| "page-held".into())
@@ -4606,13 +4583,7 @@ impl BrowserWindowView {
         self.snapshot_bar_motion.update(
             floating,
             (&browser.profile_id, layout.layout),
-            || match layout.layout {
-                EffectiveLayout::TopStrip => {
-                    tab_strip::with_peek(&self.window_id, |peek| peek.value(now))
-                }
-                _ => self.peek.value(now),
-            },
-            cx.reduce_motion() || !hidden_bar || self.time_machine_transition.running(),
+            cx.reduce_motion() || !hidden_bar,
             now,
         );
         let floating_bar = self.snapshot_bar_motion.frame(now).is_some();
@@ -5192,8 +5163,7 @@ impl BrowserWindowView {
                 self.swipe_panes(page),
                 self.page_content(
                     &chrome,
-                    native_page,
-                    page_glide,
+                    (native_page, page_glide.overhang),
                     &natives,
                     page_slots.as_ref(),
                     timeline.as_ref(),
@@ -5318,15 +5288,18 @@ impl BrowserWindowView {
                 this.child(peek_overlay(&chrome, tab, body.into_any_element(), shown))
             })
             .children(sidebar_edge)
-            .when_some(layout.peek.filter(|_| !takeover && !floating_bar), |this, rect| {
-                this.child(floating_sidebar(
-                    &chrome,
-                    rect,
-                    crate::window::looks_active_in(window, cx),
-                    self.holds_key_appearance(cx),
-                    peek_controls,
-                ))
-            })
+            .when_some(
+                layout.peek.filter(|_| !takeover && !floating_bar),
+                |this, rect| {
+                    this.child(floating_sidebar(
+                        &chrome,
+                        rect,
+                        crate::window::looks_active_in(window, cx),
+                        self.holds_key_appearance(cx),
+                        peek_controls,
+                    ))
+                },
+            )
             .children(window_controls)
             .children(floating_resize.map(&resize_handle))
             .when(strip_peek && !floating_bar, |this| {
@@ -5606,7 +5579,7 @@ pub(crate) fn drop_tab_actions(
     }
 }
 
-pub(super) fn shown_page_ids_in(state: &BrowserState, window_id: &WindowId) -> Vec<TabId> {
+fn shown_page_ids_in(state: &BrowserState, window_id: &WindowId) -> Vec<TabId> {
     if let Some(full) = state.fullscreen_tab(window_id.as_str()) {
         return vec![full.id.clone()];
     }

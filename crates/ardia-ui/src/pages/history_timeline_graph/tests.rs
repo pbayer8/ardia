@@ -29,34 +29,30 @@ fn reopened_lane() -> Rc<TimelineSlice> {
         asleep: Some(false),
         ..sleeping.clone()
     };
-    history.record_tab_visit(
-        url,
-        TabVisit {
-            url: url.into(),
-            favicon: None,
-            engine: PageEngine::Chromium,
-            observation: false,
-            opening_recorded: true,
-            profile: profile.clone(),
-            tab: TabId::from("reading"),
-            generation: 0,
-            opener: None,
-            opened_at: 100,
-            at: 100,
-            title: "Reading".into(),
-            placement: pinned,
-            restart_gaps: vec![(200, 400), (600, 800)],
-            moves: vec![
-                (200, None),
-                (400, Some(sleeping)),
-                (450, Some(awake.clone())),
-                (600, None),
-                (800, Some(awake)),
-            ],
-            ended: None,
-        },
-        None,
-    );
+    history.record_tab_visit(TabVisit {
+        url: url.into(),
+        favicon: None,
+        engine: PageEngine::Chromium,
+        observation: false,
+        opening_recorded: true,
+        profile: profile.clone(),
+        tab: TabId::from("reading"),
+        generation: 0,
+        opener: None,
+        opened_at: 100,
+        at: 100,
+        title: "Reading".into(),
+        placement: pinned,
+        restart_gaps: vec![(200, 400), (600, 800)],
+        moves: vec![
+            (200, None),
+            (400, Some(sleeping)),
+            (450, Some(awake.clone())),
+            (600, None),
+            (800, Some(awake)),
+        ],
+        ended: None,
+    });
     let mut state = BrowserState::default();
     let key = state.engine_profile(&profile);
     Arc::make_mut(&mut state.history).insert(key, Arc::new(history));

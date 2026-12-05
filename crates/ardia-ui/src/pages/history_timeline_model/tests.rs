@@ -32,34 +32,30 @@ fn reopening_connects_only_the_supported_interval_and_shared_layout() {
     };
     let url = "https://reading.test/";
     let mut history = History::default();
-    history.record_tab_visit(
-        url,
-        TabVisit {
-            url: url.into(),
-            title: "Reading list".into(),
-            favicon: None,
-            engine: PageEngine::Chromium,
-            profile: profile.clone(),
-            tab: TabId::from("book"),
-            generation: 0,
-            opener: None,
-            opened_at: 100,
-            at: 100,
-            placement: before,
-            ended: None,
-            opening_recorded: true,
-            observation: false,
-            restart_gaps: vec![(200, 400), (500, 600)],
-            moves: vec![
-                (200, None),
-                (400, Some(after.clone())),
-                (500, None),
-                (550, None),
-                (600, Some(after)),
-            ],
-        },
-        None,
-    );
+    history.record_tab_visit(TabVisit {
+        url: url.into(),
+        title: "Reading list".into(),
+        favicon: None,
+        engine: PageEngine::Chromium,
+        profile: profile.clone(),
+        tab: TabId::from("book"),
+        generation: 0,
+        opener: None,
+        opened_at: 100,
+        at: 100,
+        placement: before,
+        ended: None,
+        opening_recorded: true,
+        observation: false,
+        restart_gaps: vec![(200, 400), (500, 600)],
+        moves: vec![
+            (200, None),
+            (400, Some(after.clone())),
+            (500, None),
+            (550, None),
+            (600, Some(after)),
+        ],
+    });
     let key = state.engine_profile(&profile);
     Arc::make_mut(&mut state.history).insert(key, Arc::new(history));
     let timeline = Timeline::build(&state, &profile, &window, 900);

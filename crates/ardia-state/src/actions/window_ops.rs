@@ -154,7 +154,9 @@ impl Tx<'_> {
             .tab_ids
             .iter()
             .filter_map(|t| self.s.tabs.get(t))
-            .filter(|t| !t.history_transient() && !t.is_pinned() && !group_index.pinned.contains(&t.id))
+            .filter(|t| {
+                !t.history_transient() && !t.is_pinned() && !group_index.pinned.contains(&t.id)
+            })
             .filter(|t| {
                 if t.window_id != w.id {
                     !crate::tab_share::shared_elsewhere(self.s, t)

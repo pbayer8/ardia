@@ -8,7 +8,6 @@ use gpui::{
 use super::super::{group_list, strip_layout::*};
 use super::{STRIP_MOSAIC_CELL, STRIP_MOSAIC_GAP, STRIP_MOSAIC_PAD};
 use crate::look::{Look, Palette};
-use crate::primitives::controls::IconButton;
 use crate::primitives::fade_label::fade_label;
 use crate::primitives::glass::GlassState;
 use crate::primitives::glass_states::{GlassBacking, GlassStates, glass_layer, stateful_glass_in};
@@ -279,6 +278,7 @@ pub(crate) fn dock_face(
         .w(px(PINNED_CELL - PINNED_FACE_INSET * 2.0))
         .h(px(ITEM_HEIGHT - 1.0 - PINNED_FACE_INSET * 2.0))
         .rounded(px(pinned_face_radius()))
+        .continuous_corners()
         .flex()
         .items_center()
         .justify_center()
@@ -332,22 +332,4 @@ pub(crate) fn mosaic(icons: impl Iterator<Item = AnyElement>) -> AnyElement {
                 .map(|glyph| div().flex_none().size(px(STRIP_MOSAIC_CELL)).child(glyph)),
         )
         .into_any_element()
-}
-
-pub(crate) fn new_tab_button(id: impl Into<ElementId>, p: &Palette) -> IconButton {
-    IconButton::new(id, Icon::Plus, p)
-        .square(ITEM_HEIGHT, tab_radius())
-        .glyph(NEW_TAB_ICON)
-        .color(p.text_secondary)
-        .disabled_color(p.text_secondary)
-        .fills(p.tab_hover, p.tab_pressed)
-}
-
-pub(crate) fn overflow_button(id: impl Into<ElementId>, p: &Palette) -> IconButton {
-    IconButton::new(id, Icon::ChevronDown, p)
-        .square(OVERFLOW_BOX, overflow_radius())
-        .glyph(OVERFLOW_GLYPH)
-        .color(p.text_tertiary)
-        .disabled_color(p.text_tertiary)
-        .fills(p.tab_hover, p.tab_pressed)
 }

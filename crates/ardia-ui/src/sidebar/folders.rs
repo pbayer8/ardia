@@ -9,7 +9,7 @@ use ardia_state::{Action, TabId, WindowId};
 use ardia_theme::layout::sidebar;
 use gpui::{
     AnyElement, App, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, RenderOnce, SharedString, Styled, Window, div, prelude::*,
+    Pixels, Point, RenderOnce, Styled, Window, div, prelude::*,
 };
 
 use crate::msg::Msg;
@@ -358,17 +358,21 @@ pub fn folder_hover_key(folder: &str) -> String {
     format!("folder:{folder}")
 }
 
-pub(crate) fn member_face(
-    id: gpui::ElementId,
-    p: &crate::look::Palette,
-    active: bool,
-    title: SharedString,
-    size: f32,
-    favicon: AnyElement,
-) -> gpui::Stateful<gpui::Div> {
-    let p = *p;
+fn member_row(c: &Chrome, tab: &Arc<Tab>) -> AnyElement {
+    let p = *c.p;
+    let active = c.is_active(&tab.id);
+    let emit = c.emit.clone();
+    let menu_emit = c.emit.clone();
+    let id = tab.id.clone();
+    let menu_id = tab.id.clone();
     div()
-        .id(id)
+        .id(row_id("folder-member", tab.id.as_str()))
+        .a11y_button(crate::sidebar::tab_row::shown_title(c, tab))
+        .aria_selected(active)
+        .debug_selector({
+            let id = tab.id.clone();
+            move || format!("folder-member:{}", id.as_str())
+        })
         .flex_none()
         .h(px(sidebar::row_height()))
         .pl(px(sidebar::ROW_CONTENT_LEFT))
@@ -382,63 +386,40 @@ pub(crate) fn member_face(
             this.hover(move |style| style.bg(p.tab_hover))
                 .active(move |style| style.bg(p.tab_pressed))
         })
-        .child(favicon)
-        .child(fade_label(
-            title,
-            if active { p.text } else { p.text_tab },
-            size,
-        ))
-}
-
-fn member_row(c: &Chrome, tab: &Arc<Tab>) -> AnyElement {
-    let p = *c.p;
-    let active = c.is_active(&tab.id);
-    let emit = c.emit.clone();
-    let menu_emit = c.emit.clone();
-    let id = tab.id.clone();
-    let menu_id = tab.id.clone();
-    member_face(
-        row_id("folder-member", tab.id.as_str()),
-        &p,
-        active,
-        crate::window::chrome::tab_title(tab),
-        c.points(13.),
-        render_favicon(
+        .on_click(move |_, window, cx| {
+            close_folder_panel();
+            emit.send(
+                Msg::PickTab {
+                    tab: id.clone(),
+                    toggle: false,
+                    range: false,
+                },
+                window,
+                cx,
+            );
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            menu_emit.send(
+                Msg::Menu(Some((
+                    crate::msg::MenuTarget::Tab(menu_id.clone()),
+                    event.position,
+                ))),
+                window,
+                cx,
+            );
+        })
+        .child(render_favicon(
             &c.favicon(tab),
             c.look.icon_points(sidebar::ROW_FAVICON),
             c.p,
-        ),
-    )
-    .a11y_button(crate::sidebar::tab_row::shown_title(c, tab))
-    .aria_selected(active)
-    .debug_selector({
-        let id = tab.id.clone();
-        move || format!("folder-member:{}", id.as_str())
-    })
-    .on_click(move |_, window, cx| {
-        close_folder_panel();
-        emit.send(
-            Msg::PickTab {
-                tab: id.clone(),
-                toggle: false,
-                range: false,
-            },
-            window,
-            cx,
-        );
-    })
-    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-        cx.stop_propagation();
-        menu_emit.send(
-            Msg::Menu(Some((
-                crate::msg::MenuTarget::Tab(menu_id.clone()),
-                event.position,
-            ))),
-            window,
-            cx,
-        );
-    })
-    .into_any_element()
+        ))
+        .child(fade_label(
+            crate::window::chrome::tab_title(tab),
+            if active { p.text } else { p.text_tab },
+            c.points(13.),
+        ))
+        .into_any_element()
 }
 
 fn panel_body(c: &Chrome, folder: &TileFolder, members: &[Arc<Tab>], width: f32) -> Div {

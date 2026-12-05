@@ -530,7 +530,11 @@ fn tile(
     let theme = icon_theme(c, tab);
     let selection = (active && !quiet).then(|| selected_face(theme, c.look, style.mode));
     let favicon = c.favicon(tab);
-    if !active && !quiet && style.mode == SelectedTopApp::Ring && matches!(theme, IconTheme::Blur { .. }) {
+    if !active
+        && !quiet
+        && style.mode == SelectedTopApp::Ring
+        && matches!(theme, IconTheme::Blur { .. })
+    {
         c.host.warm_pinned_backdrop(&favicon, c.p.dark);
     }
     let backdrop = selected_backdrop(

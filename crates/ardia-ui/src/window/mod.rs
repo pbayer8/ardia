@@ -28,7 +28,6 @@ mod snapshot_bar;
 pub mod swipe_overlay;
 pub mod swipe_tracker;
 pub mod switch_hold;
-mod time_machine_transition;
 
 use std::collections::HashMap;
 

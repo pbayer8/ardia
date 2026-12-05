@@ -332,10 +332,10 @@ impl JournalFiles {
                 Arc::make_mut(&mut h.redacted).insert(profile.clone());
                 h.import_layout(profile.clone(), Vec::new(), now);
             }
-            for row in current {
-                if h.passive_capture_blocked(&profile) {
-                    continue;
-                }
+            for row in current
+                .into_iter()
+                .filter(|_| !h.passive_capture_blocked(&profile))
+            {
                 let v = &row.visit;
                 let previous = Arc::make_mut(&mut restored.tab_visits)
                     .iter_mut()
@@ -353,7 +353,7 @@ impl JournalFiles {
                     let original = Arc::make_mut(&mut previous.visit);
                     original.moves.push((v.at, Some(v.placement.clone())));
                     original.limit_moves();
-                } else if !h.passive_capture_blocked(&profile) {
+                } else {
                     Arc::make_mut(&mut restored.tab_visits).push_back(row);
                 }
             }

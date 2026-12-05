@@ -114,10 +114,9 @@ impl Tx<'_> {
         };
         let mut visit = timeline_visit(self.s, tab, self.now, engine, false);
         visit.title = title;
-        visit.url = url.clone();
-        visit.favicon = favicon.clone();
-        self.history_mut(&profile)
-            .record_tab_visit(&url, visit, favicon.as_deref());
+        visit.url = url;
+        visit.favicon = favicon;
+        self.history_mut(&profile).record_tab_visit(visit);
         Ok(())
     }
 

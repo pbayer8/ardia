@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ardia_engine::{ServiceEvent, Services};
 use ardia_state::actions::Action;
 use ardia_state::history::{HistoryEntry, MAX_ENTRIES, MAX_VISIT_TIMES};
@@ -206,34 +208,24 @@ impl AppCoordinator {
         });
     }
 
-    fn load_timeline_layouts(&self, state: &BrowserState) {
+    fn load_timeline_layouts(&self, state: &BrowserState, inspecting: &HashSet<&ProfileId>) {
         let Some(root) = &self.config.data_dir else {
             return;
         };
-        let inspecting: std::collections::HashSet<_> = state
-            .windows
-            .values()
-            .filter_map(|window| {
-                let tab = state.tabs.get(window.active_tab()?)?;
-                state
-                    .shows_time_machine(tab)
-                    .then_some(tab.profile_id.clone())
-            })
-            .collect();
         self.bridge
             .lock()
             .timeline_layout_reads
             .retain(|id, _| inspecting.contains(id));
-        for profile in inspecting {
-            let history = state.history_of(&profile);
-            if history.is_some_and(|h| !h.can_import_layout(&profile)) {
+        for &profile in inspecting {
+            let history = state.history_of(profile);
+            if history.is_some_and(|h| !h.can_import_layout(profile)) {
                 continue;
             }
             let version = history.map_or(0, |h| h.deletion_version());
             let generation = {
                 let mut bridge = self.bridge.lock();
-                let generation = bridge.profile_generation(&profile);
-                if bridge.timeline_layout_reads.get(&profile) == Some(&(generation, version)) {
+                let generation = bridge.profile_generation(profile);
+                if bridge.timeline_layout_reads.get(profile) == Some(&(generation, version)) {
                     continue;
                 }
                 bridge
@@ -254,10 +246,11 @@ impl AppCoordinator {
                 },
             );
             if started.is_err() {
-                self.bridge.lock().timeline_layout_reads.remove(&profile);
+                self.bridge.lock().timeline_layout_reads.remove(profile);
                 continue;
             }
             let weak = self.weak();
+            let profile = profile.clone();
             self.spawn(async move {
                 let Ok(snapshots) = receiver.await else {
                     return;
@@ -289,16 +282,16 @@ impl AppCoordinator {
 
     pub(crate) fn load_timeline_visits(&self) {
         let state = self.store.snapshot();
-        self.load_timeline_layouts(&state);
-        let inspecting: std::collections::HashSet<_> = state
+        let mut inspecting: HashSet<_> = state
             .windows
             .values()
             .filter_map(|window| {
                 let tab = state.tabs.get(window.active_tab()?)?;
-                (state.shows_time_machine(tab) && state.exclusive_timeline_history(&tab.profile_id))
-                    .then_some(&tab.profile_id)
+                state.shows_time_machine(tab).then_some(&tab.profile_id)
             })
             .collect();
+        self.load_timeline_layouts(&state, &inspecting);
+        inspecting.retain(|profile| state.exclusive_timeline_history(profile));
         self.bridge
             .lock()
             .timeline_reads
@@ -369,19 +362,17 @@ impl AppCoordinator {
                 {
                     return;
                 }
-                if !current_source
-                    || !matches!(result, Ok(Ok(_)))
-                    || current_version != deletion_version
+                if let Ok(Ok(visits)) = result
+                    && current_source
+                    && current_version == deletion_version
                 {
-                    me.retry_timeline_read(&profile, ticket);
-                    return;
-                }
-                if let Ok(Ok(visits)) = result {
                     me.dispatch_quietly(Action::SetTimelineVisits {
                         profile,
                         visits,
                         deletion_version,
                     });
+                } else {
+                    me.retry_timeline_read(&profile, ticket);
                 }
             });
         }

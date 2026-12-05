@@ -549,8 +549,7 @@ impl RenderOnce for HistoryPage {
         };
         let stale = {
             let state = ui.read(cx);
-            !state.index.matches(history)
-                || state.last_query.as_deref() != Some(query.as_str())
+            !state.index.matches(history) || state.last_query.as_deref() != Some(query.as_str())
         };
         if stale {
             let now = ardia_state::store::now_ms();

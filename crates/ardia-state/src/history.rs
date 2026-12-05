@@ -432,34 +432,22 @@ impl History {
     }
 
     pub fn with_entries(&self, entries: impl IntoIterator<Item = HistoryEntry>) -> Self {
-        let mut next = Self::from_entries(entries);
-        next.tab_visits = Arc::clone(&self.tab_visits);
-        next.layouts = Arc::clone(&self.layouts);
-        next.initialized = Arc::clone(&self.initialized);
-        next.redacted = Arc::clone(&self.redacted);
-        next.journal_epochs = Arc::clone(&self.journal_epochs);
-        next.deletion_version = self.deletion_version;
-        next.chromium_owner = self.chromium_owner.clone();
-        next.chromium_visits = Arc::clone(&self.chromium_visits);
-        next.aliases = self.aliases.clone();
-        let removed = self.entries.iter().any(|(key, page)| {
-            next.entries.get(key).is_none_or(|after| {
-                !has_time(after, page.last_visit)
-                    || page.visit_times.iter().any(|at| !has_time(after, *at))
-            })
-        });
-        if removed {
-            let missing = self
-                .entries
-                .iter()
-                .filter(|(key, before)| {
-                    next.entries.get(*key).is_none_or(|after| {
-                        !has_time(after, before.last_visit)
-                            || before.visit_times.iter().any(|at| !has_time(after, *at))
-                    })
+        let mut next = Self {
+            entries: Self::from_entries(entries).entries,
+            ..self.clone()
+        };
+        let missing = self
+            .entries
+            .iter()
+            .filter(|(key, before)| {
+                next.entries.get(*key).is_none_or(|after| {
+                    !has_time(after, before.last_visit)
+                        || before.visit_times.iter().any(|at| !has_time(after, *at))
                 })
-                .map(|(key, _)| key.to_string())
-                .collect();
+            })
+            .map(|(key, _)| key.to_string())
+            .collect::<HashSet<_>>();
+        if !missing.is_empty() {
             next.remove_layout_pages(&missing);
             next.deletion_version = next.deletion_version.wrapping_add(1);
             Arc::make_mut(&mut next.aliases)
@@ -811,9 +799,9 @@ impl History {
         }
     }
 
-    pub fn record_tab_visit(&mut self, url: &str, visit: TabVisit, favicon: Option<&str>) {
-        let key = page_key(url);
-        self.record_visit(url, &visit.title, favicon, visit.at);
+    pub fn record_tab_visit(&mut self, visit: TabVisit) {
+        let key = page_key(&visit.url);
+        self.record_visit(&visit.url, &visit.title, visit.favicon.as_deref(), visit.at);
         let Some((key, _)) = self.entries.get_key_value(key.as_str()) else {
             return;
         };
@@ -1022,9 +1010,7 @@ impl History {
 
     pub fn remove_pages(&mut self, urls: &[impl AsRef<str>]) -> bool {
         self.deletion_version = self.deletion_version.wrapping_add(1);
-        let mut removed = false;
-        let keys: std::collections::HashSet<_> =
-            urls.iter().map(|url| page_key(url.as_ref())).collect();
+        let keys: HashSet<_> = urls.iter().map(|url| page_key(url.as_ref())).collect();
         self.remove_layout_pages(&keys);
         self.retain_tab_evidence(None, |v| !keys.contains(v.page.as_ref()));
         if self
@@ -1034,12 +1020,11 @@ impl History {
         {
             Arc::make_mut(&mut self.chromium_visits).retain(|visit| !keys.contains(&visit.page));
         }
+        let mut removed = false;
         for key in &keys {
             Arc::make_mut(&mut self.aliases).remove(key);
-        }
-        for url in urls {
             removed |= Arc::make_mut(&mut self.entries)
-                .shift_remove(page_key(url.as_ref()).as_str())
+                .shift_remove(key.as_str())
                 .is_some();
         }
         if removed {

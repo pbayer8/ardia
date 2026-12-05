@@ -2250,6 +2250,7 @@ fn dock_folder_cell(
 }
 
 fn new_tab_buttons(c: &Chrome, count: Option<AnyElement>) -> AnyElement {
+    let p = *c.p;
     let hint = crate::keybindings::hint(c.state, "newTab");
     let tip = format!(
         "{} — ⌥-click to open in Split View",
@@ -2281,7 +2282,11 @@ fn new_tab_buttons(c: &Chrome, count: Option<AnyElement>) -> AnyElement {
                 .debug_selector(|| "strip-new-tab".into())
                 .on_mouse_down(MouseButton::Right, menu(c.emit.clone()))
                 .child(
-                    faces::new_tab_button("strip-new-tab-button", c.p)
+                    IconButton::new("strip-new-tab-button", Icon::Plus, c.p)
+                        .square(ITEM_HEIGHT, tab_radius())
+                        .glyph(NEW_TAB_ICON)
+                        .color(p.text_secondary)
+                        .fills(p.tab_hover, p.tab_pressed)
                         .tooltip(tip, c.p)
                         .on_click(move |event, w, cx| {
                             let msg = if event.modifiers().alt {
@@ -2308,7 +2313,11 @@ fn new_tab_buttons(c: &Chrome, count: Option<AnyElement>) -> AnyElement {
                     .items_center()
                     .on_mouse_down(MouseButton::Right, menu(c.emit.clone()))
                     .child(
-                        faces::overflow_button("strip-overflow-button", c.p)
+                        IconButton::new("strip-overflow-button", Icon::ChevronDown, c.p)
+                            .square(OVERFLOW_BOX, overflow_radius())
+                            .glyph(OVERFLOW_GLYPH)
+                            .color(p.text_tertiary)
+                            .fills(p.tab_hover, p.tab_pressed)
                             .tooltip("Open and recently closed tabs", c.p)
                             .on_click(move |event, w, cx| {
                                 ardia_telemetry::counts::count("tab_strip_overflow_opens");
@@ -3665,6 +3674,7 @@ pub(crate) fn peek_frame(look: &crate::look::Look) -> gpui::Div {
         .border_color(look.p.popover_border)
         .bg(hsla(look.theme.window_tint[0]))
         .shadow(crate::primitives::controls::panel_shadows(&look.p))
+        .child(crate::content::web_slot::page_hole(12.))
         .overflow_hidden()
 }
 
@@ -3787,7 +3797,6 @@ pub fn strip_peek(c: &Chrome, window_width: f32, controls: Vec<AnyElement>) -> A
                     .h(px(PEEK_HEIGHT))
                     .opacity(slide)
                     .occlude()
-                    .child(crate::content::web_slot::page_hole(12.))
                     .on_mouse_move(move |event, w, cx| {
                         if event.pressed_button.is_some() || cx.has_active_drag() {
                             return;
