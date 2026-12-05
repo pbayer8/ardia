@@ -307,13 +307,30 @@ class PageMediaIntakeTest {
             for (index in 0 until 8) intake.offer("f$index", report("playing", 1, now.toInt(), "frame00$index"), now, now.toDouble())?.let { parses += now }
             for (index in 0 until 30) intake.offer("ad$index", hello("ad${index.toString().padStart(6, '0')}"), now, now.toDouble())?.let { parses += now }
             for (index in 0 until 30) intake.offer("first$index", report("none", 1, 0, "first${index.toString().padStart(3, '0')}"), now, now.toDouble())?.let { parses += now }
+            for (index in 0 until 30) intake.offer("top", hello("toptop"), now, now.toDouble(), fromTop = true)?.let { parses += now }
             for (order in intake.owedOrders(now)) {
                 val token = org.json.JSONObject(order.message.removePrefix(PageMediaScript.PREFIX)).getString("token")
                 intake.offer(order.reply, report("none", 1, 0, token), now, now.toDouble())?.let { parses += now }
             }
         }
         assertEquals(PageMediaBudget.MOST_PER_SECOND, perSecond(parses))
-        assertEquals(192, PageMediaBudget.MOST_PER_SECOND)
+        assertEquals(212, PageMediaBudget.MOST_PER_SECOND)
+    }
+
+    @Test
+    fun thePagesOwnPlayerIsHeardKeptAndPreferredWhileItsFramesCrowdEveryBound() {
+        val intake = PageMediaIntake<String>()
+        fun ad(index: Int, now: Long, plays: Int = 1) = intake.offer("ad$index", report("playing", plays, 0, "adframe${index.toString().padStart(3, '0')}"), now, now.toDouble())
+        for (index in 0 until 30) ad(index, 0)
+        intake.offer("top", report("paused", 1, 0, "toppage"), 0, 0.0, fromTop = true)
+        assertTrue(intake.frames.holds("top"))
+        for (second in 1L..4L) for (index in 0 until 30) ad(index, second * 1_000)
+        assertTrue(intake.frames.holds("top"))
+        assertEquals(PageMediaFrames.REPORTING_FRAMES, intake.frames.reporting)
+        val held = (0 until 30).first { intake.frames.holds("ad$it") }
+        ad(held, 5_000, plays = 2)
+        intake.offer("top", report("playing", 2, 0, "toppage"), 5_000, 5_000.0, fromTop = true)
+        assertEquals("top", intake.frames.best()!!.reply)
     }
 
     @Test

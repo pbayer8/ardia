@@ -710,6 +710,18 @@ fn dropping_on_the_group_chip_leaves_the_group_before_it(cx: &mut TestAppContext
         "it lands before the group: {:?}",
         order(&d.browser)
     );
+    mouse_drag(
+        &d.browser,
+        cx,
+        key("strip-tab", d.g[0].as_str()),
+        key("strip-group", d.outer.as_str()),
+    );
+    assert_eq!(innermost(&d.browser, &d.g[0]), None);
+    assert!(
+        before(&d.browser, &d.g[0], &d.g[1]),
+        "the group's first tab lands before the rest of it: {:?}",
+        order(&d.browser)
+    );
 }
 
 #[gpui::test]

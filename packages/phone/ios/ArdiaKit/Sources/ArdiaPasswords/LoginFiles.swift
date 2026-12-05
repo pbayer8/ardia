@@ -33,6 +33,46 @@ public struct LoginFiles: Sendable {
     guard isEnabled == on else { throw StoreFailure(-5) }
   }
 
+  var saveOffersURL: URL { directory.appending(path: "save-offers") }
+  var neverSavedURL: URL { directory.appending(path: "never-saved") }
+
+  public var offersToSave: Bool { RegularFile.read(saveOffersURL, limit: 1) != Data([0]) }
+
+  public func setOffersToSave(_ on: Bool) throws {
+    if on {
+      guard unlink(saveOffersURL.path) == 0 || errno == ENOENT else { throw StoreFailure(errno) }
+      return
+    }
+    try writePreference(Data([0]), to: saveOffersURL)
+    guard !offersToSave else { throw StoreFailure(-5) }
+  }
+
+  public var neverSaved: [String] {
+    guard let data = RegularFile.read(neverSavedURL, limit: SaveOffer.mostNeverSavedBytes),
+          let origins = try? JSONDecoder().decode([String].self, from: data)
+    else { return [] }
+    return Array(origins.filter(LoginOrigin.fillable).suffix(SaveOffer.mostNeverSaved))
+  }
+
+  public func setNeverSaved(_ origins: [String]) throws {
+    let kept = Array(origins.filter(LoginOrigin.fillable).suffix(SaveOffer.mostNeverSaved))
+    if kept.isEmpty {
+      guard unlink(neverSavedURL.path) == 0 || errno == ENOENT else { throw StoreFailure(errno) }
+      return
+    }
+    try writePreference(JSONEncoder().encode(kept), to: neverSavedURL)
+    guard neverSaved == kept else { throw StoreFailure(-5) }
+  }
+
+  private func writePreference(_ data: Data, to url: URL) throws {
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var folder = directory
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try folder.setResourceValues(values)
+    try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+  }
+
   public func writeIndex(_ data: Data) throws {
     let manager = FileManager.default
     try manager.createDirectory(at: directory, withIntermediateDirectories: true)

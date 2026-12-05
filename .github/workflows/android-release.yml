@@ -30,7 +30,7 @@ env:
 
 jobs:
   release:
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
     permissions:
       contents: write
@@ -58,9 +58,12 @@ jobs:
             echo "::error::This commit doesn't have the Android release scripts (missing:$missing). They arrive with the Expo phone app; until it is merged, dispatch with --ref t3/unify-expo-architecture."
             exit 1
           fi
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/phone/pnpm-lock.yaml
       - id: plan
         name: Commit, version and tag
         run: |
@@ -88,7 +91,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - id: gradle-key
+        run: echo "key=gradle-phone-${{ hashFiles('apps/phone/android/gradle/wrapper/gradle-wrapper.properties', 'apps/phone/android/**/*.gradle', 'packages/phone/android/build.gradle', 'apps/phone/pnpm-lock.yaml') }}" >> "$GITHUB_OUTPUT"
+      - id: gradle
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-key.outputs.key }}-${{ steps.plan.outputs.commit }}
+          restore-keys: |
+            ${{ steps.gradle-key.outputs.key }}-
+            gradle-phone-
       - name: The Android SDK parts the build pins
         run: |
           set -euo pipefail
@@ -104,11 +118,19 @@ jobs:
         env:
           COMMIT: ${{ steps.plan.outputs.commit }}
           VERSION: ${{ steps.plan.outputs.version }}
+          ARDIA_GRADLE_WORKERS: "16"
         run: |
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP"
           ARDIA_APK_DIR="$RUNNER_TEMP/android-release" ARDIA_GRADLE_EPHEMERAL=1 \
             apps/phone/scripts/build-apk "android-$VERSION" --store --commit "$COMMIT" --version "$VERSION"
+      - if: ${{ success() && steps.gradle.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-key.outputs.key }}-${{ steps.plan.outputs.commit }}
       - name: The signing script loads a PKCS12 keystore (a throwaway key)
         run: apps/phone/test/release/sign-release-apk.test.sh
       - name: Sign with the release key

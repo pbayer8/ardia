@@ -12,6 +12,7 @@ use ardia_ui::{PageCommand, UiHost, UtilityWindowKind};
 use serde_json::Value;
 
 use crate::coordinator::{AppCoordinator, ShellEffect};
+use crate::webkit::page_file::InspectorPanel;
 
 pub const IDC_VIEW_SOURCE: i32 = 35002;
 pub const IDC_PRINT: i32 = 35003;
@@ -329,21 +330,22 @@ impl AppCoordinator {
         let ran = Ok(CommandOutcome::Ran);
         let state = self.store().snapshot();
         let window = target_window.or_else(|| focused_window(&state));
-        let aimed_elsewhere = target_tab
-            .as_ref()
-            .filter(|aimed| {
-                window
-                    .as_ref()
-                    .and_then(|w| state.active_tab(w.as_str()))
-                    .is_none_or(|active| active.id != **aimed)
-            })
-            .cloned();
         let untargeted = target_tab.is_none();
         let peek_page = window
             .as_ref()
             .filter(|_| Command::from_key(command).is_some_and(|c| c.acts_on_peek()))
             .and_then(|w| state.shown_peek(w.as_str()))
             .map(|card| card.tab_id.clone());
+        let front_page = peek_page.clone().or_else(|| {
+            window
+                .as_ref()
+                .and_then(|w| state.active_tab(w.as_str()))
+                .map(|t| t.id.clone())
+        });
+        let aimed_elsewhere = target_tab
+            .as_ref()
+            .filter(|aimed| front_page.as_ref() != Some(*aimed))
+            .cloned();
         *on_peek = untargeted && peek_page.is_some();
         let tab = target_tab.or(peek_page).or_else(|| {
             window
@@ -803,6 +805,10 @@ impl AppCoordinator {
                 self.toggle_reader_in(&need_tab()?);
                 ran
             }
+            "captureVisiblePage" => {
+                self.capture_visible_page_in(&need_tab()?)?;
+                ran
+            }
             "captureFullPage" => {
                 self.capture_full_page_in(&need_tab()?);
                 ran
@@ -860,6 +866,10 @@ impl AppCoordinator {
             }
             "devTools" => {
                 let tab = need_tab()?;
+                if self.runs_in_webkit(&tab) {
+                    return crate::app_commands::show_web_inspector(&tab, InspectorPanel::Show)
+                        .map(|()| CommandOutcome::Ran);
+                }
                 let (Some(engine), Some(engine_tab)) = (self.engine(), self.engine_tab(&tab))
                 else {
                     return Err("the page isn't open in the engine".into());
@@ -1062,7 +1072,7 @@ pub mod native {
         MenuBar, MenuBookmark, MenuBookmarks, MenuContext, MenuEntry, Shortcut, dia_menu_bar,
     };
     use ardia_state::BrowserState;
-    use ardia_state::shortcuts::{self, ShortcutMap};
+    use ardia_state::shortcuts::{self, ShiftLayer, ShortcutMap};
 
     use super::focused_window;
 
@@ -1419,6 +1429,10 @@ pub mod native {
     }
 
     pub fn apply_shortcuts(bar: &mut MenuBar, map: &ShortcutMap) {
+        apply_shortcuts_on(bar, map, &ShiftLayer::us());
+    }
+
+    fn apply_resolved_shortcuts(bar: &mut MenuBar, map: &ShortcutMap) {
         use ardia_engine::macos::menu::MenuItem;
 
         fn walk(
@@ -1524,6 +1538,149 @@ pub mod native {
         }
         if let Some(menu) = bar.menus.first_mut() {
             menu.items.extend(unlisted);
+        }
+    }
+
+    pub fn apply_shortcuts_on(bar: &mut MenuBar, map: &ShortcutMap, layer: &ShiftLayer) {
+        apply_resolved_shortcuts(bar, map);
+        add_shift_aliases(bar, layer);
+    }
+
+    fn single_char(key: &str) -> Option<char> {
+        let mut chars = key.chars();
+        let c = chars.next()?;
+        chars.next().is_none().then_some(c)
+    }
+
+    pub fn pressed_with_shift(layer: &ShiftLayer, shortcut: &Shortcut) -> Option<Shortcut> {
+        let modifiers = Modifiers(shortcut.modifiers);
+        let key = single_char(&shortcut.key)?;
+        match layer.base_of(key) {
+            Some(base) => Some(Shortcut::new(
+                &base.to_string(),
+                modifiers | Modifiers::SHIFT,
+            )),
+            None => modifiers
+                .contains(Modifiers::SHIFT)
+                .then(|| shortcut.clone()),
+        }
+    }
+
+    pub fn shift_alias(layer: &ShiftLayer, shortcut: &Shortcut) -> Option<Shortcut> {
+        let modifiers = Modifiers(shortcut.modifiers);
+        let key = single_char(&shortcut.key)?;
+        let typed = if layer.base_of(key).is_some() {
+            key
+        } else if modifiers.contains(Modifiers::SHIFT) {
+            layer.typed_with_shift(key)?
+        } else {
+            return None;
+        };
+        let alias = Shortcut::new(&typed.to_string(), modifiers | Modifiers::SHIFT);
+        (alias != *shortcut).then_some(alias)
+    }
+
+    fn add_shift_aliases(bar: &mut MenuBar, layer: &ShiftLayer) {
+        use ardia_engine::macos::menu::MenuItem;
+
+        fn owner(item: &MenuItem) -> Option<(String, Option<&Shortcut>)> {
+            match item {
+                MenuItem::Command(command) => Some((
+                    match &command.arg {
+                        Some(arg) => format!("{}:{arg}", command.command),
+                        None => command.command.clone(),
+                    },
+                    command.shortcut.as_ref(),
+                )),
+                MenuItem::Standard(standard) => Some((
+                    format!("std:{}", standard.action),
+                    standard.shortcut.as_ref(),
+                )),
+                MenuItem::Submenu(_) | MenuItem::Separator => None,
+            }
+        }
+
+        fn held(items: &[MenuItem], layer: &ShiftLayer, out: &mut Vec<(Shortcut, String)>) {
+            for item in items {
+                if let MenuItem::Submenu(menu) = item {
+                    held(&menu.items, layer, out);
+                    continue;
+                }
+                let Some((id, Some(shortcut))) = owner(item) else {
+                    continue;
+                };
+                if Modifiers(shortcut.modifiers).contains(Modifiers::SHIFT)
+                    && let Some(press) = pressed_with_shift(layer, shortcut)
+                {
+                    out.push((press, id));
+                }
+            }
+        }
+
+        fn walk(
+            items: &mut Vec<MenuItem>,
+            layer: &ShiftLayer,
+            shortcuts: &mut Vec<Shortcut>,
+            presses: &mut Vec<(Shortcut, String)>,
+        ) {
+            let mut aliases = Vec::new();
+            for item in items.iter_mut() {
+                if let MenuItem::Submenu(menu) = item {
+                    walk(&mut menu.items, layer, shortcuts, presses);
+                    continue;
+                }
+                let Some((id, Some(shortcut))) = owner(item) else {
+                    continue;
+                };
+                let Some(alias) = shift_alias(layer, shortcut) else {
+                    continue;
+                };
+                let Some(press) = pressed_with_shift(layer, &alias) else {
+                    continue;
+                };
+                let held_elsewhere = presses
+                    .iter()
+                    .any(|(known, holder)| *known == press && *holder != id);
+                if held_elsewhere || shortcuts.contains(&alias) {
+                    continue;
+                }
+                shortcuts.push(alias.clone());
+                presses.push((press, id));
+                let mut copy = item.clone();
+                match &mut copy {
+                    MenuItem::Command(command) => {
+                        command.shortcut = Some(alias);
+                        command.hidden = true;
+                        command.alternate = false;
+                    }
+                    MenuItem::Standard(standard) => {
+                        standard.shortcut = Some(alias);
+                        standard.hidden = true;
+                        standard.alternate = false;
+                    }
+                    MenuItem::Submenu(_) | MenuItem::Separator => continue,
+                }
+                aliases.push(copy);
+            }
+            items.extend(aliases);
+        }
+
+        let mut shortcuts: Vec<Shortcut> = bar
+            .commands()
+            .into_iter()
+            .filter_map(|item| item.shortcut.clone())
+            .chain(
+                standard_items(bar)
+                    .into_iter()
+                    .filter_map(|item| item.shortcut.clone()),
+            )
+            .collect();
+        let mut presses = Vec::new();
+        for menu in &bar.menus {
+            held(&menu.items, layer, &mut presses);
+        }
+        for menu in &mut bar.menus {
+            walk(&mut menu.items, layer, &mut shortcuts, &mut presses);
         }
     }
 
@@ -2128,7 +2285,33 @@ mod tests {
             let commands = bar.commands();
             let items: Vec<_> = commands.iter().filter(|item| item.command == id).collect();
             assert!(items.len() > 1, "{id}");
-            assert_eq!(items.len(), map.bindings(id).len(), "{id}");
+            let resolved = map.bindings(id).len();
+            assert!(items.len() >= resolved, "{id}");
+            let generated: Vec<Option<String>> = items[resolved..]
+                .iter()
+                .map(|item| {
+                    assert!(item.hidden && !item.alternate, "{id}: {item:?}");
+                    item.shortcut.as_ref().and_then(native::keystroke)
+                })
+                .collect();
+            let expected: &[&str] = match id {
+                "zoomIn" => &["shift-cmd-+"],
+                "nextTab" => &["shift-cmd-}"],
+                "previousTab" => &["shift-cmd-{"],
+                "openSplitPane" => &["ctrl-shift-+"],
+                "openSplitPaneBelow" => &["ctrl-shift-_"],
+                "focusNextPane" => &["ctrl-shift-}"],
+                "focusPreviousPane" => &["ctrl-shift-{"],
+                _ => &[],
+            };
+            assert_eq!(
+                generated,
+                expected
+                    .iter()
+                    .map(|keys| Some((*keys).to_owned()))
+                    .collect::<Vec<_>>(),
+                "{id}"
+            );
             assert!(!items[0].hidden, "{id}");
             for (index, (item, key)) in items.iter().zip(map.bindings(id)).enumerate() {
                 let shortcut = item.shortcut.as_ref().unwrap();
@@ -2156,6 +2339,204 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn page_menu(
+        layer: &ardia_state::shortcuts::ShiftLayer,
+        keys: &[(&str, Option<&str>)],
+    ) -> ardia_engine::macos::menu::MenuBar {
+        use ardia_engine::macos::menu::MenuContext;
+        use ardia_state::shortcuts::{
+            Platform, Shortcut, ShortcutMap, default_sources, set_override,
+        };
+
+        let mut overrides = Default::default();
+        for (id, glyphs) in keys {
+            set_override(
+                &mut overrides,
+                id,
+                glyphs.and_then(Shortcut::parse_glyphs).as_ref(),
+            );
+        }
+        let map = ShortcutMap::resolve_on(&default_sources(Platform::Mac, &[]), &overrides, layer);
+        let mut bar = native::menu_bar(&MenuContext::default());
+        native::apply_shortcuts_on(&mut bar, &map, layer);
+        assert!(
+            bar.shortcut_conflicts().is_empty(),
+            "{:?}",
+            bar.shortcut_conflicts()
+        );
+        bar
+    }
+
+    #[cfg(target_os = "macos")]
+    fn page_scan(
+        bar: &ardia_engine::macos::menu::MenuBar,
+        chars: &str,
+        modifiers: ardia_engine::Modifiers,
+    ) -> Vec<String> {
+        use ardia_engine::{KeyChord, KeyEvent, Modifiers};
+
+        let pressed = KeyEvent {
+            characters: chars.to_owned(),
+            characters_ignoring_modifiers: chars.to_owned(),
+            modifiers,
+            ..KeyEvent::default()
+        }
+        .chord();
+        let mut found: Vec<String> = bar
+            .commands()
+            .into_iter()
+            .filter(|item| item.enabled)
+            .filter(|item| {
+                item.shortcut.as_ref().is_some_and(|shortcut| {
+                    KeyChord::new(shortcut.key.clone(), Modifiers(shortcut.modifiers)).normalized()
+                        == pressed
+                })
+            })
+            .map(|item| match &item.arg {
+                Some(arg) => format!("{}:{arg}", item.command),
+                None => item.command.clone(),
+            })
+            .collect();
+        found.dedup();
+        found
+    }
+
+    #[cfg(target_os = "macos")]
+    fn norwegian() -> ardia_state::shortcuts::ShiftLayer {
+        ardia_state::shortcuts::ShiftLayer::from_keys([
+            ('1', '!'),
+            ('7', '/'),
+            ('0', '='),
+            ('+', '?'),
+            ('-', '_'),
+        ])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_focused_page_finds_every_shortcut_typed_with_shift() {
+        use ardia_engine::Modifiers;
+        use ardia_state::shortcuts::ShiftLayer;
+
+        let us = ShiftLayer::us();
+        let cmd = Modifiers::COMMAND;
+        let shift_cmd = Modifiers::SHIFT | cmd;
+        let numpad_cmd = Modifiers::NUMERIC_PAD | cmd;
+        let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
+        let defaults = page_menu(&us, &[]);
+        for (chars, modifiers, expected, how) in [
+            ("+", shift_cmd, "zoomIn", "⌘⇧= on a US layout"),
+            ("+", cmd, "zoomIn", "⌘+ on a layout with its own + key"),
+            ("+", numpad_cmd, "zoomIn", "⌘ and the keypad +"),
+            ("=", cmd, "zoomIn", "⌘="),
+            ("-", cmd, "zoomOut", "⌘-"),
+            ("-", numpad_cmd, "zoomOut", "⌘ and the keypad -"),
+            ("0", cmd, "zoomReset", "⌘0"),
+            ("0", numpad_cmd, "zoomReset", "⌘ and the keypad 0"),
+            ("{", shift_cmd, "previousTab", "⇧⌘[ on a US layout"),
+            ("}", shift_cmd, "nextTab", "⇧⌘] on a US layout"),
+            ("_", ctrl_shift, "openSplitPaneBelow", "⌃⇧- on a US layout"),
+            ("@", shift_cmd, "capture", "⇧⌘2 on a US layout"),
+            ("!", shift_cmd, "captureVisiblePage", "⇧⌘1 on a US layout"),
+            (
+                "t",
+                shift_cmd,
+                "reopenClosedTab",
+                "letters keep their own Shift rule",
+            ),
+            ("1", cmd, "selectTab:1", "⌘1"),
+            ("7", cmd, "selectTab:7", "⌘7"),
+        ] {
+            assert_eq!(page_scan(&defaults, chars, modifiers), [expected], "{how}");
+        }
+        assert!(
+            page_scan(&defaults, "7", shift_cmd).is_empty(),
+            "a US layout types ⌘7 without Shift, so ⇧⌘7 stays the page's"
+        );
+
+        let rebound = page_menu(&us, &[("zoomOut", Some("⌘_"))]);
+        assert_eq!(page_scan(&rebound, "_", shift_cmd), ["zoomOut"]);
+
+        let taken = page_menu(&us, &[("downloads", Some("⇧⌘["))]);
+        assert_eq!(
+            page_scan(&taken, "{", shift_cmd),
+            ["downloads"],
+            "an explicit ⇧⌘[ keeps that press from Previous Tab's ⌘{{"
+        );
+        assert!(page_scan(&taken, "[", shift_cmd).contains(&"downloads".to_owned()));
+
+        let exact = page_menu(
+            &us,
+            &[("downloads", Some("⇧⌘[")), ("searchTabs", Some("⇧⌘{"))],
+        );
+        assert_eq!(
+            page_scan(&exact, "{", shift_cmd),
+            ["searchTabs"],
+            "Search Tabs' own ⇧⌘{{ keeps that press over Downloads' ⇧⌘["
+        );
+
+        let plus_taken = page_menu(&us, &[("bookmarkPage", Some("⇧⌘="))]);
+        assert_eq!(page_scan(&plus_taken, "+", shift_cmd), ["bookmarkPage"]);
+        assert_eq!(page_scan(&plus_taken, "=", cmd), ["zoomIn"]);
+
+        let unbound = page_menu(&us, &[("zoomIn", None)]);
+        assert!(page_scan(&unbound, "+", shift_cmd).is_empty());
+        assert!(page_scan(&unbound, "+", cmd).is_empty());
+        assert!(page_scan(&unbound, "=", cmd).is_empty());
+
+        let norwegian = norwegian();
+        let slash = page_menu(&norwegian, &[("downloads", Some("⌘/"))]);
+        assert_eq!(
+            page_scan(&slash, "/", shift_cmd),
+            ["downloads"],
+            "a Norwegian layout types / with Shift"
+        );
+        assert_eq!(page_scan(&slash, "/", cmd), ["downloads"]);
+        assert!(
+            page_scan(
+                &page_menu(&us, &[("downloads", Some("⌘/"))]),
+                "/",
+                shift_cmd
+            )
+            .is_empty(),
+            "a US layout types / without Shift"
+        );
+        assert!(
+            page_scan(&page_menu(&norwegian, &[]), "+", shift_cmd).is_empty(),
+            "a Norwegian layout has its own + key, so ⌘+ gets no Shift alias"
+        );
+
+        let azerty =
+            ShiftLayer::from_keys([('&', '1'), ('é', '2'), ('è', '7'), ('-', '_'), ('=', '+')]);
+        let azerty_menu = page_menu(&azerty, &[]);
+        assert_eq!(
+            page_scan(&azerty_menu, "1", shift_cmd),
+            ["captureVisiblePage"],
+            "Capture Visible Page's own ⇧⌘1 keeps the press ⌘1 shares with it on AZERTY"
+        );
+        assert_eq!(
+            page_scan(&azerty_menu, "7", shift_cmd),
+            ["selectTab:7"],
+            "AZERTY types 7 with Shift on è"
+        );
+        assert_eq!(
+            page_scan(&azerty_menu, "2", shift_cmd),
+            ["capture"],
+            "Capture's own ⇧⌘2 keeps the press ⌘2 shares with it on AZERTY"
+        );
+
+        let both = page_menu(
+            &norwegian,
+            &[("downloads", Some("⇧⌘7")), ("bookmarkPage", Some("⌘/"))],
+        );
+        assert_eq!(
+            page_scan(&both, "/", shift_cmd),
+            ["downloads"],
+            "the explicit ⇧⌘7 keeps its press from ⌘/"
+        );
     }
 
     #[cfg(target_os = "macos")]

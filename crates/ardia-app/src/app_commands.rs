@@ -7,6 +7,7 @@ use ardia_ui::{DevToolsPanel, UtilityWindowKind};
 
 use crate::coordinator::{AppCoordinator, ShellEffect};
 use crate::menu_bridge::{CommandOutcome, focused_window};
+use crate::webkit::page_file::InspectorPanel;
 
 pub const IDC_DEV_TOOLS_CONSOLE: i32 = 40005;
 pub const IDC_DEV_TOOLS_INSPECT: i32 = 40023;
@@ -218,6 +219,12 @@ pub fn email_page_link(title: Option<&str>, url: &str) -> Option<String> {
         encode_component(&subject),
         encode_component(&clean)
     ))
+}
+
+pub fn show_web_inspector(tab: &TabId, panel: InspectorPanel) -> Result<(), String> {
+    crate::webkit::page_file::show_inspector(tab, panel)
+        .then_some(())
+        .ok_or_else(|| "Web Inspector isn't available for this page".into())
 }
 
 pub fn chrome_command_for_panel(panel: DevToolsPanel) -> i32 {
@@ -530,6 +537,13 @@ impl AppCoordinator {
     }
 
     pub fn show_devtools_for(&self, tab: &TabId, panel: DevToolsPanel) -> Result<(), String> {
+        if self.runs_in_webkit(tab) {
+            let panel = match panel {
+                DevToolsPanel::Console => InspectorPanel::Console,
+                DevToolsPanel::Inspect => InspectorPanel::Inspect,
+            };
+            return show_web_inspector(tab, panel);
+        }
         let (Some(engine), Some(engine_tab)) = (self.engine(), self.engine_tab(tab)) else {
             return Err("the page isn't open in the engine".into());
         };
@@ -618,7 +632,10 @@ impl AppCoordinator {
             on_saved(self);
             return;
         }
-        let Some(dir) = self.config().data_dir.clone() else {
+        let (Some(dir), Some(io_dir)) = (
+            self.config().data_dir.clone(),
+            self.documents_dir().map(std::path::Path::to_path_buf),
+        ) else {
             on_saved(self);
             return;
         };
@@ -633,6 +650,7 @@ impl AppCoordinator {
                 let _counting = carried.enter();
                 let committed = crate::ntp_extras::commit_release_notes_for_launch(
                     &dir,
+                    &io_dir,
                     &doc,
                     || !restore_on_abort || weak.upgrade().is_some_and(|c| !c.is_shutting_down()),
                     |saved_doc| {
@@ -1179,8 +1197,11 @@ mod tests {
 
         use ardia_engine::{BrowserEngine, MockBrowserEngine};
 
-        let launch =
-            crate::ntp_extras::inspect_release_notes_for_launch(dir, version, has_saved_session);
+        let launch = crate::ntp_extras::inspect_release_notes_for_launch(
+            config.documents_dir.as_deref().unwrap_or(dir),
+            version,
+            has_saved_session,
+        );
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             ardia_state::BrowserState::from_session(
                 ardia_state::persistence::session::SessionData::fresh(Default::default()),
@@ -1234,6 +1255,69 @@ mod tests {
         app.start();
         settle_release_notes(&app, &wakes);
         app
+    }
+
+    #[test]
+    fn release_notes_and_onboarding_are_kept_in_the_documents_folder_not_the_profile_path() {
+        use ardia_ui::UiHost;
+        let _control = crate::control_scope::ControlScope::isolated();
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let identity = tempfile::tempdir().expect("identity");
+        let pinned = tempfile::tempdir().expect("pinned");
+        let documents = ardia_state::DataDir::new(pinned.path());
+        assert!(ardia_state::ntp_extras::save_release_notes(
+            &documents,
+            &ardia_state::ntp_extras::ReleaseNotesDoc {
+                last_version: "0.2.50-nightly.2".into(),
+                pending: None,
+                version_tracked: true,
+            },
+        ));
+        crate::onboarding_doc::mark_completed_for_existing_session(pinned.path());
+        let (app, wakes) = build_release_notes_coordinator(
+            identity.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                dev_build: false,
+                documents_dir: Some(pinned.path().to_path_buf()),
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        app.show_windows_before_tabs();
+        app.start();
+        app.pump();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.has_release_notes_rollback() || app.queued_jobs() == 0 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "save worker did not queue completion before deadline"
+            );
+            let _ = wakes.recv_timeout(left.min(std::time::Duration::from_millis(25)));
+        }
+        assert_eq!(
+            ardia_state::ntp_extras::load_release_notes(&documents).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.3".into())
+        );
+        assert!(
+            app.onboarding_record()
+                .is_some_and(|record| record.completed)
+        );
+        assert!(app.rollback_pending_release_notes());
+        assert!(!app.has_release_notes_rollback());
+        assert_eq!(
+            ardia_state::ntp_extras::load_release_notes(&documents).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.2".into())
+        );
+        assert!(
+            ardia_state::ntp_extras::load_release_notes(&ardia_state::DataDir::new(
+                identity.path()
+            ))
+            .is_none()
+        );
+        assert!(crate::onboarding_doc::read(identity.path()).is_none());
     }
 
     #[test]

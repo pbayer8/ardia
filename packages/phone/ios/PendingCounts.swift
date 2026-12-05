@@ -48,6 +48,11 @@ enum PendingCounts {
   static let pageBlanksRecovered = "page_blanks_recovered"
   static let launchLooksStale = "launch_looks_stale"
   static let pageSwipesOverlapped = "page_swipes_overlapped"
+  static let passwordsSaveOffered = "passwords_save_offered"
+  static let passwordsSaved = "passwords_saved"
+  static let passwordsUpdated = "passwords_updated"
+  static let passwordsSaveNever = "passwords_save_never"
+  static let passwordsSaveFailed = "passwords_save_failed"
   private static let suite = "ardia-pending-counts"
   private static let defaults = UserDefaults(suiteName: suite) ?? .standard
 

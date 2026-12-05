@@ -4,8 +4,9 @@ import { history } from "../history/store";
 import { currentPreferences } from "../settings/store";
 import { currentTabs, useTabs } from "../tabs/store";
 import { idleMacTabs, macTabIndex, mergeSyncedHistory, syncedBookmarks } from "../sync/spaces";
-import { selectedProfile, syncData } from "../sync/store";
-import { idleRows, remoteSuggestions, searchEngineRevision, setSearchEngine, setSources, setSyncedSearch, suggest, withCurrentEngine, type SuggestContext, type TrayRow } from "./omnibox";
+import { selectedProfile, syncData, useSync } from "../sync/store";
+import { idleRows, remoteSuggestions, searchEngineRevision, setSearchEngine, setSources, setSyncedSearch, suggest, whenSearchEngineChanges, type SuggestContext, type TrayRow } from "./omnibox";
+import { createIdleRowsCache } from "./idleRowsCache";
 import { withPasteRow, type PasteOffer } from "./pasteRow";
 import { carriedValues, createRemoteSuggester, type RemoteAnswer } from "./remoteSuggester";
 import { clipboardOffer } from "../../platform/system";
@@ -36,6 +37,7 @@ type SearchState = {
   incognitoOnCancel: boolean | null;
   arrival: TrayArrival;
   editsPage: boolean;
+  coversTone: boolean;
 };
 
 export const useSearch = create<SearchState>()(() => ({
@@ -52,6 +54,7 @@ export const useSearch = create<SearchState>()(() => ({
   incognitoOnCancel: null,
   arrival: "rises",
   editsPage: false,
+  coversTone: false,
 }));
 
 const suggester = createRemoteSuggester(remoteSuggestions);
@@ -75,35 +78,34 @@ export const setSearchClearsPagePrefill = (clears: boolean) => {
 
 const SEARCH_WARM_AFTER_LAUNCH_MS = 1500;
 const REFRESH_WITHOUT_PRESENTATION_MS = 300;
-const IDLE_SCOPES_KEPT = 8;
-
-type IdleRows = { revision: string; engine: number; rows: TrayRow[] };
-const idleMade = new Map<string, IdleRows>();
 
 const idleScope = () => `${useTabs.getState().incognito}:${useTabs.getState().spaces.current}:${selectedProfile()?.syncId ?? ""}`;
-const idleRevision = () => `${history().revision()}:${syncData().revision}:${searchEngineRevision()}`;
-const idleIsCurrent = () => idleMade.get(idleScope())?.revision === idleRevision();
 
-function idleRowsNow(): TrayRow[] {
-  const scope = idleScope();
-  const made = idleMade.get(scope);
-  if (made && made.revision === idleRevision()) return made.rows;
-  const rows = useTabs.getState().incognito ? [] : markPastSearches(idleRows(recentSearches(history().summary()), idleMacTabs(selectedProfile(), syncData().view.devices)));
-  idleMade.delete(scope);
-  idleMade.set(scope, { revision: idleRevision(), engine: searchEngineRevision(), rows });
-  if (idleMade.size > IDLE_SCOPES_KEPT) idleMade.delete(idleMade.keys().next().value!);
-  return rows;
-}
+const idleCache = createIdleRowsCache({
+  history,
+  scope: idleScope,
+  syncRevision: () => syncData().revision,
+  engineRevision: searchEngineRevision,
+  subscribeSync: (onChange) => useSync.subscribe(onChange),
+  subscribeTabs: (onChange) => useTabs.subscribe(onChange),
+  subscribeEngine: whenSearchEngineChanges,
+  buildRows: () =>
+    useTabs.getState().incognito ? [] : markPastSearches(idleRows(recentSearches(history().summary()), idleMacTabs(selectedProfile(), syncData().view.devices))),
+});
 
-export const preparedIdleRows = (): TrayRow[] => withPasteRow(idleRowsNow(), "", paste);
+const idleIsCurrent = () => idleCache.isCurrent();
 
-export const preparedIdleKey = () => `${idleScope()}|${idleRevision()}|${paste === null ? "" : "paste"}`;
+const idleRowsNow = (): TrayRow[] => idleCache.rows();
+
+export const preparedIdleRows = (): TrayRow[] => idleCache.preparedRows(paste);
+
+export const preparedIdleKey = () => idleCache.preparedKey(paste);
+
+export const subscribeIdleRows = (onChange: () => void): (() => void) => idleCache.subscribe(onChange);
 
 function rowsAtPress(text: string): TrayRow[] {
   if (text.trim()) return rowsFor(text, []);
-  const made = idleMade.get(idleScope());
-  const rows = !made ? [] : made.engine === searchEngineRevision() ? made.rows : withCurrentEngine(made.rows);
-  return withPasteRow(rows, text, paste);
+  return withPasteRow(idleCache.cachedRows(), text, paste);
 }
 
 export function searchPresented(session: number) {
@@ -157,7 +159,7 @@ function feedSourcesQuietly() {
   fedSources = key;
   const profile = selectedProfile();
   const local = history().summary();
-  setSources(buildSources(spaceTabs(currentTabs()), profile ? mergeSyncedHistory(local, profile.history) : local, profile ? syncedBookmarks(profile) : []));
+  setSources(buildSources(spaceTabs(currentTabs()), profile ? mergeSyncedHistory(local, profile.history) : local, profile ? syncedBookmarks(profile) : undefined));
 }
 
 export function feedSources() {
@@ -212,7 +214,7 @@ export const refreshSearchRows = () => useSearch.setState((state) => ({ rows: ro
 let searched: { revision: number; byQuery: Map<string, string[]> } | null = null;
 
 function searchedUrls(query: string): readonly string[] {
-  const revision = history().revision();
+  const revision = idleCache.searchesRevision();
   if (searched?.revision !== revision) searched = { revision, byQuery: searchesByQuery(history().summary()) };
   return searched.byQuery.get(query.trim().toLowerCase()) ?? [];
 }
@@ -255,7 +257,7 @@ export function presentSearch(origin: SearchOrigin, text = "", incognitoOnCancel
   const asked = editsPage && clearsPagePrefill ? "" : text;
   const adopted = useSearch.getState().open ? null : (presentsWith?.({ text: asked, origin, incognito: useTabs.getState().incognito, editsPage, prepared: preparedIdleKey() }) ?? null);
   const shownText = asked === "" && adopted ? adopted : asked;
-  if (!shownText.trim() && !idleMade.has(idleScope()) && !useTabs.getState().incognito) countUsage("search_opens_cold");
+  if (!shownText.trim() && !idleCache.hasScope() && !useTabs.getState().incognito) countUsage("search_opens_cold");
   useSearch.setState((state) => ({
     open: true,
     ending: "cancelled",
@@ -278,8 +280,11 @@ export function presentSearch(origin: SearchOrigin, text = "", incognitoOnCancel
 }
 
 export function dismissSearch(ending: SearchEnding = "cancelled") {
-  if (useSearch.getState().open) markSearchClosing();
-  useSearch.setState({ open: false, ending, incognitoOnCancel: null });
+  const current = useSearch.getState();
+  if (current.open) markSearchClosing();
+  if (current.open || ending !== current.ending || current.incognitoOnCancel !== null) {
+    useSearch.setState({ open: false, ending, incognitoOnCancel: null });
+  }
   paste = null;
   dropQueuedDraft();
 }

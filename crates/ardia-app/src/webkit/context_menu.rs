@@ -1,26 +1,15 @@
 use std::path::PathBuf;
 
+use ardia_ui::pages::bookmarks::open::OpenMode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
+use crate::selection_search::selection_label;
+
 pub const TEST_KEY: &str = "contextMenu";
 pub const TEST_FILE: &str = "context-menu.json";
-const LABEL_LIMIT: usize = 50;
-const LABEL_SOFT_CUT: usize = 25;
 
 static TEST_DUMP: Mutex<Option<PathBuf>> = Mutex::new(None);
-static SEARCH_ENGINE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
-
-pub fn set_search_engine(id: &str, name: &str) {
-    let mut held = SEARCH_ENGINE.lock();
-    if held.0 != id || held.1 != name {
-        *held = (id.to_owned(), name.to_owned());
-    }
-}
-
-pub fn search_engine() -> (String, String) {
-    SEARCH_ENGINE.lock().clone()
-}
 
 pub fn set_test_file(file: Option<PathBuf>) {
     *TEST_DUMP.lock() = file;
@@ -46,14 +35,6 @@ pub fn test_file_for(
 pub enum MediaKind {
     Video,
     Audio,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkPlace {
-    Background,
-    Split,
-    Window,
-    Incognito,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,21 +71,45 @@ impl ShareKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFrameFailure {
+    Unavailable,
+    WriteFailed,
+}
+
+pub const VIDEO_FRAME_UNAVAILABLE: &str =
+    "Couldn't save video frame\nNo frame could be captured from this video.";
+pub const VIDEO_FRAME_WRITE_FAILED: &str =
+    "Couldn't save video frame\nThe file couldn't be written.";
+
+impl VideoFrameFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            VideoFrameFailure::Unavailable => VIDEO_FRAME_UNAVAILABLE,
+            VideoFrameFailure::WriteFailed => VIDEO_FRAME_WRITE_FAILED,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuCommand {
     Open {
         url: String,
-        place: LinkPlace,
+        place: OpenMode,
     },
     Share(Value),
     Search {
         text: String,
         engine: String,
-        background: bool,
+        mode: OpenMode,
     },
     Back,
     Forward,
     Reload,
+    SavePage,
+    ViewSource,
+    Inspect,
+    VideoFrameSaveFailed(VideoFrameFailure),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +117,7 @@ pub enum PageAction {
     ToggleLoop,
     ToggleControls,
     CopyVideoFrame,
+    SaveVideoFrame,
     Print,
 }
 
@@ -205,22 +211,6 @@ pub fn opens_from_page(url: &str, page: Option<&str>) -> bool {
     }
 }
 
-pub fn selection_label(text: &str) -> String {
-    let line = collapsed(text);
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= LABEL_LIMIT {
-        return line;
-    }
-    let end = chars[..LABEL_LIMIT]
-        .iter()
-        .rposition(|c| *c == ' ')
-        .filter(|at| *at > LABEL_SOFT_CUT)
-        .unwrap_or(LABEL_LIMIT);
-    let mut label: String = chars[..end].iter().collect();
-    label.push('…');
-    label
-}
-
 impl Target {
     fn opener_page(&self) -> Option<String> {
         self.link_frame.clone().or_else(|| self.page.clone())
@@ -304,7 +294,7 @@ fn item(title: impl Into<String>, act: Act) -> Entry {
     }
 }
 
-fn open(title: &str, url: &Option<String>, place: LinkPlace, page: Option<&str>) -> Entry {
+fn open(title: &str, url: &Option<String>, place: OpenMode, page: Option<&str>) -> Entry {
     let url = url.clone().unwrap_or_default();
     Entry::Item {
         title: title.into(),
@@ -378,20 +368,15 @@ impl Builder<'_> {
         self.push(open(
             "Open Link in New Tab",
             link,
-            LinkPlace::Background,
+            OpenMode::Background,
             page,
         ));
-        self.push(open(
-            "Open Link in Split View",
-            link,
-            LinkPlace::Split,
-            page,
-        ));
+        self.push(open("Open Link in Split View", link, OpenMode::Split, page));
         self.push(Entry::Submenu {
             title: "Open Link in",
             children: vec![
-                open("New Window", link, LinkPlace::Window, page),
-                open("Incognito Window", link, LinkPlace::Incognito, page),
+                open("New Window", link, OpenMode::Window, page),
+                open("Incognito Window", link, OpenMode::Incognito, page),
             ],
         });
         self.separate();
@@ -408,7 +393,7 @@ impl Builder<'_> {
         self.push(open(
             "Open Image in New Tab",
             image,
-            LinkPlace::Background,
+            OpenMode::Background,
             page,
         ));
         let save = self.take("DownloadImage", Some("Save Image As…"));
@@ -441,9 +426,15 @@ impl Builder<'_> {
         self.push(open(
             &format!("Open {noun} in New Tab"),
             media,
-            LinkPlace::Background,
+            OpenMode::Background,
             page,
         ));
+        if video {
+            self.push(item(
+                "Save Video Frame As…",
+                Act::Page(PageAction::SaveVideoFrame),
+            ));
+        }
         let save = self.take(
             "DownloadMedia",
             Some(if video {
@@ -585,6 +576,16 @@ impl Builder<'_> {
         });
         self.push(item("Reload", Act::Command(MenuCommand::Reload)));
         self.separate();
+        self.push(Entry::Item {
+            title: "Save As…".into(),
+            act: Act::Command(MenuCommand::SavePage),
+            enabled: self
+                .target
+                .page
+                .as_deref()
+                .is_some_and(super::page_file::saves_page),
+            checked: None,
+        });
         self.push(item("Print…", Act::Page(PageAction::Print)));
         self.share(ShareKind::Page);
     }
@@ -619,8 +620,21 @@ pub fn build(target: &Target) -> Vec<Entry> {
         }
     }
     b.separate();
-    let inspect = b.take("InspectElement", Some("Inspect"));
-    b.add(inspect);
+    if !target.editable && target.is_plain_page() {
+        b.push(Entry::Item {
+            title: "View Page Source".into(),
+            act: Act::Command(MenuCommand::ViewSource),
+            enabled: target
+                .page
+                .as_deref()
+                .is_some_and(crate::history_sync::is_web_page_url),
+            checked: None,
+        });
+    }
+    let inspect = b
+        .take("InspectElement", Some("Inspect"))
+        .unwrap_or_else(|| item("Inspect", Act::Command(MenuCommand::Inspect)));
+    b.push(inspect);
     if !target.selection.is_empty()
         && let Some(speech) = b.take("SpeechMenu", Some("Speech"))
     {
@@ -649,7 +663,7 @@ pub const FIND_MEDIA: &str = "const at = document.elementFromPoint(x, y)?.closes
 pub const MEDIA_FLAGS: &str = "return [m.loop, m.controls];";
 pub const TOGGLE_LOOP: &str = "m.loop = !m.loop; return m.loop;";
 pub const TOGGLE_CONTROLS: &str = "m.controls = !m.controls; return m.controls;";
-pub const FRAME_CAPTURE: &str = "if (!m.videoWidth) return null; const c = document.createElement('canvas'); c.width = m.videoWidth; c.height = m.videoHeight; c.getContext('2d').drawImage(m, 0, 0); try { return c.toDataURL('image/png'); } catch (e) { return null; }";
+pub const FRAME_CAPTURE: &str = "if (!m.videoWidth || !m.videoHeight) return null; const c = document.createElement('canvas'); c.width = m.videoWidth; c.height = m.videoHeight; const g = c.getContext('2d'); if (!g) return null; try { g.drawImage(m, 0, 0); return c.toDataURL('image/png'); } catch (e) { return null; }";
 
 pub fn media_script(point: (f64, f64), src: &str, body: &str) -> String {
     let coordinate = |v: f64| if v.is_finite() { v } else { 0.0 };
@@ -661,10 +675,66 @@ pub fn media_script(point: (f64, f64), src: &str, body: &str) -> String {
     )
 }
 
+pub fn frame_file_name(media: &str) -> String {
+    let stem = crate::context_menu_share::file_stem(Some(media))
+        .unwrap_or_else(|| "Video Frame".to_owned());
+    format!("{stem}.png")
+}
+
 pub fn png_of_data_url(url: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     let data = url.strip_prefix("data:image/png;base64,")?;
-    base64::engine::general_purpose::STANDARD.decode(data).ok()
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+}
+
+pub(crate) fn finish_video_frame_capture(
+    data_url: Option<&str>,
+    on_frame: impl FnOnce(Vec<u8>),
+    on_unavailable: impl FnOnce(),
+) -> bool {
+    if let Some(bytes) = data_url.and_then(png_of_data_url) {
+        on_frame(bytes);
+        true
+    } else {
+        ardia_telemetry::counts::count("webkit_video_frame_save_failures");
+        log::info!("[webkit] video frame unavailable for save");
+        on_unavailable();
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveFrameOutcome {
+    Canceled,
+    Saved,
+    Failed,
+}
+
+pub(crate) fn finish_video_frame_save<T, E>(
+    confirmed_target: Option<T>,
+    write: impl FnOnce(&T) -> Result<(), E>,
+    on_saved: impl FnOnce(&T),
+    on_failed: impl FnOnce(E),
+) -> SaveFrameOutcome {
+    let Some(target) = confirmed_target else {
+        return SaveFrameOutcome::Canceled;
+    };
+    match write(&target) {
+        Ok(()) => {
+            ardia_telemetry::counts::count("webkit_video_frames_saved");
+            on_saved(&target);
+            SaveFrameOutcome::Saved
+        }
+        Err(error) => {
+            ardia_telemetry::counts::count("webkit_video_frame_save_failures");
+            log::info!("[webkit] video frame not saved");
+            on_failed(error);
+            SaveFrameOutcome::Failed
+        }
+    }
 }
 
 pub fn pick_label(pick: &str) -> Option<&str> {
@@ -674,58 +744,17 @@ pub fn pick_label(pick: &str) -> Option<&str> {
 
 impl crate::coordinator::AppCoordinator {
     pub(crate) fn on_webkit_menu(&self, listed: &ardia_state::tabs::Tab, command: MenuCommand) {
-        use ardia_state::actions::{Action, NewTab};
-        use ardia_state::windows::WindowKind;
+        use ardia_state::actions::Action;
+        use ardia_state::windows::ToastKind;
         use ardia_ui::host::UiHost;
-        ardia_telemetry::counts::count("webkit_context_menu_items_used");
+        if !matches!(command, MenuCommand::VideoFrameSaveFailed(_)) {
+            ardia_telemetry::counts::count("webkit_context_menu_items_used");
+        }
         let window = listed.window_id.clone();
         let tab = listed.id.clone();
-        let new_tab = |url: String| Action::NewTab {
-            window: window.clone(),
-            tab: NewTab {
-                url: Some(url),
-                profile: Some(listed.profile_id.clone()),
-                opener: Some(tab.clone()),
-                background: true,
-                ..NewTab::default()
-            },
-        };
-        let action = match command {
-            MenuCommand::Open { url, place } => match place {
-                LinkPlace::Background => new_tab(url),
-                LinkPlace::Split => {
-                    let shown = self
-                        .store()
-                        .snapshot()
-                        .active_tab(window.as_str())
-                        .is_some_and(|active| active.id == tab);
-                    if !shown {
-                        self.dispatch_quietly(Action::ActivateTab { tab: tab.clone() });
-                    }
-                    Action::OpenSplitPane {
-                        window: window.clone(),
-                        side: ardia_state::splits::SplitSide::Right,
-                        url: Some(url),
-                    }
-                }
-                LinkPlace::Window if !listed.is_incognito() => Action::OpenWindow {
-                    kind: WindowKind::Main,
-                    profile: Some(listed.profile_id.clone()),
-                    url: Some(url),
-                    frame: None,
-                },
-                LinkPlace::Window | LinkPlace::Incognito => Action::OpenWindow {
-                    kind: WindowKind::Incognito,
-                    profile: None,
-                    url: Some(url),
-                    frame: None,
-                },
-            },
-            MenuCommand::Search {
-                text,
-                engine,
-                background,
-            } => {
+        let (url, mode) = match command {
+            MenuCommand::Open { url, place } => (url, place),
+            MenuCommand::Search { text, engine, mode } => {
                 let state = self.store().snapshot();
                 let named = if engine.is_empty() {
                     Some(state.default_search_engine())
@@ -736,14 +765,7 @@ impl crate::coordinator::AppCoordinator {
                     log::debug!("a WebKit menu search named an engine that's gone");
                     return;
                 };
-                let url = named.search_url(&text);
-                match new_tab(url) {
-                    Action::NewTab { window, tab: made } => Action::NewTab {
-                        window,
-                        tab: NewTab { background, ..made },
-                    },
-                    other => other,
-                }
+                (named.search_url(&text), mode)
             }
             MenuCommand::Share(share) => {
                 self.share_from_tab_menu(&tab, &share);
@@ -761,11 +783,57 @@ impl crate::coordinator::AppCoordinator {
                 self.reload(tab, false);
                 return;
             }
+            MenuCommand::SavePage => {
+                self.run_webkit_menu_page_command(&tab, ardia_ui::PageCommand::SavePage);
+                return;
+            }
+            MenuCommand::ViewSource => {
+                self.run_webkit_menu_page_command(&tab, ardia_ui::PageCommand::ViewSource);
+                return;
+            }
+            MenuCommand::Inspect => {
+                let _ = crate::app_commands::show_web_inspector(
+                    &tab,
+                    super::page_file::InspectorPanel::Inspect,
+                );
+                return;
+            }
+            MenuCommand::VideoFrameSaveFailed(failure) => {
+                let toast = ardia_ui::popovers::toast::toast(
+                    failure.message(),
+                    ToastKind::Error,
+                    None,
+                    ardia_state::store::now_ms(),
+                );
+                self.dispatch_quietly(Action::PushToast { window, toast });
+                self.mark_dirty();
+                return;
+            }
         };
-        if let Err(problem) = self.dispatch_action(action) {
-            log::debug!("a WebKit menu item didn't run: {problem}");
+        if mode == OpenMode::Split
+            && !self
+                .store()
+                .snapshot()
+                .active_tab(window.as_str())
+                .is_some_and(|active| active.id == tab)
+        {
+            self.dispatch_quietly(Action::ActivateTab { tab });
+        }
+        if let Some(me) = self.weak().upgrade() {
+            let host: std::sync::Arc<dyn UiHost> = me;
+            ardia_ui::pages::bookmarks::open::open_url(&host, &window, &url, mode);
         }
         self.mark_dirty();
+    }
+
+    fn run_webkit_menu_page_command(
+        &self,
+        tab: &ardia_state::TabId,
+        command: ardia_ui::PageCommand,
+    ) {
+        if let Err(problem) = self.run_page_command(tab, command) {
+            log::debug!("a WebKit menu page command didn't run: {problem}");
+        }
     }
 }
 
@@ -773,7 +841,7 @@ impl crate::coordinator::AppCoordinator {
 pub(crate) mod mac {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::ffi::{CStr, c_void};
+    use std::ffi::CStr;
     use std::rc::Rc;
 
     use block2::RcBlock;
@@ -789,12 +857,15 @@ pub(crate) mod mac {
     use serde_json::{Value, json};
 
     use super::{
-        Act, Entry, MediaKind, MenuCommand, PageAction, Target, build, media_script,
-        opens_from_page, pick_label, png_of_data_url, search_engine, test_file, titles,
+        Act, Entry, MediaKind, MenuCommand, OpenMode, PageAction, Target, VideoFrameFailure, build,
+        finish_video_frame_capture, finish_video_frame_save, frame_file_name, media_script,
+        opens_from_page, pick_label, png_of_data_url, test_file, titles,
     };
     use crate::webkit::answer::Answer;
 
     const NATIVE_PREFIX: &str = "WKMenuItemIdentifier";
+    const SHIFT_KEY: usize = 1 << 17;
+    const OPTION_KEY: usize = 1 << 19;
     const COMMAND_KEY: usize = 1 << 20;
 
     pub(crate) type Emit = Rc<dyn Fn(MenuCommand)>;
@@ -893,17 +964,19 @@ pub(crate) mod mac {
         std::env::var("ARDIA_BACKGROUND").is_ok_and(|v| !v.is_empty() && v != "0")
     }
 
-    fn command_held() -> bool {
-        unsafe {
+    fn held_open_mode() -> OpenMode {
+        let flags: usize = unsafe {
             let app: Option<Retained<AnyObject>> =
                 msg_send![class!(NSApplication), sharedApplication];
             let event: Option<Retained<AnyObject>> =
                 app.and_then(|app| msg_send![&*app, currentEvent]);
-            event.is_some_and(|event| {
-                let flags: usize = msg_send![&*event, modifierFlags];
-                flags & COMMAND_KEY != 0
-            })
-        }
+            event.map_or(0, |event| msg_send![&*event, modifierFlags])
+        };
+        ardia_ui::site::selection_open_mode(
+            flags & COMMAND_KEY != 0,
+            flags & SHIFT_KEY != 0,
+            flags & OPTION_KEY != 0,
+        )
     }
 
     fn general_pasteboard() -> Option<Retained<AnyObject>> {
@@ -976,54 +1049,146 @@ pub(crate) mod mac {
         }
     }
 
-    fn print(ctx: &Ctx) {
-        if background() {
-            log::info!("[webkit] print panel (background mode, not shown)");
-            return;
-        }
-        let Some(web) = ctx.web.load() else {
-            return;
-        };
-        unsafe {
-            let info: Retained<AnyObject> = msg_send![class!(NSPrintInfo), sharedPrintInfo];
-            let operation: Retained<AnyObject> =
-                msg_send![&*web, printOperationWithPrintInfo: &*info];
-            let view: Option<Retained<AnyObject>> = msg_send![&*operation, view];
-            let bounds: NSRect = msg_send![&*web, bounds];
-            if let Some(view) = view {
-                let _: () = msg_send![&*view, setFrame: bounds];
-            }
-            let window: Option<Retained<AnyObject>> = msg_send![&*web, window];
-            match window {
-                Some(window) => {
-                    let _: () = msg_send![
-                        &*operation,
-                        runOperationModalForWindow: &*window,
-                        delegate: Option::<&AnyObject>::None,
-                        didRunSelector: Option::<Sel>::None,
-                        contextInfo: std::ptr::null_mut::<c_void>()
-                    ];
-                }
-                None => {
-                    let _: bool = msg_send![&*operation, runOperation];
-                }
-            }
-        }
+    pub(super) fn captured_data_url(value: Option<Retained<AnyObject>>) -> Option<String> {
+        value
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|v| v.to_string())
     }
 
+    fn save_frame(
+        web: Option<Retained<WKWebView>>,
+        name: &str,
+        bytes: &[u8],
+        page: Option<&str>,
+        emit: Emit,
+    ) {
+        if background() {
+            log::info!(
+                "[webkit] save panel (background mode, not shown): {name}, {} bytes",
+                bytes.len()
+            );
+            return;
+        }
+        let Some(web) = web else {
+            return;
+        };
+        let window: Option<Retained<AnyObject>> = unsafe { msg_send![&*web, window] };
+        let Some(window) = window else {
+            return;
+        };
+        let private = unsafe {
+            let configuration: Retained<AnyObject> = msg_send![&*web, configuration];
+            let store: Retained<AnyObject> = msg_send![&*configuration, websiteDataStore];
+            let persistent: bool = msg_send![&*store, isPersistent];
+            !persistent
+        };
+        let source = page.unwrap_or_default().to_owned();
+        let data = NSData::with_bytes(bytes);
+        unsafe {
+            let panel: Retained<AnyObject> = msg_send![class!(NSSavePanel), savePanel];
+            let _: () = msg_send![&*panel, setNameFieldStringValue: &*NSString::from_str(name)];
+            if let Some(png) = objc2_uniform_type_identifiers::UTType::typeWithIdentifier(
+                &NSString::from_str("public.png"),
+            ) {
+                let types = objc2_foundation::NSArray::from_retained_slice(&[png]);
+                let _: () = msg_send![&*panel, setAllowedContentTypes: &*types];
+            }
+            let keep = panel.clone();
+            let sheet_window = window.clone();
+            let carried = crate::counted::carried();
+            let block = RcBlock::new(move |response: isize| {
+                let _counting = carried.enter();
+                let target = if response == 1 {
+                    let url: Option<Retained<objc2_foundation::NSURL>> = msg_send![&*keep, URL];
+                    url
+                } else {
+                    None
+                };
+                finish_video_frame_save(
+                    target,
+                    |url| {
+                        let mut error: *mut NSError = std::ptr::null_mut();
+                        let written: bool = msg_send![
+                            &*data,
+                            writeToURL: &**url,
+                            options: 1usize,
+                            error: std::ptr::addr_of_mut!(error)
+                        ];
+                        if written {
+                            Ok(())
+                        } else {
+                            Err(Retained::retain(error))
+                        }
+                    },
+                    |url| {
+                        if let Some(path) = url.path() {
+                            crate::webkit::downloads::mark_downloaded(
+                                std::path::Path::new(&path.to_string()),
+                                &source,
+                                None,
+                                private,
+                            );
+                        }
+                    },
+                    |error| {
+                        if let Some(error) = error {
+                            let _: bool = msg_send![&*sheet_window, presentError: &*error];
+                        } else {
+                            emit(MenuCommand::VideoFrameSaveFailed(
+                                VideoFrameFailure::WriteFailed,
+                            ));
+                        }
+                    },
+                );
+            });
+            let _: () = msg_send![
+                &*panel,
+                beginSheetModalForWindow: &*window,
+                completionHandler: &*block
+            ];
+        }
+    }
     fn page_action(ctx: &Ctx, action: PageAction) {
         match action {
             PageAction::ToggleLoop => run_media(ctx, super::TOGGLE_LOOP, |_| {}),
             PageAction::ToggleControls => run_media(ctx, super::TOGGLE_CONTROLS, |_| {}),
             PageAction::CopyVideoFrame => run_media(ctx, super::FRAME_CAPTURE, |value| {
-                let url = value
-                    .and_then(|v| v.downcast::<NSString>().ok())
-                    .map(|v| v.to_string());
+                let url = captured_data_url(value);
                 if let Some(bytes) = url.as_deref().and_then(png_of_data_url) {
                     write_png(&bytes);
                 }
             }),
-            PageAction::Print => print(ctx),
+            PageAction::SaveVideoFrame => {
+                let web = ctx.web.clone();
+                let page = ctx.page.clone();
+                let emit = Rc::clone(&ctx.emit);
+                let name = frame_file_name(&ctx.media);
+                run_media(ctx, super::FRAME_CAPTURE, move |value| {
+                    let url = captured_data_url(value);
+                    finish_video_frame_capture(
+                        url.as_deref(),
+                        |bytes| {
+                            save_frame(
+                                web.load(),
+                                &name,
+                                &bytes,
+                                page.as_deref(),
+                                Rc::clone(&emit),
+                            );
+                        },
+                        || {
+                            emit(MenuCommand::VideoFrameSaveFailed(
+                                VideoFrameFailure::Unavailable,
+                            ));
+                        },
+                    );
+                })
+            }
+            PageAction::Print => {
+                if let Some(web) = ctx.web.load() {
+                    crate::webkit::page_file::print_web(&web);
+                }
+            }
         }
     }
 
@@ -1042,7 +1207,7 @@ pub(crate) mod mac {
                 (ctx.emit)(MenuCommand::Search {
                     text: text.clone(),
                     engine: engine.clone(),
-                    background: command_held(),
+                    mode: held_open_mode(),
                 });
             }),
             Act::CopyAddress(url) => Box::new(move || {
@@ -1287,12 +1452,13 @@ pub(crate) mod mac {
     }
 
     fn target_of(web: &WKWebView, proposed: &NSMenu, element: &AnyObject) -> (Target, (f64, f64)) {
-        let (engine_id, engine_name) = search_engine();
+        let engine = crate::webkit::notifications::coordinator()
+            .map(|c| c.store().snapshot().default_search_engine());
         let hit = value(element, c"hitTestResult");
         let hit = hit.as_deref();
         let mut target = Target {
-            search_engine: engine_name,
-            search_engine_id: engine_id,
+            search_engine: engine.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
+            search_engine_id: engine.map(|e| e.id).unwrap_or_default(),
             native: proposed
                 .itemArray()
                 .iter()
@@ -1462,7 +1628,7 @@ mod tests {
                 "Open Link in Split View",
                 Act::Command(MenuCommand::Open {
                     url: "https://example.com/next".into(),
-                    place: LinkPlace::Split
+                    place: OpenMode::Split
                 })
             )
         );
@@ -1493,6 +1659,239 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_hostile_inputs_give_a_plain_png_name_and_decode_only_png_data_urls() {
+        for value in crate::control_ops::tests::shared_hostile_values() {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            for media in [text.to_owned(), format!("https://v.example/{text}")] {
+                let name = frame_file_name(&media);
+                let stem = name.strip_suffix(".png").expect("a png name");
+                assert!(!stem.is_empty(), "{media:?}");
+                assert!(!stem.starts_with('.'), "{name:?}");
+                assert!(stem.chars().count() <= 80, "{name:?}");
+                assert!(
+                    !stem
+                        .chars()
+                        .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control()),
+                    "{name:?}"
+                );
+            }
+            if png_of_data_url(text).is_some() {
+                assert!(text.starts_with("data:image/png;base64,"), "{text:?}");
+            }
+        }
+        assert_eq!(
+            frame_file_name("https://v.example/a/My%20Clip.mp4"),
+            "My Clip.png"
+        );
+        assert_eq!(
+            frame_file_name("blob:https://v.example/1234"),
+            "Video Frame.png"
+        );
+        assert_eq!(
+            png_of_data_url("data:image/png;base64,AAEC"),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(png_of_data_url("data:image/png;base64,"), None);
+    }
+
+    #[test]
+    fn save_video_frame_reports_unavailable_capture_and_never_opens_save_sheet() {
+        use ardia_state::windows::ToastKind;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let _telemetry = crate::telemetry::test_client::start_isolated(true);
+        let consent = ardia_telemetry::consent_now();
+        let taken = || ardia_telemetry::counts::take(consent.as_ref());
+        let count_of = |counts: &serde_json::Map<String, Value>, name: &str| {
+            counts.get(name).and_then(Value::as_u64).unwrap_or(0)
+        };
+        let (app, window) = menu_app("bb8-frame-fail");
+        let listed = app
+            .store()
+            .snapshot()
+            .active_tab(window.as_str())
+            .expect("a tab")
+            .as_ref()
+            .clone();
+        taken();
+
+        for bad in [
+            None,
+            Some(""),
+            Some("data:,"),
+            Some("data:image/png;base64,"),
+            Some("data:image/jpeg;base64,AAEC"),
+            Some("data:image/png;base64,not*base64"),
+        ] {
+            let mut opened = false;
+            let captured = finish_video_frame_capture(
+                bad,
+                |_| opened = true,
+                || {
+                    app.on_webkit_menu(
+                        &listed,
+                        MenuCommand::VideoFrameSaveFailed(VideoFrameFailure::Unavailable),
+                    );
+                },
+            );
+            assert!(!captured, "{bad:?}");
+            assert!(!opened, "{bad:?} must not open the save sheet");
+            let counts = taken();
+            assert_eq!(
+                count_of(&counts, "webkit_video_frame_save_failures"),
+                1,
+                "{bad:?}"
+            );
+            assert_eq!(count_of(&counts, "webkit_video_frames_saved"), 0, "{bad:?}");
+            assert_eq!(
+                count_of(&counts, "webkit_context_menu_items_used"),
+                0,
+                "{bad:?} must not double-count menu item usage"
+            );
+            let state = app.store().snapshot();
+            let toast = state.windows[&window]
+                .chrome
+                .toasts
+                .back()
+                .expect("a failure toast");
+            assert_eq!(toast.kind, ToastKind::Error, "{bad:?}");
+            assert_eq!(toast.message, VIDEO_FRAME_UNAVAILABLE, "{bad:?}");
+        }
+
+        let toasts_before = app.store().snapshot().windows[&window].chrome.toasts.len();
+        let mut received = None;
+        let mut notified = false;
+        assert!(finish_video_frame_capture(
+            Some("data:image/png;base64,AAEC"),
+            |bytes| received = Some(bytes),
+            || notified = true,
+        ));
+        assert_eq!(received, Some(vec![0, 1, 2]));
+        assert!(!notified);
+        let counts = taken();
+        assert_eq!(count_of(&counts, "webkit_video_frame_save_failures"), 0);
+        assert_eq!(
+            app.store().snapshot().windows[&window].chrome.toasts.len(),
+            toasts_before
+        );
+    }
+
+    #[test]
+    fn video_frame_save_outcome_tracks_cancel_write_and_failure() {
+        use ardia_state::windows::ToastKind;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let _telemetry = crate::telemetry::test_client::start_isolated(true);
+        let consent = ardia_telemetry::consent_now();
+        let taken = || ardia_telemetry::counts::take(consent.as_ref());
+        let count_of = |counts: &serde_json::Map<String, Value>, name: &str| {
+            counts.get(name).and_then(Value::as_u64).unwrap_or(0)
+        };
+        let (app, window) = menu_app("bb8-frame-save");
+        let listed = app
+            .store()
+            .snapshot()
+            .active_tab(window.as_str())
+            .expect("a tab")
+            .as_ref()
+            .clone();
+        taken();
+
+        let mut wrote = false;
+        let mut marked = None;
+        let mut failed = false;
+        let canceled = finish_video_frame_save::<std::path::PathBuf, std::io::Error>(
+            None,
+            |_| {
+                wrote = true;
+                Ok(())
+            },
+            |path| marked = Some(path.clone()),
+            |_| failed = true,
+        );
+        assert_eq!(canceled, SaveFrameOutcome::Canceled);
+        assert!(!wrote);
+        assert!(marked.is_none());
+        assert!(!failed);
+        let counts = taken();
+        assert_eq!(count_of(&counts, "webkit_video_frames_saved"), 0);
+        assert_eq!(count_of(&counts, "webkit_video_frame_save_failures"), 0);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("Clip.png");
+        let png = vec![0x89, b'P', b'N', b'G'];
+        let saved = finish_video_frame_save(
+            Some(dest.clone()),
+            |path| std::fs::write(path, &png),
+            |path| marked = Some(path.clone()),
+            |_| failed = true,
+        );
+        assert_eq!(saved, SaveFrameOutcome::Saved);
+        assert_eq!(marked.as_ref(), Some(&dest));
+        assert!(!failed);
+        assert_eq!(std::fs::read(&dest).expect("written png"), png);
+        let counts = taken();
+        assert_eq!(count_of(&counts, "webkit_video_frames_saved"), 1);
+        assert_eq!(count_of(&counts, "webkit_video_frame_save_failures"), 0);
+
+        let missing_dir = dir.path().join("missing").join("Clip.png");
+        marked = None;
+        let write_failed = finish_video_frame_save(
+            Some(missing_dir),
+            |path| std::fs::write(path, &png),
+            |path| marked = Some(path.clone()),
+            |_| {
+                failed = true;
+                app.on_webkit_menu(
+                    &listed,
+                    MenuCommand::VideoFrameSaveFailed(VideoFrameFailure::WriteFailed),
+                );
+            },
+        );
+        assert_eq!(write_failed, SaveFrameOutcome::Failed);
+        assert!(marked.is_none());
+        assert!(failed);
+        let counts = taken();
+        assert_eq!(count_of(&counts, "webkit_video_frames_saved"), 0);
+        assert_eq!(count_of(&counts, "webkit_video_frame_save_failures"), 1);
+        assert_eq!(count_of(&counts, "webkit_context_menu_items_used"), 0);
+        let state = app.store().snapshot();
+        let toast = state.windows[&window]
+            .chrome
+            .toasts
+            .back()
+            .expect("a write failure toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(toast.message, VIDEO_FRAME_WRITE_FAILED);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn captured_data_url_treats_null_and_non_strings_as_unavailable() {
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSNumber, NSString};
+
+        let null: Retained<AnyObject> = unsafe { objc2::msg_send![objc2::class!(NSNull), null] };
+        assert_eq!(super::mac::captured_data_url(Some(null)), None);
+        assert_eq!(super::mac::captured_data_url(None), None);
+        let number: Retained<AnyObject> =
+            NSNumber::new_bool(false).into_super().into_super().into();
+        assert_eq!(super::mac::captured_data_url(Some(number)), None);
+        let text: Retained<AnyObject> = NSString::from_str("data:image/png;base64,AAEC")
+            .into_super()
+            .into();
+        assert_eq!(
+            super::mac::captured_data_url(Some(text)),
+            Some("data:image/png;base64,AAEC".to_owned())
+        );
+        assert!(FRAME_CAPTURE.contains("!m.videoWidth || !m.videoHeight"));
+        assert!(FRAME_CAPTURE.contains("try { g.drawImage(m, 0, 0); return c.toDataURL('image/png'); } catch (e) { return null; }"));
+    }
+
+    #[test]
     fn a_video_gets_the_media_items() {
         let target = Target {
             media: Some("https://example.com/v.mp4".into()),
@@ -1508,7 +1907,7 @@ mod tests {
         let menu = build(&target);
         assert_eq!(
             titles(&menu),
-            "Loop | Show All Controls | Open Video in New Tab | Save Video As… | Copy Video Frame | Copy Video Address | Picture in Picture | Share… | Inspect"
+            "Loop | Show All Controls | Open Video in New Tab | Save Video Frame As… | Save Video As… | Copy Video Frame | Copy Video Address | Picture in Picture | Share… | Inspect"
         );
         assert!(matches!(
             menu[0],
@@ -1570,7 +1969,7 @@ mod tests {
         let menu = build(&target);
         assert_eq!(
             titles(&menu),
-            "Emoji & Symbols | Undo | Redo | Cut | Copy | Paste | Paste and Match Style | Select All | Print… | Writing Direction"
+            "Emoji & Symbols | Undo | Redo | Cut | Copy | Paste | Paste and Match Style | Select All | Print… | Writing Direction | Inspect"
         );
         assert!(menu.contains(&responder("Redo", c"redo:", false)));
         assert!(menu.contains(&Entry::Native {
@@ -1589,7 +1988,7 @@ mod tests {
         let menu = build(&target);
         assert_eq!(
             titles(&menu),
-            "Back | Forward | Reload | Print… | Share… | Inspect"
+            "Back | Forward | Reload | Save As… | Print… | Share… | View Page Source | Inspect"
         );
         assert!(matches!(&menu[1], Entry::Item { enabled: false, .. }));
         let local = Target {
@@ -1598,7 +1997,15 @@ mod tests {
         };
         assert_eq!(
             titles(&build(&local)),
-            "Back | Forward | Reload | Print… | Inspect"
+            "Back | Forward | Reload | Save As… | Print… | View Page Source | Inspect"
+        );
+        let uninspectable = Target {
+            native: Vec::new(),
+            ..page()
+        };
+        assert_eq!(
+            build(&uninspectable).last(),
+            Some(&item("Inspect", Act::Command(MenuCommand::Inspect)))
         );
     }
 
@@ -1619,17 +2026,6 @@ mod tests {
             "file:///tmp/b.html",
             Some("file:///tmp/a.html")
         ));
-    }
-
-    #[test]
-    fn long_selections_are_cut_at_a_word() {
-        assert_eq!(selection_label("short"), "short");
-        let long = "the quick brown fox jumps over the lazy dog and keeps running far away";
-        let label = selection_label(long);
-        assert_eq!(label, "the quick brown fox jumps over the lazy dog and…");
-        assert!(label.chars().count() <= LABEL_LIMIT + 1);
-        let word = "x".repeat(80);
-        assert_eq!(selection_label(&word).chars().count(), LABEL_LIMIT + 1);
     }
 
     #[test]
@@ -1736,63 +2132,77 @@ mod tests {
 
         let _scope = crate::control_scope::ControlScope::isolated();
         let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-        let (app, window) = menu_app("bb8-split");
-        let left = app
-            .dispatch_action(Action::NewTab {
+        let search = MenuCommand::Search {
+            text: "rust".into(),
+            engine: String::new(),
+            mode: OpenMode::Split,
+        };
+        let link = MenuCommand::Open {
+            url: "https://linked.example/".into(),
+            place: OpenMode::Split,
+        };
+        for (label, command) in [("bb8-split", link), ("bb8-split-search", search)] {
+            let (app, window) = menu_app(label);
+            let opened = match &command {
+                MenuCommand::Search { text, .. } => app
+                    .store()
+                    .snapshot()
+                    .default_search_engine()
+                    .search_url(text),
+                MenuCommand::Open { url, .. } => url.clone(),
+                _ => unreachable!(),
+            };
+            let left = app
+                .dispatch_action(Action::NewTab {
+                    window: window.clone(),
+                    tab: NewTab {
+                        url: Some("https://left.example/".into()),
+                        ..NewTab::default()
+                    },
+                })
+                .expect("tab")
+                .tab
+                .expect("made");
+            app.dispatch_action(Action::ActivateTab { tab: left.clone() })
+                .expect("shown");
+            app.dispatch_action(Action::OpenSplitPane {
                 window: window.clone(),
-                tab: NewTab {
-                    url: Some("https://left.example/".into()),
-                    ..NewTab::default()
-                },
+                side: SplitSide::Right,
+                url: Some("https://right.example/".into()),
             })
-            .expect("tab")
-            .tab
-            .expect("made");
-        app.dispatch_action(Action::ActivateTab { tab: left.clone() })
-            .expect("shown");
-        app.dispatch_action(Action::OpenSplitPane {
-            window: window.clone(),
-            side: SplitSide::Right,
-            url: Some("https://right.example/".into()),
-        })
-        .expect("split");
-        let state = app.store().snapshot();
-        let right = state
-            .active_tab(window.as_str())
-            .expect("right pane")
-            .id
-            .clone();
-        assert_ne!(right, left, "the new right pane is the one shown");
+            .expect("split");
+            let state = app.store().snapshot();
+            let right = state
+                .active_tab(window.as_str())
+                .expect("right pane")
+                .id
+                .clone();
+            assert_ne!(right, left, "the new right pane is the one shown");
 
-        let listed = state.tab(left.as_str()).expect("left").as_ref().clone();
-        app.on_webkit_menu(
-            &listed,
-            MenuCommand::Open {
-                url: "https://linked.example/".into(),
-                place: LinkPlace::Split,
-            },
-        );
-        let state = app.store().snapshot();
-        let split = state.split_of(left.as_str()).expect("still split");
-        let order: Vec<String> = split
-            .tab_ids()
-            .iter()
-            .map(|id| {
-                state
-                    .tab(id.as_str())
-                    .map(|t| t.url.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
-        assert_eq!(
-            order,
-            [
-                "https://left.example/",
-                "https://linked.example/",
-                "https://right.example/"
-            ],
-            "the link opens right beside the pane whose page was right-clicked"
-        );
+            let listed = state.tab(left.as_str()).expect("left").as_ref().clone();
+            app.on_webkit_menu(&listed, command);
+            let state = app.store().snapshot();
+            let split = state.split_of(left.as_str()).expect("still split");
+            let order: Vec<String> = split
+                .tab_ids()
+                .iter()
+                .map(|id| {
+                    state
+                        .tab(id.as_str())
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    "https://left.example/".to_owned(),
+                    opened,
+                    "https://right.example/".to_owned()
+                ],
+                "{label} opens right beside the pane whose page was right-clicked"
+            );
+        }
     }
 
     #[test]
@@ -1878,7 +2288,7 @@ mod tests {
             MenuCommand::Search {
                 text: "rust".into(),
                 engine: other.id.clone(),
-                background: false,
+                mode: OpenMode::Foreground,
             },
         );
         let state = app.store().snapshot();
@@ -1912,7 +2322,7 @@ mod tests {
             MenuCommand::Search {
                 text: "rust".into(),
                 engine: "removed-engine".into(),
-                background: false,
+                mode: OpenMode::Foreground,
             },
         );
         assert_eq!(

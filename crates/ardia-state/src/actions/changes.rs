@@ -117,9 +117,33 @@ pub(crate) fn settle_cast_popovers<'a>(
     changed
 }
 
+const SMALL_UNIQUE: usize = 16;
+
 pub(super) fn push_unique<T: PartialEq + Clone>(list: &mut Vec<T>, id: &T) {
     if !list.contains(id) {
         list.push(id.clone());
+    }
+}
+
+pub(super) fn extend_unique<'a, T: Eq + std::hash::Hash + Clone + 'a>(
+    list: &mut Vec<T>,
+    items: impl IntoIterator<Item = &'a T>,
+) {
+    let mut seen: Option<HashSet<T>> = None;
+    for item in items {
+        if let Some(set) = &mut seen {
+            if set.insert(item.clone()) {
+                list.push(item.clone());
+            }
+        } else if list.len() >= SMALL_UNIQUE {
+            let mut set: HashSet<T> = list.iter().cloned().collect();
+            if set.insert(item.clone()) {
+                list.push(item.clone());
+            }
+            seen = Some(set);
+        } else if !list.contains(item) {
+            list.push(item.clone());
+        }
     }
 }
 
@@ -140,25 +164,43 @@ impl ChangeSet {
         before: &crate::state::BrowserState,
         after: &crate::state::BrowserState,
     ) {
-        for (id, tab) in after.tabs.iter() {
-            if before
-                .tabs
-                .get(id)
-                .is_none_or(|was| !std::sync::Arc::ptr_eq(was, tab))
-            {
-                self.note(Topics::TABS, false);
-                push_unique(&mut self.tabs, id);
-            }
+        let mut any_tab = false;
+        extend_unique(
+            &mut self.tabs,
+            after.tabs.iter().filter_map(|(id, tab)| {
+                let changed = before
+                    .tabs
+                    .get(id)
+                    .is_none_or(|was| !std::sync::Arc::ptr_eq(was, tab));
+                if changed {
+                    any_tab = true;
+                    Some(id)
+                } else {
+                    None
+                }
+            }),
+        );
+        if any_tab {
+            self.note(Topics::TABS, false);
         }
-        for (id, window) in after.windows.iter() {
-            if before
-                .windows
-                .get(id)
-                .is_none_or(|was| !std::sync::Arc::ptr_eq(was, window))
-            {
-                self.note(Topics::WINDOWS, false);
-                push_unique(&mut self.windows, id);
-            }
+        let mut any_window = false;
+        extend_unique(
+            &mut self.windows,
+            after.windows.iter().filter_map(|(id, window)| {
+                let changed = before
+                    .windows
+                    .get(id)
+                    .is_none_or(|was| !std::sync::Arc::ptr_eq(was, window));
+                if changed {
+                    any_window = true;
+                    Some(id)
+                } else {
+                    None
+                }
+            }),
+        );
+        if any_window {
+            self.note(Topics::WINDOWS, false);
         }
         if !std::sync::Arc::ptr_eq(&before.groups, &after.groups) {
             self.note(Topics::GROUPS, false);
@@ -184,20 +226,10 @@ impl ChangeSet {
         self.topics = self.topics | other.topics;
         self.cosmetic_only &= other.cosmetic_only;
         self.in_memory |= other.in_memory;
-        for t in &other.tabs {
-            push_unique(&mut self.tabs, t);
-        }
-        for w in &other.windows {
-            push_unique(&mut self.windows, w);
-        }
-        for p in &other.profiles {
-            push_unique(&mut self.profiles, p);
-        }
-        for g in &other.groups {
-            push_unique(&mut self.groups, g);
-        }
-        for s in &other.splits {
-            push_unique(&mut self.splits, s);
-        }
+        extend_unique(&mut self.tabs, &other.tabs);
+        extend_unique(&mut self.windows, &other.windows);
+        extend_unique(&mut self.profiles, &other.profiles);
+        extend_unique(&mut self.groups, &other.groups);
+        extend_unique(&mut self.splits, &other.splits);
     }
 }

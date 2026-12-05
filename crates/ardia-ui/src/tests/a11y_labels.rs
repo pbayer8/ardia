@@ -398,3 +398,266 @@ fn onboarding_speaks_like_the_old_app(cx: &mut TestAppContext) {
     let search = onboarding_at(cx, Step::SearchPrivacy, 0);
     assert_spoken(&search, &[(Role::RadioGroup, "Search engine")]);
 }
+
+#[gpui::test]
+#[cfg(target_os = "windows")]
+fn assistive_tech_closes_the_window_with_its_close_caption_button(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.redraw(cx);
+    let tree = spoken(cx, browser.handle.into());
+    let close = find(&tree, Role::Button, "Close").node;
+    browser.host.take_calls();
+    press(cx, browser.handle.into(), close);
+    let calls = browser.host.take_calls();
+    assert!(
+        calls.iter().any(
+            |call| matches!(call, crate::mock::HostCall::CloseWindow(window) if window == &browser.window)
+        ),
+        "pressing Close the way a screen reader does closes the window: {calls:?}"
+    );
+}
+
+#[gpui::test]
+#[cfg(target_os = "windows")]
+fn assistive_tech_close_on_little_ardia_asks_before_the_window_goes(cx: &mut TestAppContext) {
+    cx.update(bind_global_keybindings);
+    let host = MockUiHost::fresh();
+    let id = host
+        .open_window(WindowKind::LittleArdia, Some("https://news.example/story"))
+        .expect("a little window");
+    let shared: Arc<dyn UiHost> = host.clone();
+    let handle = cx
+        .update(|cx| {
+            crate::open_little_ardia_window(
+                shared,
+                crate::OpenWindowTarget {
+                    window_id: id.clone(),
+                    ..crate::OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens");
+    cx.run_until_parked();
+    let tree = spoken(cx, handle);
+    let close = find(&tree, Role::Button, "Close").node;
+    host.take_calls();
+    press(cx, handle, close);
+    let calls = host.take_calls();
+    assert!(
+        calls.iter().any(
+            |call| matches!(call, crate::mock::HostCall::CloseWindow(window) if window == &id)
+        ),
+        "Close asks the host, which can hold the window while a page asks to leave: {calls:?}"
+    );
+}
+
+fn open_menu(browser: &Browser, cx: &mut TestAppContext, target: crate::msg::MenuTarget) {
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(
+                crate::msg::Msg::Menu(Some((target, gpui::point(gpui::px(40.0), gpui::px(40.0))))),
+                window,
+                cx,
+            )
+        })
+        .expect("the window is open");
+    browser.redraw(cx);
+}
+
+fn focus_menu_row(browser: &Browser, cx: &mut TestAppContext, title: &str) {
+    let tree = spoken(cx, browser.handle.into());
+    let row = find(&tree, Role::MenuItem, title).node;
+    browser
+        .handle
+        .update(cx, |_, window, cx| {
+            window.perform_a11y_action_for_tests(row, A11yAction::Focus, cx)
+        })
+        .expect("the window is open");
+    cx.run_until_parked();
+}
+
+fn open_app_menu_with_settings_focused(browser: &Browser, cx: &mut TestAppContext) {
+    open_menu(browser, cx, crate::msg::MenuTarget::App);
+    focus_menu_row(browser, cx, "Settings…");
+}
+
+fn focus_is_in_the_window(browser: &Browser, cx: &mut TestAppContext) -> bool {
+    browser
+        .handle
+        .update(cx, |_, window, cx| window.focused(cx).is_some())
+        .expect("the window is open")
+}
+
+fn press_enter(browser: &Browser, cx: &mut TestAppContext) {
+    browser.keys(cx, "enter");
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("a keystroke"),
+    });
+    cx.run_until_parked();
+}
+
+fn settings_opened(calls: &[crate::mock::HostCall]) -> usize {
+    calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                crate::mock::HostCall::Utility(crate::UtilityWindowKind::Settings)
+            )
+        })
+        .count()
+}
+
+#[gpui::test]
+fn enter_on_a_focused_menu_row_runs_that_row_once(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    open_app_menu_with_settings_focused(&browser, cx);
+    browser.host.take_calls();
+    press_enter(&browser, cx);
+    let calls = browser.host.take_calls();
+    assert_eq!(
+        settings_opened(&calls),
+        1,
+        "a full Enter press on the focused Settings row opens Settings exactly once: {calls:?}"
+    );
+    let menu = browser.view(cx, |view| view.ui.menu.clone());
+    assert!(menu.is_none(), "and closes the menu: {menu:?}");
+}
+
+#[gpui::test]
+fn arrows_after_a_row_took_focus_run_the_row_they_reach(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    open_app_menu_with_settings_focused(&browser, cx);
+    browser.keys(cx, "up");
+    browser.host.take_calls();
+    press_enter(&browser, cx);
+    let calls = browser.host.take_calls();
+    assert!(
+        calls.iter().any(|call| {
+            matches!(
+                call,
+                crate::mock::HostCall::PageCommand {
+                    command: crate::PageCommand::Print,
+                    ..
+                }
+            )
+        }),
+        "Up from the focused Settings row steps to Print, the row above it, and Enter runs it: {calls:?}"
+    );
+    assert_eq!(
+        settings_opened(&calls),
+        0,
+        "not the row that had focus: {calls:?}"
+    );
+}
+
+#[gpui::test]
+fn alt_enter_on_a_focused_row_runs_the_alternate_alt_shows(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    open_menu(&browser, cx, crate::msg::MenuTarget::Tab(tab));
+    focus_menu_row(&browser, cx, "Copy Link");
+    browser
+        .handle
+        .update(cx, |_, window, _| {
+            window.set_modifiers(gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            });
+            window.refresh();
+        })
+        .expect("the window is open");
+    browser.redraw(cx);
+    let menu = browser.view(cx, |view| view.ui.menu.clone());
+    assert!(
+        menu.is_some(),
+        "holding Alt swaps the focused row to its alternate without closing the menu"
+    );
+    browser.keys(cx, "alt-enter");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(
+        copied.as_deref().is_some_and(
+            |text| text.starts_with('[') && text.ends_with("(https://example.com/docs/start)")
+        ),
+        "Alt+Enter on the focused Copy Link row copies the Markdown link: {copied:?}"
+    );
+    let menu = browser.view(cx, |view| view.ui.menu.clone());
+    assert!(menu.is_none(), "and closes the menu: {menu:?}");
+}
+
+#[gpui::test]
+fn enter_on_a_focused_back_row_keeps_the_app_menu_open_and_focused(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(300.0), gpui::px(700.0)));
+    browser.redraw(cx);
+    open_menu(&browser, cx, crate::msg::MenuTarget::App);
+    browser.keys(cx, "up");
+    browser.keys(cx, "up");
+    browser.keys(cx, "right");
+    assert!(
+        browser.bounds(cx, "menu-back:1").is_some(),
+        "Help sits on the app menu in a 300 px window, so it offers Back"
+    );
+    focus_menu_row(&browser, cx, "Back");
+    press_enter(&browser, cx);
+    browser.redraw(cx);
+    assert!(
+        browser.bounds(cx, "context-submenu").is_none(),
+        "Enter on the focused Back row closes Help"
+    );
+    let menu = browser.view(cx, |view| view.ui.menu.clone());
+    assert!(
+        matches!(menu, Some((crate::msg::MenuTarget::App, _))),
+        "and leaves the app menu open: {menu:?}"
+    );
+    assert!(
+        focus_is_in_the_window(&browser, cx),
+        "with the keyboard still on the menu"
+    );
+    browser.keys(cx, "down");
+    browser.host.take_calls();
+    press_enter(&browser, cx);
+    let calls = browser.host.take_calls();
+    assert!(
+        calls.iter().any(|call| {
+            matches!(call, crate::mock::HostCall::AppCommand { command, .. } if command == "std:quit:")
+        }),
+        "Down from Help steps to Quit, so the arrows still drive the parent menu: {calls:?}"
+    );
+}
+
+#[gpui::test]
+fn hovering_a_row_after_another_took_focus_runs_the_hovered_row(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    open_app_menu_with_settings_focused(&browser, cx);
+    let print = browser
+        .bounds(cx, "menu-print")
+        .expect("the app menu lists Print");
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(print.center(), None, gpui::Modifiers::none());
+    visual.run_until_parked();
+    browser.host.take_calls();
+    press_enter(&browser, cx);
+    let calls = browser.host.take_calls();
+    assert!(
+        calls.iter().any(|call| {
+            matches!(
+                call,
+                crate::mock::HostCall::PageCommand {
+                    command: crate::PageCommand::Print,
+                    ..
+                }
+            )
+        }),
+        "Enter runs Print, the row the pointer highlights: {calls:?}"
+    );
+    assert_eq!(
+        settings_opened(&calls),
+        0,
+        "not Settings, the row that held focus before the hover: {calls:?}"
+    );
+}

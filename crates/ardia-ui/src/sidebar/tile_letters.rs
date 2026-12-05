@@ -337,6 +337,7 @@ impl Render for LettersView {
             .id("tile-letters")
             .debug_selector(|| "tile-letters".into())
             .occlude()
+            .child(crate::content::web_slot::page_hole(RADIUS))
             .w(px(WIDTH))
             .p(px(PAD))
             .rounded(px(RADIUS))

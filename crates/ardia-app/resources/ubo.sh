@@ -23,16 +23,22 @@ if ! installed; then
     curl -fL --retry 3 -o "$zip.part" "$url"
     mv "$zip.part" "$zip"
   fi
-  echo "$UBO_SHA256  $zip" | shasum -a 256 -c -
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "$UBO_SHA256  $zip" | sha256sum -c -
+  else
+    echo "$UBO_SHA256  $zip" | shasum -a 256 -c -
+  fi
   rm -rf "$ubo/unzip" "$ubo/ext.new" "$ubo/ext.old"
   unzip -q "$zip" -d "$ubo/unzip"
   mv "$ubo/unzip/uBlock0.chromium" "$ubo/ext.new"
   rm -rf "$ubo/unzip"
-  python3 -I - "$ubo/ext.new" "$UBO_KEY" "$UBO_PATCH" <<'PY'
+  py="$(command -v python3 || command -v python)"
+  "$py" -I - "$ubo/ext.new" "$UBO_KEY" "$UBO_PATCH" <<'PY'
 import json, os, sys
 ext, key, level = sys.argv[1], sys.argv[2], sys.argv[3]
 path = os.path.join(ext, "manifest.json")
-manifest = json.load(open(path))
+with open(path, encoding="utf-8") as handle:
+    manifest = json.load(handle)
 manifest["key"] = key
 manifest["version_name"] = manifest["version"]
 manifest["version"] = f"{manifest['version']}.{level}"
@@ -52,13 +58,16 @@ if not isinstance(storage, dict) or "managed_schema" not in storage:
 del storage["managed_schema"]
 if not storage:
     del manifest["storage"]
-json.dump(manifest, open(path, "w"), indent=2)
+with open(path, "w", encoding="utf-8", newline="\n") as handle:
+    json.dump(manifest, handle, indent=2)
 def patch(rel, old, new):
     path = os.path.join(ext, rel)
-    source = open(path).read()
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
     if source.count(old) != 1:
         sys.exit(f"ubo.sh: {rel} no longer has exactly one {old.strip().splitlines()[0]!r}")
-    open(path, "w").write(source.replace(old, new))
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(source.replace(old, new))
 patch("js/background.js", "prefetchingDisabled: true,", "prefetchingDisabled: false,")
 patch("js/background.js", "    noDashboard: false,", "    noDashboard: true,")
 patch("js/background.js", "    autoUpdateDelayAfterLaunch: 37,", "    autoUpdateDelayAfterLaunch: 600,")

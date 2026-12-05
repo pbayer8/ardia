@@ -89,25 +89,37 @@ diff -u /tmp/before /tmp/after || fail "apt purge changed the files above"
 echo "ok   apt purge leaves nothing behind"
 '
 
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+pids=()
+for i in "${!images[@]}"; do
+  image=${images[$i]}
+  (
+    with_apparmor=0
+    [[ "$image" == ubuntu:* ]] && with_apparmor=1
+    echo "== $image (AppArmor package: $([ $with_apparmor = 1 ] && echo yes || echo no))"
+    pulled=0
+    for attempt in 1 2 3; do
+      if "$engine" pull -q "$image" >/dev/null; then pulled=1; break; fi
+      echo "pull $image failed (attempt $attempt of 3)"
+      [ "$attempt" = 3 ] || sleep $((attempt * 10))
+    done
+    if [ "$pulled" = 0 ]; then
+      echo "FAIL $image: could not pull it"
+      exit 1
+    fi
+    if ! "$engine" run --rm -e WITH_APPARMOR=$with_apparmor -v "$deb:/pkg/ardia.deb:ro" "$image" bash -c "$check"; then
+      echo "FAIL $image"
+      exit 1
+    fi
+  ) >"$logs/$i.log" 2>&1 &
+  pids+=($!)
+done
 status=0
-for image in "${images[@]}"; do
-  with_apparmor=0
-  [[ "$image" == ubuntu:* ]] && with_apparmor=1
-  echo "== $image (AppArmor package: $([ $with_apparmor = 1 ] && echo yes || echo no))"
-  pulled=0
-  for attempt in 1 2 3; do
-    if "$engine" pull -q "$image" >/dev/null; then pulled=1; break; fi
-    echo "pull $image failed (attempt $attempt of 3)"
-    [ "$attempt" = 3 ] || sleep $((attempt * 10))
-  done
-  if [ "$pulled" = 0 ]; then
-    echo "FAIL $image: could not pull it"
-    status=1
-    continue
-  fi
-  if ! "$engine" run --rm -e WITH_APPARMOR=$with_apparmor -v "$deb:/pkg/ardia.deb:ro" "$image" bash -c "$check"; then
-    echo "FAIL $image"
-    status=1
-  fi
+for i in "${!pids[@]}"; do
+  rc=0
+  wait "${pids[$i]}" || rc=$?
+  cat "$logs/$i.log"
+  [ "$rc" = 0 ] || status=1
 done
 exit $status

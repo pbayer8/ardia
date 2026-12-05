@@ -2,6 +2,9 @@
 #define ShellMarker "ArdiaApp.dll"
 #define LoginItemName "Ardia"
 #define RetiredLoginItemName "Ardia WebUI"
+#ifndef CompressionLevel
+#define CompressionLevel "lzma2/max"
+#endif
 
 [Setup]
 AppId={{47A92F18-32B0-4548-A1EF-72C217FE1836}
@@ -18,8 +21,8 @@ DisableReadyPage=yes
 PrivilegesRequired=lowest
 OutputDir={#Out}
 OutputBaseFilename=Ardia-Setup-{#Cpu}
-Compression=lzma2/max
-LZMANumBlockThreads=2
+Compression={#CompressionLevel}
+LZMANumBlockThreads=4
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
 ArchitecturesAllowed={#Allowed}

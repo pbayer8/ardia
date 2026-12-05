@@ -66,6 +66,10 @@ interface RunningSync {
 
     fun wrapPasswordKey(public: java.security.PublicKey, binding: ByteArray): ByteArray?
 
+    fun sealPassword(password: CharArray, origin: String, username: String): String?
+
+    fun saveLogin(origin: String, username: String, sealed: String, profileSyncId: String, owner: String)
+
     fun cycle(local: LocalBrowsing, retiring: Boolean = false): CycleOutcome
 
     fun send(url: String, title: String, to: String, profileSyncId: String, key: String)
@@ -164,6 +168,19 @@ class SyncEngine(
         host.keys.wrapPasswordKey(public, binding)
     } catch (error: Exception) {
         null
+    }
+
+    override fun sealPassword(password: CharArray, origin: String, username: String): String? = try {
+        host.keys.sealPasswordChars(password, origin, username)
+    } catch (error: Exception) {
+        null
+    }
+
+    @Synchronized
+    override fun saveLogin(origin: String, username: String, sealed: String, profileSyncId: String, owner: String) {
+        checkLive()
+        load()
+        mutate("companionSaveLogin", syncJson.encodeToString(LoginSaveInput(profileSyncId, owner, origin, username, sealed)))
     }
 
     @Synchronized
@@ -425,6 +442,9 @@ private data class AckInput(val items: List<Item>) {
 
 @Serializable
 private data class BookmarkInput(val profile: String, val key: String, val u: String, val t: String, val at: Double)
+
+@Serializable
+private data class LoginSaveInput(val profile: String, val owner: String, val origin: String, val username: String, val sealed: String)
 
 @Serializable
 private data class RemovalsInput(val items: List<Item>) {

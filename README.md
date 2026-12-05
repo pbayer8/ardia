@@ -10,7 +10,7 @@
 </p>
 
 <h3 align="center">
-  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.49/Ardia-0.2.49.dmg">Download Ardia 0.2.49 for Mac</a> · <a href="https://ardia.dev/downloads/">Windows, Linux, iPhone &amp; Android</a>
+  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.50/Ardia-0.2.50.dmg">Download Ardia 0.2.50 for Mac</a> · <a href="https://ardia.dev/downloads/">Windows, Linux, iPhone &amp; Android</a>
 </h3>
 
 <p align="center">
@@ -86,7 +86,7 @@ Not WebKit. Not Electron. Every window is Chrome’s own, so sites, extensions a
 | Intel Macs | Apple Silicon only. | ✗ No |
 
 <h3 align="center">
-  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.49/Ardia-0.2.49.dmg">Download Ardia 0.2.49</a>
+  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.50/Ardia-0.2.50.dmg">Download Ardia 0.2.50</a>
 </h3>
 
 <p align="center">

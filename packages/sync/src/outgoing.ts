@@ -1,5 +1,5 @@
 import { putRecord } from "./scopeKeys.ts";
-import type { LogFile, ScopeState } from "./scopeState.ts";
+import { own, putOwn, type LogFile, type ScopeState } from "./scopeState.ts";
 
 const settling = new WeakMap<ScopeState, (() => void)[]>();
 
@@ -20,7 +20,7 @@ function appendOutgoing(state: ScopeState, device: string, now: number, ops: Log
   const seq = ++state.seq;
   if (updateOrigins) {
     for (const op of ops) {
-      const record = state.records[op.k];
+      const record = own(state.records, op.k);
       if (record?.h === op.h) putRecord(state, op.k, { ...record, o: [device, seq] });
     }
   }
@@ -54,8 +54,8 @@ export function queueOutgoing(state: ScopeState, device: string, now: number, ma
   for (const [index, op] of state.outbox.entries()) {
     const size = sizes[index]!;
     if (size > budget) {
-      if (state.records[op.k]?.h === op.h) {
-        (state.skippedOversized ??= Object.create(null))[op.k] = op.h;
+      if (own(state.records, op.k)?.h === op.h) {
+        putOwn((state.skippedOversized ??= Object.create(null)), op.k, op.h);
         skipped++;
       }
       continue;

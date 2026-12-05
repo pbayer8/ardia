@@ -255,11 +255,7 @@ impl BrowserWindowView {
             if clean_url(&tab.url) != tab.url {
                 ardia_telemetry::counts::count("url_copies_cleaned");
             }
-            let message = if clean_url(&tab.url) != tab.url {
-                "Copied a clean link without trackers"
-            } else {
-                "Copied Current URL"
-            };
+            let message = crate::popovers::menu_items::copied_link_message(&tab.url);
             if !self
                 .host
                 .toast_copied_url(tab.id.clone(), message.to_owned())
@@ -578,7 +574,7 @@ impl BrowserWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tab().is_some_and(|active| active.id == tab) {
+        if self.find_target().is_some_and(|target| target.id == tab) {
             return self.find_in(tab, find, window, cx);
         }
         let Some(state) = self.state.tab(tab.as_str()).map(|t| t.live.find.clone()) else {
@@ -1592,6 +1588,7 @@ impl BrowserWindowView {
             | Command::CaretBrowsing
             | Command::EmailPageLocation
             | Command::MinimizeAll
+            | Command::CaptureVisiblePage
             | Command::CaptureFullPage
             | Command::ArrangeInFront => self.host.run_app_command(window_id, id),
             Command::Undo

@@ -1,5 +1,6 @@
 const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BASE = DIGITS.length;
+const BASE62 = /^[0-9A-Za-z]+$/;
 const digit = (c: string | undefined) => (c === undefined ? 0 : DIGITS.indexOf(c));
 
 function positionBetween(a: string, b: string | null): string {
@@ -20,7 +21,7 @@ export function assignPositions(existing: (string | undefined)[]): string[] {
   const tails: number[] = [];
   const previous = new Array<number>(existing.length).fill(-1);
   existing.forEach((p, i) => {
-    if (p === undefined || !p || p.endsWith("0")) return;
+    if (p === undefined || !BASE62.test(p) || p.endsWith("0")) return;
     let lo = 0;
     let hi = tails.length;
     while (lo < hi) {

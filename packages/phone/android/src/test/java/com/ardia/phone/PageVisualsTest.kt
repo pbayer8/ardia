@@ -44,7 +44,7 @@ class PageVisualsTest {
     @Test
     fun aChangeDuringTheCaptureLeavesItStale() {
         val before = visuals.generation("a")
-        visuals.changed("a", PageVisuals.Change.Drew)
+        visuals.changed("a", PageVisuals.Change.Scrolled)
         visuals.captured("a", before)
         assertEquals(false, visuals.isCurrent("a"))
     }
@@ -85,5 +85,14 @@ class PageVisualsTest {
         assertEquals("a view not in the window doesn't count", true, visuals.isCurrent("a"))
         visuals.noteDirty("a", web)
         assertFalse(visuals.isCurrent("a")!!)
+    }
+
+    @Test
+    fun pictureUriMustMatchAndOlderFileGenerationsDoNotOverwrite() {
+        visuals.captured("a", visuals.generation("a"), "file:///a-2.jpg", 2L)
+        assertEquals(true, visuals.isCurrent("a", "file:///a-2.jpg"))
+        assertEquals(false, visuals.isCurrent("a", "file:///a-1.jpg"))
+        visuals.captured("a", visuals.generation("a"), "file:///a-1.jpg", 1L)
+        assertEquals(true, visuals.isCurrent("a", "file:///a-2.jpg"))
     }
 }

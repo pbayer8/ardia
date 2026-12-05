@@ -120,6 +120,7 @@ function rulesOf(item: Fields, event: DecideEvent): DecideRules | string {
   if ("folder" in item) {
     if (typeof item.folder !== "string" || !item.folder.startsWith("~/")) return "folder must be a path under your home folder, starting with ~/";
     if (item.folder.split("/").some((part) => part === ".." || part === ".")) return "folder can't contain . or .. parts";
+    if (/[\\\0]/.test(item.folder)) return "folder can't contain backslashes or NUL characters";
     rules.folder = item.folder;
   }
   if ("permission" in item) {

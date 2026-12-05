@@ -23,6 +23,8 @@ export type Ack = { scope: string; key: string };
 export type BookmarkOp =
   | { scope: string; op: "add"; key: string; value: Omit<BookmarkValue, "pos"> & { pos?: string } }
   | { scope: string; op: "remove"; key: string };
+export type LoginValue = { o: string; u: string; s: string };
+export type PendingLogin = { profile: string; scope: string; key: string; value: LoginValue; seen: string | null; at: number };
 
 export const isWebUrl = (url: string) => /^https?:\/\//i.test(url);
 
@@ -198,6 +200,40 @@ export function sendsAdapter(ctx: SendContext): Adapter {
         values,
         ignore: (k) => !tombstones.has(k),
         published: (keys) => ctx.drop(ctx.scope, new Set([...keys].filter((k) => tombstones.has(k)))),
+      };
+    },
+    apply: () => true,
+  };
+}
+
+type LoginContext = {
+  scope: string;
+  saves: () => PendingLogin[];
+  drop: (scope: string, keys: Set<string>) => void;
+};
+
+const sameLogin = (record: unknown, value: LoginValue) => {
+  const r = record as Partial<LoginValue> | null | undefined;
+  return !!r && typeof r === "object" && r.o === value.o && r.u === value.u && r.s === value.s;
+};
+
+export function loginsAdapter(ctx: LoginContext): Adapter {
+  return {
+    prefix: "pws:",
+    publishAfterPull: true,
+    extract: (_base, _queued, _now, _known, remote, stamp) => {
+      const values = new Map<string, unknown>();
+      const settled = new Set<string>();
+      for (const l of ctx.saves()) {
+        if (l.scope !== ctx.scope) continue;
+        if (sameLogin(remote(l.key), l.value) || (stamp(l.key) ?? null) !== l.seen) settled.add(l.key);
+        else values.set(l.key, l.value);
+      }
+      if (settled.size) ctx.drop(ctx.scope, settled);
+      return {
+        values,
+        ignore: (k) => !values.has(k),
+        published: (keys) => ctx.drop(ctx.scope, new Set(keys)),
       };
     },
     apply: () => true,

@@ -13,6 +13,12 @@ if [[ -e "$CB/chromium_git/chromium/src/out" ]]; then
   echo "01-sync.sh: an output tree already exists; use incremental patch/build steps" >&2
   exit 64
 fi
+chromium_commit=$(python3 "$AC_REPO/engine/patches/build/chromium-pin.py" commit)
+tagged_commit=$(python3 "$AC_REPO/engine/patches/build/chromium-pin.py" tagged "$(lowprio_net timeout 300 git ls-remote https://chromium.googlesource.com/chromium/src.git "refs/tags/$CHROMIUM_VERSION" "refs/tags/$CHROMIUM_VERSION^{}")")
+if [[ "$tagged_commit" != "$chromium_commit" ]]; then
+  echo "01-sync.sh: Chromium's tag $CHROMIUM_VERSION names ${tagged_commit:-no commit}, but helium-pins.ini pins $chromium_commit" >&2
+  exit 1
+fi
 if [[ "$AC_TARGET_OS" == linux ]]; then "$CB/depot_tools/ensure_bootstrap"; fi
 "$AC_REPO/engine/patches/build/retire-series-base.sh" "$CB/chromium_git/chromium/src" "$AC_SERIES_BASE" "$CHROMIUM_VERSION"
 mkdir -p "$CB/chromium_git/chromium"
@@ -30,6 +36,11 @@ if [ -d src/.git ]; then
   git -C src -c advice.detachedHead=false checkout -q -f "refs/tags/$CHROMIUM_VERSION"
 fi
 lowprio_net timeout 7200 gclient sync --no-history --nohooks --reset --force -D -j 16
+checked_out=$(git -C src rev-parse HEAD)
+if [[ "$checked_out" != "$chromium_commit" ]]; then
+  echo "01-sync.sh: src is at $checked_out after the sync, but helium-pins.ini pins Chromium $CHROMIUM_VERSION at $chromium_commit" >&2
+  exit 1
+fi
 lowprio_net gclient runhooks
 if [[ "$AC_TARGET_OS" == linux ]]; then
   python3 "$AC_REPO/engine/patches/build/normalize-sysroot.py" "$PWD/src"

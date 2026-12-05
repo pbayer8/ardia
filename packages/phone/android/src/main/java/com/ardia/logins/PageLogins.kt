@@ -66,6 +66,7 @@ class PageLogins(
     private val clock: () -> Long = SystemClock::uptimeMillis,
     private val authenticator: LoginAuthenticator = SystemLoginAuthenticator,
     private val chooser: LoginChooser = DialogLoginChooser,
+    tabId: String? = null,
 ) {
     class Offer internal constructor(
         val origin: PageOrigin,
@@ -94,12 +95,17 @@ class PageLogins(
     private var navigating = false
     private var holder: Any? = null
     private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    internal val saves = PageLoginSaves(isPrivate, committedUrl, SystemLoginSaveHost(context, tabId, ::count), ::visible)
+    val saveAsk: StateFlow<PageLoginSaves.Ask?> get() = saves.ask
 
     @Volatile
     var shown: Boolean = false
         set(value) {
             field = value
-            if (!value) clear()
+            if (!value) {
+                clear()
+                saves.dropAsk()
+            }
         }
 
     init {
@@ -109,6 +115,7 @@ class PageLogins(
     val holdsAuthorizedKey: Boolean get() = held != null
 
     fun heard(data: String?, frameOrigin: String, isMainFrame: Boolean, reply: JavaScriptReplyProxy, view: Any): Boolean {
+        if (saves.heard(data, frameOrigin, isMainFrame, view) { reply.postMessage(it) }) return true
         if (!LoginFields.isReport(data)) return false
         if (!isMainFrame) return true
         LoginFields.ack(data)?.let { ack ->
@@ -201,8 +208,40 @@ class PageLogins(
         clear()
     }
 
+    @Volatile
+    var listensForCommits: Boolean = false
+
+    fun committed(view: Any?) {
+        saves.dropAsk()
+        saves.committed(view)
+    }
+
+    fun commitVisible(view: Any?) {
+        if (!listensForCommits) committed(view)
+    }
+
+    fun documentStarted() {
+        saves.documentStarted()
+        if (!listensForCommits) saves.dropAsk()
+    }
+
+    fun finished(view: Any?) {
+        saves.finished(view)
+    }
+
+    fun saveShown(ask: PageLoginSaves.Ask) = saves.shown(ask)
+
+    fun answerSave(ask: PageLoginSaves.Ask, answer: SaveAnswer) = saves.answer(ask, answer)
+
+    fun forget() {
+        clear()
+        saves.forget()
+    }
+
     fun navigationEvent(started: Boolean) {
         if (started) {
+            saves.documentStarted()
+            saves.dropAsk()
             page++
             navigating = true
             clear()
@@ -357,7 +396,21 @@ class PageLogins(
 
         fun clearAll() {
             val all = synchronized(live) { live.keys.toList() }
-            all.forEach { it.clear() }
+            all.forEach {
+                it.clear()
+                it.saves.dropAsk()
+            }
+        }
+
+        private val mainLooper by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+        fun eligibilityChanged() {
+            val all = synchronized(live) { live.keys.toList() }
+            all.forEach { it.saves.recheck() }
+        }
+
+        fun eligibilityChangedSoon() {
+            mainLooper.post { eligibilityChanged() }
         }
 
         fun activationChanged(activation: String?) {

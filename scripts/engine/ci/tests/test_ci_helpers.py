@@ -268,7 +268,7 @@ class RangedDownloadTest(Scratch):
 class PublishReuseTest(Scratch):
     DIGEST = "b" * 64
 
-    def run_published_row(self, status, body="", marker=None):
+    def run_published_row(self, status, body="", marker=None, tag_ok=True):
         reply = self.tmp / "reply"
         reply.write_text(f"HTTP/2.0 {status} X\r\nContent-Type: application/json\r\n\r\n{body}")
         (self.tmp / "marker").write_text(json.dumps({"sha256": marker}) if marker else "")
@@ -277,10 +277,11 @@ class PublishReuseTest(Scratch):
               "  *) exit 9 ;;\nesac\n", 0o755)
         source = (CI / "publish.sh").read_text()
         functions = source[source.index("release_json() {"):source.index("mark_published() {")]
-        script = ("set -euo pipefail\nsleep() { :; }\n" + functions +
+        tag_stub = "engine_tag_has_key() { return 0; }\n" if tag_ok else "engine_tag_has_key() { echo 'bad tag' >&2; return 1; }\n"
+        script = ("set -euo pipefail\nsleep() { :; }\n" + tag_stub + functions +
                   "published_row K windows-engine-x64-k a.zip a.zip.sha256 || true\necho fell-through\n")
         env = dict(os.environ, PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}", gh_repo="o/r", platform="win-x64",
-                   dest=str(self.tmp))
+                   repo=str(self.tmp), dest=str(self.tmp))
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
 
     def asset(self, name, digest=True, size=10, state="uploaded"):
@@ -711,7 +712,7 @@ esac
 
 class PlanTest(Scratch):
     def test_generation_names_the_chromium_version(self):
-        for platform in ("linux-x64", "win-x64", "mac-arm64"):
+        for platform in ("linux-x64", "win-x64", "mac-arm64", "win-arm64", "linux-arm64", "mac-x64"):
             out = run(CI / "plan.py", "--generation-only", "--only", platform).stdout.strip()
             self.assertRegex(out, r"^value=[0-9.]+-[0-9a-f]{12}$")
         self.assertNotEqual(run(CI / "plan.py", "--generation-only", check=False).returncode, 0)
@@ -743,9 +744,10 @@ class PlanTest(Scratch):
             seeded = git("rev-parse", "HEAD")
             icon = next(source for source in plan.resource_sources((repo / "engine/patches/build/ardia_resources.txt").read_bytes())
                         if source.endswith(".png"))
-            for path, moved in [(icon, {"linux-x64", "mac-arm64", "win-x64", "win-arm64"}),
-                                ("engine/patches/build/domsub-keep-store.txt", {"linux-x64", "mac-arm64", "win-x64", "win-arm64"}),
-                                ("engine/patches/build/ardia_namesub.py", {"linux-x64", "mac-arm64", "win-x64", "win-arm64"}),
+            every = {"linux-x64", "linux-arm64", "mac-arm64", "mac-x64", "win-x64", "win-arm64"}
+            for path, moved in [(icon, every),
+                                ("engine/patches/build/domsub-keep-store.txt", every),
+                                ("engine/patches/build/ardia_namesub.py", every),
                                 ("scripts/windows/engine/03-helium.py", {"win-x64", "win-arm64"}),
                                 ("scripts/windows/engine/inputs/Ardia.ico", {"win-x64", "win-arm64"})]:
                 with open(repo / path, "ab") as f:
@@ -757,6 +759,74 @@ class PlanTest(Scratch):
         finally:
             plan.ROOT = original
 
+    def planned(self, pr, base_keys, head_keys, published=(), reseed=()):
+        import plan
+        saved = plan.key, plan.generation, plan.published
+        plan.key = lambda platform, commit: (base_keys if commit == "base" else head_keys).get(platform)
+        plan.generation = lambda name, commit=None: f"{name}-old" if commit == "base" and name in reseed else name
+        plan.published = lambda name, k: name in published
+        try:
+            gens = {name: name for name, _ in plan.PLATFORMS}
+            wanted, reseeds = plan.wanted_platforms(pr, "base", "head", gens)
+            return plan.outputs(pr, wanted), wanted, reseeds
+        finally:
+            plan.key, plan.generation, plan.published = saved
+
+    def test_pull_requests_build_only_their_platforms_and_main_every_unpublished_one(self):
+        moved = {"macos": "m2", "linux": "l2", "win": "w2"}
+        before = {"macos": "m1", "linux": "l1", "win": "w1"}
+        out, wanted, reseed = self.planned(True, before, moved)
+        self.assertEqual(out["build"], ["linux-x64", "win-x64"])
+        self.assertEqual(out["tree"], ["linux-x64", "win-x64"])
+        self.assertTrue(out["mac"])
+        self.assertEqual(out["macrunner"], [])
+        self.assertEqual({name for name, value in wanted.items() if value}, {"mac-arm64", "linux-x64", "win-x64"})
+        self.assertEqual(reseed, [])
+        out, _, reseed = self.planned(True, before, moved, reseed={"linux-arm64", "mac-x64", "linux-x64"})
+        self.assertEqual(reseed, ["linux-x64"])
+        self.assertEqual(out["build"], ["win-x64"])
+        out, wanted, _ = self.planned(False, {}, moved)
+        self.assertEqual(out["tree"], ["linux-x64", "win-x64", "linux-arm64"])
+        self.assertEqual(out["build"], ["linux-x64", "win-x64", "linux-arm64"])
+        self.assertEqual(out["macrunner"], ["mac-arm64", "win-arm64", "mac-x64"])
+        out, wanted, _ = self.planned(False, {}, moved, published={"mac-arm64", "linux-x64", "win-x64", "win-arm64"})
+        self.assertEqual(out["build"], ["linux-arm64"])
+        self.assertEqual(out["tree"], ["linux-x64", "win-x64", "linux-arm64"])
+        self.assertEqual(out["macrunner"], ["mac-x64"])
+        self.assertFalse(out["mac"])
+
+    def test_each_cpu_is_published_by_its_own_table(self):
+        import plan
+        root = self.tmp / "root"
+        for name, table in plan.TABLES.items():
+            write(root / table, f"# {name}\n{name[:1] * 40}\tengine-x\t{'0' * 64}\n")
+        write(root / "scripts/windows/engine/prebuilt.json", json.dumps({"key": "w" * 40}))
+        original = plan.ROOT
+        plan.ROOT = root
+        try:
+            for name in plan.TABLES:
+                self.assertTrue(plan.published(name, name[:1] * 40), name)
+                others = {other[:1] for other in plan.TABLES} - {name[:1]}
+                self.assertFalse(any(plan.published(name, other * 40) for other in others), name)
+            self.assertFalse(plan.published("mac-x64", "#" * 40))
+            self.assertTrue(plan.published("win-arm64", "w" * 40))
+        finally:
+            plan.ROOT = original
+        self.assertEqual(set(plan.TABLES), {name for name, platform in plan.PLATFORMS if platform != "win"})
+        self.assertEqual(len(set(plan.TABLES.values())), len(plan.TABLES))
+
+    def test_publish_and_commit_tables_write_the_table_plan_reads(self):
+        import plan
+        commit_tables = (CI / "commit-tables.sh").read_text()
+        arms = dict(re.findall(r"^\s+([a-z0-9-]+)\) table=(packages/ardiacore/[a-z0-9-]+\.tsv) ;;$", commit_tables, re.M))
+        self.assertEqual(arms, plan.TABLES)
+        publish = (CI / "publish.sh").read_text()
+        for name, table in plan.TABLES.items():
+            self.assertIn(f"table=$repo/{table}", publish, name)
+            self.assertTrue((plan.ROOT / table).is_file(), table)
+        for name in [n for n, _ in plan.PLATFORMS]:
+            self.assertRegex(publish, rf"(?m)^#   {re.escape(name)}\s", name)
+
     def test_the_path_filter_covers_every_key_input(self):
         run(CI / "paths_check.py")
 
@@ -764,6 +834,169 @@ class PlanTest(Scratch):
         out = run(CI / "sync_tree_win.py", "--src", "/nonexistent", "--build-root", "/nonexistent", "--dry-run").stdout.split()
         self.assertIn("components/neterror/resources/game/game.html", out)
         self.assertGreater(len(out), 100)
+
+
+class TreePlatformTest(Scratch):
+    def tree(self, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+        return subprocess.run([str(CI / "tree.sh"), *map(str, args)], capture_output=True, text=True, env=env)
+
+    def test_every_platform_warms_only_its_own_tree(self):
+        import plan
+        for name, _ in plan.PLATFORMS:
+            root = self.tmp / name
+            cold = self.tree("warm", "--platform", name, "--root", root, "--generation", "g")
+            self.assertNotEqual(cold.returncode, 0, name)
+            self.assertIn(f"the {name} tree is cold", cold.stdout, name)
+            write(root / ".ardia-ci-tree.json", json.dumps({"platform": name, "generation": "g"}))
+            self.assertEqual(self.tree("warm", "--platform", name, "--root", root, "--generation", "g").returncode, 0, name)
+            other = "mac-x64" if name != "mac-x64" else "mac-arm64"
+            moved = self.tree("warm", "--platform", other, "--root", root, "--generation", "g")
+            self.assertNotEqual(moved.returncode, 0, name)
+            self.assertIn("another generation", moved.stdout, name)
+        unknown = self.tree("warm", "--platform", "linux-riscv64", "--root", self.tmp / "x", "--generation", "g")
+        self.assertEqual(unknown.returncode, 64)
+
+    def test_the_mac_runner_trees_know_their_out_dirs(self):
+        import plan
+        source = (CI / "mac_tree.sh").read_text()
+        tree = (CI / "tree.sh").read_text()
+        for name in plan.MAC_RUNNER_PLATFORMS:
+            arm = re.search(rf"(?m)^  {re.escape(name)}\) out_rel=chromium_git/chromium/src/(out/\S+) stem=(\S+) ;;$", source)
+            self.assertIsNotNone(arm, name)
+            self.assertRegex(tree, rf"(?m)^  {re.escape(name)}\) os=\w+ .*out={re.escape(arm.group(1))}$")
+            r = subprocess.run([str(CI / "mac_tree.sh"), "nothing", "--platform", name], capture_output=True, text=True)
+            self.assertNotIn("unknown platform", r.stderr, name)
+        stems = re.findall(r"stem=(\S+) ;;", source)
+        self.assertEqual(len(stems), len(set(stems)))
+        r = subprocess.run([str(CI / "mac_tree.sh"), "nothing", "--platform", "linux-arm64"], capture_output=True, text=True)
+        self.assertIn("unknown platform", r.stderr)
+
+    def test_a_mac_x64_index_is_accepted_and_a_linux_one_is_not(self):
+        parts = self.tmp / "parts"
+        for name in ("overlay/part.tar.zst", "out/part.tar.zst", "listing/listing.zst"):
+            write(parts / name, "x")
+        args = ["--run", "5-1", "--commit", "c", "--complete", "true", "--base-sha", "0" * 64, "--base-count", "0",
+                "--base-new", "0", "--parts", parts]
+        ok = run(CI / "snapshot_index.py", "index", "--prefix", "engine-mac-x64-158.0-ab-27", *args)
+        self.assertEqual(json.loads(ok.stdout)["prefix"], "engine-mac-x64-158.0-ab-27")
+        bad = run(CI / "snapshot_index.py", "index", "--prefix", "engine-linux-arm64-158.0-ab-27", *args, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
+
+class MacPublisherCpuTest(Scratch):
+    def test_the_cpu_is_checked_before_anything_is_packed(self):
+        repo = CI.parents[2]
+        bad = subprocess.run([str(repo / "scripts/publish-engine.sh"), "--cpu", "riscv64", "--dry-run", "--out", self.tmp / "o"],
+                             capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--cpu takes arm64 or x64", bad.stderr)
+        missing = subprocess.run([str(repo / "scripts/publish-engine.sh"), "--cpu", "x64", "--dry-run", "--out", self.tmp / "o",
+                                  self.tmp / "none.framework"], capture_output=True, text=True)
+        self.assertIn(f"no Chromium Framework at {self.tmp / 'none.framework'}", missing.stderr)
+        self.assertFalse((self.tmp / "o").exists())
+        symbols = subprocess.run([str(repo / "scripts/lib/engine-symbols-published.sh"), "--cpu", "riscv64", "engine-x", "f"],
+                                 capture_output=True, text=True)
+        self.assertNotEqual(symbols.returncode, 0)
+        self.assertIn("--cpu takes arm64 or x64", symbols.stderr)
+
+
+class EngineTagTest(Scratch):
+    GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.tmp / "repo", *args], capture_output=True, text=True, check=True,
+                              env=dict(os.environ, **self.GIT_ENV)).stdout.strip()
+
+    def commit(self, key):
+        write(self.tmp / "repo/key.txt", key)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", key)
+        return self.git("rev-parse", "HEAD")
+
+    def setUp(self):
+        super().setUp()
+        repo = CI.parents[2]
+        write(self.tmp / "repo/scripts/lib/releases.sh", (repo / "scripts/lib/releases.sh").read_text())
+        write(self.tmp / "repo/engine/engine-key.sh", '#!/bin/bash\n[ "$1 $2" = "--platform macos" ] || exit 2\n'
+              'git -C "$(dirname "$0")/.." show "$3:key.txt"\n', 0o755)
+        subprocess.run(["git", "init", "-q", "-b", "main", self.tmp / "repo"], check=True, env=dict(os.environ, **self.GIT_ENV))
+        self.old = self.commit("a" * 40)
+        self.new = self.commit("b" * 40)
+
+    def check(self, tagged, key="b" * 40, gh_exit=0):
+        write(self.tmp / "bin/gh", f"#!/bin/bash\n[ \"$*\" = 'api repos/o/r/commits/refs/tags/engine-x --jq .sha' ] || exit 9\n"
+              f"echo {tagged}\nexit {gh_exit}\n", 0o755)
+        script = f'. "{self.tmp}/repo/scripts/lib/releases.sh"\nengine_tag_has_key "{self.tmp}/repo" o/r engine-x macos {key}\n'
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=dict(os.environ, PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}", **self.GIT_ENV))
+
+    def test_the_tag_must_point_at_a_commit_of_the_engine_key(self):
+        self.assertEqual(self.check(self.new).returncode, 0)
+        wrong = self.check(self.old)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn(f"engine-x points at {self.old[:12]}, whose macos engine key isn't bbbbbbbbbbbb: refusing to upload into it", wrong.stderr)
+        unknown = self.check("d" * 40)
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("isn't a commit on main", unknown.stderr)
+        for tagged, gh_exit in (("", 0), (self.new, 1), ("not-a-sha", 0)):
+            unread = self.check(tagged, gh_exit=gh_exit)
+            self.assertNotEqual(unread.returncode, 0, (tagged, gh_exit))
+            self.assertIn("couldn't read the commit engine-x points at", unread.stderr)
+
+    def test_every_engine_publisher_tags_its_build_commit_and_checks_a_tag_it_did_not_create(self):
+        repo = CI.parents[2]
+        mac = (repo / "scripts/publish-engine.sh").read_text()
+        self.assertIn('gh release create "$tag" -R "$REPO" --prerelease --latest=false --target "$commit"', mac)
+        self.assertIn('engine_tag_has_key "$root" "$REPO" "$tag" macos "$tree"', mac)
+        self.assertLess(mac.index("engine_tag_has_key"), mac.index("gh release upload"))
+        ci = (CI / "publish.sh").read_text()
+        self.assertIn('engine_tag_has_key "$repo" "$gh_repo" "$1" "$plat" "$2"', ci)
+        self.assertLess(ci.index('tag_has_key "$tag" "$key"'), ci.index('echo "row-$platform='))
+        self.assertEqual(ci.count("gh release create"), ci.count("--target \"$(git -C \"$repo\" rev-parse HEAD)\""))
+        linux = (repo / "scripts/linux/publish_engine.py").read_text()
+        self.assertIn("'--target', source_commit", linux)
+        self.assertLess(linux.index("check_tag(repo, tag, key, source_commit)"), linux.index("gh('release', 'upload'"))
+
+    def test_rerun_publish_refuses_an_existing_release_whose_tag_has_another_key(self):
+        write(self.tmp / "repo/engine/engine-key.sh", '#!/bin/bash\n'
+              'rev=${3:-HEAD}\ngit -C "$(dirname "$0")/.." show "$rev:key.txt"\n', 0o755)
+        source = (CI / "publish.sh").read_text()
+        functions = source[source.index("release_json() {"):source.index("mark_published() {")]
+        key = "b" * 40
+        k = key[:12]
+        digest = "c" * 64
+        cases = (
+            ("mac-x64", "macos", f"ArdiaCore-{k}-mac-x64.tar.xz", f"ArdiaCore-{k}-mac-x64.tar.xz.sha256"),
+            ("linux-arm64", "linux", f"ArdiaCore-{k}-linux-arm64.tar.xz", f"ArdiaCore-{k}-linux-arm64.tar.xz.sha256"),
+        )
+        for platform, expected_plat, asset, companion in cases:
+            names = [asset, companion, f"{asset}.published.json"]
+            release = json.dumps({"prerelease": True, "draft": False, "assets": [{"name": n, "state": "uploaded", "size": 10, "digest": f"sha256:{digest}"} for n in names]})
+            reply = self.tmp / f"reply-{platform}"
+            reply.write_text(f"HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{release}")
+            marker = self.tmp / f"marker-{platform}"
+            marker.write_text(json.dumps({"sha256": digest}))
+            for tagged, want_ok in ((self.old, False), (self.new, True)):
+                write(self.tmp / "bin/gh", "#!/bin/bash\n"
+                      f"case \"$1 $2\" in\n  'api -i') cat {reply} ;;\n  'api repos/o/r/commits/refs/tags/engine-{k}') echo {tagged} ;;\n"
+                      f"  'release download') cat {marker} ;;\n  *) exit 9 ;;\nesac\n", 0o755)
+                script = (f'set -euo pipefail\nsleep() {{ :; }}\n. "{self.tmp}/repo/scripts/lib/releases.sh"\n' + functions +
+                          f'published_row "{key}" "engine-{k}" "{asset}" "{companion}" || true\necho fell-through\n')
+                r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                   env=dict(os.environ, PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+                                            repo=str(self.tmp / "repo"), gh_repo="o/r", platform=platform,
+                                            dest=str(self.tmp), **self.GIT_ENV))
+                if want_ok:
+                    self.assertEqual(r.returncode, 0, (platform, r.stderr))
+                    self.assertIn(f"row-{platform}={key}\tengine-{k}\t{digest}", r.stdout)
+                    self.assertNotIn("fell-through", r.stdout)
+                else:
+                    self.assertNotEqual(r.returncode, 0, (platform, r.stdout))
+                    self.assertNotIn(f"row-{platform}=", r.stdout)
+                    self.assertNotIn("fell-through", r.stdout)
+                    self.assertIn(f"whose {expected_plat} engine key isn't {k}: refusing to upload into it", r.stderr)
 
 
 if __name__ == "__main__":

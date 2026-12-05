@@ -29,6 +29,7 @@ on:
       - "packages/sync/tests/fixtures/**"
       - "packages/core-rs/**"
       - "packages/ardiacore/prebuilt-engines-linux.tsv"
+      - "packages/ardiacore/prebuilt-engines-linux-arm64.tsv"
       - "packages/ardiacore/tests/ubo-scriptlets.test.mjs"
       - "packages/shaders/assets/meadow/**"
       - "packages/shaders/windows/**"

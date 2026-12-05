@@ -704,6 +704,7 @@ fn sheet_frame(
         .items_center()
         .justify_center()
         .occlude()
+        .child(crate::content::web_slot::page_cover())
         .on_click(cx.listener(|layer, _, _, cx| layer.close(cx)))
         .child(
             crate::primitives::sheets::SheetFocus::new(

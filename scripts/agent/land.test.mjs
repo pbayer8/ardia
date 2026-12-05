@@ -315,6 +315,7 @@ test("a stale not-queued reason beside checks still running keeps the watch wait
 test("every reason the gate waits on reads as waiting to land, and every reason it fails on still needs the agent", () => {
   const waiting = gate.evaluate({ labels: ["land"], issue: { state: "unknown", detail: "Server Error" }, contexts: [gateCheck("Mac", "build", { status: "IN_PROGRESS", conclusion: "" })], complete: false, labelsComplete: false, suitesComplete: false });
   const failing = gate.evaluate({ labels: ["vouch:trusted", "land"], issue: linkedIssue, contexts: [...gateGreen(), gateCheck("Mac", "build", { id: 3, suiteId: 3, conclusion: "FAILURE" })] });
+  assert.ok(waiting.reasons.some((reason) => reason.startsWith("Couldn't check whether it changes UI files")));
   const fresh = "2026-11-30T20:01:00Z";
   const waitOnly = setup({ prs: [entry({ gate: "failure", gateReasons: waiting.reasons, labels: ["land"] })], generatedAt: fresh });
   assert.equal(run(["--status", "7"], waitOnly.env).status, 0, waiting.reasons.join(" | "));

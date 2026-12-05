@@ -168,6 +168,11 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["night_shade_verdicts_reused", "night_shade_verdicts_learned", "night_shade_verdicts_corrected"],
       },
       {
+        text: "In the same daily counts, on Android: how often a page color request was skipped while a menu, Reader, search, or another overlay covered the page, rejected after its layout changed, or produced no usable sample. Each request can add at most one count, even if Ardia retries it. Counts only, never the colors or page content, and never while browsing privately",
+        fields: ["page_tone_samples_discarded"],
+        os: "android",
+      },
+      {
         text: "In the same daily counts: how often a picture of a page for the tab switcher was thrown away because it came out as one flat color or the page was not on screen, and how often it had to come from the page engine instead of a copy of the screen; on Android, how often a page’s picture was taken again because you had scrolled the page while it was still loading, so switching back to the tab shows where you left it. Counts only, and never while browsing privately",
         fields: ["page_pictures_blank", "page_pictures_hidden", "page_pictures_webkit", "page_pictures_scrolled"],
       },
@@ -178,6 +183,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts: how often you deleted a past search from the search suggestions. A count only, never what you searched for, and never while browsing privately",
         fields: ["searches_forgotten"],
+      },
+      {
+        text: "In the same daily counts: how often Ardia read your history again to rebuild search suggestions, after a history change it couldn’t apply in place, such as deleting or clearing history, a visit arriving out of order, or a page title arriving late for an older visit. A count only, never what you visited",
+        fields: ["history_rereads"],
       },
       {
         text: "In the same daily counts, on Android with Material You: how often the tab switcher offered its Archive suggestion again when you came back from your Incognito tabs. Counts only",
@@ -212,8 +221,16 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["glass_doze_misses"],
       },
       {
+        text: "In the same daily counts, on Android: how many site icons in the search panel waiting out of sight weren’t saved on the phone, so they were left for when you open search instead of being fetched while it was closed. Counts only, never which site",
+        fields: ["standby_icons_uncached"],
+      },
+      {
         text: "In the same daily counts: how often Ardia filled a synced password into its own page, directly or from its list of logins, how often you cancelled the face, fingerprint or passcode check before a fill or it failed, and how often a synced password couldn’t be opened, or couldn’t be set up or removed on this phone. Counts only, never which site, username, password or how often each one",
         fields: ["autofill_fills_suggestion", "autofill_fills_list", "autofill_auth_cancelled", "autofill_auth_failed", "passwords_open_failed", "passwords_store_failed"],
+      },
+      {
+        text: "In the same daily counts: how often Ardia offered to save or update a password after you signed in, how often you saved a new one, updated one or chose Never for that site, and how often a save couldn’t be written to sync. Counts only, never which site, username or password",
+        fields: ["passwords_save_offered", "passwords_saved", "passwords_updated", "passwords_save_never", "passwords_save_failed"],
       },
       {
         text: "In the same daily counts, on iPhone: how often Ardia opened with a different space’s colors, or light or dark, than the space you were in when you left it, before your space showed. Counts only, never which space or colors",
@@ -283,6 +300,11 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["tab_neighbours_warmed", "tab_switches_warm"],
       },
       {
+        text: "In the same daily counts, how many Android tab swipes kept the preview visible when the destination first drew a blank frame. Private tabs are excluded",
+        fields: ["page_blank_frames_held"],
+        os: "android",
+      },
+      {
         text: "In the same daily counts, on Android: how many glass buttons and bars found nothing under them to blur, so they drew a flat fill instead of glass. Counts only",
         fields: ["glass_unsourced"],
       },
@@ -317,6 +339,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts: how often you chose a new app icon in Settings › Appearance › App Icon, and how often the phone refused the change. Counts only, never which icon",
         fields: ["app_icons_changed", "app_icon_changes_failed"],
+      },
+      {
+        text: "In the same daily counts: how often you asked to add a page to your Home screen from the page menu, counted when your Home screen took the request, never while browsing privately. A count only, never which page",
+        fields: ["pages_added_to_home_screen"],
       },
       {
         text: "In the same daily counts: how often you moved the Glass Clarity slider in Appearance to a new setting, counted once when you let go. A count only",

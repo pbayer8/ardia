@@ -17,6 +17,7 @@ use gpui::{
 pub(crate) struct WindowsKeyboardLayout {
     id: String,
     name: String,
+    shifted: Vec<(char, char)>,
 }
 
 pub(crate) struct WindowsKeyboardMapper {
@@ -32,6 +33,10 @@ impl PlatformKeyboardLayout for WindowsKeyboardLayout {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn shifted_symbols(&self) -> Vec<(char, char)> {
+        self.shifted.clone()
     }
 }
 
@@ -99,15 +104,41 @@ impl WindowsKeyboardLayout {
             "System\\CurrentControlSet\\Control\\Keyboard Layouts\\{id}"
         ))?;
         let name = entry.get_string("Layout Text")?;
-        Ok(Self { id, name })
+        Ok(Self {
+            id,
+            name,
+            shifted: shifted_symbols(),
+        })
     }
 
     pub(crate) fn unknown() -> Self {
         Self {
             id: "unknown".to_string(),
             name: "unknown".to_string(),
+            shifted: shifted_symbols(),
         }
     }
+}
+
+fn shifted_symbols() -> Vec<(char, char)> {
+    let single = |text: String| {
+        let mut chars = text.chars();
+        let c = chars.next()?;
+        chars.next().is_none().then_some(c)
+    };
+    let mut pairs = Vec::new();
+    for vkey in CANDIDATE_VKEYS {
+        let scan_code = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_VSC) };
+        if scan_code == 0 {
+            continue;
+        }
+        let base = get_key_from_vkey(*vkey).and_then(single);
+        let shifted = get_shifted_key(*vkey, scan_code).and_then(single);
+        if let (Some(base), Some(shifted)) = (base, shifted) {
+            pairs.push((base, shifted));
+        }
+    }
+    pairs
 }
 
 impl WindowsKeyboardMapper {

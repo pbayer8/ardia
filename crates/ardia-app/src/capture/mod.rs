@@ -4,6 +4,7 @@ mod save;
 #[cfg(target_os = "macos")]
 mod scroll;
 mod sessions;
+mod visible_page;
 
 use std::sync::Arc;
 use std::time::Duration;

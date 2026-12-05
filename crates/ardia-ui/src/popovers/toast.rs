@@ -380,6 +380,169 @@ impl ToastHold {
     }
 }
 
+#[derive(Default)]
+pub struct ToastTimers {
+    timers: std::collections::HashMap<u64, gpui::Task<()>>,
+    armed: std::collections::HashMap<u64, i64>,
+}
+
+impl ToastTimers {
+    pub fn forget(&mut self, id: u64) {
+        self.timers.remove(&id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule<V: 'static>(
+        &mut self,
+        state: &ardia_state::BrowserState,
+        host: &std::sync::Arc<dyn crate::host::UiHost>,
+        window: &ardia_state::WindowId,
+        toasts: &std::collections::VecDeque<Toast>,
+        hold: &mut ToastHold,
+        stack: &mut ToastStack,
+        on_deadline: fn(&mut V, ardia_state::WindowId, u64, &mut gpui::Context<V>),
+        cx: &mut gpui::Context<V>,
+    ) {
+        forget_withdrawn(state);
+        let (live, withdrawn): (Vec<&Toast>, Vec<&Toast>) = toasts
+            .iter()
+            .partition(|toast| still_shown(state, window, toast));
+        if !withdrawn.is_empty() {
+            let host = std::sync::Arc::clone(host);
+            let window = window.clone();
+            let ids: Vec<u64> = withdrawn.iter().map(|toast| toast.id).collect();
+            cx.defer(move |_| {
+                for id in ids {
+                    host.dispatch(ardia_state::Action::DismissToast {
+                        window: window.clone(),
+                        id,
+                    });
+                }
+            });
+        }
+        let alive = |id: u64| live.iter().any(|toast| toast.id == id);
+        self.timers.retain(|id, _| alive(*id));
+        self.armed.retain(|id, _| alive(*id));
+        hold.forget(alive);
+        let now = motion_clock::now_ms();
+        for toast in live {
+            let toast = &stack.as_shown(toast);
+            let Some(expires) = hold.deadline(toast) else {
+                self.timers.remove(&toast.id);
+                self.armed.remove(&toast.id);
+                stack.stop_leaving(toast.id);
+                continue;
+            };
+            if self
+                .armed
+                .get(&toast.id)
+                .is_some_and(|armed| *armed != expires)
+            {
+                self.timers.remove(&toast.id);
+                stack.stop_leaving(toast.id);
+            }
+            if self.timers.contains_key(&toast.id) {
+                continue;
+            }
+            let to_deadline = Duration::from_millis(expires.saturating_sub(now).max(0) as u64);
+            let id = toast.id;
+            let window = window.clone();
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(to_deadline).await;
+                let _ = this.update(cx, |view, cx| on_deadline(view, window, id, cx));
+            });
+            self.timers.insert(id, task);
+            self.armed.insert(id, expires);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn deadline_reached<V: 'static>(
+        &mut self,
+        state: &ardia_state::BrowserState,
+        host: &std::sync::Arc<dyn crate::host::UiHost>,
+        window: ardia_state::WindowId,
+        id: u64,
+        hold: &mut ToastHold,
+        stack: &mut ToastStack,
+        on_deadline: fn(&mut V, ardia_state::WindowId, u64, &mut gpui::Context<V>),
+        on_left: fn(&mut V, ardia_state::WindowId, u64, &mut gpui::Context<V>),
+        cx: &mut gpui::Context<V>,
+    ) {
+        self.timers.remove(&id);
+        let Some(toasts) = state
+            .window(window.as_str())
+            .map(|w| w.chrome.toasts.clone())
+        else {
+            return;
+        };
+        let Some(toast) = toasts.iter().find(|toast| toast.id == id) else {
+            return;
+        };
+        let armed = self.armed.remove(&id);
+        let deadline = hold.deadline(&stack.as_shown(toast));
+        let now = motion_clock::now_ms();
+        let deadline = match deadline {
+            Some(deadline) if deadline <= now || armed.is_some_and(|armed| deadline <= armed) => {
+                deadline
+            }
+            _ => {
+                stack.stop_leaving(id);
+                self.schedule(state, host, &window, &toasts, hold, stack, on_deadline, cx);
+                cx.notify();
+                return;
+            }
+        };
+        if cx.reduce_motion() || !stack.painted(toast) {
+            stack.stop_leaving(id);
+            host.dispatch(ardia_state::Action::DismissToast { window, id });
+            cx.notify();
+            return;
+        }
+        stack.start_leaving(toast, deadline, now);
+        self.armed.insert(id, deadline);
+        let leave = Duration::from_millis(toast_motion::LEAVE_MS as u64);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(leave).await;
+            let _ = this.update(cx, |view, cx| on_left(view, window, id, cx));
+        });
+        self.timers.insert(id, task);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn left<V: 'static>(
+        &mut self,
+        state: &ardia_state::BrowserState,
+        host: &std::sync::Arc<dyn crate::host::UiHost>,
+        window: ardia_state::WindowId,
+        id: u64,
+        hold: &mut ToastHold,
+        stack: &mut ToastStack,
+        on_deadline: fn(&mut V, ardia_state::WindowId, u64, &mut gpui::Context<V>),
+        cx: &mut gpui::Context<V>,
+    ) {
+        self.timers.remove(&id);
+        let Some(toasts) = state
+            .window(window.as_str())
+            .map(|w| w.chrome.toasts.clone())
+        else {
+            return;
+        };
+        let Some(toast) = toasts.iter().find(|toast| toast.id == id) else {
+            return;
+        };
+        if stack.leave_still_due(toast, hold) {
+            host.dispatch(ardia_state::Action::DismissToast { window, id });
+        } else {
+            stack.stop_leaving(id);
+            self.armed.remove(&id);
+            self.schedule(state, host, &window, &toasts, hold, stack, on_deadline, cx);
+        }
+        cx.notify();
+    }
+}
+
 pub fn focus_owner<'a>(
     shown: impl IntoIterator<Item = &'a Toast>,
     hold: &ToastHold,
@@ -808,8 +971,16 @@ impl Shift {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StackAnchor {
+    #[default]
+    Top,
+    Bottom,
+}
+
 #[derive(Debug, Default)]
 pub struct ToastStack {
+    anchor: StackAnchor,
     shown: Vec<u64>,
     shifts: HashMap<u64, Shift>,
     clocks: HashMap<u64, MotionClock>,
@@ -834,6 +1005,13 @@ struct MotionClock {
 pub const MAX_FRAME_STEP_MS: i64 = 34;
 
 impl ToastStack {
+    pub fn bottom() -> Self {
+        Self {
+            anchor: StackAnchor::Bottom,
+            ..Self::default()
+        }
+    }
+
     pub fn note_painted(&mut self, shown: &[&Toast], now_ms: i64, still: bool) -> Vec<u64> {
         self.frame_ms = now_ms;
         self.clocks.retain(|id, clock| {
@@ -977,32 +1155,50 @@ impl ToastStack {
         height: impl Fn(u64) -> Option<f32>,
     ) -> bool {
         if ids != self.shown.as_slice() {
-            let mut lift = 0.0;
             let mut lifts = Vec::new();
-            for id in &self.shown {
-                if ids.contains(id) {
-                    if lift > 0.0 {
-                        lifts.push((*id, lift));
+            match self.anchor {
+                StackAnchor::Top => {
+                    let mut lift = 0.0;
+                    for id in &self.shown {
+                        if ids.contains(id) {
+                            if lift > 0.0 {
+                                lifts.push((*id, lift));
+                            }
+                        } else {
+                            lift += height(*id).map_or(0.0, |h| h + toast_layout::STACK_GAP);
+                        }
                     }
-                } else {
-                    lift += height(*id).map_or(0.0, |h| h + toast_layout::STACK_GAP);
+                }
+                StackAnchor::Bottom => {
+                    let mut drop = 0.0;
+                    for id in self.shown.iter().rev() {
+                        if ids.contains(id) {
+                            if drop > 0.0 {
+                                lifts.push((*id, -drop));
+                            }
+                        } else {
+                            drop += height(*id).map_or(0.0, |h| h + toast_layout::STACK_GAP);
+                        }
+                    }
                 }
             }
             if !still {
-                for (id, lift) in lifts {
-                    let from = self.offset(id, now) + lift;
+                for (id, delta) in lifts {
+                    let from = self.offset(id, now) + delta;
                     self.shifts.insert(id, Shift { from, at: now });
                 }
-                let sliding = ids
-                    .iter()
-                    .rev()
-                    .find(|id| self.shown.contains(id))
-                    .and_then(|id| self.shifts.get(id))
-                    .filter(|shift| shift.running(now))
-                    .copied();
-                if let Some(shift) = sliding {
-                    for id in ids.iter().filter(|id| !self.shown.contains(id)) {
-                        self.shifts.insert(*id, shift);
+                if self.anchor == StackAnchor::Top {
+                    let sliding = ids
+                        .iter()
+                        .rev()
+                        .find(|id| self.shown.contains(id))
+                        .and_then(|id| self.shifts.get(id))
+                        .filter(|shift| shift.running(now))
+                        .copied();
+                    if let Some(shift) = sliding {
+                        for id in ids.iter().filter(|id| !self.shown.contains(id)) {
+                            self.shifts.insert(*id, shift);
+                        }
                     }
                 }
             }
@@ -1019,6 +1215,25 @@ impl ToastStack {
 }
 
 pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<AnyElement> {
+    toasts_anchored(c, page, None, stack)
+}
+
+pub fn toasts_bottom(
+    c: &Chrome,
+    page: Rect,
+    viewport_height: f32,
+    stack: &ToastStack,
+) -> Option<AnyElement> {
+    let bottom_inset = (viewport_height - (page.y + page.h)).max(0.0) + panel::POPOVER_MARGIN;
+    toasts_anchored(c, page, Some(bottom_inset), stack)
+}
+
+fn toasts_anchored(
+    c: &Chrome,
+    page: Rect,
+    bottom_inset: Option<f32>,
+    stack: &ToastStack,
+) -> Option<AnyElement> {
     let shown: Vec<&Toast> = shown_toasts(c.state, c.window).collect();
     if shown.is_empty() {
         return None;
@@ -1034,7 +1249,10 @@ pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<AnyElement> 
             .absolute()
             .left(px(page.x))
             .w(px(page.w))
-            .top(px(page.y + panel::POPOVER_MARGIN))
+            .when_some(bottom_inset, |this, inset| this.bottom(px(inset)))
+            .when(bottom_inset.is_none(), |this| {
+                this.top(px(page.y + panel::POPOVER_MARGIN))
+            })
             .flex()
             .flex_col()
             .items_center()
@@ -1463,6 +1681,50 @@ mod tests {
         stack.sync_with(&[1, 2], true, start, |_| Some(32.0));
         assert!(!stack.sync_with(&[2], true, start, |_| Some(32.0)));
         assert_eq!(stack.offset(2, start), 0.0);
+    }
+
+    #[test]
+    fn a_bottom_anchored_toast_that_leaves_lets_the_ones_above_slide_down() {
+        let start = Instant::now();
+        let mut stack = ToastStack::bottom();
+        let height = |_| Some(32.0);
+        let slot = 32.0 + toast_layout::STACK_GAP;
+        assert!(!stack.sync_with(&[1, 2, 3], false, start, height));
+        assert!(stack.sync_with(&[1, 3], false, start, height));
+        assert_eq!(stack.offset(3, start), 0.0, "the one below stays put");
+        assert_eq!(stack.offset(1, start), -slot, "the one above slides down");
+        let mid = start + STACK_SLIDE / 2;
+        assert!(stack.offset(1, mid) < 0.0 && stack.offset(1, mid) > -slot);
+        let settled = start + STACK_SLIDE;
+        assert!(!stack.sync_with(&[1, 3], false, settled, height));
+        assert_eq!(stack.offset(1, settled), 0.0);
+
+        let mut bottom_removed = ToastStack::bottom();
+        bottom_removed.sync_with(&[1, 2, 3], false, start, height);
+        assert!(bottom_removed.sync_with(&[1, 2], false, start, height));
+        assert_eq!(bottom_removed.offset(1, start), -slot);
+        assert_eq!(bottom_removed.offset(2, start), -slot);
+
+        let mut top_removed = ToastStack::bottom();
+        top_removed.sync_with(&[1, 2, 3], false, start, height);
+        assert!(!top_removed.sync_with(&[2, 3], false, start, height));
+        assert_eq!(top_removed.offset(2, start), 0.0);
+        assert_eq!(top_removed.offset(3, start), 0.0);
+
+        let mut newcomer = ToastStack::bottom();
+        newcomer.sync_with(&[1, 2], false, start, height);
+        assert!(newcomer.sync_with(&[1], false, start, height));
+        assert!(newcomer.sync_with(&[1, 3], false, mid, height));
+        assert_eq!(
+            newcomer.offset(3, mid),
+            0.0,
+            "a newcomer at the bottom stays anchored at the bottom"
+        );
+
+        let mut reduced = ToastStack::bottom();
+        reduced.sync_with(&[1, 2], true, start, height);
+        assert!(!reduced.sync_with(&[1], true, start, height));
+        assert_eq!(reduced.offset(1, start), 0.0);
     }
 
     #[test]

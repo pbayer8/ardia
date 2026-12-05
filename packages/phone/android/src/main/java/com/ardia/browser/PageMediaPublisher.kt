@@ -31,10 +31,10 @@ class PageMediaPublisher<R : Any>(
 
     val currentGeneration: Int get() = generation
 
-    fun heard(data: String?, reply: R, from: Int): Boolean {
+    fun heard(data: String?, reply: R, from: Int, fromTop: Boolean = false): Boolean {
         if (data == null || !data.startsWith(PageMediaScript.PREFIX)) return false
         if (from != generation || data.length > PageMediaMessage.LONGEST_MESSAGE + PageMediaScript.PREFIX.length) return true
-        deliver(intake.offer(reply, data, clock(), wallClock()))
+        deliver(intake.offer(reply, data, clock(), wallClock(), fromTop))
         return true
     }
 

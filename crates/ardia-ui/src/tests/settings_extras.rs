@@ -83,8 +83,8 @@ fn settings_lists_and_can_clear_both_tab_switcher_shortcuts(cx: &mut TestAppCont
                 (SWITCHER_FORWARD, "Tab Switcher (forward)"),
                 (SWITCHER_BACKWARD, "Tab Switcher (backward)"),
             ] {
-                let row = rows.iter().find(|row| row.id == id).expect(title);
-                assert_eq!(row.title, title);
+                let row = rows.iter().find(|row| row.id.as_ref() == id).expect(title);
+                assert_eq!(row.title.as_ref(), title);
                 let combo = map.primary(id).expect("the runtime binding");
                 assert_eq!(row.shown, combo.format(platform));
             }
@@ -94,7 +94,9 @@ fn settings_lists_and_can_clear_both_tab_switcher_shortcuts(cx: &mut TestAppCont
     for id in [SWITCHER_FORWARD, SWITCHER_BACKWARD] {
         send(cx, handle, &format!("settings:hoverShortcut:in:{id}"));
         handle
-            .read_with(cx, |view, _| assert_eq!(view.hovered_shortcut, Some(id)))
+            .read_with(cx, |view, _| {
+                assert_eq!(view.hovered_shortcut.as_deref(), Some(id))
+            })
             .expect("settings open");
         send(cx, handle, &format!("settings:clearShortcut:{id}"));
         handle
@@ -108,6 +110,75 @@ fn settings_lists_and_can_clear_both_tab_switcher_shortcuts(cx: &mut TestAppCont
             })
             .expect("settings open");
     }
+}
+
+#[gpui::test]
+fn settings_lists_and_records_a_shortcut_for_each_profile(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::{Platform, Shortcut};
+
+    let host = MockUiHost::fresh();
+    host.dispatch(ardia_state::Action::CreateProfile {
+        name: "Work".into(),
+        color: None,
+        icon: None,
+    });
+    let handle = settings(cx, host.clone());
+    send(cx, handle, "keyboardShortcuts");
+    let state = host.store().snapshot();
+    let first = format!("switchProfile:{}", state.profile_order[0]);
+    let work = format!("switchProfile:{}", state.profile_order[1]);
+    let default_keys = |id: &str| {
+        host.store()
+            .snapshot()
+            .shortcut_map(Platform::current())
+            .primary(id)
+            .copied()
+    };
+    let first_keys = default_keys(&first);
+
+    click(cx, handle.into(), "shortcuts-key-search");
+    let second_digit = if Platform::current().is_mac() {
+        "ctrl-2"
+    } else {
+        "alt-2"
+    };
+    cx.simulate_keystrokes(handle.into(), second_digit);
+    cx.run_until_parked();
+    let rows = handle
+        .read_with(cx, |view, _| crate::settings::panes::shortcut_entries(view))
+        .expect("settings open");
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.id.to_string(), row.title.to_string()))
+            .collect::<Vec<_>>(),
+        vec![(work.clone(), "Work".to_owned())]
+    );
+
+    handle
+        .update(cx, |view, _, cx| {
+            view.shortcut_query = "switch work".into();
+            cx.notify();
+        })
+        .expect("settings open");
+    cx.run_until_parked();
+    let found = handle
+        .read_with(cx, |view, _| crate::settings::panes::shortcut_entries(view))
+        .expect("settings open");
+    assert_eq!(
+        found
+            .iter()
+            .map(|row| row.id.to_string())
+            .collect::<Vec<_>>(),
+        vec![work.clone()]
+    );
+
+    let selector: &'static str = format!("shortcut:{work}").leak();
+    click(cx, handle.into(), selector);
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-shift-k"));
+    cx.run_until_parked();
+
+    assert_eq!(default_keys(&work), Shortcut::parse_glyphs("⇧⌘K"));
+    assert_eq!(default_keys(&first), first_keys);
 }
 
 #[gpui::test]
@@ -126,7 +197,7 @@ fn settings_records_side_buttons_for_the_profile_commands(cx: &mut TestAppContex
                 assert!(
                     crate::settings::panes::shortcut_entries(view)
                         .iter()
-                        .any(|row| row.id == id)
+                        .any(|row| row.id.as_ref() == id)
                 );
                 view.handle(
                     Msg::Recording(Some(SharedString::new_static(id))),

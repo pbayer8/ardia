@@ -34,8 +34,15 @@ pub fn ensure_sgen(state: &mut ScopeState) -> String {
 pub fn lasting(doc: &SyncDoc) -> SyncDoc {
     SyncDoc {
         last_synced_at: None,
+        clock: None,
         ..doc.clone()
     }
+}
+
+fn doc_changed_lastingly(meta: &SyncDoc, head: &Head) -> bool {
+    let clock_unsaved =
+        meta.clock != head.doc.clock && meta.clock.as_deref() != head.clock.as_deref();
+    lasting(meta) != lasting(&head.doc) || clock_unsaved
 }
 
 pub enum Live<'a> {
@@ -514,7 +521,7 @@ impl Writer {
                     }
                 }
             }
-            let lasting_changed = lasting(&meta) != lasting(&head.doc);
+            let lasting_changed = doc_changed_lastingly(&meta, head);
             let any_change = meta != *head.doc;
             let idle_over = now_ms() - self.doc_saved_at >= DOC_IDLE_MS;
             let doc_in = !step.keep_doc_out
@@ -775,5 +782,49 @@ pub fn head_or_legacy_doc(data_dir: &std::path::Path) -> (SyncDoc, Option<String
             log::warn!("[sync] {problem}");
             (SyncDoc::default(), Some(problem.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head_with_clocks(doc_clock: Option<&str>, head_clock: Option<&str>) -> Head {
+        let doc = SyncDoc {
+            enabled: true,
+            clock: doc_clock.map(str::to_owned),
+            ..SyncDoc::default()
+        };
+        Head {
+            doc: Arc::new(doc),
+            clock: head_clock.map(str::to_owned),
+            ..Head::default()
+        }
+    }
+
+    #[test]
+    fn clock_already_saved_in_head_does_not_trigger_lasting_doc_frame() {
+        let head = head_with_clocks(Some("t1-DEV1"), Some("t2-DEV1"));
+        let mut meta = (*head.doc).clone();
+        meta.clock = Some("t2-DEV1".into());
+        meta.last_synced_at = Some(12345);
+        assert!(!doc_changed_lastingly(&meta, &head));
+    }
+
+    #[test]
+    fn unsaved_clock_ahead_of_head_still_triggers_lasting_doc_frame() {
+        let head = head_with_clocks(Some("t1-DEV1"), Some("t2-DEV1"));
+        let mut meta = (*head.doc).clone();
+        meta.clock = Some("t3-DEV1".into());
+        assert!(doc_changed_lastingly(&meta, &head));
+    }
+
+    #[test]
+    fn non_clock_doc_change_still_triggers_lasting_doc_frame() {
+        let head = head_with_clocks(Some("t1-DEV1"), Some("t2-DEV1"));
+        let mut meta = (*head.doc).clone();
+        meta.clock = Some("t2-DEV1".into());
+        meta.folder = Some("/sync/folder".into());
+        assert!(doc_changed_lastingly(&meta, &head));
     }
 }

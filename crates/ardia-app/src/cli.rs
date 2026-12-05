@@ -39,6 +39,7 @@ pub struct LaunchConfig {
     pub program: String,
     pub data_dir: PathBuf,
     pub scratch: bool,
+    pub force_low_power: bool,
     pub data_dir_from_env: bool,
     pub engine: EngineChoice,
     pub background: bool,
@@ -51,6 +52,8 @@ pub struct LaunchConfig {
     pub onboarding: bool,
     pub ipc: bool,
     pub force_release_notes: bool,
+    pub kept_engine_dir: Option<PathBuf>,
+    pub store_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,6 +285,69 @@ pub fn prewarm_env(
     }
 }
 
+pub const MAX_LINKS_FOLLOWED: usize = 40;
+
+pub fn resolved_folder(path: &Path) -> PathBuf {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|here| here.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(real) = std::fs::canonicalize(&absolute) {
+        return real;
+    }
+    let owned = |part: Component<'_>| part.as_os_str().to_os_string();
+    let mut resolved = PathBuf::new();
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for part in absolute.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => resolved.push(part.as_os_str()),
+            _ => pending.push_back(owned(part)),
+        }
+    }
+    let mut followed = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(&part);
+        let Ok(meta) = std::fs::symlink_metadata(&resolved) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() || followed >= MAX_LINKS_FOLLOWED {
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(&resolved) else {
+            continue;
+        };
+        followed += 1;
+        resolved.pop();
+        let mut inserted: Vec<std::ffi::OsString> = Vec::new();
+        for part in target.components() {
+            match part {
+                Component::Prefix(_) | Component::RootDir => {
+                    resolved = PathBuf::new();
+                    resolved.push(part.as_os_str());
+                    inserted.clear();
+                }
+                _ => inserted.push(owned(part)),
+            }
+        }
+        for part in inserted.into_iter().rev() {
+            pending.push_front(part);
+        }
+    }
+    resolved
+}
+
 pub fn same_folder(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     if let (Ok(first), Ok(second)) = (std::fs::metadata(a), std::fs::metadata(b)) {
@@ -289,7 +355,7 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
         return first.dev() == second.dev() && first.ino() == second.ino();
     }
     let resolved = |path: &Path| {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = resolved_folder(path);
         if cfg!(target_os = "windows") {
             let text = path.to_string_lossy();
             if let Some(stripped) = text.strip_prefix(r"\\?\") {
@@ -370,6 +436,57 @@ pub fn default_data_dir(home: Option<&Path>, env: &dyn Fn(&str) -> Option<String
     }
 }
 
+pub const LINUX_WEBUI_FOLDER: &str = "ardia";
+pub const ENGINE_STATE_FILE: &str = "Local State";
+
+pub fn linux_webui_profile(
+    home: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let config = env("XDG_CONFIG_HOME")
+        .filter(|dir| dir.starts_with('/'))
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".config")))?;
+    let profile = config.join(LINUX_WEBUI_FOLDER);
+    std::fs::symlink_metadata(profile.join(ENGINE_STATE_FILE))
+        .is_ok_and(|meta| meta.file_type().is_file())
+        .then_some(profile)
+}
+
+pub struct EngineFolderChoice<'a> {
+    pub linux: bool,
+    pub scratch: bool,
+    pub data_dir_from_env: bool,
+    pub named_engine_dir: Option<&'a Path>,
+}
+
+pub fn kept_engine_dir_for(
+    choice: EngineFolderChoice<'_>,
+    home: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if !choice.linux || choice.scratch || choice.data_dir_from_env {
+        return None;
+    }
+    let earlier = linux_webui_profile(home, env)?;
+    match choice.named_engine_dir {
+        Some(named) if !same_folder(named, &earlier) => None,
+        _ => Some(earlier),
+    }
+}
+
+fn named_engine_dir(switch: &str) -> Option<PathBuf> {
+    switch
+        .strip_prefix("--user-data-dir=")
+        .or_else(|| switch.strip_prefix("-user-data-dir="))
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+fn is_single_dash_user_data_dir(arg: &str) -> bool {
+    arg == "-user-data-dir" || arg.starts_with("-user-data-dir=")
+}
+
 pub const PIPE_REFUSAL: &str = "\
 Ardia opens a DevTools pipe (--remote-debugging-pipe) only on a scratch data folder, never on your own profile, so \
 Playwright's chromium.launch() and Puppeteer's pipe mode would wait forever here.
@@ -420,6 +537,7 @@ pub fn parse(
     let mut onboarding = true;
     let mut ipc = true;
     let mut engine_only = false;
+    let mut named_engine: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if engine_only {
             switches.push(arg);
@@ -484,7 +602,12 @@ pub fn parse(
                 Err(outcome) => return outcome,
             },
             _ if arg.starts_with("-psn_") => {}
-            _ if arg.starts_with("--") => switches.push(arg),
+            _ if arg.starts_with("--") || is_single_dash_user_data_dir(&arg) => {
+                if let Some(named) = named_engine_dir(&arg) {
+                    named_engine = Some(named);
+                }
+                switches.push(arg)
+            }
             _ if is_cocoa_default(&arg) => {
                 args.next();
             }
@@ -511,6 +634,16 @@ pub fn parse(
         .as_deref()
         .is_some_and(|named| !same_folder(named, &installed));
     let data_dir = named.unwrap_or(installed);
+    let kept_engine_dir = kept_engine_dir_for(
+        EngineFolderChoice {
+            linux: cfg!(target_os = "linux"),
+            scratch,
+            data_dir_from_env,
+            named_engine_dir: named_engine.as_deref(),
+        },
+        home.as_deref(),
+        env,
+    );
     let instance = env(ardia_engine::launch::INSTANCE_ENV);
     let allow_audio = ardia_engine::launch::instance_flag(instance.as_deref(), "allowAudio");
     let allow_occlusion =
@@ -521,6 +654,10 @@ pub fn parse(
         program,
         data_dir,
         scratch,
+        force_low_power: crate::system_state::low_power_forced(
+            scratch,
+            env(crate::control_peer::TEST_ENV).as_deref(),
+        ),
         data_dir_from_env,
         engine: if mock {
             EngineChoice::Mock
@@ -537,6 +674,8 @@ pub fn parse(
         onboarding,
         ipc,
         force_release_notes,
+        kept_engine_dir,
+        store_dir: None,
     }))
 }
 
@@ -546,7 +685,9 @@ fn is_symlink(path: &Path) -> bool {
 
 impl LaunchConfig {
     pub(crate) fn chromium_data_dir_for(&self, windows: bool) -> PathBuf {
-        if windows && !self.scratch && !self.data_dir_from_env {
+        if let Some(kept) = &self.kept_engine_dir {
+            kept.clone()
+        } else if windows && !self.scratch && !self.data_dir_from_env {
             self.data_dir.join("User Data")
         } else {
             self.data_dir.join("Chromium")
@@ -1139,6 +1280,182 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_folder_behind_a_linked_parent_matches_the_launchers_readlink_m() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let real = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(
+            resolved_folder(&linked.join("missing")),
+            real.join("missing")
+        );
+        assert_eq!(
+            resolved_folder(&linked.join("missing/deeper/../leaf")),
+            real.join("missing/leaf")
+        );
+        assert!(same_folder(&linked.join("missing"), &real.join("missing")));
+        assert!(same_folder(
+            &linked.join("a/../missing"),
+            &real.join("./missing")
+        ));
+        assert!(!same_folder(&linked.join("missing"), &real.join("other")));
+        assert_eq!(resolved_folder(&real), real);
+
+        let target = real.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, real.join("alias")).unwrap();
+        assert_eq!(
+            resolved_folder(&linked.join("missing/../alias/leaf")),
+            target.join("leaf")
+        );
+        std::os::unix::fs::symlink("target", real.join("relative")).unwrap();
+        assert_eq!(
+            resolved_folder(&linked.join("relative/../relative/leaf")),
+            target.join("leaf")
+        );
+        std::os::unix::fs::symlink("loop-b", real.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", real.join("loop-b")).unwrap();
+        let looped = resolved_folder(&linked.join("loop-a/leaf"));
+        assert!(looped.starts_with(&real), "{}", looped.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_linux_launch_keeps_the_earlier_linux_apps_chromium_profile_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path();
+        let no_env = |_: &str| None;
+        assert_eq!(linux_webui_profile(Some(home_path), &no_env), None);
+        let earlier = home_path.join(".config").join(LINUX_WEBUI_FOLDER);
+        std::fs::create_dir_all(earlier.join("Default")).unwrap();
+        assert_eq!(linux_webui_profile(Some(home_path), &no_env), None);
+        std::fs::write(earlier.join(ENGINE_STATE_FILE), "{}").unwrap();
+        assert_eq!(
+            linux_webui_profile(Some(home_path), &no_env),
+            Some(earlier.clone())
+        );
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let config_home = elsewhere.path().to_str().unwrap().to_owned();
+        let xdg = |name: &str| (name == "XDG_CONFIG_HOME").then(|| config_home.clone());
+        assert_eq!(linux_webui_profile(Some(home_path), &xdg), None);
+        std::fs::create_dir_all(elsewhere.path().join(LINUX_WEBUI_FOLDER)).unwrap();
+        std::fs::write(
+            elsewhere
+                .path()
+                .join(LINUX_WEBUI_FOLDER)
+                .join(ENGINE_STATE_FILE),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(
+            linux_webui_profile(Some(home_path), &xdg),
+            Some(elsewhere.path().join(LINUX_WEBUI_FOLDER))
+        );
+        let relative =
+            |name: &str| (name == "XDG_CONFIG_HOME").then(|| "relative/config".to_owned());
+        assert_eq!(
+            linux_webui_profile(Some(home_path), &relative),
+            Some(earlier.clone())
+        );
+
+        let choice = |linux, scratch, data_dir_from_env, named_engine_dir| EngineFolderChoice {
+            linux,
+            scratch,
+            data_dir_from_env,
+            named_engine_dir,
+        };
+        let kept = |choice| kept_engine_dir_for(choice, Some(home_path), &no_env);
+        assert_eq!(
+            kept(choice(true, false, false, None)),
+            Some(earlier.clone())
+        );
+        assert_eq!(kept(choice(false, false, false, None)), None);
+        assert_eq!(kept(choice(true, true, false, None)), None);
+        assert_eq!(kept(choice(true, false, true, None)), None);
+        assert_eq!(
+            kept(choice(true, false, false, Some(earlier.as_path()))),
+            Some(earlier.clone())
+        );
+        let chosen = home_path.join(".local/share/ardia-gpui/Chromium");
+        assert_eq!(
+            kept(choice(true, false, false, Some(chosen.as_path()))),
+            None
+        );
+        assert_eq!(
+            named_engine_dir("--user-data-dir=/x"),
+            Some(PathBuf::from("/x"))
+        );
+        assert_eq!(named_engine_dir("--user-data-dir="), None);
+        assert_eq!(named_engine_dir("--user-data-directory=/x"), None);
+        assert_eq!(
+            named_engine_dir("-user-data-dir=/x"),
+            Some(PathBuf::from("/x"))
+        );
+        assert_eq!(named_engine_dir("-user-data-dir="), None);
+
+        let home_text = home_path.to_str().unwrap().to_owned();
+        let installed = config(&[], &[("HOME", home_text.as_str())]);
+        let scratch_dir = home_path.join("scratch");
+        let scratch = config(
+            &[],
+            &[
+                ("HOME", home_text.as_str()),
+                ("ARDIA_DATA_DIR", scratch_dir.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(scratch.kept_engine_dir, None);
+        assert_eq!(scratch.chromium_data_dir(), scratch_dir.join("Chromium"));
+        let chosen_switch = format!("--user-data-dir={}", chosen.display());
+        let named_elsewhere = config(&[chosen_switch.as_str()], &[("HOME", home_text.as_str())]);
+        assert_eq!(named_elsewhere.kept_engine_dir, None);
+        let single_dash_switch = format!("-user-data-dir={}", chosen.display());
+        let single_dash = config(
+            &[single_dash_switch.as_str(), "https://example.com/"],
+            &[("HOME", home_text.as_str())],
+        );
+        assert_eq!(single_dash.kept_engine_dir, None);
+        assert_eq!(single_dash.switches, vec![single_dash_switch]);
+        assert_eq!(
+            single_dash.open_urls,
+            vec!["https://example.com/".to_owned()]
+        );
+        let bare_single_dash = config(
+            &["-user-data-dir", "https://example.com/"],
+            &[("HOME", home_text.as_str())],
+        );
+        assert_eq!(bare_single_dash.switches, vec!["-user-data-dir".to_owned()]);
+        assert_eq!(
+            bare_single_dash.open_urls,
+            vec!["https://example.com/".to_owned()]
+        );
+        assert_eq!(
+            named_elsewhere.chromium_data_dir(),
+            named_elsewhere.data_dir.join("Chromium")
+        );
+        let relaunch_switch = format!("--user-data-dir={}", earlier.display());
+        let relaunch = config(
+            &[relaunch_switch.as_str(), "--", "--user-data-dir=/elsewhere"],
+            &[("HOME", home_text.as_str())],
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(relaunch.kept_engine_dir, Some(earlier.clone()));
+            assert_eq!(installed.kept_engine_dir, Some(earlier.clone()));
+            assert_eq!(installed.chromium_data_dir(), earlier);
+            assert_eq!(installed.launch_options().user_data_dir, earlier);
+            assert_eq!(
+                installed.data_dir,
+                home_path.join(".local/share/ardia-gpui")
+            );
+        } else {
+            assert_eq!(installed.kept_engine_dir, None);
+        }
+    }
+
     #[test]
     fn installed_and_scratch_chromium_dirs_match_the_platform_engine() {
         let installed = config(&[], &[("HOME", "/Users/x"), ("LOCALAPPDATA", r"C:\Local")]);
@@ -1299,5 +1616,26 @@ mod tests {
             run(&["--single-argument", "--remote-debugging-port=9222"], &[]),
             CliOutcome::Exit { code: 2, .. }
         ));
+    }
+
+    #[test]
+    fn energy_saver_fps_limit_from_argv_overrides_the_default_uncapped_switch() {
+        for argv in [
+            vec!["--energy-saver-fps-limit=30"],
+            vec!["--", "--energy-saver-fps-limit=30"],
+        ] {
+            let launch = config(&argv, &[("ARDIA_DATA_DIR", "/tmp/a")]);
+            assert_eq!(launch.switches, ["--energy-saver-fps-limit=30"]);
+            let args = launch.launch_options().to_args();
+            let default_pos = args
+                .iter()
+                .position(|arg| arg == ardia_engine::launch::ENERGY_SAVER_KEEPS_FULL_FRAME_RATE)
+                .expect("default uncapped switch");
+            let override_pos = args
+                .iter()
+                .position(|arg| arg == "--energy-saver-fps-limit=30")
+                .expect("argv override switch");
+            assert!(default_pos < override_pos, "{args:?}");
+        }
     }
 }

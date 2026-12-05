@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { frameRates } from "./frame-rates.mjs";
+import { frameRates, scrollDrawFailure } from "./frame-rates.mjs";
 import { frameOrigin, pdfDocument, pdfFrameTargets, pdfRates, pdfRep, servePdf } from "./scroll-frames-pdf.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -240,4 +240,17 @@ test("pdfRates reports a missing start or end mark, and an error from the frame 
   assert.deepEqual(pdfRates([], rep([viewer]), 8.33), [{ role: "viewer", error: "the start mark is missing from the trace" }]);
   assert.deepEqual(pdfRates([mark(11, "pdf-start", 1)], rep([viewer]), 8.33), [{ role: "viewer", error: "the end mark is missing from the trace" }]);
   assert.deepEqual(pdfRates([], { error: "no PDF viewer frame" }, 8.33), [{ error: "no PDF viewer frame" }]);
+});
+
+test("the scroll draw gate requires every requested repetition to move and report draws", () => {
+  const moving = { dy: 42, drawHz: 120 };
+  assert.equal(scrollDrawFailure([moving, moving], 2, 108), null);
+  assert.match(scrollDrawFailure([{ ...moving, dy: 0 }], 1, 108), /0 valid out of 1/);
+  assert.match(scrollDrawFailure([moving, { error: "missing mark" }], 2, 108), /1 valid out of 2/);
+  assert.match(scrollDrawFailure([moving], 2, 108), /expected 2/);
+  assert.match(scrollDrawFailure([{ ...moving, drawHz: 30 }], 1, 108), /30 Hz is below/);
+  assert.match(scrollDrawFailure([moving, { ...moving, drawHz: 30 }], 2, 108), /75 Hz is below/);
+  const idle = spawnSync(process.execPath, [bench, "--cases", "jsticky/idle", "--arm", "app=unused", "--out", ".", "--min-draw-ratio", "0.9"], { encoding: "utf8" });
+  assert.equal(idle.status, 64, idle.stderr);
+  assert.match(idle.stderr, /requires a non-PDF trackpad, fingers or wheel case/);
 });

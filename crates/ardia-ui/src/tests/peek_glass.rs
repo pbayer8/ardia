@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use super::support::Browser;
+use super::support::MacGlass;
 use crate::host::UiHost as _;
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -20,7 +21,7 @@ struct Glass {
 fn open(cx: &mut TestAppContext, settings: SettingsPatch) -> Browser {
     let browser = Browser::open(cx);
     VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
+    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     browser.act(
         cx,
@@ -68,7 +69,17 @@ fn glass_in(browser: &Browser, cx: &mut TestAppContext, area: Bounds<Pixels>) ->
                 .iter()
                 .filter(|region| inside(region.bounds, scale, area))
                 .count(),
-            frost: scene.paths.len(),
+            frost: scene
+                .paths
+                .iter()
+                .filter(|path| {
+                    inside(
+                        *gpui::Primitive::from((*path).clone()).bounds(),
+                        scale,
+                        area,
+                    )
+                })
+                .count(),
         }
     })
     .expect("the window is open")

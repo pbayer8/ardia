@@ -728,7 +728,7 @@ fn hidden_elements_section(view: &SettingsWindowView) -> Vec<AnyElement> {
             &p,
             format!("settings:hidden:{profile}"),
             &view.scroll,
-            hosts.items.clone(),
+            &hosts,
             |ix| {
                 let HiddenHost { host, description } = &hosts.rows[ix];
                 row(format!("hidden:{host}"), &p)
@@ -957,7 +957,7 @@ pub fn crash_details_page(view: &SettingsWindowView) -> AnyElement {
     let sent = view.sub.memo.whats_sent.get((), |_| whats_sent_pieces());
     out.push(
         virtual_list("settings:whatsSent", &view.scroll)
-            .items(sent.items.clone())
+            .items_with(sent.revision, sent.items.len(), |ix| sent.items[ix].clone())
             .render(|ix, _| match sent.rows[ix] {
                 SentPiece::Title(title) => wrapped(
                     div().mt(px(14.)).child(
@@ -1040,7 +1040,11 @@ fn whats_sent_pieces() -> Listed<SentPiece> {
             ));
         }
     }
-    Listed { rows, items }
+    Listed {
+        rows,
+        items,
+        revision: crate::primitives::virtual_list::next_revision(),
+    }
 }
 
 pub fn reset_sheet(view: &SettingsWindowView, done: Option<String>) -> AnyElement {

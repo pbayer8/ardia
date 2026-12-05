@@ -1,5 +1,5 @@
 import { useDerivedValue, type SharedValue } from "react-native-reanimated";
-import { deckPull, PULL_STAGE, pullFades } from "../../state/browse/deckPull";
+import { deckLivePreview, deckPull, liveDeckPreview, PULL_STAGE, pullFades } from "../../state/browse/deckPull";
 import { deckLive } from "../../state/browse/deckTurn";
 import { tabSwitchCuts } from "../../state/browse/tabSwitch";
 import { pullHeld } from "../../lib/deckPull";
@@ -40,6 +40,8 @@ export function useDeckPulled(base: Base): DeckPulled {
   const positionProgress = useDerivedValue(() => (pulling.value ? held.value : base.positionProgress.value));
   const revealProgress = useDerivedValue(() => (pulling.value ? (shrinking.value && !steady.value ? deckPull.reveal.value : 1) : base.positionProgress.value));
   const covering = useDerivedValue(() => {
+    const preview = liveDeckPreview(deckLivePreview.value, deckLive.value);
+    if (preview) return preview.id;
     const stage = deckPull.stage.value;
     const covered = stage < PULL_STAGE.handed || (stage === PULL_STAGE.growing && deckPull.pageLive.value && !deckPull.steady.value);
     return shrinking.value && covered ? deckPull.id.value : base.covering.value;

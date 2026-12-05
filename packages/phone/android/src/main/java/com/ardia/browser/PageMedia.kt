@@ -36,7 +36,7 @@ internal class PageMedia(
 
     val generation: Int get() = publisher.currentGeneration
 
-    fun heard(data: String?, reply: JavaScriptReplyProxy, from: Int): Boolean = publisher.heard(data, reply, from)
+    fun heard(data: String?, reply: JavaScriptReplyProxy, from: Int, fromTop: Boolean): Boolean = publisher.heard(data, reply, from, fromTop)
 
     fun forget(reply: JavaScriptReplyProxy) = publisher.forget(reply)
 

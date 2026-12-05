@@ -1,4 +1,4 @@
-import type { ScopeState, SyncRecord } from "./scopeState.ts";
+import { has, own, putOwn, type ScopeState, type SyncRecord } from "./scopeState.ts";
 
 export function visible(state: ScopeState, prefix: string): Map<string, unknown> {
   const out = new Map<string, unknown>();
@@ -58,13 +58,13 @@ function countBaseWrite(state: ScopeState, key: string) {
 }
 
 export function putRecord(state: ScopeState, key: string, record: SyncRecord) {
-  if (state.skippedOversized?.[key] !== record.h) delete state.skippedOversized?.[key];
-  state.records[key] = record;
+  if (own(state.skippedOversized, key) !== record.h) delete state.skippedOversized?.[key];
+  putOwn(state.records, key, record);
   touch(state, "records", key);
 }
 
 export function dropRecord(state: ScopeState, key: string) {
-  if (!(key in state.records)) return;
+  if (!has(state.records, key)) return;
   delete state.skippedOversized?.[key];
   delete state.records[key];
   touch(state, "records", key);
@@ -86,9 +86,9 @@ export function baseKeysWith(state: ScopeState, prefix: string): readonly string
 }
 
 export function putBase(state: ScopeState, key: string, json: string) {
-  const known = state.base[key];
+  const known = own(state.base, key);
   if (known === json) return;
-  state.base[key] = json;
+  putOwn(state.base, key, json);
   touch(state, "base", key);
   countBaseWrite(state, key);
   if (known !== undefined) return;
@@ -100,7 +100,7 @@ export function putBase(state: ScopeState, key: string, json: string) {
 }
 
 export function dropBase(state: ScopeState, key: string) {
-  if (!(key in state.base)) return;
+  if (!has(state.base, key)) return;
   delete state.base[key];
   touch(state, "base", key);
   countBaseWrite(state, key);

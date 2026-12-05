@@ -667,23 +667,7 @@ impl AppCoordinator {
         if let Some(reply) = self.test_confirm(&question) {
             return reply;
         }
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let parent = HasWindowHandle::window_handle(window)
-            .ok()
-            .and_then(|handle| match handle.as_raw() {
-                RawWindowHandle::AppKit(appkit) => {
-                    let view = appkit.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
-                    let ns_window: *mut objc2::runtime::AnyObject =
-                        unsafe { objc2::msg_send![view, window] };
-                    if ns_window.is_null() {
-                        None
-                    } else {
-                        unsafe { ardia_engine::macos::retain_window(ns_window.cast()) }
-                    }
-                }
-                _ => None,
-            });
-        self.ask_with_parent(parent, question)
+        self.ask_with_parent(sheet_parent(window), question)
     }
 
     #[cfg(target_os = "macos")]
@@ -1178,6 +1162,21 @@ fn note_download_flow(download: &Download) {
         count("downloads_timed");
         count(speed);
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sheet_parent(window: &gpui::Window) -> Option<ardia_engine::NativeWindow> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    let view = appkit.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
+    let ns_window: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![view, window] };
+    if ns_window.is_null() {
+        return None;
+    }
+    unsafe { ardia_engine::macos::retain_window(ns_window.cast()) }
 }
 
 #[cfg(test)]

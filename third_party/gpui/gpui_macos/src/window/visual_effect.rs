@@ -1,5 +1,5 @@
 use super::{
-    backdrop::{LayerContent, LayerStack},
+    backdrop::{LayerContent, LayerStack, may_need_backing},
     composited_groups::{CompositedLayout, Container, PreparedGroup},
     liquid_glass::{
         Pool, PoolOps, appearance, holes_within, new_layer, pieces_around, pieces_path,
@@ -541,6 +541,39 @@ impl EffectHost {
         self.views.is_idle()
     }
 
+    pub(super) fn sync_or_defer_backings(
+        effects: Option<&Self>,
+        stale: &mut bool,
+        looks_key: bool,
+    ) {
+        match effects {
+            Some(effects) => effects.sync_backings(looks_key),
+            None => *stale = true,
+        }
+    }
+
+    pub(super) fn flush_deferred_backings(
+        effects: Option<&Self>,
+        stale: &mut bool,
+        looks_key: bool,
+    ) {
+        if let Some(effects) = effects.filter(|_| *stale) {
+            *stale = false;
+            effects.sync_backings(looks_key);
+        }
+    }
+
+    pub(super) fn sync_backings(&self, looks_key: bool) {
+        for view in self.views.views() {
+            if let (Some(effect), Some(stack)) = (
+                view.view.downcast_ref::<NSVisualEffectView>(),
+                view.layers.borrow().as_ref(),
+            ) {
+                stack.sync_backing(effect, looks_key);
+            }
+        }
+    }
+
     pub(super) fn owned_views(&self) -> impl Iterator<Item = &Retained<NSView>> {
         self.views.views().map(|view| &view.view)
     }
@@ -644,6 +677,16 @@ impl PoolOps<EffectView, EffectPlacement> for EffectOps<'_> {
                 .apply(view, placement.size(), &placement.holes);
         }
         apply_layers(effect_view, placement, previous);
+        if let (Some(effect), Some(stack)) = (
+            view.downcast_ref::<NSVisualEffectView>(),
+            effect_view.layers.borrow().as_ref(),
+        ) {
+            stack.sync_backing(
+                effect,
+                view.window()
+                    .is_some_and(|window| super::backdrop_looks_key_window(&window)),
+            );
+        }
         self.changed.push(view.clone());
     }
 
@@ -672,11 +715,20 @@ fn apply_layers(
     previous: Option<&EffectPlacement>,
 ) {
     let mut stack = effect_view.layers.borrow_mut();
-    let Some(layers) = placement.layers.as_deref() else {
-        if let Some(stack) = stack.take() {
-            stack.view.removeFromSuperview();
+    let bare = VisualEffectLayers::default();
+    let shows_backing_material = effect_view
+        .view
+        .downcast_ref::<NSVisualEffectView>()
+        .is_some_and(|effect| may_need_backing(effect.material().0));
+    let layers = match placement.layers.as_deref() {
+        Some(layers) => layers,
+        None if shows_backing_material => &bare,
+        None => {
+            if let Some(stack) = stack.take() {
+                stack.view.removeFromSuperview();
+            }
+            return;
         }
-        return;
     };
     let [width, height] = placement.size();
     let size = NSSize::new(width, height);
@@ -696,7 +748,7 @@ fn apply_layers(
         stack.set_size(size);
     }
     if previous.is_none_or(|previous| {
-        previous.layers.as_deref() != Some(layers)
+        previous.layers != placement.layers
             || previous.scale_factor != placement.scale_factor
             || previous.appearance != placement.appearance
     }) {
@@ -1024,6 +1076,13 @@ mod tests {
             assert_eq!(
                 sublayers(&stack_layer),
                 [
+                    Retained::as_ptr(&stack.backing),
+                    Retained::as_ptr(&stack.content),
+                ]
+            );
+            assert_eq!(
+                sublayers(&stack.content),
+                [
                     Retained::as_ptr(&stack.base),
                     Retained::as_ptr(&stack.gradient_group),
                     Retained::as_ptr(&stack.grain),
@@ -1044,6 +1103,83 @@ mod tests {
             let frame: NSRect = msg_send![&*stack.grain, frame];
             assert_eq!(frame.size, NSSize::new(50., 30.));
         }
+    }
+
+    #[test]
+    fn a_dark_material_that_looks_inactive_sits_on_an_opaque_backing() {
+        let mut harness = Harness::new();
+        let backing_shown = |harness: &Harness| {
+            let stack = harness.view.layers.borrow();
+            let stack = stack.as_ref().expect("a layer stack");
+            let hidden: Bool = unsafe { msg_send![&*stack.backing, isHidden] };
+            !hidden.as_bool()
+        };
+        let mut placement = panel(VisualEffectMaterial::Raw(29));
+        placement.layers = Some(Arc::new(panel_layers()));
+        placement.appearance = BackdropAppearance::Dark;
+        placement.state = VisualEffectState::FollowsWindowActiveState;
+        harness.apply(placement.clone());
+        assert!(
+            backing_shown(&harness),
+            "a windowless view never looks key, so it shows its inactive look"
+        );
+        if let Some(stack) = harness.view.layers.borrow().as_ref() {
+            let color = color_of(&stack.backing);
+            assert!(!color.is_null());
+            assert_eq!(unsafe { CGColor::alpha(Some(&*color)) }, 1.);
+            stack.sync_backing(harness.effect(), true);
+        }
+        assert!(!backing_shown(&harness), "a key window keeps its live blur");
+
+        let active = EffectPlacement {
+            state: VisualEffectState::Active,
+            ..placement.clone()
+        };
+        harness.apply(active);
+        assert!(
+            !backing_shown(&harness),
+            "an always-active material keeps its blur"
+        );
+
+        let inactive = EffectPlacement {
+            state: VisualEffectState::Inactive,
+            ..placement.clone()
+        };
+        harness.apply(inactive);
+        assert!(backing_shown(&harness));
+
+        let light = EffectPlacement {
+            appearance: BackdropAppearance::Light,
+            ..placement
+        };
+        harness.apply(light.clone());
+        assert!(
+            !backing_shown(&harness),
+            "the light material is opaque while inactive"
+        );
+
+        let system = EffectPlacement {
+            appearance: BackdropAppearance::System,
+            ..light
+        };
+        harness
+            .host
+            .setAppearance(appearance(Some(BackdropAppearance::Dark)).as_deref());
+        harness.apply(system);
+        assert!(
+            backing_shown(&harness),
+            "a system region in a dark window draws the dark material"
+        );
+        harness
+            .host
+            .setAppearance(appearance(Some(BackdropAppearance::Light)).as_deref());
+        if let Some(stack) = harness.view.layers.borrow().as_ref() {
+            stack.sync_backing(harness.effect(), false);
+        }
+        assert!(
+            !backing_shown(&harness),
+            "the same region follows its window to the light material"
+        );
     }
 
     fn gradient_space(harness: &Harness) -> String {
@@ -1117,9 +1253,78 @@ mod tests {
         }
 
         placement.layers = None;
+        harness.apply(placement.clone());
+        {
+            let stack = harness.view.layers.borrow();
+            let stack = stack
+                .as_ref()
+                .expect("the dark material keeps a stack for its backing");
+            assert!(color_of(&stack.base).is_null(), "with no tint left");
+            let grain_hidden: Bool = unsafe { msg_send![&*stack.grain, isHidden] };
+            assert!(grain_hidden.as_bool());
+        }
+
+        placement.material = VisualEffectMaterial::Menu;
         harness.apply(placement);
         assert!(harness.view.layers.borrow().is_none());
         assert_eq!(harness.view.view.subviews().len(), 0);
+    }
+
+    #[test]
+    fn a_bare_system_dark_material_still_gets_its_backing() {
+        let mut harness = Harness::new();
+        let backing_shown = |harness: &Harness| {
+            let stack = harness.view.layers.borrow();
+            let stack = stack.as_ref().expect("a stack for the backing");
+            let hidden: Bool = unsafe { msg_send![&*stack.backing, isHidden] };
+            !hidden.as_bool()
+        };
+        let mut placement = panel(VisualEffectMaterial::Raw(29));
+        placement.layers = None;
+        placement.appearance = BackdropAppearance::System;
+        placement.state = VisualEffectState::FollowsWindowActiveState;
+        harness
+            .host
+            .setAppearance(appearance(Some(BackdropAppearance::Light)).as_deref());
+        harness.apply(placement);
+        assert!(
+            !backing_shown(&harness),
+            "the light material is already opaque"
+        );
+        let resync = |harness: &Harness| {
+            if let Some(stack) = harness.view.layers.borrow().as_ref() {
+                stack.sync_backing(harness.effect(), false);
+            }
+        };
+        harness
+            .host
+            .setAppearance(appearance(Some(BackdropAppearance::Dark)).as_deref());
+        resync(&harness);
+        assert!(
+            backing_shown(&harness),
+            "turning dark while unfocused brings the backing without a redraw"
+        );
+        harness
+            .host
+            .setAppearance(appearance(Some(BackdropAppearance::Light)).as_deref());
+        resync(&harness);
+        assert!(!backing_shown(&harness));
+    }
+
+    #[test]
+    fn a_backing_sync_waits_for_a_checked_out_pool() {
+        let mut stale = false;
+        let effects = EffectHost::default();
+        EffectHost::flush_deferred_backings(Some(&effects), &mut stale, false);
+        assert!(!stale);
+        EffectHost::sync_or_defer_backings(None, &mut stale, false);
+        assert!(stale, "a sync while the pool is out is kept for later");
+        EffectHost::flush_deferred_backings(None, &mut stale, false);
+        assert!(stale, "it waits until the pool is back");
+        EffectHost::flush_deferred_backings(Some(&effects), &mut stale, true);
+        assert!(!stale, "restoring the pool runs it");
+        EffectHost::sync_or_defer_backings(Some(&effects), &mut stale, false);
+        assert!(!stale);
     }
 
     fn path_shows(layer: &AnyObject) -> impl Fn(f64, f64) -> bool {

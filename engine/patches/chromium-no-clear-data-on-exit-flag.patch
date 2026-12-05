@@ -1,0 +1,76 @@
+SPDX-License-Identifier: BSD-3-Clause
+Reverts ungoogled-chromium's add-flag-to-clear-data-on-exit.patch (BSD-3-Clause), which Helium applies in step 3 and
+which can't be skipped there: 17 later ungoogled-chromium flag patches and Helium's increase-incognito-storage-quota.patch
+add their chrome://flags entries right after its entry in ungoogled_flag_entries.h, and step 3 applies them with no fuzz.
+
+The off-by-default "Clear data on exit" flag (chrome://flags, or --enable-features=ClearDataOnExit) deletes every kind of
+browsing data whenever a profile's last Browser closes, which Ardia does each time it unloads an idle profile; Helium's
+own clear-data-on-exit patches, built on it, are skipped in 03-helium.py for the same reason. chrome://flags no longer
+lists it, and ChromeBrowsingDataLifetimeManager clears data on exit only for the ClearBrowsingDataOnExitList policy
+again, as in Chrome. features::kClearDataOnExit stays declared, unread.
+
+diff --git a/chrome/browser/browsing_data/chrome_browsing_data_lifetime_manager.cc b/chrome/browser/browsing_data/chrome_browsing_data_lifetime_manager.cc
+index 6604662f182a44a0fe6e8ae1c7d776e7688b6a72..cfbcd423f5dcdccacd0011dbf81c704348e4dca4 100644
+--- a/chrome/browser/browsing_data/chrome_browsing_data_lifetime_manager.cc
++++ b/chrome/browser/browsing_data/chrome_browsing_data_lifetime_manager.cc
+@@ -149,21 +149,6 @@ class BrowsingDataRemoverObserver
+ #endif
+ };
+ 
+-uint64_t AllOriginTypeMask() {
+-  return content::BrowsingDataRemover::ORIGIN_TYPE_PROTECTED_WEB |
+-         content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB;
+-}
+-
+-uint64_t AllRemoveMask() {
+-  return content::BrowsingDataRemover::DATA_TYPE_CACHE |
+-         content::BrowsingDataRemover::DATA_TYPE_DOWNLOADS |
+-         chrome_browsing_data_remover::DATA_TYPE_CONTENT_SETTINGS |
+-         chrome_browsing_data_remover::DATA_TYPE_FORM_DATA |
+-         chrome_browsing_data_remover::DATA_TYPE_HISTORY |
+-         chrome_browsing_data_remover::DATA_TYPE_PASSWORDS |
+-         chrome_browsing_data_remover::DATA_TYPE_SITE_DATA;
+-}
+-
+ uint64_t GetOriginTypeMask(const base::ListValue& data_types) {
+   uint64_t result = 0;
+   for (const auto& data_type : data_types) {
+@@ -347,10 +332,9 @@ void ChromeBrowsingDataLifetimeManager::ClearBrowsingDataForOnExitPolicy(
+   const base::ListValue& data_types = profile_->GetPrefs()->GetList(
+       browsing_data::prefs::kClearBrowsingDataOnExitList);
+ 
+-  bool cdoe = base::FeatureList::IsEnabled(features::kClearDataOnExit);
+-  if (cdoe || (!data_types.empty() &&
++  if (!data_types.empty() &&
+       IsConditionSatisfiedForBrowsingDataRemoval(GetSyncTypesForPolicyPref(
+-          profile_, browsing_data::prefs::kClearBrowsingDataOnExitList)))) {
++          profile_, browsing_data::prefs::kClearBrowsingDataOnExitList))) {
+     profile_->GetPrefs()->SetBoolean(
+         browsing_data::prefs::kClearBrowsingDataOnExitDeletionPending, true);
+     auto* remover = profile_->GetBrowsingDataRemover();
+@@ -361,8 +345,8 @@ void ChromeBrowsingDataLifetimeManager::ClearBrowsingDataForOnExitPolicy(
+       CHECK(keep_browser_alive, base::NotFatalUntil::M161);
+ #endif
+     remover->RemoveAndReply(base::Time(), base::Time::Max(),
+-                            cdoe ? AllRemoveMask() : GetRemoveMask(data_types),
+-                            cdoe ? AllOriginTypeMask() : GetOriginTypeMask(data_types),
++                            GetRemoveMask(data_types),
++                            GetOriginTypeMask(data_types),
+                             BrowsingDataRemoverObserver::Create(
+                                 remover, /*filterable_deletion=*/true, profile_,
+                                 keep_browser_alive));
+diff --git a/chrome/browser/ungoogled_flag_entries.h b/chrome/browser/ungoogled_flag_entries.h
+index 8de70417038a21e40d9395e37f138d4ca9b00b67..33912beca58623b88c37f55a939aad5cdb26d3be 100644
+--- a/chrome/browser/ungoogled_flag_entries.h
++++ b/chrome/browser/ungoogled_flag_entries.h
+@@ -56,10 +56,6 @@
+      "Keep old history",
+      "Keep history older than 3 months. ungoogled-chromium flag",
+      kOsAll, SINGLE_VALUE_TYPE("keep-old-history")},
+-    {"clear-data-on-exit",
+-     "Clear data on exit",
+-     "Clears all browsing data on exit. ungoogled-chromium flag",
+-     kOsDesktop, FEATURE_VALUE_TYPE(features::kClearDataOnExit)},
+     {"close-confirmation",
+      "Close Confirmation",
+      "Show a warning prompt when closing the browser window. ungoogled-chromium flag",

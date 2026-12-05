@@ -61,6 +61,7 @@ class HttpFaviconFetcher(
     private val userAgent: String = DEFAULT_USER_AGENT,
     names: Dns = Dns.SYSTEM,
     sockets: SocketFactory? = null,
+    private val timeoutMillis: Long = TIMEOUT_MILLIS,
 ) {
     private val publicWeb = ResearchFetch(ResearchDns(names), sockets)
 
@@ -68,7 +69,7 @@ class HttpFaviconFetcher(
         val icon = runCatching { url.toHttpUrlOrNull() }.getOrNull() ?: return null
         val request = runCatching { Request.Builder().url(icon).header("User-Agent", userAgent).header("Accept", "image/*").build() }.getOrNull() ?: return null
         return try {
-            publicWeb.exchange(request, TIMEOUT_MILLIS, ::isPublicWeb, ::bytes)
+            publicWeb.exchange(request, timeoutMillis, ::isPublicWeb, ::bytes)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

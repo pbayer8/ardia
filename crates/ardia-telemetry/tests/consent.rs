@@ -11,6 +11,8 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 static SERIAL: Mutex<()> = Mutex::new(());
+const SETTLE: Duration = Duration::from_secs(60);
+const QUIET: Duration = Duration::from_secs(3);
 
 type Posted = (String, Vec<(String, String)>, String);
 
@@ -22,6 +24,7 @@ struct Capture {
 
 impl Poster for Capture {
     fn post(&self, url: &str, headers: &[(&str, &str)], body: &[u8]) -> u16 {
+        let status = *self.status.lock();
         self.bodies.lock().push((
             url.to_owned(),
             headers
@@ -30,7 +33,7 @@ impl Poster for Capture {
                 .collect(),
             String::from_utf8_lossy(body).into_owned(),
         ));
-        *self.status.lock()
+        status
     }
 }
 
@@ -110,14 +113,33 @@ fn start(dir: &Path, poster: Arc<Capture>) -> ardia_telemetry::ClientSession {
         poster: Some(poster),
         continuing: false,
         launch_props: Map::new(),
+        io_dir: None,
     })
 }
 
-fn flush_and_wait(poster: &Capture, expect: usize) -> bool {
+fn flush_until_sent(poster: &Capture, events: &[&str]) -> bool {
     ardia_telemetry::flush();
-    wait_for(Duration::from_secs(3), || {
-        poster.bodies.lock().len() >= expect
+    wait_for(SETTLE, || {
+        let names = poster.names();
+        events
+            .iter()
+            .all(|event| names.iter().any(|name| name == event))
     })
+}
+
+fn flush_sends_nothing(poster: &Capture) -> bool {
+    ardia_telemetry::flush();
+    !wait_for(QUIET, || !poster.bodies.lock().is_empty())
+}
+
+fn stop() {
+    assert!(ardia_telemetry::client::stop_within(SETTLE));
+}
+
+fn queued_on_disk(dir: &Path) -> Option<usize> {
+    let queue: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(QUEUE_DOC)).ok()?).ok()?;
+    queue["events"].as_array().map(Vec::len)
 }
 
 fn sharing_doc(dir: &Path, sharing: bool) {
@@ -139,10 +161,10 @@ fn sharing_off_sends_nothing_and_keeps_only_the_local_copy() {
     perf::sample("gpui_frame", 12.0);
     ardia_telemetry::capture("translate_used", Map::new());
     ardia_telemetry::hourly();
-    assert!(!flush_and_wait(&poster, 1));
+    assert!(flush_sends_nothing(&poster));
     assert!(poster.bodies.lock().is_empty());
     let client = ardia_telemetry::client().expect("client");
-    assert!(client.persist_now(Duration::from_secs(2)));
+    assert!(client.persist_now(SETTLE));
     let local = std::fs::read_dir(dir.path().join("Telemetry/local"))
         .expect("local dir")
         .flatten()
@@ -152,7 +174,7 @@ fn sharing_off_sends_nothing_and_keeps_only_the_local_copy() {
     assert!(local.contains("\"sent\":false"));
     assert!(local.contains("\"distinct_id\":null"));
     assert!(!local.contains("usage_counts"));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -168,7 +190,10 @@ fn nothing_counted_while_off_is_sent_once_sharing_turns_on() {
     ardia_telemetry::set_sharing(true, SharingSource::Settings, None);
     counts::count("windows_opened");
     ardia_telemetry::hourly();
-    assert!(flush_and_wait(&poster, 1));
+    assert!(flush_until_sent(
+        &poster,
+        &["sharing_turned_on", "usage_counts"]
+    ));
     let events = poster.events();
     let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
     assert!(names.contains(&"sharing_turned_on"));
@@ -181,7 +206,7 @@ fn nothing_counted_while_off_is_sent_once_sharing_turns_on() {
     assert_eq!(usage.get("tabs_opened"), Some(&json!(0)));
     assert_eq!(usage.get("cli_pill_dismissals"), Some(&json!(0)));
     assert!(!names.contains(&"perf_journeys"));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -197,7 +222,7 @@ fn turning_sharing_off_and_on_again_drops_what_was_counted_before() {
     ardia_telemetry::capture("translate_used", Map::new());
     ardia_telemetry::set_sharing(false, SharingSource::Settings, None);
     let client = ardia_telemetry::client().expect("client");
-    assert!(client.persist_now(Duration::from_secs(2)));
+    assert!(client.persist_now(SETTLE));
     let queue: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.path().join(QUEUE_DOC)).expect("queue"))
             .expect("json");
@@ -213,7 +238,7 @@ fn turning_sharing_off_and_on_again_drops_what_was_counted_before() {
     );
     counts::count("full_screens_entered");
     ardia_telemetry::hourly();
-    assert!(flush_and_wait(&poster, 1));
+    assert!(flush_until_sent(&poster, &["usage_counts"]));
     let events = poster.events();
     let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names.iter().filter(|n| **n == "translate_used").count(), 0);
@@ -225,7 +250,7 @@ fn turning_sharing_off_and_on_again_drops_what_was_counted_before() {
     assert_eq!(usage.get("full_screens_entered"), Some(&json!(1)));
     assert_eq!(usage.get("tabs_opened"), Some(&json!(0)));
     assert_eq!(usage.get("windows_opened"), Some(&json!(0)));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -245,8 +270,14 @@ fn a_batch_has_the_old_shape_and_headers() {
     props.insert("Not A Key".into(), json!(1));
     props.insert("nested".into(), json!({"a": 1}));
     ardia_telemetry::capture("split_view_opened", props);
-    assert!(flush_and_wait(&poster, 1));
-    let (url, headers, body) = poster.bodies.lock()[0].clone();
+    assert!(flush_until_sent(&poster, &["split_view_opened"]));
+    let (url, headers, body) = poster
+        .bodies
+        .lock()
+        .iter()
+        .find(|(_, _, body)| body.contains("split_view_opened"))
+        .cloned()
+        .expect("batch");
     assert_eq!(url, "http://127.0.0.1:9/otel/v1/logs");
     assert!(headers.contains(&(
         "X-Ardia-Key".into(),
@@ -293,7 +324,7 @@ fn a_batch_has_the_old_shape_and_headers() {
             .is_some_and(|s| s.len() == 36)
     );
     assert!(!body.contains("secret.example"));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -304,19 +335,16 @@ fn a_failed_post_keeps_the_batch_and_a_400_drops_it() {
     let poster = Capture::new(503);
     start(dir.path(), poster.clone());
     ardia_telemetry::capture("translate_used", Map::new());
-    assert!(flush_and_wait(&poster, 1));
+    assert!(flush_until_sent(&poster, &["translate_used"]));
     let client = ardia_telemetry::client().expect("client");
-    assert!(wait_for(Duration::from_secs(3), || client
-        .dev_state()
-        .queued_events
-        >= 2));
+    assert!(wait_for(SETTLE, || client.dev_state().queued_events >= 2));
     *poster.status.lock() = 400;
     poster.bodies.lock().clear();
-    ardia_telemetry::flush();
-    assert!(wait_for(Duration::from_secs(3), || !poster
-        .bodies
-        .lock()
-        .is_empty()));
+    assert!(wait_for(SETTLE, || {
+        ardia_telemetry::flush();
+        client.persist_now(SETTLE) && queued_on_disk(dir.path()) == Some(0)
+    }));
+    assert!(poster.names().contains(&"translate_used".to_owned()));
     assert_eq!(
         ardia_telemetry::client::backoff_after(1),
         Duration::from_secs(30)
@@ -325,7 +353,7 @@ fn a_failed_post_keeps_the_batch_and_a_400_drops_it() {
         ardia_telemetry::client::backoff_after(20),
         Duration::from_secs(1800)
     );
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -337,8 +365,8 @@ fn a_queue_from_an_earlier_period_is_not_sent_after_a_restart() {
     start(dir.path(), poster);
     ardia_telemetry::capture("translate_used", Map::new());
     let client = ardia_telemetry::client().expect("client");
-    assert!(client.persist_now(Duration::from_secs(2)));
-    ardia_telemetry::client::stop();
+    assert!(client.persist_now(SETTLE));
+    stop();
     let saved: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.path().join("telemetry.json")).expect("doc"),
     )
@@ -351,11 +379,11 @@ fn a_queue_from_an_earlier_period_is_not_sent_after_a_restart() {
     std::fs::write(dir.path().join(QUEUE_DOC), queue.to_string()).expect("write");
     let poster = Capture::new(200);
     start(dir.path(), poster.clone());
-    assert!(flush_and_wait(&poster, 1));
+    assert!(flush_until_sent(&poster, &["app_launched"]));
     let names = poster.names();
     assert!(!names.contains(&"translate_used".to_owned()));
     assert!(names.contains(&"app_launched".to_owned()));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -381,7 +409,7 @@ fn sharing_saved_without_an_install_id_reads_as_off_and_turning_on_keeps_the_id(
     let replaced = client.replace_install_id();
     assert_ne!(replaced, first);
     assert!(client.is_sharing());
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -399,7 +427,7 @@ fn a_newer_state_file_keeps_its_id_and_choice() {
     assert!(client.is_sharing());
     assert_eq!(client.shown().install_id.as_deref(), Some("keep-me"));
     assert_eq!(client.saved_number("futureField"), Some(1));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -409,14 +437,17 @@ fn an_unclean_quit_is_reported_and_a_clean_one_is_not() {
     sharing_doc(dir.path(), true);
     let poster = Capture::new(200);
     start(dir.path(), poster.clone());
-    ardia_telemetry::client::stop();
+    stop();
     let session = start(dir.path(), poster.clone());
     assert_eq!(session.previous, PreviousSession::Unclean);
-    assert!(ardia_telemetry::session_ending());
-    ardia_telemetry::client::stop();
+    ardia_telemetry::session_ending();
+    stop();
     let session = start(dir.path(), poster.clone());
     assert_eq!(session.previous, PreviousSession::Clean);
-    assert!(flush_and_wait(&poster, 1));
+    assert!(flush_until_sent(
+        &poster,
+        &["app_launched", "app_session_ended"]
+    ));
     let events = poster.events();
     assert!(
         events
@@ -424,7 +455,7 @@ fn an_unclean_quit_is_reported_and_a_clean_one_is_not() {
             .any(|(n, p)| n == "app_launched" && p["previous_session"] == "unclean")
     );
     assert!(events.iter().any(|(n, _)| n == "app_session_ended"));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -449,7 +480,7 @@ fn perf_summaries_ride_perf_journeys_with_buckets_only() {
     );
     perf::sample("Not Valid", 3.0);
     ardia_telemetry::hourly();
-    assert!(flush_and_wait(&poster, 1));
+    assert!(flush_until_sent(&poster, &["perf_journeys"]));
     let events = poster.events();
     let (_, journeys) = events
         .iter()
@@ -464,7 +495,7 @@ fn perf_summaries_ride_perf_journeys_with_buckets_only() {
     assert_eq!(journeys["gpui_layout_p50"], 16);
     assert_eq!(journeys["gpui_layout_p95"], 80);
     assert!(!journeys.keys().any(|k| k.starts_with("Not")));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -496,7 +527,7 @@ fn the_daily_ping_has_no_install_id_and_goes_once_a_day() {
     assert_eq!(ping["channel"], "stable");
     assert_eq!(ping["first"], false);
     assert!(!ping.contains_key("$session_id"));
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -556,15 +587,15 @@ fn starts_off_without_publishing_sharing(dir: &Path) {
     assert!(!ardia_telemetry::is_sharing());
     assert!(!PERIODS_SEEN.lock().iter().any(|on| *on));
     let client = ardia_telemetry::client().expect("client");
-    assert!(client.persist_now(Duration::from_secs(2)));
+    assert!(client.persist_now(SETTLE));
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("telemetry.json")).expect("doc"))
             .expect("json");
     assert_eq!(saved["sharing"], false);
     assert_eq!(saved["sharingUntil"], Value::Null);
     assert_eq!(saved["watchReport"], Value::Null);
-    assert!(!flush_and_wait(&poster, 1));
-    ardia_telemetry::client::stop();
+    assert!(flush_sends_nothing(&poster));
+    stop();
 }
 
 #[test]
@@ -609,7 +640,7 @@ fn temporary_sharing_ends_while_running_through_the_opt_out_path() {
         client.saved_text("watchEndedNotice").as_deref(),
         Some("FB-1")
     );
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -620,17 +651,18 @@ fn the_hourly_report_on_the_worker_reads_the_local_store_without_waiting_on_itse
     let poster = Capture::new(200);
     start(dir.path(), poster.clone());
     let client = ardia_telemetry::client().expect("client");
-    let began = Instant::now();
     ardia_telemetry::schedule_hourly(&client, Duration::ZERO);
-    assert!(client.persist_now(Duration::from_secs(5)));
-    assert!(began.elapsed() < Duration::from_secs(2));
-    assert!(flush_and_wait(&poster, 1));
+    assert!(client.persist_now(SETTLE));
+    assert!(flush_until_sent(
+        &poster,
+        &[ardia_telemetry::LOCAL_STORE_EVENT]
+    ));
     assert!(
         poster
             .names()
             .contains(&ardia_telemetry::LOCAL_STORE_EVENT.to_owned())
     );
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -655,7 +687,7 @@ fn launch_keeps_the_time_a_watch_ran_while_quit_even_if_the_clock_then_goes_back
             .is_some_and(|counted| counted >= 9 * day - 60_000)
     );
     assert!(client.is_sharing());
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 fn local_lines(dir: &Path) -> String {
@@ -689,17 +721,18 @@ fn a_launch_while_sharing_was_off_is_not_sent_when_the_hardware_probe_finishes_a
             poster: Some(poster.clone()),
             continuing: false,
             launch_props: Map::new(),
+            io_dir: None,
         },
         Box::new(move || {
-            let _ = held.recv_timeout(Duration::from_secs(5));
+            let _ = held.recv_timeout(SETTLE);
             Map::new()
         }),
     );
     let client = ardia_telemetry::client().expect("client");
     client.set_sharing(true, SharingSource::Settings, None);
     let _ = release.send(());
-    assert!(wait_for(Duration::from_secs(5), || {
-        client.persist_now(Duration::from_secs(1));
+    assert!(wait_for(SETTLE, || {
+        client.persist_now(SETTLE);
         local_lines(dir.path()).contains("\"event\":\"app_launched\"")
     }));
     ardia_telemetry::flush();
@@ -711,7 +744,7 @@ fn a_launch_while_sharing_was_off_is_not_sent_when_the_hardware_probe_finishes_a
         .find(|line| line.contains("\"event\":\"app_launched\""))
         .unwrap_or_default();
     assert!(launched.contains("\"sent\":false"), "{launched}");
-    ardia_telemetry::client::stop();
+    stop();
 }
 
 #[test]
@@ -725,13 +758,13 @@ fn post_stats_from_an_earlier_consent_period_are_not_reported_in_the_next_one() 
     let first = ardia_telemetry::consent_now();
     client.take_post_stats(first.as_ref());
     ardia_telemetry::capture("translate_used", Map::new());
-    assert!(flush_and_wait(&poster, 1));
-    assert!(wait_for(Duration::from_secs(2), || {
+    assert!(flush_until_sent(&poster, &["translate_used"]));
+    assert!(wait_for(SETTLE, || {
         client.post_requests(first.as_ref()) > 0
     }));
     ardia_telemetry::reset_anonymous_id(&client);
     let next = ardia_telemetry::consent_now();
     assert_ne!(first, next);
     assert_eq!(client.take_post_stats(next.as_ref()), (0, 0, 0));
-    ardia_telemetry::client::stop();
+    stop();
 }

@@ -825,3 +825,89 @@ fn floating_sidebar_split_aim_and_preview_begin_at_the_exposed_page_edge(cx: &mu
         .expect("split with the visible tab");
     assert_eq!(split.tab_ids(), vec![other, first]);
 }
+
+fn show_floating_sidebar(browser: &Browser, cx: &mut TestAppContext, shown: bool) {
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(crate::msg::Msg::EdgeHover(shown), window, cx);
+            view.peek.snap(if shown { 1.0 } else { 0.0 });
+        })
+        .unwrap();
+    browser.redraw(cx);
+}
+
+#[gpui::test]
+fn a_floating_sidebar_sliding_over_a_still_pointer_takes_the_split_zone_away(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (browser, first, other) = floating_sidebar(cx);
+    let window = browser.window.as_str().to_owned();
+    let page = browser.bounds(cx, "page").unwrap();
+    let sidebar = browser.bounds(cx, "peek-sidebar").unwrap();
+    let row = browser.bounds(cx, selector("tab-row", &other)).unwrap();
+    let under = point(sidebar.center().x, page.center().y);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        row.center() + point(px(0.), px(16.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        point(page.right() - px(40.), page.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    show_floating_sidebar(&browser, cx, false);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    for _ in 0..2 {
+        visual.simulate_mouse_move(under, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+    }
+    assert_eq!(
+        crate::sidebar::drag::with_drag(&window, |s| (s.on_page, s.page_target)),
+        (true, true),
+        "with the sidebar away the page under the pointer offers a split"
+    );
+    show_floating_sidebar(&browser, cx, true);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("peek-sidebar").is_some());
+    assert_eq!(
+        crate::sidebar::drag::with_drag(&window, |s| (s.on_page, s.page_target)),
+        (false, false),
+        "the sidebar slid over the still pointer, so the page under it offers no split"
+    );
+    super::support::release(&mut visual, under);
+    assert!(browser.state().split_of(first.as_str()).is_none());
+}
+
+#[gpui::test]
+fn a_release_between_the_window_edge_and_the_floating_sidebar_neither_splits_nor_tears_off(
+    cx: &mut TestAppContext,
+) {
+    let (browser, first, other) = floating_sidebar(cx);
+    browser.act(
+        cx,
+        ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("pageFrame", 0u8),
+            from_sync: false,
+        },
+    );
+    browser.redraw(cx);
+    let page = browser.bounds(cx, "page").unwrap();
+    let sidebar = browser.bounds(cx, "peek-sidebar").unwrap();
+    let column = point(sidebar.left() - px(0.5), page.center().y);
+    assert!(
+        page.contains(&column) && !sidebar.contains(&column),
+        "{page:?} {sidebar:?}"
+    );
+    let tabs_before = browser.tab_count();
+    drag_row_and_release_unframed(&browser, cx, &other, column, column);
+    assert!(browser.state().split_of(first.as_str()).is_none());
+    assert_eq!(browser.tab_count(), tabs_before, "no tab tears off");
+}

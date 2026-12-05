@@ -13,6 +13,7 @@ import { NotSecureLock } from "../browsing/NotSecureLock";
 import { DownloadIndicator } from "../browsing/DownloadIndicator";
 import { openPageMenuFrom } from "../browsing/pageMenuOpener";
 import { TabsMenuTrigger } from "../browsing/tabsMenu";
+import { AddressMenuTrigger, BrowsingPlusMenuTrigger } from "../browsing/addressMenu";
 import { plusMenuItems } from "../tabs/ChromeButtons";
 import type { SearchTabs } from "../tabs/DeckBottomBar";
 import { MATERIAL_DECK } from "../tabs/MaterialDeckLayout";
@@ -118,37 +119,53 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
         )}
       </TabsMenuTrigger>
       <View style={styles.fieldContainer}>
-        <Pressable
-          testID="materialAddressField"
-          accessibilityRole="button"
-          accessibilityLabel="Address"
-          accessibilityValue={{ text: spokenAddress(address) }}
-          accessibilityHint="Opens search with this page’s address. Touch and hold for the page menu."
-          ref={addressField}
-          {...screenReaderActions([{ name: "activate", run: onAddress }, { name: "pageMenu", label: "Page Menu", run: openMenuFromField }])}
-          android_ripple={field}
-          onPress={onAddress}
-          onLongPress={openMenuFromField}
-          style={[styles.fieldContainer, styles.fieldPressable, { backgroundColor: scheme.surfaceContainerHigh }, addressDocked ? styles.docked : null]}
-        >
-          {wash ? <LoadWash testID="materialBarLoadWash" values={wash} tint={materialWashTint(scheme, tab.isPrivate)} cornerRadius={materialShape.full} /> : null}
-          <MaterialAddressContent address={address} scheme={scheme} testID="materialBarHost" />
-          <DownloadIndicator testID="materialBarDownloads" ink={scheme.onSurfaceVariant} scheme={scheme} gesture />
-          <MaterialIconButton
-            testID="materialBarSiteSettings"
-            icon="ellipsis"
-            iconSize={FIELD_ICON}
-            buttonRef={menuButton}
-            label="Page Menu"
-            scheme={scheme}
-            size="compact"
-            turned
-            onPress={() => openPageMenuFrom(() => menuButton.current, onSiteSettings)}
-          />
-        </Pressable>
+        <AddressMenuTrigger tab={tab} onMore={openMenuFromField} style={styles.fieldContainer}>
+          {({ onLongPress, screenReaderActions: addressActions }) => (
+            <Pressable
+              testID="materialAddressField"
+              accessibilityRole="button"
+              accessibilityLabel="Address"
+              accessibilityValue={{ text: spokenAddress(address) }}
+              accessibilityHint="Opens search with this page’s address. Touch and hold for link options."
+              ref={addressField}
+              {...screenReaderActions([{ name: "activate", run: onAddress }, ...addressActions])}
+              android_ripple={field}
+              onPress={onAddress}
+              onLongPress={onLongPress ? () => onLongPress() : openMenuFromField}
+              style={[styles.fieldContainer, styles.fieldPressable, { backgroundColor: scheme.surfaceContainerHigh }, addressDocked ? styles.docked : null]}
+            >
+              {wash ? <LoadWash testID="materialBarLoadWash" values={wash} tint={materialWashTint(scheme, tab.isPrivate)} cornerRadius={materialShape.full} /> : null}
+              <MaterialAddressContent address={address} scheme={scheme} testID="materialBarHost" />
+              <DownloadIndicator testID="materialBarDownloads" ink={scheme.onSurfaceVariant} scheme={scheme} gesture />
+              <MaterialIconButton
+                testID="materialBarSiteSettings"
+                icon="ellipsis"
+                iconSize={FIELD_ICON}
+                buttonRef={menuButton}
+                label="Page Menu"
+                scheme={scheme}
+                size="compact"
+                turned
+                onPress={() => openPageMenuFrom(() => menuButton.current, onSiteSettings)}
+              />
+            </Pressable>
+          )}
+        </AddressMenuTrigger>
       </View>
       {showsPlus ? (
-        <MaterialIconButton testID="materialBarPlus" icon="plus" label={tab.isPrivate ? actionWords.newIncognitoTab : actionWords.newTab} scheme={scheme} onPress={onPlus} />
+        <BrowsingPlusMenuTrigger incognito={tab.isPrivate} style={styles.iconSlot}>
+          {({ onLongPress }) => (
+            <MaterialIconButton
+              testID="materialBarPlus"
+              icon="plus"
+              label={tab.isPrivate ? actionWords.newIncognitoTab : actionWords.newTab}
+              hint="Touch and hold for more options."
+              scheme={scheme}
+              onPress={onPlus}
+              onLongPress={onLongPress ? () => onLongPress() : undefined}
+            />
+          )}
+        </BrowsingPlusMenuTrigger>
       ) : null}
     </>
   );

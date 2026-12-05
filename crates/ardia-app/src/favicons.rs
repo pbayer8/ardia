@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use ardia_theme::{IconPixels, IconTheme, classify_icon};
@@ -21,6 +22,8 @@ pub const MAX_ICON_FETCHES: usize = 6;
 pub const MAX_DISK_JOBS: usize = MAX_PENDING_ICONS * 2;
 pub const DISK_ICON_BUDGET: u64 = 20 * 1024 * 1024;
 pub const PRUNE_EVERY_STORES: u32 = 64;
+pub const MAX_DATA_ICON_THEMES: usize = 128;
+pub const INITIAL_PRUNE_IDLE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedIcon {
@@ -209,6 +212,68 @@ pub fn ink_image(mask: &image::RgbaImage, color: [u8; 4]) -> Option<Arc<Image>> 
     )))
 }
 
+fn is_small_static_png(bytes: &[u8], expected_width: u32, expected_height: u32) -> bool {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if !bytes.starts_with(SIG) {
+        return false;
+    }
+    let mut cursor = SIG.len();
+    let mut saw_ihdr = false;
+    let mut saw_iend = false;
+    while cursor + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        ]) as usize;
+        let kind = &bytes[cursor + 4..cursor + 8];
+        let Some(next) = cursor.checked_add(12).and_then(|end| end.checked_add(len)) else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        if !saw_ihdr {
+            if kind != b"IHDR" || len < 8 {
+                return false;
+            }
+            let width = u32::from_be_bytes([
+                bytes[cursor + 8],
+                bytes[cursor + 9],
+                bytes[cursor + 10],
+                bytes[cursor + 11],
+            ]);
+            let height = u32::from_be_bytes([
+                bytes[cursor + 12],
+                bytes[cursor + 13],
+                bytes[cursor + 14],
+                bytes[cursor + 15],
+            ]);
+            if width != expected_width
+                || height != expected_height
+                || width == 0
+                || height == 0
+                || width > ICON_RASTER_SIDE
+                || height > ICON_RASTER_SIDE
+            {
+                return false;
+            }
+            saw_ihdr = true;
+        } else if matches!(
+            kind,
+            b"acTL" | b"fcTL" | b"fdAT" | b"eXIf" | b"iCCP" | b"cICP"
+        ) {
+            return false;
+        } else if kind == b"IEND" {
+            saw_iend = next == bytes.len();
+            break;
+        }
+        cursor = next;
+    }
+    saw_ihdr && saw_iend
+}
+
 pub fn prepare(bytes: &[u8]) -> Option<IconEntry> {
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
         return None;
@@ -220,8 +285,13 @@ pub fn prepare(bytes: &[u8]) -> Option<IconEntry> {
         height: raster.height() as usize,
         rgba: raster.as_raw(),
     });
-    let mut png = Cursor::new(Vec::new());
-    raster.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    let png_bytes = if is_small_static_png(bytes, raster.width(), raster.height()) {
+        bytes.to_vec()
+    } else {
+        let mut png = Cursor::new(Vec::new());
+        raster.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        png.into_inner()
+    };
     let dark_contrast = match theme {
         IconTheme::Template { mean, .. }
             if mean.luminance() < ardia_theme::icon_theme::NEAR_BLACK_LUMINANCE
@@ -235,7 +305,7 @@ pub fn prepare(bytes: &[u8]) -> Option<IconEntry> {
         ardia_telemetry::counts::count("favicon_dark_contrast_assets");
     }
     Some(IconEntry {
-        image: Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner())),
+        image: Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)),
         theme,
         dark_contrast,
         template: is_white_template(theme).then(|| Arc::new(raster)),
@@ -498,32 +568,149 @@ pub fn run_disk_job(dir: &Path, job: DiskJob) -> DiskResult {
     }
 }
 
+enum DiskMessage {
+    Job(DiskJob),
+    Prune,
+}
+
+type DiskQueueSender = mpsc::SyncSender<crate::counted::Counted<DiskMessage>>;
+type PruneTask = Box<dyn FnOnce() + Send>;
+type PruneElapsed = Arc<dyn Fn() -> u64 + Send + Sync>;
+type PruneScheduler = Arc<dyn Fn(Duration, PruneTask) + Send + Sync>;
+
+struct PruneSchedule {
+    elapsed_ms: PruneElapsed,
+    schedule: PruneScheduler,
+}
+
+impl PruneSchedule {
+    fn system(started_at: Instant) -> Self {
+        Self {
+            elapsed_ms: Arc::new(move || {
+                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+            }),
+            schedule: Arc::new(|delay, work| {
+                crate::counted::schedule_under("favicon-initial-prune", delay, work);
+            }),
+        }
+    }
+}
+
+fn schedule_initial_prune(
+    jobs: Weak<DiskQueueSender>,
+    driver: Arc<PruneSchedule>,
+    last_activity_ms: Arc<AtomicU64>,
+    pruned: Arc<AtomicBool>,
+    prune_idle: Duration,
+    delay: Duration,
+) {
+    let fire = Arc::clone(&driver);
+    (driver.schedule)(
+        delay,
+        Box::new(move || {
+            if pruned.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(sender) = jobs.upgrade() else {
+                return;
+            };
+            let now_ms = (fire.elapsed_ms)();
+            let last_ms = last_activity_ms.load(Ordering::Relaxed);
+            let idle = Duration::from_millis(now_ms.saturating_sub(last_ms));
+            if let Some(remaining) = prune_idle.checked_sub(idle)
+                && !remaining.is_zero()
+            {
+                schedule_initial_prune(jobs, fire, last_activity_ms, pruned, prune_idle, remaining);
+                return;
+            }
+            match sender.try_send(crate::counted::Counted::new(DiskMessage::Prune)) {
+                Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    schedule_initial_prune(
+                        jobs,
+                        fire,
+                        last_activity_ms,
+                        pruned,
+                        prune_idle,
+                        prune_idle,
+                    );
+                }
+            }
+        }),
+    );
+}
+
 pub struct DiskCache {
-    jobs: mpsc::SyncSender<(DiskJob, crate::counted::Carried)>,
+    jobs: Arc<DiskQueueSender>,
+    elapsed_ms: PruneElapsed,
+    last_activity_ms: Arc<AtomicU64>,
 }
 
 impl DiskCache {
     pub fn start(dir: PathBuf, deliver: impl Fn(DiskResult) + Send + 'static) -> Option<Self> {
-        let (jobs, inbox) = mpsc::sync_channel::<(DiskJob, crate::counted::Carried)>(MAX_DISK_JOBS);
+        Self::start_with_prune_idle(
+            dir,
+            INITIAL_PRUNE_IDLE,
+            PruneSchedule::system(Instant::now()),
+            deliver,
+        )
+    }
+
+    fn start_with_prune_idle(
+        dir: PathBuf,
+        prune_idle: Duration,
+        driver: PruneSchedule,
+        deliver: impl Fn(DiskResult) + Send + 'static,
+    ) -> Option<Self> {
+        let (jobs, inbox) =
+            mpsc::sync_channel::<crate::counted::Counted<DiskMessage>>(MAX_DISK_JOBS);
+        let jobs = Arc::new(jobs);
+        let elapsed_ms = Arc::clone(&driver.elapsed_ms);
+        let driver = Arc::new(driver);
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let pruned = Arc::new(AtomicBool::new(false));
+        let worker_pruned = Arc::clone(&pruned);
         let spawned = std::thread::Builder::new()
             .name("ardia-favicons".into())
             .spawn(move || {
-                prune_disk(&dir, DISK_ICON_BUDGET, SystemTime::now());
                 let mut stores = 0u32;
-                for (job, carried) in inbox {
-                    let _counting = carried.enter();
-                    let stored = matches!(job, DiskJob::Store { .. });
-                    deliver(run_disk_job(&dir, job));
-                    if stored {
-                        stores += 1;
-                        if stores.is_multiple_of(PRUNE_EVERY_STORES) {
-                            prune_disk(&dir, DISK_ICON_BUDGET, SystemTime::now());
+                for message in inbox {
+                    message.run(|message| match message {
+                        DiskMessage::Job(job) => {
+                            let stored = matches!(job, DiskJob::Store { .. });
+                            deliver(run_disk_job(&dir, job));
+                            if stored {
+                                stores += 1;
+                                if stores.is_multiple_of(PRUNE_EVERY_STORES) {
+                                    prune_disk(&dir, DISK_ICON_BUDGET, SystemTime::now());
+                                    worker_pruned.store(true, Ordering::Relaxed);
+                                }
+                            }
                         }
-                    }
+                        DiskMessage::Prune => {
+                            if !worker_pruned.swap(true, Ordering::Relaxed) {
+                                prune_disk(&dir, DISK_ICON_BUDGET, SystemTime::now());
+                            }
+                        }
+                    });
                 }
             });
         match spawned {
-            Ok(_) => Some(Self { jobs }),
+            Ok(_) => {
+                schedule_initial_prune(
+                    Arc::downgrade(&jobs),
+                    driver,
+                    Arc::clone(&last_activity_ms),
+                    pruned,
+                    prune_idle,
+                    prune_idle,
+                );
+                Some(Self {
+                    jobs,
+                    elapsed_ms,
+                    last_activity_ms,
+                })
+            }
             Err(problem) => {
                 log::warn!("favicons won't be cached on disk: {problem}");
                 None
@@ -532,12 +719,66 @@ impl DiskCache {
     }
 
     pub fn send(&self, job: DiskJob) -> bool {
-        self.jobs.try_send((job, crate::counted::carried())).is_ok()
+        let elapsed_ms = (self.elapsed_ms)();
+        self.last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
+        self.jobs
+            .try_send(crate::counted::Counted::new(DiskMessage::Job(job)))
+            .is_ok()
     }
 }
 
 pub fn theme_for_bytes(bytes: &[u8]) -> IconTheme {
+    if looks_like_svg(bytes) {
+        return svg_theme(bytes).unwrap_or(IconTheme::Default);
+    }
     decode(bytes).map_or(IconTheme::Default, |icon| icon.theme())
+}
+
+pub fn theme_for_data_url(url: &str) -> IconTheme {
+    data_url_bytes(url).map_or(IconTheme::Default, |bytes| theme_for_bytes(&bytes))
+}
+
+#[derive(Default)]
+pub struct DataIconThemes {
+    themes: HashMap<u64, IconTheme>,
+    order: VecDeque<u64>,
+}
+
+impl DataIconThemes {
+    pub fn key(url: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        url.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub fn get(&self, key: u64) -> Option<IconTheme> {
+        self.themes.get(&key).copied()
+    }
+
+    pub fn remember(&mut self, key: u64, theme: IconTheme) {
+        if let Some(slot) = self.themes.get_mut(&key) {
+            *slot = theme;
+            return;
+        }
+        while self.themes.len() >= MAX_DATA_ICON_THEMES {
+            let Some(oldest) = self.order.pop_front() else {
+                self.themes.clear();
+                break;
+            };
+            self.themes.remove(&oldest);
+        }
+        self.themes.insert(key, theme);
+        self.order.push_back(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.themes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.themes.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -594,6 +835,32 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&elsewhere, dir.path().join(disk_name(url))).unwrap();
         assert_eq!(read_cached(dir.path(), url, SystemTime::now()), None);
         assert!(elsewhere.exists(), "the file behind the link is left alone");
+    }
+
+    #[test]
+    fn data_icon_themes_are_remembered_by_url_and_stay_bounded() {
+        let mut themes = DataIconThemes::default();
+        let red = data_url(&png(16, 16, |_, _| [220, 20, 20, 255]));
+        let key = DataIconThemes::key(&red);
+        assert_eq!(key, DataIconThemes::key(&red));
+        assert_eq!(themes.get(key), None);
+        let theme = theme_for_data_url(&red);
+        assert!(matches!(theme, IconTheme::Template { .. }));
+        themes.remember(key, theme);
+        assert_eq!(themes.get(key), Some(theme));
+        assert_eq!(
+            theme_for_data_url("data:image/png;base64,@@@"),
+            IconTheme::Default
+        );
+        for n in 0..MAX_DATA_ICON_THEMES * 3 {
+            themes.remember(
+                DataIconThemes::key(&format!("data:{n}")),
+                IconTheme::Default,
+            );
+            assert!(themes.len() <= MAX_DATA_ICON_THEMES);
+        }
+        themes.remember(key, theme);
+        assert_eq!(themes.get(key), Some(theme));
     }
 
     #[test]
@@ -1065,5 +1332,207 @@ pub(crate) mod tests {
         }
         assert_eq!(small.get_pixel(0, 0).0[3], 0);
         assert_eq!(small.get_pixel(16, 16).0, [234, 51, 35, 255]);
+    }
+
+    #[test]
+    fn svg_data_urls_classify_from_their_raster() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="16" height="32" fill="#ff0000"/><rect x="16" width="16" height="32" fill="#0000ff"/></svg>"##;
+        let url = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+        );
+        assert!(matches!(theme_for_data_url(&url), IconTheme::Blur { .. }));
+        let flat = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#dc1414"/></svg>"##;
+        let flat_url = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(flat.as_bytes())
+        );
+        assert!(matches!(
+            theme_for_data_url(&flat_url),
+            IconTheme::Template { .. }
+        ));
+    }
+
+    #[test]
+    fn data_icon_themes_evicts_oldest_without_clearing_the_cache() {
+        let mut cache = DataIconThemes::default();
+        for key in 0..MAX_DATA_ICON_THEMES as u64 {
+            cache.remember(key, IconTheme::Default);
+        }
+        cache.remember(MAX_DATA_ICON_THEMES as u64, IconTheme::Default);
+        assert_eq!(cache.len(), MAX_DATA_ICON_THEMES);
+        assert_eq!(cache.get(0), None);
+        assert_eq!(cache.get(1), Some(IconTheme::Default));
+        assert_eq!(
+            cache.get(MAX_DATA_ICON_THEMES as u64),
+            Some(IconTheme::Default)
+        );
+    }
+
+    #[test]
+    fn small_static_pngs_skip_reencode_while_apng_and_oversized_pngs_reencode() {
+        let small = png(32, 32, |x, _| {
+            if x < 16 {
+                [220, 30, 30, 255]
+            } else {
+                [30, 80, 220, 255]
+            }
+        });
+        let kept = prepare(&small).expect("small static png");
+        assert_eq!(
+            kept.image.bytes, small,
+            "already-sized static PNG must keep its exact bytes without re-encoding"
+        );
+        assert!(matches!(kept.theme, IconTheme::Blur { .. }));
+
+        let dark_glyph = png(
+            16,
+            16,
+            |x, _| {
+                if x < 8 { [8, 8, 8, 255] } else { [0, 0, 0, 0] }
+            },
+        );
+        let dark_entry = prepare(&dark_glyph).expect("dark glyph png");
+        assert_eq!(dark_entry.image.bytes, dark_glyph);
+        assert!(dark_entry.dark_contrast.is_some());
+
+        let white_glyph = png(16, 16, |_, _| [255, 255, 255, 255]);
+        let white_entry = prepare(&white_glyph).expect("white glyph png");
+        assert_eq!(white_entry.image.bytes, white_glyph);
+        assert!(white_entry.template.is_some());
+
+        let mut apng = Vec::new();
+        let ihdr_end = 8 + 4 + 4 + 13 + 4;
+        apng.extend_from_slice(&small[..ihdr_end]);
+        apng.extend_from_slice(&8u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&2u32.to_be_bytes());
+        apng.extend_from_slice(&0u32.to_be_bytes());
+        apng.extend_from_slice(&0u32.to_be_bytes());
+        apng.extend_from_slice(&small[ihdr_end..]);
+        assert!(!is_small_static_png(&apng, 32, 32));
+        if let Some(reencoded) = prepare(&apng) {
+            assert!(!reencoded.image.bytes.windows(4).any(|w| w == b"acTL"));
+        }
+
+        let mut iccp = Vec::new();
+        iccp.extend_from_slice(&small[..ihdr_end]);
+        iccp.extend_from_slice(&4u32.to_be_bytes());
+        iccp.extend_from_slice(b"iCCP");
+        iccp.extend_from_slice(&[b'p', 0, 0, 0]);
+        iccp.extend_from_slice(&0u32.to_be_bytes());
+        iccp.extend_from_slice(&small[ihdr_end..]);
+        assert!(!is_small_static_png(&iccp, 32, 32));
+        if let Some(reencoded) = prepare(&iccp) {
+            assert!(!reencoded.image.bytes.windows(4).any(|w| w == b"iCCP"));
+        }
+
+        let mut cicp = Vec::new();
+        cicp.extend_from_slice(&small[..ihdr_end]);
+        cicp.extend_from_slice(&4u32.to_be_bytes());
+        cicp.extend_from_slice(b"cICP");
+        cicp.extend_from_slice(&[12, 13, 0, 1]);
+        cicp.extend_from_slice(&0u32.to_be_bytes());
+        cicp.extend_from_slice(&small[ihdr_end..]);
+        assert!(!is_small_static_png(&cicp, 32, 32));
+        if let Some(reencoded) = prepare(&cicp) {
+            assert!(!reencoded.image.bytes.windows(4).any(|w| w == b"cICP"));
+        }
+
+        let big = png(128, 128, |_, _| [10, 120, 240, 255]);
+        let shrunk = prepare(&big).expect("oversized png");
+        assert_ne!(shrunk.image.bytes, big);
+        assert_eq!(decoded_side(&shrunk), (ICON_RASTER_SIDE, ICON_RASTER_SIDE));
+    }
+
+    #[test]
+    fn disk_cache_defers_initial_prune_behind_boot_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_url = "https://fresh.example/icon.png".to_owned();
+        let expired_url = "https://expired.example/icon.png".to_owned();
+        write_cached(
+            dir.path(),
+            &fresh_url,
+            &png(16, 16, |_, _| [5, 180, 5, 255]),
+        )
+        .unwrap();
+        write_cached(
+            dir.path(),
+            &expired_url,
+            &png(16, 16, |_, _| [180, 5, 5, 255]),
+        )
+        .unwrap();
+        let expired_path = dir.path().join(disk_name(&expired_url));
+        age(&expired_path, DISK_ICON_TTL + Duration::from_secs(60));
+
+        let now_ms = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&now_ms);
+        let (scheduled_tx, scheduled_rx) = mpsc::channel::<(Duration, PruneTask)>();
+        let scheduled_tx = parking_lot::Mutex::new(scheduled_tx);
+        let driver = PruneSchedule {
+            elapsed_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
+            schedule: Arc::new(move |delay, work| {
+                let _ = scheduled_tx.lock().send((delay, work));
+            }),
+        };
+
+        let (sender, results) = mpsc::channel();
+        let cache = DiskCache::start_with_prune_idle(
+            dir.path().to_path_buf(),
+            Duration::from_millis(80),
+            driver,
+            move |result| {
+                let _ = sender.send(result);
+            },
+        )
+        .expect("worker");
+        let (initial_delay, first_timer) = scheduled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial prune scheduled");
+        assert_eq!(initial_delay, Duration::from_millis(80));
+
+        now_ms.store(50, Ordering::Relaxed);
+        assert!(cache.send(DiskJob::Load {
+            url: fresh_url.clone(),
+            profile: "p".into(),
+        }));
+        assert!(matches!(
+            results
+                .recv_timeout(Duration::from_secs(2))
+                .expect("boot load answer"),
+            DiskResult::Hit { .. }
+        ));
+        assert!(
+            expired_path.exists(),
+            "boot loads must complete before the deferred initial disk prune runs"
+        );
+
+        now_ms.store(80, Ordering::Relaxed);
+        first_timer();
+        let (rescheduled_delay, second_timer) = scheduled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("active boot load must reschedule initial prune");
+        assert_eq!(rescheduled_delay, Duration::from_millis(50));
+        assert!(
+            expired_path.exists(),
+            "rescheduled initial prune must not delete expired icons before idle window elapses"
+        );
+
+        now_ms.store(130, Ordering::Relaxed);
+        second_timer();
+        assert!(cache.send(DiskJob::Load {
+            url: fresh_url,
+            profile: "p".into(),
+        }));
+        assert!(matches!(
+            results
+                .recv_timeout(Duration::from_secs(2))
+                .expect("post-prune fence answer"),
+            DiskResult::Hit { .. }
+        ));
+        assert!(
+            !expired_path.exists(),
+            "expired disk icons must be pruned once the worker goes idle"
+        );
     }
 }

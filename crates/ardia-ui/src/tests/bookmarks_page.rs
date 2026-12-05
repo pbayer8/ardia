@@ -168,4 +168,30 @@ fn dragging_moves_rows_into_folders_and_between_rows(cx: &mut TestAppContext) {
         gpui::point(beta.center().x, beta.top() + gpui::px(4.)),
     );
     assert_eq!(bar_titles(&browser), ["Gamma", "Beta", "Work"]);
+    let gamma = browser.bounds(cx, "bookmark-row:Gamma").unwrap();
+    let beta = browser.bounds(cx, "bookmark-row:Beta").unwrap();
+    let work = browser.bounds(cx, "bookmark-row:Work").unwrap();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(
+        beta.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    for at in [
+        beta.center() + gpui::point(gpui::px(0.), gpui::px(8.)),
+        work.center(),
+    ] {
+        visual.simulate_mouse_move(at, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+    }
+    visual.simulate_mouse_up(
+        gpui::point(gamma.center().x, gamma.top() + gpui::px(4.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        bar_titles(&browser),
+        ["Beta", "Gamma", "Work"],
+        "a release lands on the row under the pointer, not the last move's aim"
+    );
 }

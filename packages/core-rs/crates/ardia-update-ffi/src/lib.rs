@@ -180,8 +180,15 @@ pub unsafe extern "C" fn ardia_update_verify_linux(
             } else {
                 &[]
             };
-            let Package { sha256, size, .. } =
-                verify_linux_update::<Backend>(public_key, manifest, signature, version, installed, kind)?;
+            let Package { sha256, size, .. } = verify_linux_update::<Backend>(
+                public_key,
+                manifest,
+                signature,
+                version,
+                installed,
+                kind,
+                Channel::Nightly,
+            )?;
             Ok(ardia_update_package { size, sha256 })
         })
     }
@@ -245,7 +252,15 @@ pub unsafe extern "C" fn ardia_update_verify_windows(
                 version,
                 build,
                 installer,
-            } = verify_windows_update::<Backend>(public_key, manifest, signature, published_under, cpu, current_build)?;
+            } = verify_windows_update::<Backend>(
+                public_key,
+                manifest,
+                signature,
+                published_under,
+                cpu,
+                current_build,
+                Channel::Nightly,
+            )?;
             let mut result = empty;
             result.build = build;
             result.bytes = installer.bytes;

@@ -43,6 +43,11 @@ export function useSystemBars(lightStatus: boolean, lightNavigation: boolean = l
   }, [lightStatus, lightNavigation]);
 }
 
+export function SystemBarsFor({ lightStatus, lightNavigation }: { lightStatus: boolean; lightNavigation?: boolean }) {
+  useSystemBars(lightStatus, lightNavigation);
+  return null;
+}
+
 export function useBaseSystemBars(light: boolean) {
   useLayoutEffect(() => {
     base = { lightStatus: light, lightNavigation: light };

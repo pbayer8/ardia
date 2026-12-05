@@ -85,11 +85,10 @@ impl QuickPickModel {
 
     pub fn arrow(&mut self, step: i32) {
         let count = self.shown.len();
-        if count == 0 {
-            return;
+        if let Some(next) = crate::primitives::list::wrapped_step(Some(self.at(count)), count, step)
+        {
+            self.highlight = next;
         }
-        let at = self.at(count) as i32;
-        self.highlight = (at + step + count as i32).rem_euclid(count as i32) as usize;
     }
 
     pub fn confirm(&self) -> QuickPickOutcome {
@@ -142,6 +141,8 @@ pub struct QuickPickView {
     p: Palette,
     list_key: SharedString,
     rows: Vec<VirtualItem>,
+    rows_query: String,
+    rows_revision: u64,
     revealed: Option<SharedString>,
     _subscription: Subscription,
 }
@@ -205,6 +206,7 @@ impl QuickPickView {
         let list_key = SharedString::from(format!("quick-pick-list:{}", request.id));
         let model = QuickPickModel::new(request);
         let rows = rows_of(&model);
+        let rows_query = model.query.clone();
         QuickPickView {
             plugins,
             model,
@@ -213,6 +215,8 @@ impl QuickPickView {
             p,
             list_key,
             rows,
+            rows_query,
+            rows_revision: virtual_list::next_revision(),
             revealed: None,
             _subscription: subscription,
         }
@@ -233,12 +237,20 @@ impl QuickPickView {
         self.settle(QuickPickOutcome::Resolve(None), cx);
     }
 
+    fn sync_rows(&mut self) {
+        if self.rows_query != self.model.query || self.rows.len() != self.model.shown().len() {
+            self.rows = rows_of(&self.model);
+            self.rows_query = self.model.query.clone();
+            self.rows_revision = virtual_list::next_revision();
+        }
+    }
+
     fn on_input(&mut self, event: &InputEvent, text: String, cx: &mut Context<Self>) {
         match event {
             InputEvent::Changed { .. } => {
                 if text != self.model.query {
                     self.model.set_query(text);
-                    self.rows = rows_of(&self.model);
+                    self.sync_rows();
                 } else {
                     self.model.highlight = 0;
                 }
@@ -338,11 +350,14 @@ impl Render for QuickPickView {
         if self.done {
             return div().into_any_element();
         }
+        self.sync_rows();
         let at = self.model.at(self.rows.len());
         let highlighted = self.rows.get(at).map(|row| row.key.clone());
         let scroll = virtual_list::scroll_handle(self.list_key.clone());
         let list = virtual_list(self.list_key.clone(), &scroll)
-            .items(self.rows.iter().cloned())
+            .items_with(self.rows_revision, self.rows.len(), |index| {
+                self.rows[index].clone()
+            })
             .keep(highlighted.clone())
             .empty(|| empty_state("magnifyingglass", "No matches", None, &p))
             .render(|index, _| match self.model.shown_item(index) {

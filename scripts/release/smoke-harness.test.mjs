@@ -24,7 +24,7 @@ function openUntilSeen(dir, bin, extra = "") {
   const output = join(dir, "app.log");
   const result = spawnSync(
     "bash",
-    ["-c", `set -euo pipefail; . ${JSON.stringify(harness)}; seen="$(open_until_seen /Apps/Test.app ${JSON.stringify(join(dir, "home"))} http://127.0.0.1:1/set /set ${JSON.stringify(requests)} ${JSON.stringify(output)} /usr/bin/true ${extra})"; echo "after: $seen"`],
+    ["-c", `set -euo pipefail; enable -n kill; . ${JSON.stringify(harness)}; seen="$(open_until_seen /Apps/Test.app ${JSON.stringify(join(dir, "home"))} http://127.0.0.1:1/set /set ${JSON.stringify(requests)} ${JSON.stringify(output)} /usr/bin/true ${extra})"; echo "after: $seen"`],
     { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, OPEN_UNTIL_SEEN_SECONDS: "2", REQUESTS: requests } },
   );
   return { ...result, output };
@@ -83,7 +83,7 @@ test("a page that doesn't load while the app runs records where its main thread 
   const bin = stubs(dir, "exit 0");
   writeFileSync(join(bin, "pgrep"), "#!/bin/sh\necho 4242\n");
   writeFileSync(join(bin, "sample"), `#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do [ "$1" = -file ] && out="$2"; shift; done\nprintf 'Analysis of sampling\\nCall graph:\\n    2 Thread_1   DispatchQueue_1: com.apple.main-thread\\n    + 2 SecKeychainItemCopyContent\\n    2 Thread_2\\n    + 2 other\\n' > "$out"\n`);
-  writeFileSync(join(bin, "kill"), "#!/bin/sh\nexit 1\n");
+  writeFileSync(join(bin, "kill"), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(join(dir, "kill.args"))}\nexit 1\n`);
   for (const name of ["pgrep", "sample", "kill"]) chmodSync(join(bin, name), 0o755);
   const result = openUntilSeen(dir, bin);
   assert.equal(result.status, 0, result.stderr);
@@ -91,6 +91,7 @@ test("a page that doesn't load while the app runs records where its main thread 
   assert.match(log, /the page didn't load; where process 4242's main thread was:/);
   assert.match(log, /SecKeychainItemCopyContent/);
   assert.doesNotMatch(log, /other/);
+  assert.equal(readFileSync(join(dir, "kill.args"), "utf8"), "-0 4242\n-0 4242\n");
 });
 
 test("with no home given, the app runs in the user's own home", () => {

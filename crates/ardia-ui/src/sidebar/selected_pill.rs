@@ -345,6 +345,11 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
         })
         .debug_selector(|| "selected-row-pill".into())
         .occlude()
+        .when(c.layout.sidebar.is_none(), |this| {
+            this.on_drop::<crate::bookmarks_bar::BarDrag>(
+                crate::bookmarks_bar::drop_on_floating_sidebar(c),
+            )
+        })
         .h(px(HEIGHT))
         .pl(px(PAD_LEFT))
         .pr(px(PAD_RIGHT))

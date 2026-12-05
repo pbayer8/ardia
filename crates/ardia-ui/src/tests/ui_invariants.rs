@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use super::support::Browser;
-use crate::content::toolbar::{SIDEBAR_FIELD_ROW, items_fitting};
+use crate::content::toolbar::{items_fitting, sidebar_field_row};
 use crate::host::UiHost;
 use crate::keybindings::{command_bindings, fixed_bindings};
 use crate::look::{Look, Palette};
@@ -648,7 +648,7 @@ fn settings_sections_arrive_and_default_keybindings_build_cleanly(cx: &mut TestA
     let state = shared.store().snapshot();
     let platform = ardia_state::shortcuts::Platform::current();
     let sources = ardia_state::shortcuts::default_sources(platform, &state.profile_order);
-    let map = crate::keybindings::resolve_bindings(platform, &sources, &state.settings.shortcuts);
+    let map = crate::keybindings::resolve_bindings(&sources, &state.settings.shortcuts);
     let bindings = cx.read(|cx| command_bindings(&sources, &map, cx));
     assert!(
         !bindings.is_empty(),
@@ -733,13 +733,14 @@ fn narrow_sidebar_width_budgets_never_overflow_160pt_or_190pt() {
 
         let field_width = (width - 18.0).max(0.0);
         let available = (field_width - 13.0 - 44.0).max(0.0);
-        let max_ext = items_fitting(&SIDEBAR_FIELD_ROW, available);
+        let row = sidebar_field_row();
+        let max_ext = items_fitting(&row, available);
         if max_ext > 0 {
-            let occupied = (max_ext as f32) * SIDEBAR_FIELD_ROW.extension_button
+            let occupied = (max_ext as f32) * row.extension_button
                 + ((max_ext - 1) as f32) * ardia_theme::layout::toolbar::ITEM_GAP;
             assert!(
                 occupied <= available + 0.01,
-                "items_fitting(&SIDEBAR_FIELD_ROW, {available}) returned {max_ext} occupying {occupied}pt"
+                "items_fitting(&row, {available}) returned {max_ext} occupying {occupied}pt"
             );
         }
     }

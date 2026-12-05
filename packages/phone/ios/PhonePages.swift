@@ -84,6 +84,7 @@ final class PhonePages {
     engine.onOpenLink = { [weak self] url, opener, inBackground in self?.linkOpened(url, from: opener, inBackground: inBackground) }
     engine.onPrivateBrowsingEnded = { [weak self] in self?.privateBrowsingEnded() }
     engine.onPageScriptController = { [weak self] controller in self?.media?.attach(to: controller) }
+    PageLoginSaves.shared.start(engine)
     media = makeMedia()
     engine.downloads.onStart = { [weak self] start, webView in self?.downloadStarted(start, in: webView) }
     engine.downloads.onProgress = { [weak self] list in
@@ -126,6 +127,7 @@ final class PhonePages {
     if !isBackground, pageID == nil, let shownPageID, PageView.host(of: shownPageID)?.passwordFill?.keepsShownPageDuringAuthentication == true { return }
     shownPageID = pageID
     engine.show(pageID.flatMap { tabIDs[$0] })
+    PageLoginSaves.shared.shownPageChanged(pageID)
   }
 
   func loadHTML(_ pageID: String, html: String, baseURL: String) throws {
@@ -186,6 +188,17 @@ final class PhonePages {
     tabIDs[pageID].flatMap(engine.existingWebTab)
   }
 
+  func pageID(of tabID: UUID) -> String? {
+    pageIDs[tabID]
+  }
+
+  func page(showing webView: WKWebView) -> (String, WebTab)? {
+    for (tabID, pageID) in pageIDs {
+      if let page = engine.existingWebTab(tabID), page.webView === webView { return (pageID, page) }
+    }
+    return nil
+  }
+
   func require(_ pageID: String) throws -> WebTab {
     guard let page = page(pageID) else { throw PagePayloads.error("ERR_NO_PAGE", "No page is open with id \(pageID)") }
     return page
@@ -244,6 +257,7 @@ final class PhonePages {
     visuals.forget(pageID)
     finds[pageID] = nil
     if let tabID = tabIDs.removeValue(forKey: pageID) {
+      PageLoginSaves.shared.forget(tabID)
       pageIDs[tabID] = nil
       desktopTabs.remove(tabID)
     }

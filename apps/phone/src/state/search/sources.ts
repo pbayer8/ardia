@@ -6,12 +6,14 @@ export type SourceTab = { id: string; url: string; title: string; favicon: strin
 
 export type SourceBookmark = { url: string; title: string; favicon: string | null };
 
-export type Sources = { tabs: SourceTab[]; history: HistoryRow[]; bookmarks: SourceBookmark[] };
+export type Sources = { tabs: SourceTab[]; history: readonly HistoryRow[]; bookmarks: readonly SourceBookmark[] };
 
-export const buildSources = (openTabs: readonly BrowserTab[], history: readonly HistoryRow[], bookmarks: readonly SourceBookmark[] = []): Sources => ({
+const NO_BOOKMARKS: readonly SourceBookmark[] = [];
+
+export const buildSources = (openTabs: readonly BrowserTab[], history: readonly HistoryRow[], bookmarks: readonly SourceBookmark[] = NO_BOOKMARKS): Sources => ({
   tabs: openTabs.filter((tab) => !tab.isPrivate).map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, favicon: tab.faviconUrl })),
-  history: [...history],
-  bookmarks: [...bookmarks],
+  history,
+  bookmarks,
 });
 
 export const RECENT_SEARCH_LIMIT = 3;

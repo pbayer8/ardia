@@ -195,7 +195,7 @@ pub fn footer(
                 height: fold_height,
                 items,
             })
-            .when(leaving, |this| this.child(crate::sidebar::Frames(true)))
+            .when(leaving, |this| this.child(crate::sidebar::Frames::Ambient))
             .into_any_element(),
     )
 }

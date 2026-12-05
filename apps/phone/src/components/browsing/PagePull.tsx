@@ -4,7 +4,7 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, { runOnJS, useAnimatedReaction, useAnimatedStyle, useDerivedValue } from "react-native-reanimated";
 import { DECK, DECK_REDESIGN } from "../../lib/deckGeometry";
 import { pullBarGhosts, pullBarGlyphs, pullBarShift, pullClearsBar, pullPagePose, pullRise } from "../../lib/deckPull";
-import { deckPull, hurryDeckPull, PULL_STAGE, pullFades, reportDeckOwnsBar } from "../../state/browse/deckPull";
+import { deckLivePreview, deckLivePreviewShrink, deckPull, hurryDeckPull, liveDeckPreview, PULL_STAGE, pullFades, reportDeckOwnsBar } from "../../state/browse/deckPull";
 import { deckLive } from "../../state/browse/deckTurn";
 import { deckPullSettled, noteDeckTapWhileLanding } from "../../state/browse/store";
 import { tabsInk, usesGlass, useTheme } from "../ui";
@@ -39,6 +39,11 @@ export function PagePull({ tabId, barTop, children }: { tabId: string; barTop: n
     },
   );
   const pose = useDerivedValue(() => {
+    const preview = liveDeckPreview(deckLivePreview.value, deckLive.value);
+    if (preview?.id === tabId) {
+      const page = pullPagePose(preview, deckLivePreviewShrink.value);
+      return { dx: page.x - preview.screenWidth / 2, dy: page.y - preview.screenHeight / 2, scale: page.scale, corner: page.corner / page.scale, shadow: 1, seen: 1 };
+    }
     const target = deckPull.target.value;
     const stage = deckPull.stage.value;
     if (deckPull.awayId.value === tabId) return OTHER_PAGE_POSE;

@@ -113,4 +113,11 @@ export function tabMatchesQuery(tab: Pick<BrowserTab, "title" | "url" | "isPriva
 
 export const ARCHIVE_CARD_THRESHOLD = 8;
 
+export type PlusMenuCloses = "incognito" | "all" | null;
+
+export function plusMenuCloses(incognito: boolean, privateTabs: number, tabs: number): PlusMenuCloses {
+  if (incognito) return privateTabs > 0 ? "incognito" : null;
+  return tabs > 0 ? "all" : null;
+}
+
 export const offersArchiveCard = (alreadyShown: boolean, openTabs: number) => !alreadyShown && openTabs >= ARCHIVE_CARD_THRESHOLD;

@@ -19,3 +19,9 @@ test("new siblings find the next kept position once, not once per sibling", () =
   assert.equal(positions[2000], "V");
   for (let i = 1; i < positions.length; i++) assert.ok(positions[i - 1]! < positions[i]!, `${positions[i - 1]} < ${positions[i]}`);
 });
+
+test("positions outside base62 get a fresh position, like order.rs", () => {
+  assert.deepEqual(assignPositions(["#", "a b", "V"]), ["G", "O", "V"]);
+  assert.deepEqual(assignPositions(["#", undefined, "$"]), ["V", "l", "t"]);
+  assert.deepEqual(assignPositions([undefined, "#"]), ["V", "l"]);
+});

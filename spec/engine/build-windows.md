@@ -331,6 +331,7 @@ a Windows build needs.
 | `chromium-webstore-direct.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-extension-updates.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-component-updater-security-only.patch` | applies | OS-neutral | Shared; nothing more |
+| `chromium-no-clear-data-on-exit-flag.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-extension-omaha-attributes.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-extension-management-policy-hook.patch` | applies | OS-neutral | Calls `ardia::RegisterManagementPolicyProviders`, defined in the Mac-only `chrome/browser/ardia`: `chromium-win-ardia-layer-calls-mac-only.patch` leaves the call out on Windows until that layer builds there |
 | `chromium-extension-sync-installer-hook.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |

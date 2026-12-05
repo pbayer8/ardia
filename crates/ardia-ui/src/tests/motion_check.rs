@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use super::support::Browser;
+use super::support::MacGlass;
 use crate::msg::Msg;
 use crate::sidebar::list_motion;
 use crate::sidebar::motion_clock;
@@ -1356,7 +1357,10 @@ fn click(stage: &Stage, cx: &mut TestAppContext, at: gpui::Point<Pixels>) {
 }
 
 fn press(stage: &Stage, cx: &mut TestAppContext, keys: &str) {
-    cx.simulate_keystrokes(stage.browser.handle.into(), keys);
+    cx.simulate_keystrokes(
+        stage.browser.handle.into(),
+        &crate::tests::support::chord(keys),
+    );
 }
 
 fn swipe(at: gpui::Point<Pixels>, dx: f32, phase: ScrollPhase) -> ScrollEvent {
@@ -2128,7 +2132,7 @@ fn send(stage: &Stage, cx: &mut TestAppContext, msg: Msg) {
 
 fn composited(stage: Stage, cx: &mut TestAppContext) -> Stage {
     let mut visual = VisualTestContext::from_window(stage.browser.handle.into(), cx);
-    visual.set_composites_liquid_glass(true);
+    visual.composite_mac_glass(true);
     visual.set_composites_visual_effects(true);
     crate::look::note_liquid_glass_available(true);
     stage.browser.act(
@@ -2808,6 +2812,7 @@ fn a_fold_keeping_the_active_tab_is_counted_under_the_consent_it_started_with(
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
+        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some(), "sharing is on for this test");

@@ -245,7 +245,7 @@ pub fn synced_home(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(|s| ardia_state::tabs::app_new_tab_address(s.to_owned()))
 }
 
 pub fn synced_folder_id(value: Option<&Value>) -> Option<String> {

@@ -425,21 +425,22 @@ pub fn content_tag(bytes: &[u8]) -> String {
     format!("{:016x}", fnv(bytes))
 }
 
+fn prefix_within(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub fn kept_name(name: &str, tag: &str) -> String {
-    let suffix = format!(".{}.kept", tag.get(..tag.len().min(16)).unwrap_or(tag));
+    let suffix = format!(".{}.kept", prefix_within(tag, 16));
     let full = format!("{name}{suffix}");
-    if full.encode_utf16().count() <= NAME_LIMIT {
+    if full.len() <= NAME_LIMIT {
         return full;
     }
     let tag = format!(".{:016x}{suffix}", fnv(name.as_bytes()));
-    let room = NAME_LIMIT - tag.len();
-    let mut cut = String::new();
-    for c in name.chars() {
-        if cut.encode_utf16().count() + c.len_utf16() > room {
-            break;
-        }
-        cut.push(c);
-    }
+    let cut = prefix_within(name, NAME_LIMIT - tag.len());
     format!("{cut}{tag}")
 }
 

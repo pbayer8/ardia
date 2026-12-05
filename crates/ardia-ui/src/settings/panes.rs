@@ -411,6 +411,10 @@ pub fn ctrl_tab_summary(settings: &Settings) -> String {
 
 pub const SWITCH_TABS_KEY: &str = "\u{2303}Tab";
 
+pub fn switch_tabs_key(platform: Platform) -> String {
+    crate::settings::rows::keys_for(SWITCH_TABS_KEY, platform)
+}
+
 pub fn ctrl_tab_is_custom(view: &SettingsWindowView) -> bool {
     let map = view.state.shortcut_map(Platform::current());
     ardia_state::ctrl_tab_keys::ctrl_tab_keys(&map)
@@ -442,7 +446,8 @@ fn custom_ctrl_tab_note(view: &SettingsWindowView) -> Option<AnyElement> {
     };
     let restored = keys::ctrl_tab_combos(&map)
         .map(|combos| keys::ctrl_tab_overrides(&view.state.settings.shortcuts, combos, &map));
-    let mut use_ctrl_tab = PushButton::new("ctrl-tab-use", format!("Use {SWITCH_TABS_KEY}"), &p);
+    let switch_key = switch_tabs_key(platform);
+    let mut use_ctrl_tab = PushButton::new("ctrl-tab-use", format!("Use {switch_key}"), &p);
     use_ctrl_tab = match restored {
         Some(shortcuts) => {
             let emit = view.emit.clone();
@@ -471,7 +476,7 @@ fn custom_ctrl_tab_note(view: &SettingsWindowView) -> Option<AnyElement> {
                     .line_height(px(crate::primitives::tokens::line_height::caption()))
                     .text_color(p.text_secondary)
                     .child(format!(
-                        "{SWITCH_TABS_KEY} is set to something else in Shortcuts, so these apply to the Tab Switcher's own keys."
+                        "{switch_key} is set to something else in Shortcuts, so these apply to the Tab Switcher's own keys."
                     )),
             )
             .child(
@@ -1758,14 +1763,56 @@ fn build_menu_paths() -> MenuLayout {
 
 #[derive(Clone)]
 pub struct ShortcutEntry {
-    pub id: &'static str,
-    pub title: &'static str,
+    pub id: SharedString,
+    pub title: SharedString,
     pub menu: String,
     pub submenu: String,
     pub shown: String,
+    pub also: Vec<String>,
     pub changed: bool,
-    pub conflicts: Vec<&'static str>,
+    pub conflicts: Vec<SharedString>,
     pub mouse: Option<String>,
+}
+
+pub(crate) fn profile_shortcut_rows(
+    state: &ardia_state::BrowserState,
+) -> Vec<(SharedString, SharedString)> {
+    state
+        .profile_order
+        .iter()
+        .filter_map(|profile| {
+            let name = &state.profiles.get(profile)?.name;
+            Some((
+                SharedString::from(format!("{}:{profile}", Command::SwitchProfile.id())),
+                SharedString::from(name.clone()),
+            ))
+        })
+        .collect()
+}
+
+fn conflict_names(conflicts: &[SharedString]) -> String {
+    conflicts
+        .iter()
+        .map(SharedString::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+const PROFILE_ROW_KEYWORDS: &str = "switch to profile";
+
+fn fallback_path(id: &str) -> Vec<String> {
+    if menu_path_id(id) == id {
+        Vec::new()
+    } else {
+        vec!["Profiles".to_owned()]
+    }
+}
+
+fn menu_path_id(id: &str) -> &str {
+    match id.split_once(':') {
+        Some((base, _)) if base == Command::SwitchProfile.id() => Command::NextProfile.id(),
+        _ => id,
+    }
 }
 
 pub const MOUSE_BUTTONS: [(&str, &str); 3] = [
@@ -1801,6 +1848,7 @@ pub fn mouse_title(stored: &[String], platform: Platform) -> Option<String> {
 
 pub(crate) struct ResolvedShortcut {
     entry: ShortcutEntry,
+    bindings: Vec<ardia_state::shortcuts::Shortcut>,
     named_lower: String,
     keywords_lower: String,
 }
@@ -1835,6 +1883,7 @@ pub(crate) struct ShortcutSections {
     indices: Vec<usize>,
     pieces: Vec<ShortcutPiece>,
     items: Vec<VirtualItem>,
+    revision: u64,
     found_by_keyword: bool,
 }
 
@@ -1855,20 +1904,18 @@ pub fn shortcut_entries(view: &SettingsWindowView) -> Vec<ShortcutEntry> {
 }
 
 fn shortcut_state(view: &SettingsWindowView) -> (Rc<Vec<ResolvedShortcut>>, Rc<ShortcutSections>) {
-    let resolved = view
-        .sub
-        .memo
-        .shortcuts
-        .get(Memos::shortcut_inputs(&view.state), |_| {
-            resolve_shortcuts(view)
-        });
+    let resolved = view.sub.memo.shortcuts.get(
+        Memos::shortcut_inputs(&view.state, &view.shift_layer),
+        |_| resolve_shortcuts(view),
+    );
     let shown = view.sub.memo.shortcuts_shown.get(
         (
             Same(resolved.clone()),
             view.shortcut_query.clone(),
             view.shortcut_filter,
+            view.shift_layer.clone(),
         ),
-        |(resolved, query, filter)| shortcut_sections(&resolved.0, query, *filter),
+        |(resolved, query, filter, layer)| shortcut_sections(&resolved.0, query, *filter, layer),
     );
     (resolved, shown)
 }
@@ -1877,12 +1924,13 @@ fn shortcut_sections(
     resolved: &[ResolvedShortcut],
     query: &str,
     filter: ShortcutFilter,
+    layer: &ardia_state::shortcuts::ShiftLayer,
 ) -> ShortcutSections {
     let platform = Platform::current();
     let filter_query = query.trim().to_lowercase();
     let words: Vec<&str> = filter_query.split_whitespace().collect();
-    let combo_keys = ardia_state::shortcuts::Shortcut::parse_glyphs(query.trim())
-        .map(|combo| combo.format(platform));
+    let combo = ardia_state::shortcuts::Shortcut::parse_glyphs(query.trim());
+    let combo_keys = combo.map(|combo| (combo, combo.format(platform)));
     let mut found_by_keyword = false;
     let indices: Vec<usize> = resolved
         .iter()
@@ -1893,7 +1941,14 @@ fn shortcut_sections(
             ShortcutFilter::Conflicts => !found.entry.conflicts.is_empty(),
         })
         .filter(|(_, found)| match &combo_keys {
-            Some(keys) => found.entry.shown == *keys,
+            Some((combo, keys)) => {
+                found.entry.shown == *keys
+                    || found.entry.also.contains(keys)
+                    || found
+                        .bindings
+                        .iter()
+                        .any(|bound| layer.same_press(*bound, *combo))
+            }
             None if words.is_empty() => true,
             None => match shortcut_hit(&words, &found.named_lower, &found.keywords_lower) {
                 Some(ShortcutHit::Keyword) => {
@@ -1949,22 +2004,42 @@ fn shortcut_sections(
         indices,
         pieces,
         items,
+        revision: crate::primitives::virtual_list::next_revision(),
         found_by_keyword,
     }
+}
+
+type ListedShortcut = (
+    (usize, usize),
+    SharedString,
+    SharedString,
+    Option<ardia_state::shortcuts::Shortcut>,
+    Option<String>,
+);
+
+fn other_keys(
+    map: &ardia_state::shortcuts::ShortcutMap,
+    id: &str,
+    shown: Option<&str>,
+    platform: Platform,
+) -> Vec<String> {
+    let mut also: Vec<String> = Vec::new();
+    for keys in map.bindings(id).iter().skip(1).map(|s| s.format(platform)) {
+        if Some(keys.as_str()) != shown && !also.contains(&keys) {
+            also.push(keys);
+        }
+    }
+    also
 }
 
 fn resolve_shortcuts(view: &SettingsWindowView) -> Vec<ResolvedShortcut> {
     let platform = Platform::current();
     let sources = ardia_state::shortcuts::default_sources(platform, &view.state.profile_order);
     let overrides = &view.state.settings.shortcuts;
-    let map = crate::keybindings::resolve_bindings(platform, &sources, overrides);
+    let map = crate::keybindings::resolve_bindings_on(&sources, overrides, &view.shift_layer);
     let paths = menu_paths();
-    let mut listed: Vec<(
-        &'static str,
-        &'static str,
-        Option<ardia_state::shortcuts::Shortcut>,
-        Option<String>,
-    )> = COMMANDS
+    let profiles_at = menu_position(Command::NextProfile.id());
+    let mut listed: Vec<ListedShortcut> = COMMANDS
         .iter()
         .filter(|spec| spec.command != Command::TabSwitcher)
         .filter(|spec| {
@@ -1974,62 +2049,98 @@ fn resolve_shortcuts(view: &SettingsWindowView) -> Vec<ResolvedShortcut> {
                 paths.contains_key(spec.command.id())
             }
         })
-        .map(|spec| (spec.command.id(), spec.title))
+        .map(|spec| {
+            (
+                (menu_position(spec.command.id()), 1),
+                SharedString::new_static(spec.command.id()),
+                SharedString::new_static(spec.title),
+            )
+        })
         .chain([
-            (SWITCHER_FORWARD, "Tab Switcher (forward)"),
-            (SWITCHER_BACKWARD, "Tab Switcher (backward)"),
+            (
+                (menu_position(SWITCHER_FORWARD), 1),
+                SharedString::new_static(SWITCHER_FORWARD),
+                SharedString::new_static("Tab Switcher (forward)"),
+            ),
+            (
+                (menu_position(SWITCHER_BACKWARD), 1),
+                SharedString::new_static(SWITCHER_BACKWARD),
+                SharedString::new_static("Tab Switcher (backward)"),
+            ),
         ])
-        .map(|(id, title)| {
-            let primary = map.primary(id).copied();
-            let shown = primary.map(|s| {
-                crate::keybindings::desktop_quit_modifiers(platform, id, s).format(platform)
-            });
-            (id, title, primary, shown)
+        .chain(
+            profile_shortcut_rows(&view.state)
+                .into_iter()
+                .map(|(id, title)| ((profiles_at, 0), id, title)),
+        )
+        .map(|(position, id, title)| {
+            let primary = map.primary(&id).copied();
+            let shown = primary.map(|s| s.format(platform));
+            (position, id, title, primary, shown)
         })
         .collect();
-    listed.sort_by_key(|(id, _, _, _)| menu_position(id));
+    listed.sort_by_key(|(position, ..)| *position);
     listed
         .iter()
-        .map(|(id, title, primary, shown)| {
-            let path = paths.get(*id).cloned().unwrap_or_default();
+        .map(|(_, id, title, primary, shown)| {
+            let path = paths
+                .get(menu_path_id(id))
+                .cloned()
+                .unwrap_or_else(|| fallback_path(id));
             let conflicts = listed
                 .iter()
-                .filter(|(other, _, keys, _)| other != id && keys.is_some() && *keys == *primary)
-                .map(|(_, title, _, _)| *title)
+                .filter(|(_, other, _, keys, _)| {
+                    other != id
+                        && keys
+                            .zip(*primary)
+                            .is_some_and(|(theirs, ours)| map.layer().same_press(theirs, ours))
+                })
+                .map(|(_, _, title, _, _)| title.clone())
                 .collect();
             ShortcutEntry {
-                id,
-                title,
+                id: id.clone(),
+                title: title.clone(),
                 menu: path
                     .first()
                     .cloned()
                     .unwrap_or_else(|| "Commands".to_owned()),
                 submenu: path.iter().skip(1).cloned().collect::<Vec<_>>().join(" › "),
                 shown: shown.clone().unwrap_or_default(),
-                changed: overrides.contains_key(*id)
-                    || view.state.settings.mouse_shortcuts.contains_key(*id),
+                also: other_keys(&map, id, shown.as_deref(), platform),
+                changed: overrides.contains_key(id.as_ref())
+                    || view
+                        .state
+                        .settings
+                        .mouse_shortcuts
+                        .contains_key(id.as_ref()),
                 conflicts,
                 mouse: view
                     .state
                     .settings
                     .mouse_shortcuts
-                    .get(*id)
+                    .get(id.as_ref())
                     .and_then(|stored| mouse_title(stored, platform)),
             }
         })
         .map(|entry| ResolvedShortcut {
+            bindings: map.bindings(&entry.id).to_vec(),
             named_lower: [
-                entry.title,
+                entry.title.as_ref(),
                 entry.menu.as_str(),
                 entry.submenu.as_str(),
                 entry.shown.as_str(),
+                entry.also.join("\n").as_str(),
                 entry.mouse.as_deref().unwrap_or_default(),
             ]
             .join("\n")
             .to_lowercase(),
-            keywords_lower: ardia_state::omnibox::bar_keywords::command_bar_keywords(entry.id)
-                .join("\n")
-                .to_lowercase(),
+            keywords_lower: if menu_path_id(&entry.id) == entry.id.as_ref() {
+                ardia_state::omnibox::bar_keywords::command_bar_keywords(&entry.id)
+                    .join("\n")
+                    .to_lowercase()
+            } else {
+                PROFILE_ROW_KEYWORDS.to_owned()
+            },
             entry,
         })
         .collect()
@@ -2061,11 +2172,16 @@ impl ShortcutFilter {
 
 fn shortcut_row(view: &SettingsWindowView, entry: &ShortcutEntry) -> AnyElement {
     let p = view.look.p;
-    let id = entry.id;
+    let id: &str = &entry.id;
     let detail = if entry.conflicts.is_empty() {
-        (!entry.submenu.is_empty()).then(|| entry.submenu.clone())
+        let also = (!entry.also.is_empty()).then(|| format!("Also {}", entry.also.join(", ")));
+        match (entry.submenu.is_empty(), also) {
+            (true, also) => also,
+            (false, None) => Some(entry.submenu.clone()),
+            (false, Some(also)) => Some(format!("{} \u{b7} {also}", entry.submenu)),
+        }
     } else {
-        Some(format!("Also used by {}", entry.conflicts.join(", ")))
+        Some(format!("Also used by {}", conflict_names(&entry.conflicts)))
     };
     let warn = !entry.conflicts.is_empty();
     div()
@@ -2085,7 +2201,7 @@ fn shortcut_row(view: &SettingsWindowView, entry: &ShortcutEntry) -> AnyElement 
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .truncate()
-                        .child(entry.title),
+                        .child(entry.title.clone()),
                 )
                 .when_some(detail, |this, detail| {
                     this.child(
@@ -2127,8 +2243,9 @@ fn shortcut_key_fields(
     prefix: &'static str,
 ) -> Vec<AnyElement> {
     let p = view.look.p;
-    let id = entry.id;
+    let id: &str = &entry.id;
     let recording = view.recording.as_deref() == Some(id);
+    let hovered = view.hovered_shortcut.as_deref() == Some(id);
     let mut fields = vec![
         div()
             .id(SharedString::from(format!("{prefix}:{id}")))
@@ -2143,12 +2260,10 @@ fn shortcut_key_fields(
             .flex_col()
             .items_stretch()
             .cursor_pointer()
-            .on_click(
-                view.emit
-                    .click(Msg::Recording(Some(SharedString::new_static(id)))),
-            )
+            .on_click(view.emit.click(Msg::Recording(Some(entry.id.clone()))))
             .on_hover({
                 let emit = view.emit.clone();
+                let id = entry.id.clone();
                 move |hovered, window, cx| {
                     emit.send(
                         Msg::Command(SharedString::from(format!(
@@ -2172,20 +2287,17 @@ fn shortcut_key_fields(
                 crate::primitives::controls::KeyCap::new(text, &p)
                     .empty(empty)
                     .editing(recording)
-                    .hovered(view.hovered_shortcut == Some(id))
+                    .hovered(hovered)
             })
-            .when(
-                !recording && !entry.shown.is_empty() && view.hovered_shortcut == Some(id),
-                |this| {
-                    this.relative().child(clear_button(
-                        view,
-                        SharedString::from(format!("{prefix}-clear:{id}")),
-                        "Remove Shortcut",
-                        Msg::Command(SharedString::from(format!("settings:clearShortcut:{id}"))),
-                        None,
-                    ))
-                },
-            )
+            .when(!recording && !entry.shown.is_empty() && hovered, |this| {
+                this.relative().child(clear_button(
+                    view,
+                    SharedString::from(format!("{prefix}-clear:{id}")),
+                    "Remove Shortcut",
+                    Msg::Command(SharedString::from(format!("settings:clearShortcut:{id}"))),
+                    None,
+                ))
+            })
             .into_any_element(),
     ];
     if let Some(title) = entry.mouse.clone() {
@@ -2220,7 +2332,7 @@ fn hide_tabs_entry(view: &SettingsWindowView) -> Option<ShortcutEntry> {
     let (resolved, _) = shortcut_state(view);
     resolved
         .iter()
-        .find(|shortcut| shortcut.entry.id == "toggleSidebar")
+        .find(|shortcut| shortcut.entry.id.as_ref() == Command::ToggleSidebar.id())
         .map(|shortcut| shortcut.entry.clone())
 }
 
@@ -2234,7 +2346,7 @@ pub(crate) fn auto_hide_conflicts(view: &SettingsWindowView) -> Option<String> {
             } else {
                 "This shortcut conflicts with other shortcuts:"
             },
-            entry.conflicts.join(", ")
+            conflict_names(&entry.conflicts)
         )
     })
 }
@@ -2392,7 +2504,9 @@ fn shortcut_list(view: &SettingsWindowView) -> AnyElement {
         })
         .child(
             virtual_list("settings:shortcuts", &view.scroll)
-                .items(shown.items.clone())
+                .items_with(shown.revision, shown.items.len(), |ix| {
+                    shown.items[ix].clone()
+                })
                 .render(|ix, _| match &shown.pieces[ix] {
                     ShortcutPiece::Menu(menu) => wrapped(section_header(&p, menu.clone(), None)),
                     ShortcutPiece::Entry { index, first, last } => group_piece(
@@ -3647,8 +3761,8 @@ pub fn content(view: &SettingsWindowView) -> Vec<Block> {
 
 #[derive(Clone)]
 pub struct KeyHit {
-    pub id: &'static str,
-    pub title: &'static str,
+    pub id: SharedString,
+    pub title: SharedString,
     pub keys: String,
     pub path: String,
 }
@@ -3659,7 +3773,10 @@ pub fn key_hits(view: &SettingsWindowView) -> Vec<KeyHit> {
 
 pub(crate) fn key_hit_list(view: &SettingsWindowView) -> Rc<Listed<KeyHit>> {
     view.sub.memo.key_hits.get(
-        (view.query.clone(), Memos::shortcut_inputs(&view.state)),
+        (
+            view.query.clone(),
+            Memos::shortcut_inputs(&view.state, &view.shift_layer),
+        ),
         |_| {
             Listed::new(
                 resolve_key_hits(view),
@@ -3679,25 +3796,38 @@ fn resolve_key_hits(view: &SettingsWindowView) -> Vec<KeyHit> {
     };
     let platform = Platform::current();
     let sources = ardia_state::shortcuts::default_sources(platform, &view.state.profile_order);
-    let map =
-        crate::keybindings::resolve_bindings(platform, &sources, &view.state.settings.shortcuts);
+    let map = crate::keybindings::resolve_bindings_on(
+        &sources,
+        &view.state.settings.shortcuts,
+        &view.shift_layer,
+    );
     let keys = combo.format(platform);
     let paths = menu_paths();
     COMMANDS
         .iter()
-        .filter(|spec| {
-            map.primary(spec.command.id()).is_some_and(|primary| {
-                crate::keybindings::desktop_quit_modifiers(platform, spec.command.id(), *primary)
-                    == combo
-            })
-        })
         .map(|spec| {
-            let id = spec.command.id();
+            (
+                SharedString::new_static(spec.command.id()),
+                SharedString::new_static(spec.title),
+            )
+        })
+        .chain(profile_shortcut_rows(&view.state))
+        .filter(|(id, _)| {
+            map.bindings(id)
+                .iter()
+                .any(|bound| map.layer().same_press(*bound, combo))
+        })
+        .map(|(id, title)| {
             let mut path = vec!["Shortcuts".to_owned()];
-            path.extend(paths.get(id).cloned().unwrap_or_default());
+            path.extend(
+                paths
+                    .get(menu_path_id(&id))
+                    .cloned()
+                    .unwrap_or_else(|| fallback_path(&id)),
+            );
             KeyHit {
                 id,
-                title: spec.title,
+                title,
                 keys: keys.clone(),
                 path: path.join(" \u{203a} "),
             }
@@ -3931,6 +4061,13 @@ pub fn sync_section(view: &SettingsWindowView) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_switching_tabs_note_names_the_platforms_key() {
+        assert_eq!(super::switch_tabs_key(Platform::Mac), "\u{2303}Tab");
+        assert_eq!(super::switch_tabs_key(Platform::Windows), "Ctrl+Tab");
+        assert_eq!(super::switch_tabs_key(Platform::Linux), "Ctrl+Tab");
+    }
+
     use super::*;
 
     #[test]

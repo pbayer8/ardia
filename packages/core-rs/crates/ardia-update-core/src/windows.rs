@@ -1,7 +1,7 @@
 use ardia_crypto::Crypto;
 
 use crate::manifest::sha256_hex;
-use crate::{UpdateError, LINUX_UPDATE_PUBLIC_KEY, PUBLIC_KEY_BYTES, SHA256_BYTES, SIGNATURE_BYTES};
+use crate::{Channel, UpdateError, LINUX_UPDATE_PUBLIC_KEY, PUBLIC_KEY_BYTES, SHA256_BYTES, SIGNATURE_BYTES};
 
 pub const WINDOWS_PUBLISHED_UNDER: &str = "https://github.com/ardia-browser/ardia/releases/download/";
 pub const MAX_WINDOWS_MANIFEST_BYTES: usize = 64 * 1024;
@@ -418,11 +418,15 @@ pub fn verify_windows_update<'a, C: Crypto>(
     published_under: &str,
     cpu: WindowsCpu,
     current_build: u64,
+    channel: Channel,
 ) -> Result<WindowsUpdate<'a>, UpdateError> {
     if current_build > MAX_WINDOWS_BUILD {
         return Err(UpdateError::Version);
     }
     let parsed = verify_windows_manifest::<C>(public_key, manifest, signature, published_under)?;
+    if channel == Channel::Stable && parsed.version.contains("nightly") {
+        return Err(UpdateError::Channel);
+    }
     if parsed.build <= current_build {
         return Err(UpdateError::NotNewer);
     }

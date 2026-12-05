@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[4]
 LINUX = REPO / 'scripts/linux'
@@ -41,6 +42,7 @@ sys.dont_write_bytecode = True
 runtime = module('runtime_files', LINUX / 'runtime_files.py')
 packaging = module('packaging', LINUX / 'package.py')
 elf_fixture = module('elf_fixture', LINUX / 'elf_fixture.py')
+publisher = module('publish_engine', LINUX / 'publish_engine.py')
 
 
 def has_build_id(path):
@@ -342,6 +344,188 @@ class RuntimeSelectionTests(unittest.TestCase):
                 packaging.package(missing_out, ui, root / 'ardia.tar.xz', plugin_launcher=bad_launcher)
 
 
+class CpuTests(unittest.TestCase):
+    def elf(self, path, machine, little=True):
+        order = 'little' if little else 'big'
+        path.write_bytes(b'\x7fELF' + bytes([2, 1 if little else 2, 1]) + bytes(9) + (3).to_bytes(2, order) + machine.to_bytes(2, order) + bytes(44))
+        return path
+
+    def test_each_cpu_has_its_own_names_and_table(self):
+        key = 'a' * 40
+        self.assertEqual(runtime.archive_name(key), 'ArdiaCore-aaaaaaaaaaaa-linux-x64.tar.xz')
+        self.assertEqual(runtime.archive_name(key, 'arm64'), 'ArdiaCore-aaaaaaaaaaaa-linux-arm64.tar.xz')
+        self.assertEqual(runtime.symbols_name(key, 'arm64'), 'ArdiaCore-aaaaaaaaaaaa-linux-arm64-symbols.tar.xz')
+        self.assertEqual((runtime.archive_root(), runtime.symbols_root()), (runtime.ARCHIVE_ROOT, runtime.SYMBOLS_ROOT))
+        self.assertEqual((runtime.archive_root('arm64'), runtime.symbols_root('arm64')), ('ardiacore-linux-arm64', 'ardiacore-linux-arm64-symbols'))
+        self.assertEqual(publisher.TABLES['x64'].name, 'prebuilt-engines-linux.tsv')
+        self.assertEqual(publisher.TABLES['arm64'].name, 'prebuilt-engines-linux-arm64.tsv')
+        self.assertEqual(set(publisher.TABLES), set(runtime.ELF_MACHINES))
+        for table in publisher.TABLES.values():
+            self.assertTrue(table.is_file(), table)
+
+    def test_elf_machines_are_read_from_the_header(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            self.assertEqual(runtime.elf_machine(self.elf(root / 'x', 62)), 62)
+            self.assertEqual(runtime.elf_machine(self.elf(root / 'a', 183)), 183)
+            self.assertEqual(runtime.elf_machine(self.elf(root / 'b', 183, little=False)), 183)
+            (root / 'text').write_bytes(b'#!/bin/sh\n')
+            self.assertIsNone(runtime.elf_machine(root / 'text'))
+            (root / 'short').write_bytes(b'\x7fELF')
+            self.assertIsNone(runtime.elf_machine(root / 'short'))
+            engine = root / 'engine'
+            engine.mkdir()
+            self.elf(engine / 'chrome', 62)
+            self.elf(engine / 'libEGL.so', 183)
+            with self.assertRaisesRegex(publisher.PublishError, 'chrome not built for arm64'):
+                publisher.check_machines(engine, 'arm64')
+            with self.assertRaisesRegex(publisher.PublishError, 'libEGL.so not built for x64'):
+                publisher.check_machines(engine, 'x64')
+            self.elf(engine / 'chrome', 183)
+            publisher.check_machines(engine, 'arm64')
+
+    def test_every_packed_elf_is_checked_including_the_sandbox_that_is_never_stripped(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            engine = pathlib.Path(scratch) / 'engine'
+            engine.mkdir()
+            self.elf(engine / 'chrome', 183)
+            self.elf(engine / 'libEGL.so', 183)
+            self.elf(engine / 'chrome_sandbox', 62)
+            (engine / 'locales').mkdir()
+            (engine / 'locales/en-US.pak').write_bytes(b'locale')
+            self.assertNotIn(engine / 'chrome_sandbox', runtime.strippable(engine))
+            self.assertIn(engine / 'chrome_sandbox', runtime.elf_files(engine))
+            with self.assertRaisesRegex(publisher.PublishError, r'^chrome_sandbox not built for arm64'):
+                publisher.check_machines(engine, 'arm64')
+            self.elf(engine / 'chrome_sandbox', 183)
+            self.elf(engine / 'locales/stray.so', 62)
+            with self.assertRaisesRegex(publisher.PublishError, r'^locales/stray.so not built for arm64'):
+                publisher.check_machines(engine, 'arm64')
+            (engine / 'locales/stray.so').unlink()
+            publisher.check_machines(engine, 'arm64')
+
+    def test_the_target_cpu_comes_from_args_gn_and_picks_the_binutils(self):
+        self.assertEqual(publisher.target_cpu('is_debug=false\ntarget_cpu="arm64"\n', 'x86_64'), 'arm64')
+        self.assertEqual(publisher.target_cpu('target_cpu = "x64"\n', 'aarch64'), 'x64')
+        self.assertEqual(publisher.target_cpu('target_os="linux"\n', 'x86_64'), 'x64')
+        self.assertEqual(publisher.target_cpu('target_os="linux"\n', 'aarch64'), 'arm64')
+        self.assertEqual(publisher.target_cpu('v8_target_cpu="arm64"\n', 'x86_64'), 'x64')
+        self.assertEqual(publisher.binutils('x64', 'x86_64'), {'strip': 'strip', 'objcopy': 'objcopy'})
+        self.assertEqual(publisher.binutils('arm64', 'x86_64'), {'strip': 'aarch64-linux-gnu-strip', 'objcopy': 'aarch64-linux-gnu-objcopy'})
+        self.assertEqual(publisher.binutils('arm64', 'aarch64'), {'strip': 'strip', 'objcopy': 'objcopy'})
+        self.assertEqual(publisher.binutils('x64', 'aarch64'), {'strip': 'x86_64-linux-gnu-strip', 'objcopy': 'x86_64-linux-gnu-objcopy'})
+        with self.assertRaisesRegex(publisher.PublishError, 'binutils-aarch64-linux-gnu'):
+            publisher.require_binutils('arm64', {'strip': 'ardia-no-such-strip', 'objcopy': 'ardia-no-such-objcopy'})
+
+    def test_staging_refuses_another_target_cpu_and_names_the_root_by_cpu(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            out = fake_runtime(root / 'src/out/Release_GN_linux_arm64', junk=False)
+            (root / 'src/chrome').mkdir(parents=True)
+            (root / 'src/chrome/VERSION').write_text('MAJOR=158\nMINOR=0\nBUILD=8127\nPATCH=88\n')
+            (out / 'args.gn').write_text('target_cpu="x64"\ntarget_os="linux"\n')
+            with self.assertRaisesRegex(publisher.PublishError, 'built for target_cpu x64, not arm64'):
+                publisher.stage_from_out(out, root, root / 'refused', 'arm64')
+            self.assertFalse((root / 'refused').exists())
+            (out / 'args.gn').write_text('target_cpu="arm64"\ntarget_os="linux"\n')
+            publisher.stage_from_out(out, root, root / 'stage', 'arm64')
+            self.assertTrue((root / 'stage/ardiacore-linux-arm64/chrome').is_file())
+            self.assertFalse((root / 'stage/ardiacore-linux-x64').exists())
+            self.assertEqual(json.loads((root / 'stage/facts.json').read_text())['chromium_version'], '158.0.8127.88')
+
+
+class FakeGitHub:
+    def __init__(self, tagged=None, creates=True, sibling=None, unreadable=False):
+        self.tagged, self.creates, self.sibling, self.unreadable, self.calls = tagged, creates, sibling, unreadable, []
+
+    def __call__(self, *args, check=True):
+        self.calls.append(args)
+        code, out = 0, ''
+        if args[:2] == ('release', 'view'):
+            code, out = (0, json.dumps({'assets': []})) if self.tagged else (1, '')
+        elif args[:2] == ('release', 'create'):
+            if self.creates:
+                self.tagged = args[args.index('--target') + 1]
+            else:
+                code, self.tagged = 1, self.sibling
+        elif args[0] == 'api':
+            code, out = (1, '') if self.unreadable else (0, self.tagged + '\n')
+        elif args[:2] != ('release', 'upload'):
+            raise AssertionError(args)
+        if check and code != 0:
+            raise publisher.PublishError(f'gh {args} failed')
+        return subprocess.CompletedProcess(args, code, out, '')
+
+    def named(self, verb):
+        return [call for call in self.calls if call[:2] == ('release', verb)]
+
+
+class UploadTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.scratch.name)
+        self.fixture = Fixture(self.root)
+        self.first = self.fixture.git('rev-parse', 'HEAD')
+        self.old_key = self.fixture.key()
+        self.key = self.fixture.commit_engine('two')
+        self.built = self.fixture.git('rev-parse', 'HEAD')
+        self.fixture.commit_other('main moved on')
+        self.moved = self.fixture.git('rev-parse', 'HEAD')
+        self.table = self.fixture.repo / 'packages/ardiacore/prebuilt-engines-linux-arm64.tsv'
+        archive, checksum = self.root / 'a.tar.xz', self.root / 'a.tar.xz.sha256'
+        archive.write_bytes(b'archive')
+        checksum.write_text(f'{"c" * 64}  a.tar.xz\n')
+        self.pairs = [(archive, checksum)]
+        self.row = f'{self.key}\tengine-{self.key[:12]}\t{"c" * 64}'
+        for patch in (mock.patch.object(publisher, 'CHECKOUT', self.fixture.repo), mock.patch.dict(publisher.TABLES, {'arm64': self.table})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.scratch.cleanup()
+
+    def upload(self, github, source_commit=None):
+        with mock.patch.object(publisher, 'gh', github):
+            publisher.upload('o/r', self.key, source_commit or self.built, self.pairs, self.row, 'arm64')
+
+    def refused(self, github, pattern, source_commit=None):
+        with self.assertRaisesRegex(publisher.PublishError, pattern):
+            if source_commit is False:
+                with mock.patch.object(publisher, 'gh', github):
+                    publisher.upload('o/r', self.key, None, self.pairs, self.row, 'arm64')
+            else:
+                self.upload(github, source_commit)
+        self.assertEqual(github.named('upload'), [])
+        self.assertFalse(self.table.exists())
+
+    def test_a_new_release_is_tagged_at_the_commit_that_built_the_engine(self):
+        github = FakeGitHub()
+        self.upload(github)
+        [create] = github.named('create')
+        self.assertEqual(create[create.index('--target') + 1], self.built)
+        self.assertEqual(len(github.named('upload')), 1)
+        self.assertEqual(self.table.read_text(), self.row + '\n')
+
+    def test_an_existing_tag_on_a_commit_of_the_same_key_takes_the_upload(self):
+        github = FakeGitHub(tagged=self.moved)
+        self.upload(github)
+        self.assertEqual(github.named('create'), [])
+        self.assertEqual(len(github.named('upload')), 1)
+
+    def test_a_sibling_that_won_the_race_with_another_key_stops_the_upload(self):
+        self.refused(FakeGitHub(tagged=self.first), f'points at {self.first[:12]}, whose engine key is {self.old_key[:12]}, not {self.key[:12]}')
+        github = FakeGitHub(creates=False, sibling=self.first)
+        self.refused(github, 'refusing to upload into it')
+        self.assertEqual(len(github.named('create')), 1)
+
+    def test_an_unknown_tag_commit_or_an_unrecorded_source_stops_the_upload(self):
+        self.refused(FakeGitHub(tagged='d' * 40), 'is not a commit on main')
+        self.refused(FakeGitHub(tagged=self.built, unreadable=True), 'could not read the commit')
+        github = FakeGitHub()
+        self.refused(github, 'no recorded source commit', source_commit=False)
+        self.assertEqual(github.named('create'), [])
+
+
 @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('flock') and has_build_id(ELF), 'Linux with flock, strip, readelf and an ELF with a build id')
 class PublisherTests(unittest.TestCase):
     def setUp(self):
@@ -442,6 +626,32 @@ class PublisherTests(unittest.TestCase):
             missing = run([sys.executable, LINUX / 'symbolize.py', '--symbols', symbols, '--build-id', 'ab' * 20, '0x10'])
             self.assertEqual(missing.returncode, 1)
             self.assertIn('has no symbols for build ID', missing.stderr)
+
+    def test_an_arm64_publish_refuses_an_x64_build_and_writes_nothing(self):
+        tools = self.root / 'cross-bin'
+        tools.mkdir()
+        for tool in ('strip', 'objcopy'):
+            for prefix in ('aarch64-linux-gnu-', 'x86_64-linux-gnu-'):
+                (tools / f'{prefix}{tool}').symlink_to(shutil.which(tool))
+        env = dict(self.fixture.env, PATH=f'{tools}:{self.fixture.env["PATH"]}')
+        publish = lambda dest: run([self.fixture.repo / 'scripts/linux/publish-engine.sh', '--out', self.out, '--source', self.fixture.repo,
+                                    '--dest', dest, '--cpu', 'arm64'], env=env)
+        (self.out / 'args.gn').write_text('target_cpu="x64"\ntarget_os="linux"\n')
+        result = publish(self.root / 'dest-args')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('built for target_cpu x64, not arm64', result.stderr)
+        x64_elf = elf_fixture.elf_needing('GLIBC_2.34')
+        (self.out / 'chrome').write_bytes(x64_elf)
+        (self.out / 'chrome').chmod(0o755)
+        (self.out / 'libEGL.so').write_bytes(x64_elf)
+        (self.out / 'args.gn').write_text('target_cpu="arm64"\ntarget_os="linux"\n')
+        result = publish(self.root / 'dest-elf')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not built for arm64', result.stderr)
+        for dest in ('dest-args', 'dest-elf'):
+            self.assertFalse((self.root / dest).exists() and any((self.root / dest).iterdir()), dest)
+        self.assertFalse((self.fixture.repo / 'packages/ardiacore/prebuilt-engines-linux-arm64.tsv').exists())
+        self.assertEqual((self.fixture.repo / 'packages/ardiacore/prebuilt-engines-linux.tsv').read_text(), '')
 
     def test_dirty_checkout_is_refused(self):
         for index, relative in enumerate(('engine/version.txt', 'apps/browser/assets/offline-game-pipeline/version.txt')):

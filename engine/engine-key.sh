@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The engine's identity on one platform: one hash of every file that platform's engine is built from. Prebuilt engines
-# are published and looked up under it (packages/ardiacore/prebuilt-engines.tsv for macOS,
-# packages/ardiacore/prebuilt-engines-linux.tsv for Linux, the `key` of scripts/windows/engine/prebuilt.json for Windows).
+# are published and looked up under it (packages/ardiacore/prebuilt-engines.tsv for macOS arm64, prebuilt-engines-mac-x64.tsv
+# for macOS x64, prebuilt-engines-linux.tsv for Linux x64, prebuilt-engines-linux-arm64.tsv for Linux arm64, the `key` of
+# scripts/windows/engine/prebuilt.json for Windows).
 #
 #   engine/engine-key.sh [--platform macos|linux|win] [<commit>]   the key of <commit> or tree (default HEAD); fails if
 #                                                                  it lacks engine/ or the offline game

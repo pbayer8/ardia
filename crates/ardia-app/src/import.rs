@@ -1642,7 +1642,7 @@ mod tests {
 
     #[test]
     fn every_onboarding_tile_imports_from_a_known_browser() {
-        use ardia_ui::onboarding::source::source_tiles;
+        use ardia_ui::onboarding::source::source_tiles_on;
         let apps = [
             "/Applications/Arc.app",
             "/Applications/Dia.app",
@@ -1660,7 +1660,7 @@ mod tests {
         ];
         let mut ids = Vec::new();
         for app in apps {
-            let tiles = source_tiles(|path| path == app);
+            let tiles = source_tiles_on(true, |path| path == app);
             let tile = tiles
                 .iter()
                 .find(|t| t.found)
@@ -1687,7 +1687,7 @@ mod tests {
                 "helium"
             ]
         );
-        let names: Vec<String> = source_tiles(|_| false)
+        let names: Vec<String> = source_tiles_on(true, |_| false)
             .into_iter()
             .map(|t| t.name)
             .collect();

@@ -58,6 +58,11 @@ object PendingCounts {
     const val AUTOFILL_AUTH_FAILED = "autofill_auth_failed"
     const val PASSWORDS_OPEN_FAILED = "passwords_open_failed"
     const val PASSWORDS_STORE_FAILED = "passwords_store_failed"
+    const val PASSWORDS_SAVE_OFFERED = "passwords_save_offered"
+    const val PASSWORDS_SAVED = "passwords_saved"
+    const val PASSWORDS_UPDATED = "passwords_updated"
+    const val PASSWORDS_SAVE_NEVER = "passwords_save_never"
+    const val PASSWORDS_SAVE_FAILED = "passwords_save_failed"
     const val MEDIA_KEPT_PLAYING_BACKGROUND = "media_kept_playing_background"
 
     fun nightShadeField(use: NightShadeVerdictUse): String = when (use) {

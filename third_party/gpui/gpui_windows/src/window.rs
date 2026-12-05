@@ -638,6 +638,29 @@ impl Drop for WindowsWindow {
     }
 }
 
+fn zoom_show_command(is_maximized: bool) -> SHOW_WINDOW_CMD {
+    if is_maximized { SW_NORMAL } else { SW_MAXIMIZE }
+}
+
+fn window_move_command(is_movable: bool, is_fullscreen: bool) -> Option<u32> {
+    (is_movable && !is_fullscreen).then_some(SC_MOVE | HTCAPTION)
+}
+
+fn titlebar_double_click_command(
+    is_resizable: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+) -> Option<u32> {
+    if !is_resizable || is_fullscreen {
+        return None;
+    }
+    Some(if is_maximized {
+        SC_RESTORE
+    } else {
+        SC_MAXIMIZE
+    })
+}
+
 impl PlatformWindow for WindowsWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         self.state.bounds()
@@ -959,10 +982,45 @@ impl PlatformWindow for WindowsWindow {
     fn zoom(&self) {
         unsafe {
             if IsWindowVisible(self.0.hwnd).as_bool() {
-                ShowWindowAsync(self.0.hwnd, SW_MAXIMIZE).ok().log_err();
+                ShowWindowAsync(self.0.hwnd, zoom_show_command(self.state.is_maximized()))
+                    .ok()
+                    .log_err();
             } else if let Some(mut status) = self.state.initial_placement.take() {
                 status.state = WindowOpenState::Maximized;
                 self.state.initial_placement.set(Some(status));
+            }
+        }
+    }
+
+    fn start_window_move(&self) {
+        if let Some(command) = window_move_command(self.0.is_movable, self.state.is_fullscreen()) {
+            unsafe {
+                ReleaseCapture().log_err();
+                PostMessageW(
+                    Some(self.0.hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(command as usize),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
+        }
+    }
+
+    fn titlebar_double_click(&self, is_resizable: bool, _is_minimizable: bool) {
+        if let Some(command) = titlebar_double_click_command(
+            is_resizable,
+            self.state.is_fullscreen(),
+            self.state.is_maximized(),
+        ) {
+            unsafe {
+                PostMessageW(
+                    Some(self.0.hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(command as usize),
+                    LPARAM(0),
+                )
+                .log_err();
             }
         }
     }
@@ -1775,9 +1833,14 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
+    use super::{
+        ClickState, titlebar_double_click_command, window_move_command, zoom_show_command,
+    };
     use gpui::{DevicePixels, MouseButton, point};
     use std::time::Duration;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTCAPTION, SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SW_MAXIMIZE, SW_NORMAL,
+    };
 
     #[test]
     fn test_double_click_interval() {
@@ -1826,5 +1889,32 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+
+    #[test]
+    fn a_drag_moves_only_a_movable_window_that_is_not_full_screen() {
+        assert_eq!(window_move_command(true, false), Some(SC_MOVE | HTCAPTION));
+        assert_eq!(window_move_command(false, false), None);
+        assert_eq!(window_move_command(true, true), None);
+    }
+
+    #[test]
+    fn a_titlebar_double_click_maximizes_or_restores_like_the_system_caption() {
+        assert_eq!(
+            titlebar_double_click_command(true, false, false),
+            Some(SC_MAXIMIZE)
+        );
+        assert_eq!(
+            titlebar_double_click_command(true, false, true),
+            Some(SC_RESTORE)
+        );
+        assert_eq!(titlebar_double_click_command(false, false, false), None);
+        assert_eq!(titlebar_double_click_command(true, true, false), None);
+    }
+
+    #[test]
+    fn zoom_restores_a_maximized_window_and_maximizes_any_other() {
+        assert_eq!(zoom_show_command(true), SW_NORMAL);
+        assert_eq!(zoom_show_command(false), SW_MAXIMIZE);
     }
 }

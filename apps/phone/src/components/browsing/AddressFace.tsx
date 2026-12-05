@@ -1,15 +1,25 @@
 import type { Ref } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View, type PressableProps, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
+import { Pressable, StyleSheet, Text, TextInput, View, type GestureResponderEvent, type PressableProps, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
 import Animated, { useAnimatedProps, useAnimatedStyle } from "react-native-reanimated";
 import { destination, destinationAddresses, destinationStandsIn } from "../../state/browse/destination";
 import { pageBarPreviewShown } from "../../state/browse/deckPull";
 import { usePageBusy } from "../../state/page/hooks";
-import { Favicon, floatingBarLayout, Symbol, usePressStyle, useSurfaceInk } from "../ui";
+import { Favicon, floatingBarLayout, screenReaderActions, Symbol, usePressStyle, useSurfaceInk } from "../ui";
 import { privateMark } from "../ui/IncognitoSpecs";
 import { spokenAddress, type BarAddress } from "./FloatingBar";
 import { NotSecureLock } from "./NotSecureLock";
 
-type Props = { address: BarAddress | null; testIDPrefix: string; style: StyleProp<ViewStyle>; onPress: () => void; onPressIn?: () => void; pressRef?: Ref<ViewInstance> };
+type Props = {
+  address: BarAddress | null;
+  testIDPrefix: string;
+  style: StyleProp<ViewStyle>;
+  onPress: () => void;
+  onLongPress?: (event?: GestureResponderEvent) => void;
+  onPressIn?: () => void;
+  actions?: { name: string; label: string; run: () => void }[];
+  hasMenu?: boolean;
+  pressRef?: Ref<ViewInstance>;
+};
 
 export type SpokenValue = Partial<{ accessibilityValue: { text: string } }>;
 
@@ -21,19 +31,21 @@ function PressableWithPressStyle({ pressStyle, style: _animatedStyle, ...rest }:
 
 const AnimatedPressable = Animated.createAnimatedComponent(PressableWithPressStyle);
 
-export function AddressFace({ address, testIDPrefix, style, onPress, onPressIn, pressRef, spoken }: Props & { spoken?: SpokenValue }) {
+export function AddressFace({ address, testIDPrefix, style, onPress, onLongPress, onPressIn, actions, hasMenu = false, pressRef, spoken }: Props & { spoken?: SpokenValue }) {
   const ink = useSurfaceInk().chrome;
   const pressStyle = usePressStyle("text", { style });
   const busy = usePageBusy(address?.tabId ?? null);
+  const exposed = actions && actions.length > 0 ? screenReaderActions([{ name: "activate", run: onPress }, ...actions]) : {};
+  const hint = hasMenu ? "Opens search with this page’s address. Touch and hold for link options." : "Opens search with this page’s address.";
   const glyphs = <AddressGlyphs address={address} ink={ink} testIDPrefix={testIDPrefix} />;
   if (spoken)
     return (
-      <AnimatedPressable ref={pressRef as never} accessibilityRole="button" accessibilityLabel="Address" accessibilityValue={{ text: spokenAddress(address) }} accessibilityState={{ busy }} accessibilityHint="Opens search with this page’s address." onPress={onPress} onPressIn={onPressIn} animatedProps={spoken} style={pressStyle as never} pressStyle={pressStyle}>
+      <AnimatedPressable ref={pressRef as never} accessibilityRole="button" accessibilityLabel="Address" accessibilityValue={{ text: spokenAddress(address) }} accessibilityState={{ busy }} accessibilityHint={hint} {...exposed} onPress={onPress} onLongPress={onLongPress} onPressIn={onPressIn} animatedProps={spoken} style={pressStyle as never} pressStyle={pressStyle}>
         {glyphs}
       </AnimatedPressable>
     );
   return (
-    <Pressable ref={pressRef} accessibilityRole="button" accessibilityLabel="Address" accessibilityValue={{ text: spokenAddress(address) }} accessibilityState={{ busy }} accessibilityHint="Opens search with this page’s address." onPress={onPress} onPressIn={onPressIn} style={pressStyle}>
+    <Pressable ref={pressRef} accessibilityRole="button" accessibilityLabel="Address" accessibilityValue={{ text: spokenAddress(address) }} accessibilityState={{ busy }} accessibilityHint={hint} {...exposed} onPress={onPress} onLongPress={onLongPress} onPressIn={onPressIn} style={pressStyle}>
       {glyphs}
     </Pressable>
   );

@@ -45,6 +45,15 @@ export type ScopeState = {
   pending: number;
 };
 
+export const own = <T>(map: Readonly<Record<string, T>> | undefined, key: string): T | undefined => (map !== undefined && Object.hasOwn(map, key) ? map[key] : undefined);
+
+export const has = (map: object | undefined, key: string) => map !== undefined && Object.hasOwn(map, key);
+
+export function putOwn<T>(map: Record<string, T>, key: string, value: T) {
+  if (key === "__proto__" && !Object.hasOwn(map, key)) Object.defineProperty(map, key, { value, writable: true, enumerable: true, configurable: true });
+  else map[key] = value;
+}
+
 export const emptyScope = (): ScopeState => ({
   records: {},
   base: {},

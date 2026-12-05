@@ -13,15 +13,19 @@ use gpui::{
 
 use crate::content::load_fill::{LoadFill, LoadFrame};
 use crate::host::UiHost;
+use crate::icon_picker::symbols::SymbolWeight;
 use crate::msg::{Emit, Msg};
 use crate::pages::links::{OpenMode, open_mode_for, open_url};
 use crate::primitives::a11y::{Accessible, Role};
-use crate::primitives::controls::{ButtonKind, MenuRow, PushButton, popover, separator, shadow};
+use crate::primitives::controls::{
+    ButtonKind, MenuRow, PillButton, PushButton, glass_panel, popover, separator, shadow,
+};
 use crate::primitives::favicon::{favicon_of, render_favicon};
 use crate::primitives::glass_states::{
     GLASS_CONTROL_GROUP, GlassBacking, GlassStates, stateful_glass,
 };
 use crate::primitives::icons::{Icon, icon};
+use crate::primitives::tokens::capsule;
 use crate::scale::px;
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
@@ -70,6 +74,7 @@ pub const CONTROL_PILL_MOTION: Duration = Duration::from_millis(150);
 pub const CONTROL_PILL_HEIGHT: f32 = 32.0;
 pub const CONTROL_PILL_BOTTOM: f32 = 12.0;
 pub const CONTROL_DOT: f32 = 20.0;
+pub const CONTROL_STOP_HEIGHT: f32 = 24.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationStep {
@@ -733,12 +738,14 @@ struct ControlPresence {
     shown: Option<ProgramControl>,
     seen_runs: Option<u64>,
     live: bool,
+    reduce_motion: bool,
     hide_at: Option<Instant>,
     appear: Option<Motion>,
 }
 
 impl ControlPresence {
-    fn sync(&mut self, control: &ProgramControl, now: Instant) -> bool {
+    fn sync(&mut self, control: &ProgramControl, reduce_motion: bool, now: Instant) -> bool {
+        self.reduce_motion = reduce_motion;
         let appear = self.appear.get_or_insert(Motion::rest(0.0));
         let ran = self.seen_runs.is_some_and(|seen| seen != control.runs);
         self.seen_runs = Some(control.runs);
@@ -770,6 +777,7 @@ impl ControlPresence {
             self.shown = None;
         }
         if let Some(shown) = self.shown.as_mut() {
+            shown.connected = control.connected;
             shown.compact = control.compact;
             shown.hidden = control.hidden;
         }
@@ -831,7 +839,9 @@ impl PaneOverlays {
         );
         self.loading.follow(input.tab);
         let loading = self.loading.sync(input.loading, now);
-        let control = self.control.sync(&input.control, now);
+        let control = self
+            .control
+            .sync(&input.control, input.loading.reduce_motion, now);
         status || loading || control
     }
 
@@ -1025,6 +1035,7 @@ impl PaneOverlays {
                     control,
                     appear,
                     self.control.interactive(),
+                    self.control.reduce_motion,
                 ));
             }
         }
@@ -1038,25 +1049,52 @@ impl PaneOverlays {
         back: f32,
         forward: f32,
     ) -> Option<AnyElement> {
+        if c.layout.toolbar > 0.0 {
+            return self.render_history_under(c, page, back, forward);
+        }
         let menu = self.history.as_ref()?;
-        let want = if c.layout.toolbar > 0.0 {
-            under_button(match menu.direction {
-                HistoryDirection::Back => back,
-                HistoryDirection::Forward => forward,
-            })
-        } else if c.layout.trailing {
+        let want = if c.layout.trailing {
             f32::INFINITY
         } else {
             f32::NEG_INFINITY
         };
-        let left = fit_left(want, page.w, HISTORY_MENU_WIDTH);
-        Some(history_popover(
-            c,
-            menu,
-            page.x + left,
-            page.y + panel::POPOVER_MARGIN,
-        ))
+        Some(history_popover_in(c, menu, page, want))
     }
+
+    pub fn render_history_under(
+        &self,
+        c: &Chrome,
+        page: Rect,
+        back: f32,
+        forward: f32,
+    ) -> Option<AnyElement> {
+        let menu = self.history.as_ref()?;
+        let want = under_button(match menu.direction {
+            HistoryDirection::Back => back,
+            HistoryDirection::Forward => forward,
+        });
+        Some(history_popover_in(c, menu, page, want))
+    }
+}
+
+fn history_popover_in(c: &Chrome, menu: &HistoryMenu, page: Rect, want: f32) -> AnyElement {
+    let left = fit_left(want, page.w, HISTORY_MENU_WIDTH);
+    history_popover(
+        c,
+        menu,
+        history_rows_that_fit(page.h),
+        page.x + left,
+        page.y + panel::POPOVER_MARGIN,
+    )
+}
+
+fn history_rows_that_fit(height: f32) -> usize {
+    let frame = 2.0 * panel::POPOVER_MARGIN
+        + 2.0 * panel::LIST_PADDING
+        + 2.0 * panel::SEPARATOR_GAP
+        + HAIRLINE
+        + panel::ROW_HEIGHT;
+    ((height - frame) / panel::ROW_HEIGHT).floor().max(1.0) as usize
 }
 
 fn status_bubble(c: &Chrome, page: Rect, text: &str, at_top: bool, opacity: f32) -> AnyElement {
@@ -1254,124 +1292,179 @@ fn loading_glow(c: &Chrome, page: Rect, frame: LoadFrame) -> AnyElement {
         .into_any_element()
 }
 
+fn control_pill_badge(c: &Chrome, control: &ProgramControl, line: &str) -> AnyElement {
+    let p = *c.p;
+    let app_icon = control
+        .caller
+        .as_ref()
+        .and_then(|caller| caller.app.as_deref())
+        .and_then(|app| c.host.file_icon(app, CONTROL_DOT));
+    let badge: AnyElement = match app_icon {
+        Some(image) => div()
+            .debug_selector(|| "control-pill-app-icon".into())
+            .size(px(CONTROL_DOT))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .child(
+                gpui::img(image)
+                    .size(px(CONTROL_DOT))
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .into_any_element(),
+        None => div()
+            .size(px(CONTROL_DOT))
+            .rounded_full()
+            .bg(p.text)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                icon(Icon::Terminal, 10.5, p.on_go)
+                    .weight(SymbolWeight::Bold)
+                    .centres_ink(),
+            )
+            .into_any_element(),
+    };
+    div()
+        .id("control-pill-icon")
+        .debug_selector(|| "control-pill-icon".into())
+        .relative()
+        .size(px(CONTROL_DOT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(control.compact, |this| {
+            this.tooltip(crate::primitives::controls::tooltip(
+                SharedString::from(line.to_owned()),
+                &p,
+            ))
+        })
+        .child(badge)
+        .into_any_element()
+}
+
 fn control_pill(
     c: &Chrome,
     page: Rect,
     control: &ProgramControl,
     appear: f32,
     live: bool,
+    reduce_motion: bool,
 ) -> AnyElement {
     let p = *c.p;
     let (lead, name, rest) = control_line(control.caller.as_ref());
     let line = format!("{lead}{name}{rest}");
-    let row =
-        div()
-            .id("control-pill-row")
-            .a11y(Role::Alert, line.clone())
-            .h(px(CONTROL_PILL_HEIGHT))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(if control.compact { space::S } else { space::M }))
-            .pl(px(space::S))
-            .pr(px(space::XS))
-            .child(
-                div()
-                    .id("control-pill-icon")
-                    .size(px(CONTROL_DOT))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(p.text)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(control.compact, |this| {
-                        this.tooltip(crate::primitives::controls::tooltip(
-                            SharedString::from(line.clone()),
-                            &p,
-                        ))
-                    })
-                    .child(icon(Icon::Command, 9.0, p.on_go)),
+    let has_name = !name.is_empty();
+    let stop_button = {
+        let button = PillButton::new("control-pill-stop", "Stop", c.p)
+            .chip()
+            .height(CONTROL_STOP_HEIGHT);
+        if live {
+            button.on_click(
+                c.emit
+                    .click(Msg::PaneOverlay(PaneOverlayMsg::StopProgramControl)),
             )
-            .when(!control.compact, |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .max_w(px((page.w - 120.0).max(0.0)))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_row()
-                        .whitespace_nowrap()
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .text_color(p.text_secondary)
-                        .child(SharedString::from(lead))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .child(SharedString::from(name)),
-                        )
-                        .child(SharedString::from(rest)),
+        } else {
+            button
+        }
+    };
+    let hide_button = {
+        let button =
+            crate::primitives::controls::IconButton::new("control-pill-hide", Icon::XMark, c.p)
+                .size(ardia_theme::tokens::icon_button::M)
+                .capsule()
+                .color(p.text_secondary)
+                .disabled(!live)
+                .tooltip("Hide control pill", c.p);
+        if live {
+            let emit = c.emit.clone();
+            button.on_click(move |_, window, cx| {
+                emit.send(
+                    Msg::PaneOverlay(PaneOverlayMsg::DismissControlPill),
+                    window,
+                    cx,
                 )
             })
-            .child(
+        } else {
+            button
+        }
+    };
+    let row = div()
+        .id("control-pill-row")
+        .a11y(Role::Alert, line.clone())
+        .h(px(CONTROL_PILL_HEIGHT))
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(if control.compact { space::S } else { space::M }))
+        .pl(px(space::S))
+        .pr(px(space::XS))
+        .child(control_pill_badge(c, control, &line))
+        .when(!control.compact, |this| {
+            this.child(
                 div()
-                    .flex_none()
+                    .debug_selector(|| "control-pill-label".into())
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(space::S))
-                    .child(
-                        div()
-                            .id("control-pill-stop")
-                            .a11y_button("Stop")
-                            .debug_selector(|| "control-pill-stop".into())
-                            .h(px(24.0))
-                            .px(px(space::ML))
-                            .rounded(px(12.0))
-                            .flex()
-                            .items_center()
-                            .bg(p.chip_fill)
-                            .border(px(HAIRLINE))
-                            .border_color(p.chip_border)
-                            .text_size(px(crate::primitives::tokens::type_size::small()))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.chip_text)
-                            .when(live, |this| {
-                                this.cursor_pointer()
-                                    .hover(move |style| style.bg(p.control_hover))
-                                    .active(move |style| style.bg(p.control_pressed))
-                                    .on_click(c.emit.click(Msg::PaneOverlay(
-                                        PaneOverlayMsg::StopProgramControl,
-                                    )))
-                            })
-                            .child("Stop"),
-                    )
-                    .child(
-                        div().debug_selector(|| "control-pill-hide".into()).child(
-                            crate::primitives::controls::IconButton::new(
-                                "control-pill-hide",
-                                Icon::XMark,
-                                c.p,
-                            )
-                            .size(ardia_theme::tokens::icon_button::M)
-                            .capsule()
-                            .color(p.text_secondary)
-                            .disabled(!live)
-                            .tooltip("Hide control pill", c.p)
-                            .on_click({
-                                let emit = c.emit.clone();
-                                move |_, window, cx| {
-                                    emit.send(
-                                        Msg::PaneOverlay(PaneOverlayMsg::DismissControlPill),
-                                        window,
-                                        cx,
-                                    )
-                                }
-                            }),
-                        ),
-                    ),
-            );
+                    .whitespace_nowrap()
+                    .text_size(px(crate::primitives::tokens::type_size::small()))
+                    .text_color(p.text_secondary)
+                    .when(!lead.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .when(!has_name, |this| {
+                                    this.font_weight(FontWeight::MEDIUM).text_color(p.text)
+                                })
+                                .child(SharedString::from(lead)),
+                        )
+                    })
+                    .when(has_name, |this| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "control-pill-caller".into())
+                                .flex_shrink(1.0)
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(SharedString::from(name)),
+                        )
+                    })
+                    .child(div().flex_none().child(SharedString::from(rest))),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::XS))
+                .child(
+                    div()
+                        .debug_selector(|| "control-pill-stop".into())
+                        .child(stop_button),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "control-pill-hide".into())
+                        .child(hide_button),
+                ),
+        );
+    let slide = if reduce_motion {
+        0.0
+    } else {
+        8.0 * (1.0 - appear)
+    };
     div()
         .absolute()
         .debug_selector(|| "control-pill".into())
@@ -1380,14 +1473,22 @@ fn control_pill(
         .top(px(page.y + page.h
             - CONTROL_PILL_BOTTOM
             - CONTROL_PILL_HEIGHT
-            + 8.0 * (1.0 - appear)))
+            + slide))
         .flex()
         .justify_center()
         .opacity(appear)
         .child(
-            hud_plate(HudShape::Capsule, CONTROL_PILL_HEIGHT, c.look.dark)
-                .max_w_full()
-                .child(row),
+            glass_panel(
+                "control-pill-shell",
+                c.look.glass,
+                capsule(CONTROL_PILL_HEIGHT),
+                c.p,
+            )
+            .debug_selector(|| "control-pill-shell".into())
+            .min_w_0()
+            .max_w_full()
+            .flex()
+            .child(row),
         )
         .into_any_element()
 }
@@ -1397,11 +1498,12 @@ fn history_open_mode(event: &ClickEvent) -> OpenMode {
     open_mode_for(modifiers.platform, modifiers.shift, modifiers.alt, false)
 }
 
-fn history_popover(c: &Chrome, menu: &HistoryMenu, left: f32, top: f32) -> AnyElement {
+fn history_popover(c: &Chrome, menu: &HistoryMenu, fits: usize, left: f32, top: f32) -> AnyElement {
     let p = *c.p;
     let profile = c.window.profile_id.clone();
     let history = c.state.history_of(&profile).cloned();
-    let rows = menu.items.iter().enumerate().map(|(index, item)| {
+    let shown = menu.items.iter().take(fits);
+    let rows = shown.enumerate().map(|(index, item)| {
         let favicon_url = history
             .as_ref()
             .and_then(|history| history.get(&item.url))
@@ -1710,6 +1812,7 @@ mod tests {
             poster: None,
             continuing: true,
             launch_props: serde_json::Map::new(),
+            io_dir: None,
         });
         let on = ardia_telemetry::consent_now();
         assert!(on.is_some());
@@ -1874,12 +1977,14 @@ mod tests {
             compact: false,
             hidden: false,
         };
-        pill.sync(&on, start);
+        pill.sync(&on, false, start);
         assert!(pill.live);
+        assert_eq!(pill.shown.as_ref().map(|s| s.connected), Some(true));
         let off = ProgramControl::default();
-        pill.sync(&off, start + Duration::from_secs(1));
+        pill.sync(&off, false, start + Duration::from_secs(1));
         assert!(pill.live);
-        pill.sync(&off, start + Duration::from_secs(1) + CONTROL_HOLD);
+        assert_eq!(pill.shown.as_ref().map(|s| s.connected), Some(false));
+        pill.sync(&off, false, start + Duration::from_secs(1) + CONTROL_HOLD);
         assert!(!pill.live);
         assert_eq!(
             pill.shown
@@ -1888,7 +1993,7 @@ mod tests {
                 .map(|c| c.name.as_str()),
             Some("Agent")
         );
-        pill.sync(&off, start + Duration::from_secs(5));
+        pill.sync(&off, false, start + Duration::from_secs(5));
         assert!(pill.shown.is_none());
         assert_eq!(control_line(None).0, "A program");
     }
@@ -1901,17 +2006,17 @@ mod tests {
             connected: true,
             ..ProgramControl::default()
         };
-        pill.sync(&on, start);
+        pill.sync(&on, false, start);
         assert!(pill.interactive());
         let hidden = ProgramControl {
             hidden: true,
             ..on.clone()
         };
-        pill.sync(&hidden, start + Duration::from_millis(10));
+        pill.sync(&hidden, false, start + Duration::from_millis(10));
         assert!(pill.live);
         assert!(!pill.interactive());
         assert_eq!(pill.appear.map(|a| a.target()), Some(0.0));
-        pill.sync(&on, start + Duration::from_secs(1));
+        pill.sync(&on, false, start + Duration::from_secs(1));
         assert!(pill.interactive());
         assert_eq!(pill.appear.map(|a| a.target()), Some(1.0));
     }
@@ -1925,10 +2030,12 @@ mod tests {
                 connected: true,
                 ..ProgramControl::default()
             },
+            false,
             start,
         );
         pill.sync(
             &ProgramControl::default(),
+            false,
             start + Duration::from_millis(100),
         );
         assert!(pill.live && pill.hide_at.is_some());

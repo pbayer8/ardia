@@ -25,7 +25,9 @@ try {
   if ($hash -ne $entry.sha256.ToLowerInvariant()) { throw "$($entry.asset) has SHA-256 $hash, not $($entry.sha256)" }
   $unpacked = Join-Path $scratch "unpacked"
   New-Item -ItemType Directory -Path $unpacked -Force | Out-Null
-  & tar -xf $archive -C $unpacked
+  $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+  if (-not (Test-Path -LiteralPath $tar -PathType Leaf)) { $tar = "tar" }
+  & $tar -xf $archive -C $unpacked
   if ($LASTEXITCODE -ne 0) { throw "$($entry.asset) did not unpack" }
   $launcher = Get-ChildItem -LiteralPath $unpacked -Recurse -Filter chrome.exe | Select-Object -First 1
   if (-not $launcher) { throw "$($entry.asset) holds no chrome.exe" }

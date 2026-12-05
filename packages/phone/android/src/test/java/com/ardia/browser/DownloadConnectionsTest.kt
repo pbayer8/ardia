@@ -6,6 +6,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -19,28 +20,32 @@ import org.junit.Test
 class DownloadConnectionsTest {
     private class KeepAliveServer(private val answer: (path: String) -> String) : AutoCloseable {
         private val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
-        val accepted = AtomicInteger()
+        private val prefix = "/${UUID.randomUUID()}"
+        private val connections = AtomicInteger()
         val requests: MutableList<Pair<Int, String>> = Collections.synchronizedList(ArrayList())
         @Volatile
         var beforeAnswer: () -> Unit = {}
-        val url: String get() = "http://127.0.0.1:${socket.localPort}"
+        val url: String get() = "http://127.0.0.1:${socket.localPort}$prefix"
 
         init {
             thread(isDaemon = true) {
                 while (!socket.isClosed) {
                     val client = runCatching { socket.accept() }.getOrNull() ?: break
-                    val connection = accepted.incrementAndGet()
-                    thread(isDaemon = true) { runCatching { serve(client, connection) } }
+                    thread(isDaemon = true) { runCatching { serve(client) } }
                 }
             }
         }
 
-        private fun serve(client: Socket, connection: Int) = client.use {
+        private fun serve(client: Socket) = client.use {
             val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1))
+            var connection = 0
             while (true) {
                 val line = reader.readLine() ?: return@use
+                val target = line.split(' ').getOrElse(1) { "/" }
+                if (!target.startsWith("$prefix/")) return@use
+                if (connection == 0) connection = connections.incrementAndGet()
                 while (reader.readLine()?.isNotEmpty() == true) Unit
-                val path = line.split(' ').getOrElse(1) { "/" }
+                val path = target.removePrefix(prefix)
                 requests += connection to path
                 beforeAnswer()
                 client.getOutputStream().apply {
@@ -79,7 +84,7 @@ class DownloadConnectionsTest {
         val served = server { ok }
         get(served, "/normal", null)
         get(served, "/private", "session-a")
-        assertEquals(2, served.accepted.get())
+        assertEquals(2, transport.connectAttempts.get())
         assertEquals(listOf(1 to "/normal", 2 to "/private"), served.requests.toList())
     }
 
@@ -88,7 +93,7 @@ class DownloadConnectionsTest {
         val served = server { ok }
         get(served, "/a", "session-a")
         get(served, "/b", "session-b")
-        assertEquals(2, served.accepted.get())
+        assertEquals(2, transport.connectAttempts.get())
     }
 
     @Test
@@ -98,7 +103,7 @@ class DownloadConnectionsTest {
         get(served, "/two", "session-a")
         get(served, "/three", null)
         get(served, "/four", null)
-        assertEquals(4, served.accepted.get())
+        assertEquals(4, transport.connectAttempts.get())
         assertTrue(served.requests.map { it.first }.distinct().size == 4)
     }
 
@@ -114,7 +119,7 @@ class DownloadConnectionsTest {
         val workers = listOf("/first", "/second").map { path -> thread { statuses += get(served, path, "session-a") } }
         workers.forEach { it.join(10_000) }
         assertEquals(listOf(200, 200), statuses.toList())
-        assertEquals(2, served.accepted.get())
+        assertEquals(2, transport.connectAttempts.get())
         assertEquals(2, served.requests.map { it.first }.distinct().size)
     }
 
@@ -196,7 +201,7 @@ class DownloadConnectionsTest {
         assertTrue("$error", error is DownloadRefused && error.failure == DownloadFailure.PrivateSessionEnded)
         Thread.sleep(300)
         assertEquals(0, served.requestsTo("/held"))
-        assertEquals(0, served.accepted.get())
+        assertEquals(0, transport.connectAttempts.get())
     }
 
     @Test

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { classifyPaste, fixupUrl, isJavaScriptUrl, resolveInput } from "./omnibox.ts";
 import { customEnginesFrom, validSearchTemplate } from "./engines.ts";
+import { chooseTextFragment } from "./textFragment.ts";
 import { HOSTILE_STRINGS, HOSTILE_VALUES, URL_SCHEMES } from "../../../scripts/security/hostile-inputs.mjs";
 
 const strings = HOSTILE_STRINGS.map((h) => h.value);
@@ -36,4 +37,17 @@ test("a search for text with a lone surrogate half goes out with the replacement
   const lone = String.fromCharCode(0xd800);
   assert.equal(resolveInput(`a${lone}b`, SEARCH), "https://search.example/?q=a%EF%BF%BDb");
   assert.equal(resolveInput("a\u{1F600}b", SEARCH), "https://search.example/?q=a%F0%9F%98%80b");
+});
+
+test("text fragments add context for multiple matches at UTF-16 offsets", () => {
+  for (const selected of ["aa", "éé", "😀😀", "\uDE00😀", "\uD800\uD800"])
+    for (const pageText of ["", `!${selected}`, selected.repeat(2), selected + selected.slice(1), "😀😀😀"]) {
+      let count = 0;
+      for (let offset = 0; offset < pageText.length; offset++)
+        if (pageText.startsWith(selected, offset)) count++;
+      assert.deepEqual(
+        chooseTextFragment({ selected, before: "ctx ", after: "", pageText }),
+        count > 1 ? { prefix: "ctx", start: selected } : { start: selected },
+      );
+    }
 });

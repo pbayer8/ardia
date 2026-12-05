@@ -18,12 +18,13 @@ use serde_json::{Map, Value};
 pub use hist::{BUCKETS, Histogram, Snapshot, bucket_of, bucket_range};
 pub use names::{FrameMetric, FrameSlot, InputKind, Span, field_name};
 pub use record::{
-    ActionRow, CommandGuard, ENABLED, FRAME_BUDGET_US, FramePacer, Hang, InputLatency,
+    ActionRow, CommandGuard, ENABLED, FRAME_BUDGET_US, FrameCounts, FramePacer, Hang, InputLatency,
     LATENCY_BAND_NAMES, LATENCY_BANDS_US, Opening, PresentedFrame, STALL_FLOOR_US, SpanGuard,
-    WindowFrames, actions, command, current_span, hang_total, input_waited, keystroke_began,
-    keystroke_handled, latency_band, main_busy_for, mark_main_thread, note_input,
-    note_window_input, now_ns, recent_hangs, record, record_input_latency, record_latency_since,
-    record_since, set_action_in_flight, span, static_bytes, window_opening,
+    WindowFrameMark, WindowFrames, actions, command, current_span, frame_counts, hang_total,
+    input_waited, keystroke_began, keystroke_handled, latency_band, main_busy_for,
+    mark_main_thread, note_input, note_window_input, now_ns, recent_hangs, record,
+    record_input_latency, record_latency_since, record_since, set_action_in_flight, span,
+    static_bytes, window_frame_counts, window_frame_mark, window_frames_since, window_opening,
 };
 
 pub const ENV: &str = "ARDIA_PROFILE";
@@ -293,6 +294,103 @@ pub(crate) mod tests {
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_window_kind_reads_its_frame_counts_and_a_slide_takes_their_difference() {
+        let _lock = lock();
+        record::reset_for_tests();
+        let before = frame_counts(FrameSlot::Main);
+        record::SLOTS[FrameSlot::Main as usize]
+            .frames
+            .fetch_add(24, std::sync::atomic::Ordering::Relaxed);
+        record::SLOTS[FrameSlot::Main as usize]
+            .late
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        record::SLOTS[FrameSlot::Main as usize]
+            .dropped
+            .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        let slide = frame_counts(FrameSlot::Main).since(before);
+        assert_eq!((slide.frames, slide.late, slide.dropped), (24, 2, 3));
+        assert_eq!(
+            before.since(frame_counts(FrameSlot::Main)),
+            FrameCounts::default()
+        );
+        record::reset_for_tests();
+    }
+
+    #[test]
+    fn each_window_reads_only_the_frames_it_drew() {
+        let _lock = lock();
+        record::reset_for_tests();
+        let sliding = 9_001;
+        let other = 9_002;
+        let before = window_frame_counts(sliding);
+        let mut sliding_frames = WindowFrames::new(FrameSlot::Main, sliding);
+        let mut other_frames = WindowFrames::new(FrameSlot::Main, other);
+        let start = Instant::now();
+        for index in 0..5 {
+            let at = start + Duration::from_millis(17 * index);
+            sliding_frames.presented(&drawn(at, [1, 1, 1], 1));
+        }
+        for index in 0..7 {
+            let at = start + Duration::from_millis(17 * index);
+            other_frames.presented(&drawn(at, [1, 1, 1], 1));
+        }
+        assert_eq!(window_frame_counts(sliding).since(before).frames, 5);
+        assert_eq!(window_frame_counts(other).frames, 7);
+        assert_eq!(window_frame_counts(9_003), FrameCounts::default());
+        record::reset_for_tests();
+    }
+
+    #[test]
+    fn a_slide_reports_its_windows_frames_unless_the_window_was_displaced_meanwhile() {
+        let _lock = lock();
+        record::reset_for_tests();
+        let window = 9_100;
+        let start = Instant::now();
+        let mut frames = WindowFrames::new(FrameSlot::Main, window);
+        frames.presented(&drawn(start, [1, 1, 1], 1));
+        let kept = window_frame_mark(window);
+        for index in 1..4 {
+            frames.presented(&drawn(
+                start + Duration::from_millis(17 * index),
+                [1, 1, 1],
+                1,
+            ));
+        }
+        assert_eq!(window_frames_since(kept).map(|c| c.frames), Some(3));
+        let displaced = window_frame_mark(window);
+        for other in 0..32 {
+            WindowFrames::new(FrameSlot::Main, 9_200 + other).presented(&drawn(
+                start + Duration::from_millis(80),
+                [1, 1, 1],
+                1,
+            ));
+        }
+        frames.presented(&drawn(start + Duration::from_millis(100), [1, 1, 1], 1));
+        assert_eq!(window_frames_since(displaced), None);
+        assert_eq!(window_frames_since(window_frame_mark(9_999)), None);
+        record::reset_for_tests();
+    }
+
+    #[test]
+    fn a_frame_drawn_before_the_period_began_is_not_counted_for_its_window() {
+        let _lock = lock();
+        record::reset_for_tests();
+        let window = 9_004;
+        let mut frames = WindowFrames::new(FrameSlot::Main, window);
+        let drawn_before = Instant::now();
+        record::period_began_at(now_ns() + 1);
+        frames.presented(&drawn(drawn_before, [1, 1, 1], 1));
+        assert_eq!(window_frame_counts(window).frames, 0);
+        frames.presented(&drawn(
+            Instant::now() + Duration::from_millis(5),
+            [1, 1, 1],
+            1,
+        ));
+        assert_eq!(window_frame_counts(window).frames, 1);
+        record::reset_for_tests();
     }
 
     #[test]
@@ -895,7 +993,7 @@ pub(crate) mod tests {
     #[test]
     fn a_slow_span_whose_stall_callback_crosses_a_period_change_stays_out_of_the_new_period() {
         fn rotate_period() -> &'static str {
-            record::begin_hang_period();
+            record::begin_period(|| ());
             "rotate"
         }
 

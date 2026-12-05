@@ -82,7 +82,10 @@ impl SplitSlot {
     }
 
     pub fn holds(&self, tab: &str) -> bool {
-        self.tab_ids().iter().any(|t| t.as_str() == tab)
+        match self {
+            SplitSlot::Pane { tab_id, .. } => tab_id.as_str() == tab,
+            SplitSlot::Stack { stack, .. } => stack[0].as_str() == tab || stack[1].as_str() == tab,
+        }
     }
 
     pub fn is_stack(&self) -> bool {
@@ -259,10 +262,17 @@ impl SplitView {
     }
 
     pub fn tab_ids(&self) -> Vec<TabId> {
-        self.slots
-            .iter()
-            .flat_map(|s| s.tab_ids().into_iter().cloned())
-            .collect()
+        let mut out = Vec::with_capacity(self.pane_count());
+        for slot in &self.slots {
+            match slot {
+                SplitSlot::Pane { tab_id, .. } => out.push(tab_id.clone()),
+                SplitSlot::Stack { stack, .. } => {
+                    out.push(stack[0].clone());
+                    out.push(stack[1].clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn contains(&self, tab: &str) -> bool {
@@ -270,7 +280,13 @@ impl SplitView {
     }
 
     pub fn pane_count(&self) -> usize {
-        self.slots.iter().map(|s| s.tab_ids().len()).sum()
+        self.slots
+            .iter()
+            .map(|s| match s {
+                SplitSlot::Pane { .. } => 1,
+                SplitSlot::Stack { .. } => 2,
+            })
+            .sum()
     }
 
     pub fn is_stacked(&self, tab: &str) -> bool {
@@ -640,33 +656,30 @@ impl SplitView {
     }
 
     pub fn resized(&self, sizes: &[f64]) -> Option<SplitView> {
-        if sizes.len() != self.slots.len() || sizes.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+        if sizes.len() != self.slots.len() {
             return None;
         }
-        let total: f64 = sizes.iter().sum();
+        let shares = shares_of_one(sizes)?;
         Some(SplitView {
             slots: self
                 .slots
                 .iter()
-                .zip(sizes)
-                .map(|(slot, size)| slot.with_size(size / total))
+                .zip(shares)
+                .map(|(slot, share)| slot.with_size(share))
                 .collect(),
             ..self.clone()
         })
     }
 
     pub fn restacked(&self, stack_sizes: [f64; 2]) -> Option<SplitView> {
-        if stack_sizes.iter().any(|s| !s.is_finite() || *s <= 0.0) {
-            return None;
-        }
-        let total = stack_sizes[0] + stack_sizes[1];
+        let shares = shares_of_one(&stack_sizes)?;
         let mut out = self.clone();
         let slot = out.slots.iter_mut().find(|s| s.is_stack())?;
         if let SplitSlot::Stack {
             stack_sizes: sizes, ..
         } = slot
         {
-            *sizes = [stack_sizes[0] / total, stack_sizes[1] / total];
+            *sizes = [shares[0], shares[1]];
         }
         Some(out)
     }
@@ -694,6 +707,39 @@ mod tests {
             orientation,
             even_slots(&tabs(list)),
         )
+    }
+
+    #[test]
+    fn extreme_resizes_keep_every_share_above_zero_or_are_refused() {
+        let pair = split(Orientation::Horizontal, &["a", "b"]);
+        let even = pair.resized(&[f64::MAX, f64::MAX]).expect("a resize");
+        assert!(even.slots.iter().all(|s| s.size() == 0.5));
+        assert!(pair.resized(&[1e-308, 1e308]).is_none());
+        let stacked = SplitView::new(
+            SplitId::new("s"),
+            WindowId::new("w"),
+            Orientation::Horizontal,
+            vec![
+                SplitSlot::Pane {
+                    size: 0.5,
+                    tab_id: TabId::new("a"),
+                },
+                SplitSlot::Stack {
+                    size: 0.5,
+                    stack: [TabId::new("b"), TabId::new("c")],
+                    stack_sizes: [0.5, 0.5],
+                },
+            ],
+        );
+        let restacked = stacked.restacked([f64::MAX, f64::MAX]).expect("a restack");
+        assert!(matches!(
+            restacked.slots[1],
+            SplitSlot::Stack {
+                stack_sizes: [0.5, 0.5],
+                ..
+            }
+        ));
+        assert!(stacked.restacked([1e-308, 1e308]).is_none());
     }
 
     #[test]

@@ -570,7 +570,11 @@ def build_rpm(root, destination, version, payload=RPM_PAYLOAD):
 
 
 def flatpak_manifest(source):
-    if set(source) not in ({'url', 'sha256'}, {'path', 'sha256'}) or not re.fullmatch(r'[0-9a-f]{64}', source['sha256']):
+    if set(source) == {'dir'}:
+        payload_source = {'type': 'dir', 'path': source['dir']}
+    elif set(source) in ({'url', 'sha256'}, {'path', 'sha256'}) and re.fullmatch(r'[0-9a-f]{64}', source['sha256']):
+        payload_source = {'type': 'archive', **source}
+    else:
         raise ValueError(f'the Flatpak source is the release tarball, a url or path with its sha256, not {source!r}')
     return {
         'id': FLATPAK_ID,
@@ -602,7 +606,7 @@ def flatpak_manifest(source):
                 f'install -Dm644 {FLATPAK_ID}.metainfo.xml /app/share/metainfo/{FLATPAK_ID}.metainfo.xml',
             ],
             'sources': [
-                {'type': 'archive', **source},
+                payload_source,
                 {'type': 'file', 'path': f'{FLATPAK_ID}.metainfo.xml'},
                 {'type': 'file', 'path': 'cobalt.ini'},
             ],
@@ -656,22 +660,34 @@ def write_flatpak_manifest(folder, version, source):
     return manifest
 
 
-def build_flatpak(tarball, destination, version, work=None):
+def build_flatpak_from_source(source, destination, version, work=None):
     for tool in ('flatpak', 'flatpak-builder'):
         if shutil.which(tool) is None:
             raise ValueError(f'{tool} is required to build the Flatpak (apt install flatpak flatpak-builder)')
-    tarball = pathlib.Path(tarball).resolve()
-    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
     bus = [] if os.environ.get('DBUS_SESSION_BUS_ADDRESS') or shutil.which('dbus-run-session') is None else ['dbus-run-session', '--']
     with tempfile.TemporaryDirectory(prefix='ardia-flatpak-', dir=work) as scratch:
         folder = pathlib.Path(scratch)
-        manifest = write_flatpak_manifest(folder / 'manifest', version, {'path': str(tarball), 'sha256': digest})
+        state_env = os.environ.get('ARDIA_FLATPAK_STATE_DIR')
+        state_dir = pathlib.Path(state_env) if state_env else folder / 'state'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        manifest = write_flatpak_manifest(folder / 'manifest', version, source)
         subprocess.run(['flatpak', 'remote-add', '--user', '--if-not-exists', 'flathub', FLATHUB], check=True)
         subprocess.run([*bus, 'flatpak-builder', '--user', '--install-deps-from=flathub', '--disable-rofiles-fuse', '--force-clean', '--default-branch=stable',
-                        f'--state-dir={folder}/state', f'--repo={folder}/repo', str(folder / 'build'), str(manifest)], check=True, stdout=subprocess.DEVNULL)
+                        f'--state-dir={state_dir}', f'--repo={folder}/repo', str(folder / 'build'), str(manifest)], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(['flatpak', 'build-bundle', f'--runtime-repo={FLATHUB}', str(folder / 'repo'), str(destination), FLATPAK_ID, 'stable'],
                        check=True, stdout=subprocess.DEVNULL)
     return destination
+
+
+def build_flatpak(tarball, destination, version, work=None):
+    tarball = pathlib.Path(tarball).resolve()
+    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+    return build_flatpak_from_source({'path': str(tarball), 'sha256': digest}, destination, version, work=work)
+
+
+def build_flatpak_from_dir(root, destination, version, work=None):
+    root = pathlib.Path(root).resolve()
+    return build_flatpak_from_source({'dir': str(root)}, destination, version, work=work)
 
 
 def appimage_tools(cache=None):

@@ -2,6 +2,7 @@ package com.ardia.browser
 
 class PageMediaBudget<R : Any>(
     private val holdsMedia: (R) -> Boolean,
+    private val isTop: (R) -> Boolean = { false },
     private val perMediaFrame: Int = PER_MEDIA_FRAME,
     sharedByIdleFrames: Int = SHARED_BY_IDLE_FRAMES,
     firstReports: Int = FIRST_REPORTS,
@@ -47,6 +48,7 @@ class PageMediaBudget<R : Any>(
     }
 
     private val slots = LinkedHashMap<R, Window>()
+    private val top = Window(perMediaFrame)
     private val shared = Window(sharedByIdleFrames)
     private val firsts = Window(firstReports)
     private val asks = Window(askedReplies)
@@ -54,6 +56,7 @@ class PageMediaBudget<R : Any>(
     private val tickets = LinkedHashMap<R, Long>()
 
     fun allows(sender: R, firstReport: Boolean, now: Long): Boolean {
+        if (isTop(sender)) return top.allows(now)
         if (holdsMedia(sender)) return window(sender, now).allows(now)
         if (!firstReport) return shared.allows(now)
         val ticket = tickets.remove(sender)
@@ -61,7 +64,7 @@ class PageMediaBudget<R : Any>(
         return firsts.allows(now)
     }
 
-    fun freeAt(sender: R, now: Long): Long = if (holdsMedia(sender)) window(sender, now).freeAt(now) else shared.freeAt(now)
+    fun freeAt(sender: R, now: Long): Long = if (isTop(sender)) top.freeAt(now) else if (holdsMedia(sender)) window(sender, now).freeAt(now) else shared.freeAt(now)
 
     fun askFreeAt(now: Long): Long = asks.freeAt(now)
 
@@ -89,6 +92,6 @@ class PageMediaBudget<R : Any>(
         const val SHARED_BY_IDLE_FRAMES = 20
         const val FIRST_REPORTS = 10
         const val ASKED_REPLIES = 2
-        const val MOST_PER_SECOND = PER_MEDIA_FRAME * PageMediaFrames.REPORTING_FRAMES + SHARED_BY_IDLE_FRAMES + FIRST_REPORTS + ASKED_REPLIES
+        const val MOST_PER_SECOND = PER_MEDIA_FRAME * (PageMediaFrames.REPORTING_FRAMES + 1) + SHARED_BY_IDLE_FRAMES + FIRST_REPORTS + ASKED_REPLIES
     }
 }

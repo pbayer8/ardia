@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/release/package.sh <dist> <version> <identity>  (the update zip and the signed DMG of <dist>/export/Ardia.app)"
+usage="usage: scripts/release/package.sh <dist> <version> <identity> [--zip-only|--dmg-only]  (the update zip and the signed DMG of <dist>/export/Ardia.app)"
 dist="${1:?$usage}"
 version="${2:?$usage}"
 identity="${3:?$usage}"
+mode="${4:-all}"
+case "$mode" in all | --zip-only | --dmg-only) ;; *) echo "error: unknown mode $mode ($usage)" >&2; exit 1 ;; esac
 . "$(dirname "$0")/lib.sh"
 app="$dist/export/Ardia.app"
 dmg="$dist/Ardia-$version.dmg"
 
-echo "==> Package"
-ditto -c -k --keepParent "$app" "$dist/Ardia-$version.zip"
+if [ "$mode" != --dmg-only ]; then
+  echo "==> Package zip"
+  ditto -c -k --keepParent "$app" "$dist/Ardia-$version.zip"
+fi
+if [ "$mode" = --zip-only ]; then
+  exit 0
+fi
+echo "==> Package DMG"
 staging="$dist/dmg"
 mkdir -p "$staging"
 ditto "$app" "$staging/Ardia.app"

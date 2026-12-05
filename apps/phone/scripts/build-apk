@@ -130,10 +130,11 @@ fi
 case ",$compress," in *,libs,*) gradleArgs+=(-Pexpo.useLegacyPackaging=true) ;; esac
 case ",$compress," in *,dex,*) gradleArgs+=(-PardiaCompressDex=true) ;; esac
 outputs="$root/apps/phone/android/app/build/outputs"
+gradleWorkers="${ARDIA_GRADLE_WORKERS:-4}"
 if [ "$bundle" = "1" ]; then
-  ARDIA_LAB=$lab "$here/gradle-locked" :app:bundleRelease :app:packageReleaseUniversalApk ${gradleArgs[@]+"${gradleArgs[@]}"} --max-workers=4 --console=plain -q
+  ARDIA_LAB=$lab "$here/gradle-locked" :app:bundleRelease :app:packageReleaseUniversalApk ${gradleArgs[@]+"${gradleArgs[@]}"} --build-cache --max-workers="$gradleWorkers" --console=plain -q
 else
-  ARDIA_LAB=$lab "$here/gradle-locked" :app:assembleRelease ${gradleArgs[@]+"${gradleArgs[@]}"} --max-workers=4 --console=plain -q
+  ARDIA_LAB=$lab "$here/gradle-locked" :app:assembleRelease ${gradleArgs[@]+"${gradleArgs[@]}"} --build-cache --max-workers="$gradleWorkers" --console=plain -q
 fi
 nativeAfter="$(node --no-warnings "$here/bundle-guard.ts" native --since "$started" --root "$root")"
 mkdir -p "$out"

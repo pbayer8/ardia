@@ -1,6 +1,7 @@
 package com.ardia.phone
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
@@ -20,6 +21,7 @@ import com.ardia.browser.PageColors
 import com.ardia.browser.PageState
 import com.ardia.browser.ErrorPages
 import com.ardia.browser.PageTone
+import com.ardia.browser.WebViewPage
 import com.ardia.browsing.PageDocument
 import com.ardia.browsing.PagePinch
 import com.ardia.browsing.SwipeDirection
@@ -33,7 +35,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -49,6 +52,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     internal val glassTone: PageTone? get() = sentTone
     private var toneSampledSinceBind = false
     private var failedId: String? = null
+    private var restoreRequestedId: String? = null
     private var document = PageDocument()
     private val summaryPresenter = PageSummaryPresenter().also { it.onClose = { dismissSummary(animated = true) } }
     private var summaryLayer: View? = null
@@ -57,13 +61,31 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     private val hideSummary = Runnable { if (!summaryPresenter.shown) hideSummaryNow() }
     private var loginChip: android.widget.TextView? = null
     private var touchesLoginChip = false
+    private val savePrompt = com.ardia.logins.LoginSavePrompt()
 
     var pageId: String? = null
     var initialUrl: String? = null
     var title: String? = null
     var isPrivate: Boolean = false
     var savedState: String? = null
+    var waitForSavedState: Boolean = false
+    private val toneResamples = MutableStateFlow(0L)
+    private var toneSampleRevision = 0L
+    private val countDiscardedTone = PendingCounts.counter(context, "page_tone_samples_discarded")
+    var toneSamplingPaused = false
+        set(value) {
+            if (field == value) return
+            field = value
+            toneSampleRevision += 1
+            toneResamples.value = toneSampleRevision
+        }
     var toneInsets: Pair<Double, Double> = 0.0 to 0.0
+        set(value) {
+            if (field == value) return
+            field = value
+            toneSampleRevision += 1
+            toneResamples.value = toneSampleRevision
+        }
     var obscuredInsets: Pair<Double, Double> = 0.0 to 0.0
     var bottomInsetTransitionMs = 0
     var summaryBottomInset: Double = 0.0
@@ -96,7 +118,10 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         val web = PageDrawnWatch.webViewIn(host)
         val x = web?.scrollX ?: 0
         val y = web?.scrollY ?: 0
-        if (web === observedWeb && (x != observedScrollX || y != observedScrollY)) insetSettlement.scrolled(SystemClock.uptimeMillis())
+        if (web != null && web === observedWeb && (x != observedScrollX || y != observedScrollY)) {
+            insetSettlement.scrolled(SystemClock.uptimeMillis())
+            page?.let { PhonePages.pageScrolled(it.id) }
+        }
         observedWeb = web
         observedScrollX = x
         observedScrollY = y
@@ -180,14 +205,49 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         },
         document = { document.generation },
     ) { drawnDocument ->
+        if (blankSwipeDestination()) {
+            if (!countedBlankCover && cover.nativeId?.let(::findCover) != null) {
+                countedBlankCover = true
+                page?.takeUnless { it.isPrivate || isPrivate }?.let { PhonePages.report(it.id, "page.blankHeld") }
+            }
+            lab { "page view ${page?.id ?: pageId} drew document $drawnDocument blank while it loads: its cover stays" }
+            removeCallbacks(lookAgainForContent)
+            postDelayed(lookAgainForContent, BLANK_LOOK_AGAIN_MILLIS)
+            return@PageDrawnWatch
+        }
+        removeCallbacks(lookAgainForContent)
         cover.pageDrawn(drawnDocument)
         lab { "page view ${page?.id ?: pageId} drawn ${SystemClock.uptimeMillis() - drawnAskedAt} ms after it became visible, document $drawnDocument" }
         onPageEvent(mapOf("name" to "drawn", "document" to drawnDocument.toDouble()))
     }
 
+    private var countedBlankCover = false
+
+    private val lookAgainForContent = Runnable {
+        drawn.reset()
+        (PageDrawnWatch.webViewIn(host) ?: this).invalidate()
+    }
+
+    private fun blankSwipeDestination(): Boolean {
+        val opened = page as? WebViewPage ?: return false
+        if (cover.nativeId?.startsWith(SWIPE_COVER_PREFIX) != true || cover.handedOver) return false
+        val web = PageDrawnWatch.webViewIn(host) ?: return false
+        if (!opened.hasPendingCoverNavigation(web)) return false
+        if (!PageCapture.isDrawable(web)) return false
+        val probeHeight = (BLANK_PROBE_WIDTH * web.height / web.width.toFloat()).roundToInt().coerceIn(1, BLANK_PROBE_MAX_HEIGHT)
+        val probe = PageCapture.drawView(web, Rect(0, 0, web.width, web.height), BLANK_PROBE_WIDTH, probeHeight)
+        return try {
+            PageCapture.pixels(probe).all { it ushr 24 == 0 || it == Color.WHITE }
+        } finally {
+            probe.recycle()
+        }
+    }
+
+    private fun findCover(nativeId: String): View? = com.facebook.react.uimanager.util.ReactFindViewUtil.findView(rootView, nativeId)
+
     private val cover: CoverHandOver = CoverHandOver(
         object : CoverSurface {
-            override fun find(nativeId: String): View? = com.facebook.react.uimanager.util.ReactFindViewUtil.findView(rootView, nativeId)
+            override fun find(nativeId: String): View? = findCover(nativeId)
         },
     ) { found, hiddenCover, hiddenDocument ->
         if (!found) post { drawn.reset() }
@@ -195,13 +255,45 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         onPageEvent(mapOf("name" to "coverHidden", "reason" to "drawn", "found" to found, "cover" to hiddenCover, "document" to hiddenDocument.toDouble()))
     }
 
+    internal var swipeCoverGeneration = 0L
+        private set
+
+    private var coverFreeWindowGeneration = 0L
+
+    internal val swipeCoverBlocksWindowCopy: Boolean
+        get() = coverFreeWindowGeneration != swipeCoverGeneration
+
+    private fun waitForCoverFreeWindow() {
+        if (!isAttachedToWindow || cover.nativeId?.startsWith(SWIPE_COVER_PREFIX) == true || !swipeCoverBlocksWindowCopy) return
+        val generation = swipeCoverGeneration
+        viewTreeObserver.registerFrameCommitCallback {
+            if (swipeCoverGeneration == generation) coverFreeWindowGeneration = generation
+        }
+        invalidate()
+    }
+
     var coverNativeId: String?
         get() = cover.nativeId
         set(value) {
             if (value == cover.nativeId) return
+            val changesSwipeCover = value?.startsWith(SWIPE_COVER_PREFIX) == true || cover.nativeId?.startsWith(SWIPE_COVER_PREFIX) == true
+            if (changesSwipeCover) swipeCoverGeneration++
+            countedBlankCover = false
+            removeCallbacks(lookAgainForContent)
             cover.cover(value)
+            if (changesSwipeCover) waitForCoverFreeWindow()
             drawn.reset()
+            releaseAbortedSwipeCover()
         }
+
+    private fun releaseAbortedSwipeCover() {
+        val id = cover.nativeId?.takeIf { it.startsWith(SWIPE_COVER_PREFIX) } ?: return
+        val opened = page as? WebViewPage ?: return
+        if (cover.handedOver || !opened.coverNavigationAborted.value) return
+        onPageEvent(mapOf("name" to "coverHidden", "reason" to "cap", "found" to true, "cover" to id, "document" to document.generation.toDouble()))
+    }
+
+    internal fun webHost(): View = host
 
     internal fun bands(): PageBands.Frame {
         val density = resources.displayMetrics.density
@@ -296,12 +388,18 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     fun bind() {
         val id = pageId ?: return
         if (page?.id == id || failedId == id) return
+        if (waitForSavedState && restoreRequestedId == id) return
         unbind()
         val opened = try {
-            PhonePages.open(context, id, PhonePages.setup(initialUrl, title, isPrivate, savedState))
+            PhonePages.open(context, id, initialUrl, title, isPrivate, savedState, waitForSavedState)
         } catch (error: CodedException) {
             failedId = id
             onPageEvent(mapOf("name" to "error", "code" to error.code, "message" to (error.message ?: error.code)))
+            return
+        }
+        if (opened == null) {
+            restoreRequestedId = id
+            onPageEvent(mapOf("name" to "savedStateNeeded", "pageId" to id))
             return
         }
         page = opened
@@ -315,12 +413,16 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         (opened as? com.ardia.browser.WebViewPage)?.logins?.let { logins ->
             if (isAttachedToWindow) logins.show(this) else logins.hide(this)
             running.launch { logins.offer.collect { showLoginChip(logins, it) } }
+            running.launch { logins.saveAsk.collect { savePrompt.update(appContext.currentActivity, logins, it) } }
         }
         running.launch { opened.state.collect(::sendState) }
+        if (opened is WebViewPage) running.launch { opened.coverNavigationAborted.collect { releaseAbortedSwipeCover() } }
         running.launch { sampleTone(opened) }
     }
 
     fun unbind() {
+        removeCallbacks(lookAgainForContent)
+        countedBlankCover = false
         cancelInsetSettlement()
         observedWeb = null
         insetSettlement.touching = false
@@ -328,6 +430,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         dismissSummary(animated = false)
         (page as? com.ardia.browser.WebViewPage)?.logins?.hide(this)
         showLoginChip(null, null)
+        savePrompt.update(null, null, null)
         drawn.reset()
         page?.id?.let { PhonePages.viewLeaves(it, this) }
         scope?.cancel()
@@ -336,6 +439,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         gestures.page = null
         gestures.detach()
         failedId = null
+        restoreRequestedId = null
         sampled = null
         sentTone = null
         toneSampledSinceBind = false
@@ -350,6 +454,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        waitForCoverFreeWindow()
         page?.id?.let(PhonePages::activate)
         (page as? com.ardia.browser.WebViewPage)?.logins?.show(this)
         page?.view?.value?.let { web -> if (web.parent !== host && (web.parent == null || PhonePages.parksMedia(web))) show(web) }
@@ -359,6 +464,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(lookAgainForContent)
         dismissSummary(animated = false)
         (page as? com.ardia.browser.WebViewPage)?.logins?.hide(this)
         viewTreeObserver.removeOnPreDrawListener(asksWhenShown)
@@ -374,6 +480,8 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         if (view != null && view.parent === host && host.childCount == 1) return
         applyObscuredInsets()
         observedWeb = null
+        observedScrollX = 0
+        observedScrollY = 0
         documentChanged(document.replaced())
         val hadView = host.childCount > 0
         host.removeAllViews()
@@ -387,6 +495,10 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         android.os.Trace.beginSection("ardia:webview transfer")
         host.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         android.os.Trace.endSection()
+        val web = PageDrawnWatch.webViewIn(host)
+        observedWeb = web
+        observedScrollX = web?.scrollX ?: 0
+        observedScrollY = web?.scrollY ?: 0
         layOutChildren()
         lab {
             val from = if (owner != null) ", taken from another view (${owner.javaClass.simpleName}${(owner.parent as? PageView)?.let { " of page view ${it.pageId}" } ?: ""})" else ""
@@ -459,6 +571,8 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         if (host.isLayoutRequested || host.measuredWidth != width || host.measuredHeight != pageHeight || host.width != width || host.height != pageHeight || host.top != bands.top || host.bottom != bands.top + pageHeight) {
             host.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(pageHeight, MeasureSpec.EXACTLY))
             host.layout(0, bands.top, width, bands.top + pageHeight)
+            toneSampleRevision += 1
+            toneResamples.value = toneSampleRevision
         }
         gestures.layout(width, height, bands.top)
         layOutSummary(width, height, bands)
@@ -498,18 +612,45 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     }
 
     private suspend fun sampleTone(page: Page) {
-        page.state.map { Triple(it.isLoading, it.scrollDirection, it.isScrolledToTop) }.distinctUntilChanged().collectLatest { (loading, _, _) ->
+        val changes = page.state.map { Triple(it.isLoading, it.scrollDirection, it.isScrolledToTop) }.distinctUntilChanged()
+        combine(changes, toneResamples) { state, _ -> state }.collectLatest { (loading, _, _) ->
             if (loading) return@collectLatest
-            delay(TONE_SETTLE_MILLIS)
-            val density = resources.displayMetrics.density
-            val (top, bottom) = PageBands.toneOffsets((toneInsets.first * density).roundToInt() to (toneInsets.second * density).roundToInt(), bands())
-            val taken = page.sampleTone(top, bottom)
-            toneSampledSinceBind = true
-            if (taken != null) {
-                sampled = taken.over(sampled.takeIf { sampledDocument == document.generation })
-                sampledDocument = document.generation
+            var counted = false
+            fun discard() {
+                if (counted || isPrivate || page.isPrivate) return
+                counted = true
+                countDiscardedTone()
             }
-            sendTone(page.state.value)
+            val startedAt = SystemClock.uptimeMillis()
+            val sampledView = page.view.value
+            val generation = document.generation
+            PageToneSampling.run(
+                budgetMillis = TONE_SAMPLE_BUDGET_MILLIS,
+                settleMillis = TONE_SETTLE_MILLIS,
+                isPaused = { toneSamplingPaused },
+                isCurrent = { page.view.value === sampledView && document.generation == generation },
+                awaitSettled = { page.awaitToneSettled() },
+                capture = {
+                    val revision = toneSampleRevision
+                    val frame = bands()
+                    val density = resources.displayMetrics.density
+                    val (top, bottom) = PageBands.toneOffsets((toneInsets.first * density).roundToInt() to (toneInsets.second * density).roundToInt(), frame)
+                    val taken = page.sampleTone(top, bottom)
+                    val paused = toneSamplingPaused
+                    val stale = revision != toneSampleRevision || frame != bands()
+                    PageToneSampling.Attempt(taken, stale, paused)
+                },
+                awaitRetryAfterTouch = { page.awaitToneRetryAfterTouch(startedAt) },
+                discard = ::discard,
+                apply = { taken ->
+                    toneSampledSinceBind = true
+                    if (taken != null) {
+                        sampled = taken.over(sampled.takeIf { sampledDocument == document.generation })
+                        sampledDocument = document.generation
+                    }
+                    sendTone(page.state.value)
+                },
+            )
         }
     }
 
@@ -715,6 +856,11 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
 
     private companion object {
         const val TONE_SETTLE_MILLIS = 250L
+        const val TONE_SAMPLE_BUDGET_MILLIS = 3_500L
+        const val SWIPE_COVER_PREFIX = "pagerArrivalCover-"
+        const val BLANK_PROBE_WIDTH = 96
+        const val BLANK_PROBE_MAX_HEIGHT = 384
+        const val BLANK_LOOK_AGAIN_MILLIS = 100L
         const val SUMMARY_EXIT_MILLIS = 300L
         const val SUMMARY_ELEVATION_DP = 16f
         const val LOGIN_CHIP_HEIGHT_DP = 48f

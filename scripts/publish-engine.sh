@@ -6,10 +6,13 @@
 # line to packages/ardiacore/prebuilt-engines.tsv. The key (engine/engine-key.sh --platform macos) covers what the macOS
 # engine is built from: engine/ but for Linux's lines of the series, and the offline game the framework packs.
 #
-#   scripts/publish-engine.sh [--dry-run] [--keep-assets] [--out <dir>] [<Chromium Framework.framework>]
+#   scripts/publish-engine.sh [--dry-run] [--keep-assets] [--cpu arm64|x64] [--out <dir>] [<Chromium Framework.framework>]
 #   scripts/publish-engine.sh -h | --help
 #
-# The framework defaults to $CHROMIUM_SRC/out/Release_GN_arm64 (~/chromium-build/chromium_git/chromium/src). It must
+# --cpu x64 publishes the Intel engine of the same key beside it in the same release, under names of its own
+# (ArdiaCore-<key:12>-mac-x64.tar.xz, -mac-x64-symbols.tar.xz, -mac-x64-uuids.txt, -mac-x64-source.tar.xz), and
+# appends to packages/ardiacore/prebuilt-engines-mac-x64.tsv instead.
+# The framework defaults to $CHROMIUM_SRC/out/Release_GN_<cpu> (~/chromium-build/chromium_git/chromium/src). It must
 # be fresh: the key's paths committed and pushed, the Chromium tree matching them and nothing in it newer than the build.
 # Its dSYMs are the *.dSYM folders beside it, copied with it under the chromium lock; the framework's own must match it.
 # --dry-run packs into <dir> (default dist/engine-<tree:12>), prints the gh commands and the table line, and
@@ -20,21 +23,26 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 . "$root/scripts/lib/releases.sh"
 . "$root/scripts/lib/paths.sh"
-table="$root/packages/ardiacore/prebuilt-engines.tsv"
 die() { echo "error: $*" >&2; exit 1; }
-dry=0 keep=0 out="" framework=""
+dry=0 keep=0 out="" framework="" cpu=arm64
 while [ $# -gt 0 ]; do
   case "$1" in
     -h | --help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     --dry-run) dry=1 ;;
     --keep-assets) keep=1 ;;
     --out) out="${2:?--out takes a directory}"; shift ;;
+    --cpu) cpu="${2:?--cpu takes arm64 or x64}"; shift ;;
     -*) die "unknown option $1 (--help)" ;;
     *) framework="$1" ;;
   esac
   shift
 done
-framework="${framework:-$chromium_src/$chromium_out/Chromium Framework.framework}"
+case "$cpu" in
+  arm64) slice=arm64 suffix="" table="$root/packages/ardiacore/prebuilt-engines.tsv" ;;
+  x64) slice=x86_64 suffix="-mac-x64" table="$root/packages/ardiacore/prebuilt-engines-mac-x64.tsv" ;;
+  *) die "--cpu takes arm64 or x64, not $cpu" ;;
+esac
+framework="${framework:-$chromium_src/out/Release_GN_$cpu/Chromium Framework.framework}"
 problem() { if [ "$dry" = 1 ]; then echo "warning: $*" >&2; else die "$*"; fi; }
 run() {
   printf '+'; printf ' %q' "$@"; echo
@@ -42,7 +50,7 @@ run() {
 }
 
 [ -f "$framework/Versions/Current/Chromium Framework" ] || die "no Chromium Framework at $framework"
-[[ " $(lipo -archs "$framework/Versions/Current/Chromium Framework") " == *" arm64 "* ]] || die "$framework has no arm64 slice"
+[[ " $(lipo -archs "$framework/Versions/Current/Chromium Framework") " == *" $slice "* ]] || die "$framework has no $slice slice"
 tree="$("$root/engine/engine-key.sh" --platform macos)"
 key_paths=($("$root/engine/engine-key.sh" --platform macos --paths))
 short="${tree:0:12}"
@@ -53,15 +61,15 @@ commit="$(git -C "$root" rev-parse HEAD)"
 git -C "$root" fetch -q origin main || problem "couldn't fetch origin"
 git -C "$root" merge-base --is-ancestor "$commit" origin/main || problem "HEAD ($commit) isn't on origin/main: push it first, the tag $tag points at it"
 existing="$(awk -v t="$tree" '$1 == t { print $2; exit }' "$table")"
-[ -z "$existing" ] || problem "prebuilt-engines.tsv already lists this engine key under $existing"
+[ -z "$existing" ] || problem "$(basename "$table") already lists this engine key under $existing"
 
-out="${out:-$root/dist/$tag}"
+out="${out:-$root/dist/$tag$suffix}"
 rm -rf "$out" && mkdir -p "$out"
 out="$(cd "$out" && pwd -P)"
-archive="$out/ArdiaCore-$short.tar.xz"
-source_archive="$out/ArdiaCore-$short-source.tar.xz"
-symbols_archive="$out/$(engine_symbols_name "$tag")"
-uuids_file="$out/$(engine_uuids_name "$tag")"
+archive="$out/ArdiaCore-$short$suffix.tar.xz"
+source_archive="$out/ArdiaCore-$short$suffix-source.tar.xz"
+symbols_archive="$out/$(engine_symbols_name "$tag" "$cpu")"
+uuids_file="$out/$(engine_uuids_name "$tag" "$cpu")"
 work="$out/pack"
 mkdir -p "$work/Ardia.app/Contents/Frameworks"
 echo "==> Copy the engine"
@@ -86,10 +94,12 @@ assets=("$archive" "$archive.sha256" "$symbols_archive" "$uuids_file" "$source_a
 line="$(printf '%s\t%s\t%s' "$tree" "$tag" "$sha")"
 
 echo "==> Publish"
-notes="ArdiaCore's macOS engine for engine key $tree (engine/engine-key.sh --platform macos, commit $commit), for builds without a Chromium tree (packages/ardiacore/scripts/fetch-engine.sh), with its dSYMs for scripts/symbolicate-crash.sh. Not an app release."
+notes="ArdiaCore's macOS engines for engine key $tree (engine/engine-key.sh --platform macos, commit $commit), for builds without a Chromium tree (packages/ardiacore/scripts/fetch-engine.sh), with their dSYMs for scripts/symbolicate-crash.sh: arm64 as ArdiaCore-$short.tar.xz, Intel as ArdiaCore-$short-mac-x64.tar.xz. Not an app release."
 if [ "$dry" = 1 ] || ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
-  run gh release create "$tag" -R "$REPO" --prerelease --latest=false --target "$commit" --title "Engine $short" --notes "$notes"
+  run gh release create "$tag" -R "$REPO" --prerelease --latest=false --target "$commit" --title "Engine $short" --notes "$notes" ||
+    gh release view "$tag" -R "$REPO" >/dev/null || die "couldn't create or read the release $tag"
 fi
+[ "$dry" = 1 ] || engine_tag_has_key "$root" "$REPO" "$tag" macos "$tree" || die "$tag isn't this engine's release (above)"
 if [ "$keep" = 1 ]; then
   run gh release upload "$tag" -R "$REPO" "${assets[@]}"
 else
@@ -100,9 +110,9 @@ if [ "$dry" = 1 ]; then
   echo "$line"
 else
   [ "$(gh release view "$tag" -R "$REPO" --json isPrerelease -q .isPrerelease)" = true ] || die "$tag isn't a prerelease"
-  "$root/scripts/lib/engine-symbols-published.sh" "$tag" "$packed" || die "$tag went up without symbols that name this engine's crashes (above): upload them again before committing the table line"
+  "$root/scripts/lib/engine-symbols-published.sh" --cpu "$cpu" "$tag" "$packed" || die "$tag went up without symbols that name this engine's crashes (above): upload them again before committing the table line"
   printf '%s\n' "$line" >>"$table"
-  echo "Published $tag. Commit packages/ardiacore/prebuilt-engines.tsv (appended: $line)."
+  echo "Published $tag. Commit packages/ardiacore/$(basename "$table") (appended: $line)."
 fi
 rm -rf "$work"
 du -sh "${assets[@]}"

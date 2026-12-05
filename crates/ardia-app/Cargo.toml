@@ -34,9 +34,6 @@ regex = "1"
 futures.workspace = true
 uuid.workspace = true
 url.workspace = true
-icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
-icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
-unicode-script = "0.5.9"
 base64 = { workspace = true, features = ["std"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp", "jpeg", "gif", "webp"] }
@@ -109,7 +106,7 @@ windows-registry = "0.6"
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_CloudFilters", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_CloudFilters", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -157,6 +154,11 @@ harness = false
 [[test]]
 name = "refusal_dialog_attached"
 path = "tests/refusal_dialog_attached.rs"
+harness = false
+
+[[test]]
+name = "quit_question_attached"
+path = "tests/quit_question_attached.rs"
 harness = false
 
 [lints]

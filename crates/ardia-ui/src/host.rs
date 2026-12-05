@@ -78,11 +78,18 @@ pub trait UiHost: Send + Sync + 'static {
     fn enter_pip(&self, tab_id: TabId);
     fn show_cast(&self, tab_id: TabId);
     fn share_tab(&self, tab_id: TabId);
+    fn copy_screenshot(&self, tab_id: TabId);
     fn tab_native_views(&self, tab_id: TabId) -> Option<HostTabView>;
     fn tracks_page_slots(&self) -> bool {
         false
     }
-    fn page_slots(&self, _window: WindowId, _frames: Vec<(TabId, ardia_engine::Rect)>) {}
+    fn page_slots(
+        &self,
+        _window: WindowId,
+        _frames: Vec<(TabId, ardia_engine::Rect)>,
+        _holes: Vec<(TabId, ardia_engine::PageHole)>,
+    ) {
+    }
     fn devtools_layout(
         &self,
         _tab_id: TabId,
@@ -237,6 +244,14 @@ pub trait UiHost: Send + Sync + 'static {
 
     fn hover_player_waits_for_playback(&self, _tab_id: &TabId) -> bool {
         false
+    }
+
+    fn menu_bar_shown_over(&self, _window: &gpui::Window) -> bool {
+        false
+    }
+
+    fn page_editing_text(&self, _tab_id: &TabId) -> Option<bool> {
+        None
     }
 
     fn shows_mini_player(&self, _tab_id: &TabId) -> bool {
@@ -394,6 +409,10 @@ pub trait UiHost: Send + Sync + 'static {
     ) -> Option<Arc<gpui::RenderImage>> {
         let _ = (icon, look);
         None
+    }
+
+    fn warm_pinned_backdrop(&self, icon: &crate::primitives::favicon::Favicon, dark: bool) {
+        let _ = (icon, dark);
     }
 
     fn has_retired_backdrops(&self) -> bool {
@@ -806,6 +825,12 @@ pub trait UiHost: Send + Sync + 'static {
     fn has_retired_tab_pictures(&self) -> bool {
         false
     }
+
+    fn take_page_press(&self, _window: &WindowId) -> bool {
+        false
+    }
+
+    fn set_page_inert(&self, _window: WindowId, _inert: bool) {}
 
     fn take_retired_tab_pictures(&self) -> Vec<Arc<gpui::RenderImage>> {
         Vec::new()
@@ -1519,6 +1544,7 @@ impl UtilityWindowKind {
 }
 
 pub fn bind_global_keybindings(cx: &mut App) {
+    crate::keybindings::follow_platform_shift_layer(cx);
     crate::keybindings::bind_defaults(cx);
 }
 

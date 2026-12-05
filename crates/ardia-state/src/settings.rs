@@ -629,6 +629,7 @@ impl Settings {
 
     pub fn frame_rules(&self, full_screen: bool, tabs_hidden: bool) -> FrameRules {
         FrameRules {
+            menu_bar_shown: false,
             borderless_mode: self.borderless_mode,
             zero_in_full_screen: self.page_frame_zero_in_full_screen,
             full_screen,

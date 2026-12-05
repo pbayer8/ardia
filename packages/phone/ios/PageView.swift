@@ -198,6 +198,7 @@ final class PageView: ExpoView {
   private func parkedChanged() {
     if parked {
       cancelPasswordFill()
+      if let registeredPageID { PageLoginSaves.shared.pageHidden(registeredPageID) }
       toneTask?.cancel()
       toneTask = nil
       drawnTask?.cancel()

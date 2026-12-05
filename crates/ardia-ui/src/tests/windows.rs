@@ -85,6 +85,144 @@ fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsW
 }
 
 #[gpui::test]
+fn the_shortcuts_list_keeps_a_row_found_by_its_press(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::{ShiftLayer, Shortcut};
+
+    let (host, handle) = settings(cx);
+    let bind = |id: &str, glyphs: &str| {
+        host.store()
+            .dispatch(ardia_state::Action::SetShortcut {
+                id: id.to_owned(),
+                shortcut: Shortcut::parse_glyphs(glyphs),
+            })
+            .expect("bound");
+    };
+    let listed = |cx: &mut TestAppContext, query: &str| -> Vec<gpui::SharedString> {
+        let query = query.to_owned();
+        handle
+            .update(cx, |view, _, _| {
+                view.shortcut_query = query;
+                crate::settings::panes::shortcut_entries(view)
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect()
+            })
+            .expect("open")
+    };
+    click(cx, handle.into(), "settings-pane:Shortcuts");
+    cx.update(|cx| crate::keybindings::set_shift_layer(ShiftLayer::us(), cx));
+    bind("downloads", "⌘{");
+    cx.run_until_parked();
+    assert!(
+        listed(cx, "⇧⌘[").iter().any(|id| id == "downloads"),
+        "⇧⌘[ is the press Downloads' ⌘{{ makes on US"
+    );
+    bind("downloads", "⌘/");
+    cx.run_until_parked();
+    assert!(
+        !listed(cx, "⇧⌘7").iter().any(|id| id == "downloads"),
+        "on US ⌘/ isn't the ⇧⌘7 press"
+    );
+    let norwegian = ShiftLayer::from_keys([('7', '/'), ('0', '='), ('+', '?')]);
+    cx.update(|cx| crate::keybindings::set_shift_layer(norwegian, cx));
+    cx.run_until_parked();
+    assert!(
+        listed(cx, "⇧⌘7").iter().any(|id| id == "downloads"),
+        "⇧⌘7 is the press Downloads' ⌘/ makes on Norwegian"
+    );
+    assert!(!listed(cx, "⇧⌘8").iter().any(|id| id == "downloads"));
+}
+
+#[gpui::test]
+fn settings_key_search_resolves_with_the_active_layout(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::{ShiftLayer, Shortcut};
+
+    let (host, handle) = settings(cx);
+    let german = ShiftLayer::from_keys([('+', '*'), ('0', '='), ('7', '/'), ('ß', '?')]);
+    cx.update(|cx| crate::keybindings::set_shift_layer(german, cx));
+    host.store()
+        .dispatch(ardia_state::Action::SetShortcut {
+            id: "bookmarkPage".to_owned(),
+            shortcut: Shortcut::parse_glyphs("⇧⌘="),
+        })
+        .expect("bound");
+    cx.run_until_parked();
+    let hits = |cx: &mut TestAppContext, query: &str| -> Vec<gpui::SharedString> {
+        let query = query.to_owned();
+        handle
+            .update(cx, |view, _, _| {
+                view.query = query;
+                crate::settings::panes::key_hits(view)
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect()
+            })
+            .expect("open")
+    };
+    assert!(
+        hits(cx, "⌘+").iter().any(|id| id == "zoomIn"),
+        "German + has its own key, so ⇧⌘= elsewhere leaves Zoom In's ⌘+"
+    );
+    assert!(hits(cx, "⇧⌘=").iter().any(|id| id == "bookmarkPage"));
+}
+
+#[gpui::test]
+fn settings_lists_two_keys_on_the_same_press_as_conflicting(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::{ShiftLayer, Shortcut};
+
+    let (host, handle) = settings(cx);
+    let bind = |id: &str, glyphs: &str| {
+        host.store()
+            .dispatch(ardia_state::Action::SetShortcut {
+                id: id.to_owned(),
+                shortcut: Shortcut::parse_glyphs(glyphs),
+            })
+            .expect("bound");
+    };
+    let conflicts =
+        |cx: &mut TestAppContext, id: &str| -> (Vec<gpui::SharedString>, gpui::SharedString) {
+            handle
+                .read_with(cx, |view, _| {
+                    let entries = crate::settings::panes::shortcut_entries(view);
+                    let entry = entries.iter().find(|entry| entry.id == id).expect("listed");
+                    (entry.conflicts.clone(), entry.title.clone())
+                })
+                .expect("open")
+        };
+    click(cx, handle.into(), "settings-pane:Shortcuts");
+
+    let us = ShiftLayer::us();
+    cx.update(|cx| crate::keybindings::set_shift_layer(us, cx));
+    bind("downloads", "⌘{");
+    bind("searchTabs", "⇧⌘[");
+    cx.run_until_parked();
+    let (_, search_tabs) = conflicts(cx, "searchTabs");
+    let (_, downloads) = conflicts(cx, "downloads");
+    assert_eq!(
+        conflicts(cx, "downloads").0,
+        std::slice::from_ref(&search_tabs),
+        "⌘{{ is ⇧⌘[ on US"
+    );
+    assert_eq!(conflicts(cx, "searchTabs").0, [downloads]);
+
+    bind("downloads", "⌘/");
+    bind("searchTabs", "⇧⌘7");
+    cx.run_until_parked();
+    assert!(
+        conflicts(cx, "downloads").0.is_empty(),
+        "⌘/ isn't ⇧⌘7 on US"
+    );
+    let norwegian = ShiftLayer::from_keys([('7', '/'), ('0', '='), ('+', '?')]);
+    cx.update(|cx| crate::keybindings::set_shift_layer(norwegian, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        conflicts(cx, "downloads").0,
+        [search_tabs],
+        "a layout switch refreshes the list: ⌘/ is ⇧⌘7 on Norwegian"
+    );
+}
+
+#[gpui::test]
 fn settings_panes_switch_and_controls_write_to_the_store(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
     assert_eq!(
@@ -340,7 +478,7 @@ fn the_custom_clean_up_sheet_checks_and_saves_its_time(cx: &mut TestAppContext) 
         .expect("open");
     cx.run_until_parked();
     click(cx, handle.into(), "clean-up-amount");
-    cx.simulate_keystrokes(handle.into(), "cmd-a");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-a"));
     cx.simulate_input(handle.into(), "0");
     let typed = handle
         .read_with(cx, |view, cx| {
@@ -365,7 +503,7 @@ fn the_custom_clean_up_sheet_checks_and_saves_its_time(cx: &mut TestAppContext) 
             .is_none()
     );
     click(cx, handle.into(), "clean-up-amount");
-    cx.simulate_keystrokes(handle.into(), "cmd-a");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-a"));
     cx.simulate_input(handle.into(), "3");
     click(cx, handle.into(), "clean-up-save");
     assert_eq!(
@@ -392,7 +530,7 @@ fn the_profile_name_field_shows_and_renames_the_profile(cx: &mut TestAppContext)
         .expect("profile");
     assert_eq!(shown, profile.name);
     click(cx, handle.into(), "profile-name");
-    cx.simulate_keystrokes(handle.into(), "cmd-a");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-a"));
     cx.simulate_input(handle.into(), "Work");
     cx.simulate_keystrokes(handle.into(), "enter");
     cx.run_until_parked();
@@ -423,7 +561,7 @@ fn type_profile_name(
 ) {
     click(cx, handle.into(), "settings-pane:Profiles");
     click(cx, handle.into(), "profile-name");
-    cx.simulate_keystrokes(handle.into(), "cmd-a");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-a"));
     cx.simulate_input(handle.into(), name);
     cx.run_until_parked();
 }
@@ -609,7 +747,7 @@ fn search_by_keys_filters_the_shortcut_list_to_that_combo(cx: &mut TestAppContex
             .read_with(cx, |view, _| view.key_searching)
             .expect("open")
     );
-    cx.simulate_keystrokes(handle.into(), "cmd-t");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-t"));
     cx.run_until_parked();
     assert!(
         handle
@@ -624,6 +762,19 @@ fn search_by_keys_filters_the_shortcut_list_to_that_combo(cx: &mut TestAppContex
     );
     assert!(bounds(cx, handle.into(), "shortcut:newTab").is_some());
     assert!(bounds(cx, handle.into(), "shortcut:newWindow").is_none());
+    click(cx, handle.into(), "shortcuts-key-search");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-shift-l"));
+    cx.run_until_parked();
+    assert!(bounds(cx, handle.into(), "shortcut:toggleSidebar").is_some());
+    let also = handle
+        .read_with(cx, |view, _| {
+            crate::settings::panes::shortcut_entries(view)
+                .into_iter()
+                .find(|entry| entry.id == "toggleSidebar")
+                .map(|entry| entry.also)
+        })
+        .expect("open");
+    assert_eq!(also, Some(vec!["⇧⌘L".to_owned(), "⇧⌘F".to_owned()]));
 }
 
 #[gpui::test]
@@ -631,12 +782,12 @@ fn search_by_keys_filters_the_shortcut_list_to_that_combo(cx: &mut TestAppContex
 fn the_app_menu_group_lists_show_all_like_the_old_pane(cx: &mut TestAppContext) {
     let (_, handle) = settings(cx);
     click(cx, handle.into(), "settings-pane:Shortcuts");
-    let ids: Vec<&str> = handle
+    let ids: Vec<String> = handle
         .read_with(cx, |view, _| {
             crate::settings::panes::shortcut_entries(view)
                 .into_iter()
                 .filter(|entry| entry.menu == "Ardia")
-                .map(|entry| entry.id)
+                .map(|entry| entry.id.to_string())
                 .collect()
         })
         .expect("open");
@@ -679,7 +830,7 @@ fn settings_search_lists_results_in_the_sidebar_and_reveals_one(cx: &mut TestApp
     cx.simulate_keystrokes(handle.into(), "escape");
     cx.run_until_parked();
     assert!(bounds(cx, handle.into(), "settings-pane:General").is_some());
-    cx.simulate_keystrokes(handle.into(), "cmd-f");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-f"));
     cx.simulate_input(handle.into(), "zzzz");
     cx.run_until_parked();
     assert!(bounds(cx, handle.into(), "settings-no-results").is_some());
@@ -747,7 +898,7 @@ fn the_shortcut_recorder_rebinds_a_command(cx: &mut TestAppContext) {
             .as_deref(),
         Some("newTab")
     );
-    cx.simulate_keystrokes(handle.into(), "cmd-alt-shift-u");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-alt-shift-u"));
     cx.run_until_parked();
     let state = host.store().snapshot();
     let map = state.shortcut_map(ardia_state::shortcuts::Platform::current());
@@ -1052,7 +1203,7 @@ fn the_recorder_only_listens_to_its_own_window(cx: &mut TestAppContext) {
         })
         .expect("browser opens");
     cx.run_until_parked();
-    cx.simulate_keystrokes(browser, "cmd-alt-shift-u");
+    cx.simulate_keystrokes(browser, &crate::tests::support::chord("cmd-alt-shift-u"));
     cx.run_until_parked();
     let state = host.store().snapshot();
     let map = state.shortcut_map(ardia_state::shortcuts::Platform::current());

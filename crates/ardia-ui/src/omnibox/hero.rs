@@ -15,12 +15,21 @@ use crate::primitives::text_input::{InputEvent, SubmitKind};
 use crate::window::browser_window::{BrowserWindowView, Destination};
 
 pub fn hero_shown(state: &BrowserState, window: &str) -> Option<TabId> {
+    hero_shown_beside(state, window, |_| false)
+}
+
+pub fn hero_shown_beside(
+    state: &BrowserState,
+    window: &str,
+    back_new_tab: impl Fn(&TabId) -> bool,
+) -> Option<TabId> {
     let shown = state.window(window)?;
     if !shown.kind.shows_sidebar() {
         return None;
     }
     let tab = state.active_tab(window)?;
     (is_new_tab_page(Some(tab))
+        && (!crate::site::prompts::asks_to_open_an_app(tab) || back_new_tab(&tab.id))
         && !crate::window::page_overlays::shows_empty_card(state, tab)
         && state.split_of(tab.id.as_str()).is_none())
     .then(|| tab.id.clone())
@@ -92,7 +101,10 @@ impl BrowserWindowView {
     }
 
     pub(crate) fn sync_hero(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = hero_shown(&self.state, self.window_id.as_str());
+        let host = self.host.clone();
+        let shown = hero_shown_beside(&self.state, self.window_id.as_str(), |tab| {
+            host.new_tab_shown(tab)
+        });
         if self.panel.is_hero() && (shown.is_none() || shown != self.panel.hero_tab) {
             self.panel.close_hero(cx);
         }

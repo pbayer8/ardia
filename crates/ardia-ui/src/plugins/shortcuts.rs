@@ -203,18 +203,37 @@ pub fn shortcut_matches(s: &PluginShortcut, press: &KeyPress) -> bool {
     event_keys_of(s).iter().any(|k| normalized(k) == pressed)
 }
 
+pub fn as_shortcut(s: &PluginShortcut) -> Option<ardia_state::shortcuts::Shortcut> {
+    ardia_state::shortcuts::Shortcut::parse_combo(
+        &shortcut_text(s),
+        ardia_state::shortcuts::Platform::Mac,
+    )
+}
+
+pub fn plugin_press_of(event: &gpui::KeyDownEvent) -> Option<KeyPress> {
+    (!event.prefer_character_input).then(|| gpui_key_press(&event.keystroke))
+}
+
 pub fn gpui_key_press(keystroke: &gpui::Keystroke) -> KeyPress {
+    gpui_key_press_on(ardia_state::shortcuts::Platform::current(), keystroke)
+}
+
+pub fn gpui_key_press_on(
+    platform: ardia_state::shortcuts::Platform,
+    keystroke: &gpui::Keystroke,
+) -> KeyPress {
     let key = match keystroke.key.as_str() {
         "space" => " ".to_owned(),
         key if is_function_key(key) => key.to_uppercase(),
         key => key.to_owned(),
     };
+    let pressed = crate::keybindings::pressed_modifiers_on(platform, &keystroke.modifiers);
     KeyPress {
         key,
-        command: keystroke.modifiers.platform,
-        control: keystroke.modifiers.control,
-        option: keystroke.modifiers.alt,
-        shift: keystroke.modifiers.shift,
+        command: pressed.command,
+        control: pressed.control,
+        option: pressed.option,
+        shift: pressed.shift,
     }
 }
 
@@ -411,6 +430,63 @@ mod tests {
             Some("outer")
         );
         assert_eq!(shortcut_hint(&s), "⇧⌘K");
+    }
+
+    #[test]
+    fn a_plugin_command_key_is_ctrl_on_windows_and_linux() {
+        use ardia_state::shortcuts::Platform;
+        let s = plugin_shortcut_of(&json!("cmd+shift+k")).unwrap();
+        let ctrl = gpui::Keystroke::parse("ctrl-shift-k").unwrap();
+        let cmd = gpui::Keystroke::parse("cmd-shift-k").unwrap();
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(shortcut_matches(&s, &gpui_key_press_on(platform, &ctrl)));
+            assert!(!shortcut_matches(&s, &gpui_key_press_on(platform, &cmd)));
+        }
+        assert!(shortcut_matches(
+            &s,
+            &gpui_key_press_on(Platform::Mac, &cmd)
+        ));
+        assert!(!shortcut_matches(
+            &s,
+            &gpui_key_press_on(Platform::Mac, &ctrl)
+        ));
+    }
+
+    #[test]
+    fn a_plugin_shortcut_reads_and_conflicts_as_the_keys_that_press_it() {
+        use ardia_state::shortcuts::{Platform, Shortcut};
+        let both = plugin_shortcut_of(&json!("cmd+ctrl+k")).unwrap();
+        let shared = as_shortcut(&both).unwrap();
+        assert_eq!(Some(shared), Shortcut::parse_glyphs("⌃⌘K"));
+        assert_ne!(Some(shared), Shortcut::parse_glyphs("⌘K"));
+        assert_eq!(shared.format(Platform::Windows), "Ctrl+Win+K");
+        assert_eq!(shared.format(Platform::Linux), "Ctrl+Super+K");
+        assert_eq!(shared.format(Platform::Mac), "⌃⌘K");
+        let pressed = gpui::Keystroke::parse("ctrl-super-k").unwrap();
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(shortcut_matches(
+                &both,
+                &gpui_key_press_on(platform, &pressed)
+            ));
+            let plain = gpui::Keystroke::parse("ctrl-k").unwrap();
+            assert!(!shortcut_matches(
+                &both,
+                &gpui_key_press_on(platform, &plain)
+            ));
+        }
+    }
+
+    #[test]
+    fn altgr_text_never_runs_a_plugin_shortcut_but_ctrl_alt_does() {
+        let key_down = |prefer_character_input| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-alt-e").unwrap(),
+            is_held: false,
+            prefer_character_input,
+        };
+        assert_eq!(plugin_press_of(&key_down(true)), None);
+        let press = plugin_press_of(&key_down(false)).expect("an ordinary chord");
+        assert_eq!(press.key, "e");
+        assert!(press.option);
     }
 
     #[test]

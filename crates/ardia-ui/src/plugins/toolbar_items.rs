@@ -98,6 +98,7 @@ pub struct ToolbarPosition {
 pub struct ToolbarPlace {
     pub position: Option<ToolbarPosition>,
     pub button: f32,
+    pub button_radius: f32,
     pub pill: Hsla,
     pub ink: Hsla,
 }
@@ -272,7 +273,7 @@ fn render_items(
                 window,
                 &items[direct..],
                 open.as_ref(),
-                place.button,
+                place,
                 p,
             )
         }))
@@ -295,7 +296,7 @@ fn overflow_button(
     window: &WindowId,
     items: &[ToolbarEntry],
     open: Option<&super::model::PluginPopover>,
-    button: f32,
+    place: &ToolbarPlace,
     p: &Palette,
 ) -> IconButton {
     let choices: Vec<_> = items
@@ -324,7 +325,7 @@ fn overflow_button(
     toolbar_icon_button(
         "plugin-toolbar-overflow",
         "ellipsis",
-        button,
+        place,
         None,
         active,
         "More Plugin Buttons".to_owned(),
@@ -347,7 +348,7 @@ fn overflow_button(
 fn toolbar_icon_button(
     key: &str,
     glyph: &str,
-    button: f32,
+    place: &ToolbarPlace,
     role: Option<Hsla>,
     active: bool,
     tooltip: String,
@@ -355,7 +356,7 @@ fn toolbar_icon_button(
 ) -> IconButton {
     IconButton::new(SharedString::from(key.to_owned()), icon_named(glyph), p)
         .symbol_name(glyph.to_owned())
-        .square(button, ardia_theme::tokens::radius::toolbar())
+        .square(place.button, place.button_radius)
         .glyph(toolbar_item::GLYPH)
         .color(role.unwrap_or(p.icon))
         .fills(p.toolbar_hover, p.toolbar_pressed)
@@ -404,7 +405,7 @@ fn item_button(
             div()
                 .relative()
                 .child(
-                    toolbar_icon_button(&key, glyph, place.button, role, active, tooltip, p)
+                    toolbar_icon_button(&key, glyph, place, role, active, tooltip, p)
                         .on_click(move |_, _, _| press()),
                 )
                 .when_some(badge, |this, badge| match badge_text(&badge) {
@@ -473,6 +474,7 @@ pub fn mount(
                 top_offset: card.y,
             }),
             button,
+            button_radius: ardia_theme::tokens::radius::toolbar(),
             pill: ink.pill,
             ink: ink.text,
         },
@@ -499,6 +501,7 @@ pub fn mount_sidebar(
         &ToolbarPlace {
             position: None,
             button: crate::sidebar::FIELD_CONTROL_BOX,
+            button_radius: crate::content::toolbar::sidebar_field_row().button_radius,
             pill: ink.pill,
             ink: ink.text,
         },

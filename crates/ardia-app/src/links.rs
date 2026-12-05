@@ -297,7 +297,9 @@ pub fn app_link_action(url: &str) -> Option<AppLinkAction> {
 }
 
 fn admit_app_url(given: &str) -> Option<String> {
-    let url = to_app_url(&crate::sync_engine::adapters::from_legacy_url(given));
+    let url = ardia_state::tabs::app_new_tab_address(to_app_url(
+        &crate::sync_engine::adapters::from_legacy_url(given),
+    ));
     let rest = url.strip_prefix("ardia://")?;
     let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     if host.is_empty() {

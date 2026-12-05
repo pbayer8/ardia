@@ -320,3 +320,22 @@ test("Sync Now answers with a success tap once updated and an error tap when it 
   for (const phase of ["stalled", "offline", "needsFolderAccess", "locked", "reset"] as const) assert.equal(syncNowFeedback(phase), "error");
   for (const phase of ["off", "starting", "updating"] as const) assert.equal(syncNowFeedback(phase), null);
 });
+
+test("merging the Mac's history keeps row objects between feeds, so search caches keyed on rows still hit", () => {
+  const work = view().profiles[1]!;
+  const linear = { url: "https://linear.example/", title: "", favicon: null, visits: 1, lastVisit: NOW };
+  const own = { url: "https://own.example/", title: "Own", favicon: null, visits: 2, lastVisit: NOW };
+  const first = mergeSyncedHistory([linear, own], work.history);
+  const second = mergeSyncedHistory([linear, own], work.history);
+  assert.notEqual(second, first);
+  assert.deepEqual(second, first);
+  for (let i = 0; i < first.length; i++) assert.equal(second[i], first[i]);
+  assert.equal(first.find((row) => row.url === own.url), own);
+  assert.equal(linear.visits, 1);
+  const revisited = { ...linear, visits: 2 };
+  const third = mergeSyncedHistory([revisited, own], work.history);
+  assert.equal(third.find((row) => row.url === linear.url)!.visits, 11);
+  assert.equal(syncedBookmarks(work), syncedBookmarks(work));
+  const devices = view().devices;
+  assert.equal(macTabIndex(work, devices), macTabIndex(work, devices));
+});

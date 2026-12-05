@@ -337,7 +337,7 @@ fn drag_from(
 }
 
 #[gpui::test]
-fn a_pinned_group_dragged_down_above_a_list_group_aims_as_on_main(cx: &mut TestAppContext) {
+fn a_pinned_group_dragged_down_into_a_list_group_nests_between_its_rows(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let t: Vec<TabId> = (0..6)
         .map(|i| browser.new_tab(cx, &format!("https://g{i}.test/")))
@@ -358,8 +358,8 @@ fn a_pinned_group_dragged_down_above_a_list_group_aims_as_on_main(cx: &mut TestA
     let state = browser.state();
     assert_eq!(
         aimed,
-        Some(DropSpot::AfterRow(t[2].clone())),
-        "the same slot as main"
+        Some(DropSpot::BeforeRow(t[3].clone())),
+        "between the list group's rows"
     );
     assert!(!state.groups[&pinned].pinned, "it leaves the pinned rows");
     assert_eq!(state.groups[&pinned].parent_id, Some(listed));
@@ -412,6 +412,192 @@ fn a_list_group_dragged_up_under_the_last_pinned_group_lands_pinned_after_it(
         at(&order, &t[3]) > at(&order, &t[2]),
         "after the pinned group"
     );
+}
+
+fn landing_vs_settled(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    from: Point<Pixels>,
+    under: Point<Pixels>,
+    key: &str,
+) {
+    lands_where_it_settles(browser, cx, from, under, key, DropSpot::PinnedEnd, None);
+}
+
+fn lands_where_it_settles(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    from: Point<Pixels>,
+    under: Point<Pixels>,
+    key: &str,
+    aimed: DropSpot,
+    via: Option<Point<Pixels>>,
+) {
+    let mut visual = press(browser, cx, from);
+    creep(&mut visual, from, via.unwrap_or(under));
+    to(&mut visual, under);
+    let under = under + point(px(0.), px(0.5));
+    to(&mut visual, under);
+    assert_eq!(spot(browser), Some(aimed));
+    crate::sidebar::motion_clock::step_by_hand();
+    release(&mut visual, under);
+    browser.redraw(cx);
+    browser.redraw(cx);
+    let target = crate::sidebar::drag_motion::landing_target(browser.window.as_str());
+    let end_while_landing = browser.bounds(cx, "new-tab-row");
+    crate::sidebar::motion_clock::run_freely();
+    let target = target.expect("the ghost is still landing");
+    browser.settle_rows(cx);
+    assert_eq!(
+        browser.bounds(cx, "new-tab-row"),
+        end_while_landing,
+        "the rows below hold still while the ghost lands"
+    );
+    let settled = crate::sidebar::list_motion::row_frames(browser.window.as_str())
+        .into_iter()
+        .find(|(id, ..)| id.as_str() == key)
+        .map(|(_, top, left, _)| point(left, top))
+        .unwrap_or_else(|| panic!("{key} is placed"));
+    assert!(
+        (target.x - settled.x).abs() < 1.0 && (target.y - settled.y).abs() < 1.0,
+        "the ghost lands at {target:?}, {key} settles at {settled:?}"
+    );
+}
+
+#[gpui::test]
+fn a_row_let_go_under_the_last_pinned_group_lands_its_ghost_on_the_row(cx: &mut TestAppContext) {
+    let world = World::new(cx, false);
+    let (browser, t) = (&world.browser, &world.t);
+    let from = row(browser, cx, &t[4]).center();
+    let under = point(from.x, world.list_top(cx, &[]) - px(8.));
+    landing_vs_settled(browser, cx, from, under, t[4].as_str());
+}
+
+#[gpui::test]
+fn the_only_member_let_go_under_its_pinned_group_lands_its_ghost_on_the_row(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let t: Vec<TabId> = (0..4)
+        .map(|i| browser.new_tab(cx, &format!("https://m{i}.test/")))
+        .collect();
+    browser.settle_rows(cx);
+    group_of(&browser, cx, &[&t[0]], true);
+    let from = row(&browser, cx, &t[0]).center();
+    let under = point(from.x, px(list_edge(&browser) - 8.0));
+    landing_vs_settled(&browser, cx, from, under, t[0].as_str());
+}
+
+#[gpui::test]
+fn a_list_group_let_go_under_the_last_pinned_group_lands_its_ghost_on_the_group(
+    cx: &mut TestAppContext,
+) {
+    let world = World::new(cx, false);
+    let (browser, t) = (&world.browser, &world.t);
+    let moved = group_of(browser, cx, &[&t[3], &t[4]], false);
+    let header = header_of(browser, cx, &t[3]);
+    let under = point(header.x, px(list_edge(browser) - 8.0));
+    let key = crate::sidebar::drag_motion::group_row_key(&moved);
+    landing_vs_settled(browser, cx, header, under, key.as_str());
+}
+
+#[gpui::test]
+fn the_only_group_let_go_in_the_empty_pinned_section_lands_its_ghost_on_the_group(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://e0.test/");
+    browser.settle_rows(cx);
+    let all = order(&browser);
+    let moved = group_of(&browser, cx, &all.iter().collect::<Vec<_>>(), false);
+    let header = header_of(&browser, cx, &all[0]);
+    let under = point(header.x, px(list_edge(&browser) - 8.0));
+    let key = crate::sidebar::drag_motion::group_row_key(&moved);
+    landing_vs_settled(&browser, cx, header, under, key.as_str());
+}
+
+#[gpui::test]
+fn a_row_let_go_under_a_list_groups_last_row_lands_its_ghost_where_it_joins(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let t: Vec<TabId> = (0..4)
+        .map(|i| browser.new_tab(cx, &format!("https://j{i}.test/")))
+        .collect();
+    browser.settle_rows(cx);
+    group_of(&browser, cx, &[&t[1], &t[2]], false);
+    let from = row(&browser, cx, &t[3]).center();
+    let last = row(&browser, cx, &t[2]);
+    let under = point(from.x, last.bottom() - px(4.));
+    lands_where_it_settles(
+        &browser,
+        cx,
+        from,
+        under,
+        t[3].as_str(),
+        DropSpot::AfterRow(t[2].clone()),
+        None,
+    );
+}
+
+#[gpui::test]
+fn the_only_member_let_go_under_its_group_while_a_list_gap_closes_lands_on_the_row(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let t: Vec<TabId> = (0..4)
+        .map(|i| browser.new_tab(cx, &format!("https://c{i}.test/")))
+        .collect();
+    browser.settle_rows(cx);
+    group_of(&browser, cx, &[&t[0]], true);
+    let from = row(&browser, cx, &t[0]).center();
+    let into_list = point(from.x, row(&browser, cx, &t[2]).top() + px(4.));
+    let under = point(from.x, px(list_edge(&browser) - 8.0));
+    lands_where_it_settles(
+        &browser,
+        cx,
+        from,
+        under,
+        t[0].as_str(),
+        DropSpot::PinnedEnd,
+        Some(into_list),
+    );
+}
+
+#[gpui::test]
+fn a_pinned_group_dragged_under_the_tab_list_leaves_the_pinned_rows(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let t: Vec<TabId> = (0..2)
+        .map(|i| browser.new_tab(cx, &format!("https://p{i}.test/")))
+        .collect();
+    browser.settle_rows(cx);
+    let pinned = group_of(&browser, cx, &[&t[0], &t[1]], true);
+    let old_list_top = list_edge(&browser);
+    let row_height = f32::from(row(&browser, cx, &t[0]).size.height);
+    let header = header_of(&browser, cx, &t[0]);
+    let lifted = header + point(px(0.), px(24.));
+    let mut visual = press(&browser, cx, header);
+    creep(&mut visual, header, lifted);
+    let list_row_top = with_drag(browser.window.as_str(), |s| {
+        assert_eq!(s.frames.len(), 1, "only the list tab is left to aim at");
+        s.frames[0].top
+    });
+    let list_bottom = list_row_top + row_height * 2.0 + 12.0;
+    assert!(
+        list_bottom < old_list_top,
+        "under the list and its opened gap, above its old top"
+    );
+    let under = point(header.x, px(list_bottom));
+    creep(&mut visual, lifted, under);
+    to(&mut visual, under);
+    let aimed = spot(&browser);
+    release(&mut visual, under);
+    browser.settle_rows(cx);
+    assert_eq!(aimed, Some(DropSpot::RowsEnd), "the tab list's end");
+    let state = browser.state();
+    assert!(!state.groups[&pinned].pinned, "it leaves the pinned rows");
+    let order = order(&browser);
+    assert_eq!(order.last(), Some(&t[1]), "at the end of the tab list");
 }
 
 fn let_the_room_open(browser: &Browser, cx: &mut TestAppContext) {

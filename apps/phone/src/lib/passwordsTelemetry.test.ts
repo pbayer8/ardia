@@ -10,7 +10,7 @@ const IDS = { uuid: "00000000-0000-4000-8000-000000000001", installId: "00000000
 const DEVICE = { platform: "ios", appVersion: "1.0.1", osVersion: "27.0", environment: "test" } as const;
 
 test("the password counters and launch fields keep their names and rules in the schema", () => {
-  assert.deepEqual([...PASSWORDS_COUNTED], ["autofill_fills_suggestion", "autofill_fills_list", "autofill_auth_cancelled", "autofill_auth_failed", "passwords_open_failed", "passwords_store_failed"]);
+  assert.deepEqual([...PASSWORDS_COUNTED], ["autofill_fills_suggestion", "autofill_fills_list", "autofill_auth_cancelled", "autofill_auth_failed", "passwords_open_failed", "passwords_store_failed", "passwords_save_offered", "passwords_saved", "passwords_updated", "passwords_save_never", "passwords_save_failed"]);
   for (const field of PASSWORDS_COUNTED) {
     assert.ok((ALL_COUNTED as readonly string[]).includes(field), field);
     assert.equal(EVENT_FIELDS.usage_counts[field].kind, "count", field);
@@ -22,7 +22,7 @@ test("a day with only password counts is still sent, with every password counter
   const day = counted(null, "autofill_fills_list", "2026-12-01").state;
   const due = rollOver(day, "2026-12-02").due;
   assert.ok(due, "a day with password counts alone is due");
-  assert.deepEqual(passwordsUsageProps(due), { autofill_fills_suggestion: 0, autofill_fills_list: 1, autofill_auth_cancelled: 0, autofill_auth_failed: 0, passwords_open_failed: 0, passwords_store_failed: 0 });
+  assert.deepEqual(passwordsUsageProps(due), { autofill_fills_suggestion: 0, autofill_fills_list: 1, autofill_auth_cancelled: 0, autofill_auth_failed: 0, passwords_open_failed: 0, passwords_store_failed: 0, passwords_save_offered: 0, passwords_saved: 0, passwords_updated: 0, passwords_save_never: 0, passwords_save_failed: 0 });
   const record = buildRecord("usage_counts", { ...usageProps(due), ...passwordsUsageProps(due) }, IDS, DEVICE, START);
   assert.deepEqual(recordProblems(record), []);
   assert.notDeepEqual(recordProblems({ ...record, properties: { ...record.properties, passwords_store_failed: -1 } }), []);
@@ -32,7 +32,7 @@ test("pending counts from AutoFill and a stored day keep the password counters, 
   assert.deepEqual(pendingUsage({ autofill_fills_list: 2, passwords_open_failed: -1, autofill_auth_cancelled: 1.5 }), ["autofill_fills_list", "autofill_fills_list"]);
   const parsed = parseDaily(JSON.stringify({ day: "2026-12-01", autofill_fills_list: 3, passwords_store_failed: 1.5, autofill_auth_cancelled: 2_000_000, passwords_open_failed: -4 }));
   assert.ok(parsed);
-  assert.deepEqual(passwordsUsageProps(parsed), { autofill_fills_suggestion: 0, autofill_fills_list: 3, autofill_auth_cancelled: 1_000_000, autofill_auth_failed: 0, passwords_open_failed: 0, passwords_store_failed: 0 });
+  assert.deepEqual(passwordsUsageProps(parsed), { autofill_fills_suggestion: 0, autofill_fills_list: 3, autofill_auth_cancelled: 1_000_000, autofill_auth_failed: 0, passwords_open_failed: 0, passwords_store_failed: 0, passwords_save_offered: 0, passwords_saved: 0, passwords_updated: 0, passwords_save_never: 0, passwords_save_failed: 0 });
 });
 
 test("the gate sends the day's password counters in usage_counts, and the record passes the schema", async () => {
@@ -76,7 +76,7 @@ test("the gate sends the day's password counters in usage_counts, and the record
   assert.equal(usage.length, 1);
   assert.deepEqual(
     Object.fromEntries(PASSWORDS_COUNTED.map((field) => [field, usage[0]!.properties[field]])),
-    { autofill_fills_suggestion: 2, autofill_fills_list: 0, autofill_auth_cancelled: 0, autofill_auth_failed: 0, passwords_open_failed: 0, passwords_store_failed: 0 },
+    { autofill_fills_suggestion: 2, autofill_fills_list: 0, autofill_auth_cancelled: 0, autofill_auth_failed: 0, passwords_open_failed: 0, passwords_store_failed: 0, passwords_save_offered: 0, passwords_saved: 0, passwords_updated: 0, passwords_save_never: 0, passwords_save_failed: 0 },
   );
   assert.deepEqual(recordProblems(usage[0]!), []);
 });

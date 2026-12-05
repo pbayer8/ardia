@@ -26,7 +26,9 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         if (view !== page.webViewOrNull) return true
         val url = request.url.toString()
         val isMainFrame = request.isForMainFrame
-        when (val route = ExternalLinks.route(url, isMainFrame)) {
+        val route = ExternalLinks.route(url, isMainFrame)
+        if (isMainFrame && request.isRedirect && route != LinkRoute.Web) page.cancelLegacyRedirectCover(view)
+        when (route) {
             LinkRoute.Blocked -> return true
             is LinkRoute.External -> {
                 if (ExternalLinks.asksBeforeOpening(isMainFrame, request.hasGesture())) page.askToOpenExternal(url, route)
@@ -36,7 +38,7 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         }
         if (!isMainFrame) return false
         if (request.hasGesture() && !request.isRedirect && page.opensInApp(url)) return true
-        page.startRendererNavigation(view, url, if (request.isRedirect) null else page.rendererNavigationKind(request.hasGesture()))
+        page.startRendererNavigation(view, url, request.isRedirect, request.hasGesture())
         return false
     }
 
@@ -68,6 +70,8 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
     override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) = page.pageStarted(view, url)
 
     override fun onPageFinished(view: WebView, url: String) = page.pageFinished(view, url)
+
+    override fun onPageCommitVisible(view: WebView, url: String) = page.pageCommitVisible(view)
 
     override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) = page.historyUpdated(view, url, isReload)
 

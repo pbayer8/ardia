@@ -146,6 +146,8 @@ class LoginStore(
 
     fun offers(page: PageOrigin): List<LoginEntry> = published?.byOrigin?.get(page).orEmpty()
 
+    fun seals(page: PageOrigin, owner: String): List<StoredSeal>? = published?.let { now -> now.byOrigin[page].orEmpty().filter { it.owner == owner }.mapNotNull { entry -> now.rows[entry.id]?.let { StoredSeal(it.username, it.sealed) } } }
+
     fun switchedOn(): Boolean = runCatching { conditions.switchedOn() }.getOrDefault(false)
 
     fun ready(): Boolean = runCatching { conditions.switchedOn() && conditions.capable() == Readiness.READY && conditions.lock() == Readiness.READY }.getOrDefault(false)

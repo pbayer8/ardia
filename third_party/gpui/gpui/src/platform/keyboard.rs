@@ -8,6 +8,10 @@ pub trait PlatformKeyboardLayout {
     fn id(&self) -> &str;
     /// Get the keyboard layout display name
     fn name(&self) -> &str;
+
+    fn shifted_symbols(&self) -> Vec<(char, char)> {
+        Vec::new()
+    }
 }
 
 /// A trait for platform-specific keyboard mappings

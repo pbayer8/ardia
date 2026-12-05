@@ -158,6 +158,7 @@ fn window_scope(state: &BrowserState, window: &WindowId) -> Option<WindowScope> 
 pub struct ShownDownloads {
     pub items: Rc<[Download]>,
     pub keys: Rc<[SharedString]>,
+    pub revision: u64,
 }
 
 struct ShownMemo {
@@ -209,7 +210,11 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
             .iter()
             .map(|download| SharedString::from(download.id.to_string()))
             .collect();
-        let shown = ShownDownloads { items, keys };
+        let shown = ShownDownloads {
+            items,
+            keys,
+            revision: virtual_list::next_revision(),
+        };
         if memos
             .get(window)
             .is_none_or(|memo| !Arc::ptr_eq(&memo.list, &state.downloads))
@@ -385,8 +390,9 @@ pub struct DownloadsUi {
 }
 
 struct Filtered {
-    source: Rc<[Download]>,
+    source_revision: u64,
     query: String,
+    revision: u64,
     indices: Rc<[usize]>,
     items: Rc<[VirtualItem]>,
     clearable: bool,
@@ -397,7 +403,7 @@ impl DownloadsUi {
         let stale = self
             .filtered
             .as_ref()
-            .is_none_or(|f| !Rc::ptr_eq(&f.source, &shown.items) || f.query != query);
+            .is_none_or(|f| f.source_revision != shown.revision || f.query != query);
         if stale {
             let indices: Rc<[usize]> = shown
                 .items
@@ -418,8 +424,9 @@ impl DownloadsUi {
                 })
                 .collect();
             self.filtered = Some(Filtered {
-                source: Rc::clone(&shown.items),
+                source_revision: shown.revision,
                 query: query.to_owned(),
+                revision: virtual_list::next_revision(),
                 indices,
                 items,
                 clearable: shown
@@ -556,9 +563,10 @@ impl RenderOnce for DownloadsPage {
         };
         let search = ui.read(cx).search.clone();
         let query = search.read(cx).text().to_owned();
-        let (indices, items, clearable) = ui.update(cx, |ui, _| {
+        let (revision, indices, items, clearable) = ui.update(cx, |ui, _| {
             let filtered = ui.filtered(&self.downloads, &query);
             (
+                filtered.revision,
                 Rc::clone(&filtered.indices),
                 Rc::clone(&filtered.items),
                 filtered.clearable,
@@ -595,7 +603,7 @@ impl RenderOnce for DownloadsPage {
             let handle = virtual_list::scroll_handle(key.clone());
             let all = Rc::clone(&self.downloads.items);
             let rows = virtual_list(key, &handle)
-                .items(items.iter().cloned())
+                .items_with(revision, items.len(), |ix| items[ix].clone())
                 .gap(LIST_GAP)
                 .render(|ix, _| download_card(&ctx, &all[indices[ix]]));
             div()

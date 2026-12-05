@@ -451,3 +451,27 @@ fn windows_saved_against_the_auto_hide_setting_are_counted_when_restored() {
     let (_, report, _dir) = load(&doc);
     assert_eq!(report.windows_realigned_to_auto_hide_tabs, 0);
 }
+
+#[test]
+fn a_session_the_loader_would_open_as_primary_is_usable_from_its_bytes() {
+    let doc = fixture();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    assert_eq!(
+        ardia_state::persistence::session::usable_session(&bytes),
+        Ok(11)
+    );
+    let (_, report, _dir) = load(&doc);
+    assert_eq!(report.source, SessionSource::Primary);
+    for broken in [
+        &b"not json"[..],
+        b"[]",
+        br#"{"version":99,"windows":[]}"#,
+        br#"{"version":11,"windows":"rows"}"#,
+    ] {
+        assert!(
+            ardia_state::persistence::session::usable_session(broken).is_err(),
+            "{}",
+            String::from_utf8_lossy(broken)
+        );
+    }
+}

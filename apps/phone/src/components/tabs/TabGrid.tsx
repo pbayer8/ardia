@@ -1,10 +1,10 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { haptics } from "../../state/app/haptics";
 import { Pressable, ScrollView, type ScrollViewInstance, StyleSheet, Text, View, type ViewInstance } from "react-native";
-import Animated, { FadeOut, LinearTransition, useAnimatedStyle } from "react-native-reanimated";
+import Animated, { FadeOut, LinearTransition, runOnUI, useAnimatedStyle } from "react-native-reanimated";
 import type { DeckGeometry } from "../../lib/deckGeometry";
 import { shownTone } from "../../lib/pageTone";
-import { useHeldPageTone } from "../../state/browse/deckHold";
+import { useHeldDeckPicture, useHeldPageTone } from "../../state/browse/deckHold";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
 import { display } from "../../state/search/omnibox";
 import type { BrowserTab } from "../../state/tabs/tabModels";
@@ -15,6 +15,8 @@ import { CLOSE_TAB, tabCardAccess, tabCardTitle, tabCardTitleText } from "./tabC
 import { nativeMenus } from "../ui/MenuTrigger";
 import { deckHeaderBottom } from "./DeckHeader";
 import { centredGridOffset, tabGridCloseSlot, tabGridColumns, tabGridInsets, tabGridLayout, tabGridMotion, tabGridRowHeight, tabGridStartOffset } from "./tabGridLayout";
+import { releaseLiveDeckPreview } from "../../state/browse/deckPull";
+import { deckTurn } from "../../state/browse/deckTurn";
 
 export type GridFrame = { centerX: number; centerY: number; width: number; height: number };
 
@@ -76,6 +78,7 @@ export function TabGrid({ tabs, selectedId, geometry: g, reduceMotion, shown = t
           measured.current.viewport = event.nativeEvent.layout.height;
           centre();
         }}
+        onScrollBeginDrag={() => runOnUI(releaseLiveDeckPreview)(deckTurn.live.value)}
         onContentSizeChange={(_width, height) => {
           measured.current.content = height;
           centre();
@@ -110,6 +113,7 @@ type CellProps = { tab: BrowserTab; selected: boolean; width: number; aspect: nu
 const TabGridCell = memo(function TabGridCell({ tab, selected, width, aspect, covering, onOpen, onClose }: CellProps) {
   const theme = useTheme();
   const tone = shownTone(useHeldPageTone(tab.id), tab.themeColorHex);
+  const picture = useHeldDeckPicture(tab, selected);
   const host = display(tab.url).host;
   const title = tabCardTitle(tab, host);
   const open = () => onOpen(tab.id);
@@ -145,7 +149,7 @@ const TabGridCell = memo(function TabGridCell({ tab, selected, width, aspect, co
             style={cardPress}
           >
             <Animated.View testID="tabGridFace" style={[styles.card, { width, height: width / aspect, backgroundColor: fill, boxShadow: shadowCss("card", theme.dark) }, coverStyle]}>
-              <TabFace tab={tab} title={title} host={host} tone={tone.top} roles={theme} paintedAs={`deck:${tab.id}`} />
+              <TabFace tab={tab} title={title} host={host} tone={tone.top} roles={theme} paintedAs={`deck:${tab.id}`} picture={picture} />
               {isUnseenReceived(tab) ? <ReceivedBadge cardCorner={tabsLayout.cardRadius} /> : null}
               <View
                 testID="tabGridEdge"

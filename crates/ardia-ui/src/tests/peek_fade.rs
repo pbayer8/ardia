@@ -5,6 +5,7 @@ use ardia_state::settings::SettingsPatch;
 use gpui::{AppContext as _, Bounds, Pixels, TestAppContext, VisualTestContext};
 
 use super::support::Browser;
+use super::support::MacGlass;
 
 #[derive(Debug)]
 struct Material {
@@ -108,7 +109,7 @@ fn peek_at(browser: &Browser, cx: &mut TestAppContext, shown: f32) -> Material {
 fn the_hover_sidebar_fades_as_native_glass_and_rests_on_it(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
+    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     browser.act(
         cx,

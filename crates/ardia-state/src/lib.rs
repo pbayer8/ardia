@@ -20,6 +20,7 @@ pub mod group_panel;
 pub mod group_unload;
 pub mod groups;
 pub mod history;
+pub mod host_idn;
 pub mod ids;
 pub mod import;
 pub mod json;

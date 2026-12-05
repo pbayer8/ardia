@@ -28,6 +28,8 @@ impl HostTopics {
     pub const UPDATES: HostTopics = HostTopics(1 << 9);
     pub const PICTURES: HostTopics = HostTopics(1 << 10);
     pub const MENU_CLOSED: HostTopics = HostTopics(1 << 11);
+    pub const MENU_BAR: HostTopics = HostTopics(1 << 12);
+    pub const PAGE_PRESSED: HostTopics = HostTopics(1 << 13);
     pub const ALL: HostTopics = HostTopics(u16::MAX);
 
     pub fn contains(self, other: HostTopics) -> bool {

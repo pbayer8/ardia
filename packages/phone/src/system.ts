@@ -24,6 +24,7 @@ type SystemNative = {
   labSlice?: (label: string) => void;
   hardwareKeyboardShown?: () => boolean;
   addListener(eventName: "onSystemLink", listener: (link: NativeLink) => void): Subscription;
+  addListener(eventName: "onHardwareKeyboardChange", listener: () => void): Subscription;
   initialLink(): Promise<NativeLink | null>;
   setHidesFromRecents?(hidden: boolean): Promise<boolean>;
   processStartedAt?(): number;
@@ -115,6 +116,12 @@ export function labSlice(label: string) {
 }
 
 export const hardwareKeyboardShown = () => native?.hardwareKeyboardShown?.() ?? false;
+
+export function subscribeHardwareKeyboard(onChange: () => void): () => void {
+  if (!native?.hardwareKeyboardShown) return () => undefined;
+  const subscription = native.addListener("onHardwareKeyboardChange", onChange);
+  return () => subscription.remove();
+}
 
 export function labFrameMark(label: string) {
   native?.labFrameMark?.(label);

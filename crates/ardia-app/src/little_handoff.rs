@@ -297,15 +297,14 @@ mod mac {
 
     use super::*;
     use crate::coordinator::AppCoordinator;
+    use crate::counted::main_queue::later_under;
+    use crate::counted::token;
+    use crate::main_thread::mac::{app, app_active, on_main_thread};
 
     const REGULAR_POLICY: isize = 0;
     const USER_CANCELLED: isize = 3072;
 
     static BACKGROUND: AtomicBool = AtomicBool::new(false);
-
-    fn on_main(work: impl FnOnce() + Send + 'static) {
-        crate::counted::main_queue::later_under(crate::counted::token(), Duration::ZERO, work);
-    }
 
     #[derive(Default)]
     struct Handoff {
@@ -326,19 +325,6 @@ mod mac {
             .try_with(|handoff| handoff.try_borrow_mut().ok().map(|mut h| body(&mut h)))
             .ok()
             .flatten()
-    }
-
-    fn on_main_thread() -> bool {
-        objc2::MainThreadMarker::new().is_some()
-    }
-
-    fn app() -> *mut AnyObject {
-        unsafe { msg_send![class!(NSApplication), sharedApplication] }
-    }
-
-    fn app_active() -> bool {
-        let app = app();
-        !app.is_null() && unsafe { msg_send![app, isActive] }
     }
 
     fn current_app() -> Option<Retained<AnyObject>> {
@@ -704,7 +690,7 @@ mod mac {
                         .map(|(s, _)| s.to_owned())
                         .unwrap_or_default();
                     log::info!("app link {scheme}: (background mode, not opened)");
-                    on_main(move || {
+                    later_under(token(), Duration::ZERO, move || {
                         let done = done;
                         app_link_launched(little);
                         if let Some(done) = done.0 {
@@ -722,7 +708,7 @@ mod mac {
                     let _counting = carried.enter();
                     if error.is_null() {
                         let little = little.clone();
-                        on_main(move || app_link_launched(little));
+                        later_under(token(), Duration::ZERO, move || app_link_launched(little));
                     }
                     if let Some(done) = done.0.as_ref() {
                         done.call((app, error));

@@ -42,7 +42,7 @@ test("the blocking label has one owner, which the Trusted Sites explanation and 
 
 test("Close Incognito Tabs has one owner: the deck's confirm, menus and bar, and Material's bar read incognitoWords", () => {
   assert.equal(incognitoWords.closeIncognitoTabs, "Close Incognito Tabs");
-  for (const path of ["components/tabs/TabDeck.tsx", "components/tabs/DeckBottomBar.tsx", "components/ui/MaterialBottomBar.tsx"]) {
+  for (const path of ["components/tabs/TabDeck.tsx", "components/tabs/DeckBottomBar.tsx", "components/ui/MaterialBottomBar.tsx", "components/tabs/ChromeButtons.tsx", "components/duo/DuoSidebar.tsx"]) {
     const text = source(path);
     assert.doesNotMatch(text, /Close Incognito Tabs/, path);
     assert.match(text, /incognitoWords\.closeIncognitoTabs/, path);

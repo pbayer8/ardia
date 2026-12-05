@@ -2372,3 +2372,127 @@ fn prepaint_inert_for_snapshot_reports_dropped_deferred_draws(cx: &mut TestAppCo
     .expect("draw");
     assert!(saw_dropped.get());
 }
+
+struct CachedGlassTile {
+    paints: Rc<Cell<usize>>,
+}
+
+impl Render for CachedGlassTile {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let paints = self.paints.clone();
+        div().size_full().child(
+            crate::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    paints.set(paints.get() + 1);
+                    window.paint_liquid_glass(crate::PaintLiquidGlass {
+                        id: Some(7),
+                        bounds,
+                        corner_radius: px(0.),
+                        tint: None,
+                        style: crate::LiquidGlassStyle::Regular,
+                        group_id: None,
+                        alpha: 1.,
+                        triangle: None,
+                    });
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+struct FadingCardRoot {
+    tile: Entity<CachedGlassTile>,
+    opacity: f32,
+}
+
+impl Render for FadingCardRoot {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(200.))
+                .h(px(100.))
+                .opacity(self.opacity)
+                .opacity_group()
+                .child(
+                    div().size_full().bg(rgb(0x262626)).child(
+                        self.tile
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(100.)).h(px(40.))),
+                    ),
+                ),
+        )
+    }
+}
+
+#[gpui::test]
+fn a_cached_glass_replayed_into_a_card_that_starts_fading_is_frost(cx: &mut TestAppContext) {
+    let paints = Rc::new(Cell::new(0));
+    let tile = cx.new({
+        let paints = paints.clone();
+        move |_| CachedGlassTile { paints }
+    });
+    let window = cx.open_window(size(px(400.), px(300.)), move |_, _| FadingCardRoot {
+        tile,
+        opacity: 1.,
+    });
+    let platform_window = cx.test_window(window.into());
+    platform_window.set_composites_liquid_glass(true);
+    let draw = |cx: &mut TestAppContext, opacity: f32, refresh: bool| {
+        cx.update_window(window.into(), |root, window, cx| {
+            if refresh {
+                window.set_background_appearance(crate::WindowBackgroundAppearance::LiquidGlass);
+                window.refresh();
+            }
+            root.downcast::<FadingCardRoot>()
+                .expect("root")
+                .update(cx, |root, cx| {
+                    root.opacity = opacity;
+                    cx.notify();
+                });
+            window.draw(cx).clear(cx);
+        })
+        .expect("draw");
+    };
+    let glass = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, _| {
+                let scene = &window.rendered_frame.scene;
+                let native = scene.liquid_glass_regions.len();
+                let tile = Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(100.), px(40.)),
+                }
+                .scale(window.scale_factor());
+                let frosted = scene.groups.iter().any(|group| {
+                    group
+                        .content
+                        .borrow()
+                        .quads
+                        .iter()
+                        .any(|quad| quad.bounds == tile)
+                });
+                (native, frosted)
+            })
+            .expect("read scene")
+    };
+    draw(cx, 1., true);
+    draw(cx, 1., false);
+    assert_eq!(glass(cx), (1, false), "the tile is native glass at rest");
+    let painted_at_rest = paints.get();
+    draw(cx, 0.99, false);
+    assert_eq!(
+        paints.get(),
+        painted_at_rest,
+        "only the card changed, so the tile is replayed from its cache"
+    );
+    assert_eq!(
+        glass(cx),
+        (0, true),
+        "the replayed tile is frost inside the fading card, not glass lifted beneath it"
+    );
+}

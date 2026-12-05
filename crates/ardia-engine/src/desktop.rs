@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,9 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 
 use crate::BrowserEngine;
-use crate::abi::{self, AcEngineDispatch, AcEngineSetEventSink, ServiceRoute, c_string, text_of};
+use crate::abi::{
+    self, AcEngineDispatch, AcEngineReply, AcEngineSetEventSink, ServiceRoute, c_string, text_of,
+};
 use crate::bridge_event::{
     APP_OWNED_EVENTS, DECIMAL_ID_FIELDS, MAC_ONLY_EVENTS, TAB_TOPIC_EVENTS, decode_bridge_value,
 };
@@ -46,10 +48,9 @@ pub enum HostPayload<'a> {
 }
 
 pub type Sink = Arc<dyn Fn(&str, HostPayload<'_>) + Send + Sync>;
+pub type Questions = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
 
 pub const MAX_HOST_EVENT_BYTES: usize = 4 * 1024 * 1024;
-pub const PENDING_CONFIRMATION_LIMIT: usize = 16;
-pub const WAITING_CONFIRMATION_LIMIT: usize = 256;
 pub const MAX_PROMPT_EVENT_BYTES: usize = 64 * 1024;
 pub const MAX_OFFER_EVENT_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
 
@@ -75,81 +76,11 @@ fn length_within(text: *const c_char, limit: usize) -> Option<usize> {
     (0..=limit).find(|&at| unsafe { *bytes.add(at) } == 0)
 }
 
-fn string_end(json: &[u8], mut at: usize) -> Option<usize> {
-    while at < json.len() {
-        match json[at] {
-            b'\\' => at += 2,
-            b'"' => return Some(at),
-            _ => at += 1,
-        }
-    }
-    None
-}
-
-fn skip_space(json: &[u8], mut at: usize) -> usize {
-    while json.get(at).is_some_and(u8::is_ascii_whitespace) {
-        at += 1;
-    }
-    at
-}
-
-fn top_level_event_name(json: &[u8]) -> Option<&[u8]> {
-    let (mut depth, mut at, mut expecting_key) = (0usize, 0usize, false);
-    let mut found = None;
-    let mut escaped_key = false;
-    while at < json.len() {
-        match json[at] {
-            b'"' => {
-                let end = string_end(json, at + 1)?;
-                if depth == 1 && expecting_key && json[at + 1..end].contains(&b'\\') {
-                    escaped_key = true;
-                }
-                if depth == 1 && expecting_key && &json[at + 1..end] == b"event" {
-                    let colon = skip_space(json, end + 1);
-                    if json.get(colon) != Some(&b':') {
-                        return None;
-                    }
-                    let open = skip_space(json, colon + 1);
-                    if json.get(open) != Some(&b'"') {
-                        return None;
-                    }
-                    let close = string_end(json, open + 1)?;
-                    found = Some(&json[open + 1..close]);
-                    expecting_key = false;
-                    at = close + 1;
-                    continue;
-                }
-                expecting_key = false;
-                at = end + 1;
-                continue;
-            }
-            b'{' => {
-                depth += 1;
-                expecting_key = depth == 1;
-            }
-            b'[' => depth += 1,
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            b',' => expecting_key = depth == 1,
-            _ => {}
-        }
-        at += 1;
-    }
-    if escaped_key { None } else { found }
-}
-
 fn admits(topic: &str, json: &[u8]) -> bool {
-    let limit = match topic {
-        "tab.opened" => MAX_OFFER_EVENT_BYTES,
-        "bridge"
-            if json.len() > MAX_PROMPT_EVENT_BYTES
-                && !top_level_event_name(json).is_some_and(|name| {
-                    !name.contains(&b'\\')
-                        && !PROMPT_EVENTS.iter().any(|prompt| prompt.as_bytes() == name)
-                }) =>
-        {
-            MAX_PROMPT_EVENT_BYTES
-        }
-        _ => MAX_HOST_EVENT_BYTES,
+    let limit = if topic == "tab.opened" {
+        MAX_OFFER_EVENT_BYTES
+    } else {
+        MAX_HOST_EVENT_BYTES
     };
     json.len() <= limit
 }
@@ -167,6 +98,8 @@ pub trait DesktopTransport: Send + Sync + 'static {
     ) -> Reply<SecretValue>;
     fn install_sink(&self, sink: Sink) -> EngineResult<()>;
     fn remove_sink(&self) {}
+    fn install_questions(&self, _questions: Questions) {}
+    fn remove_questions(&self) {}
     fn abandon_host_calls(&self);
     fn cancel_service_calls(&self);
     fn attach_surface(&self, _window_handle: u64) -> EngineResult<()> {
@@ -195,9 +128,18 @@ pub fn surface_status(status: i32) -> EngineResult<()> {
 }
 
 static ATTACHMENT: Mutex<Option<(u64, Sink)>> = Mutex::new(None);
+static QUESTIONER: Mutex<Option<(u64, Questions)>> = Mutex::new(None);
 static NEXT_ATTACHMENT: AtomicU64 = AtomicU64::new(1);
 static NEXT_TAB_KEY: AtomicU64 = AtomicU64::new(1);
 static NEXT_TRANSPORT: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static ANSWERING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn answering_a_question() -> bool {
+    ANSWERING.with(|depth| depth.get() > 0)
+}
 
 pub fn wire_profile_name(folder: &str) -> &str {
     if folder == "Default" {
@@ -266,6 +208,43 @@ unsafe extern "C" fn desktop_event(
     }));
 }
 
+unsafe extern "C" fn desktop_ask(
+    context: *mut c_void,
+    question: *const c_char,
+    answer: AcEngineReply,
+    answer_context: *mut c_void,
+) {
+    if question.is_null() {
+        return;
+    }
+    let installed = context as usize as u64;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let questions = QUESTIONER
+            .lock()
+            .as_ref()
+            .filter(|(current, _)| *current == installed)
+            .map(|(_, questions)| questions.clone());
+        let Some(questions) = questions else {
+            return;
+        };
+        let Some(length) = length_within(question, MAX_HOST_EVENT_BYTES) else {
+            return;
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(question.cast::<u8>(), length) };
+        let Ok(question) = serde_json::from_slice::<Value>(bytes) else {
+            return;
+        };
+        ANSWERING.with(|depth| depth.set(depth.get() + 1));
+        let answered = Finally::new(|| ANSWERING.with(|depth| depth.set(depth.get() - 1)));
+        let reply = questions(&question);
+        drop(answered);
+        let Some(reply) = reply.and_then(|reply| CString::new(reply.to_string()).ok()) else {
+            return;
+        };
+        unsafe { answer(answer_context, reply.as_ptr()) };
+    }));
+}
+
 struct NativeLink {
     owner: ThreadId,
     set_sink: SetSinkFn,
@@ -310,7 +289,7 @@ impl NativeLink {
         if id == 0 {
             return;
         }
-        if self.check().is_ok() {
+        if self.check().is_ok() && !answering_a_question() {
             unsafe { (self.set_sink)(None, std::ptr::null_mut()) };
         }
         let mut slot = ATTACHMENT.lock();
@@ -325,6 +304,7 @@ pub struct ApiTransport {
     backend: EngineBackend,
     link: NativeLink,
     instance: u64,
+    questioner: AtomicU64,
     stopped: std::sync::atomic::AtomicBool,
 }
 
@@ -384,13 +364,18 @@ impl ApiTransport {
             backend,
             link: NativeLink::here(set_sink),
             instance: NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed),
+            questioner: AtomicU64::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     fn usable(&self) -> EngineResult<()> {
         self.link.check()?;
-        if self.stopped.load(Ordering::Acquire) {
+        if answering_a_question() {
+            Err(EngineError::failed(
+                "the app called the engine while answering one of its questions",
+            ))
+        } else if self.stopped.load(Ordering::Acquire) {
             Err(EngineError::NotStarted)
         } else {
             Ok(())
@@ -406,6 +391,7 @@ impl ApiTransport {
 
 impl Drop for ApiTransport {
     fn drop(&mut self) {
+        self.remove_questions();
         self.link.detach();
         abi::abandon_host_calls(self.instance);
         abi::cancel_service_calls(self.instance);
@@ -494,6 +480,45 @@ impl DesktopTransport for ApiTransport {
 
     fn remove_sink(&self) {
         self.link.detach();
+    }
+
+    fn install_questions(&self, questions: Questions) {
+        let Some(set_handler) = self.api.set_question_handler else {
+            return;
+        };
+        if self.usable().is_err() {
+            return;
+        }
+        let installed = NEXT_ATTACHMENT.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut slot = QUESTIONER.lock();
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some((installed, questions));
+        }
+        self.questioner.store(installed, Ordering::Release);
+        unsafe { set_handler(Some(desktop_ask), installed as usize as *mut c_void) };
+    }
+
+    fn remove_questions(&self) {
+        let installed = self.questioner.swap(0, Ordering::AcqRel);
+        if installed == 0 {
+            return;
+        }
+        if self.link.check().is_ok()
+            && !answering_a_question()
+            && let Some(set_handler) = self.api.set_question_handler
+        {
+            unsafe { set_handler(None, std::ptr::null_mut()) };
+        }
+        let mut slot = QUESTIONER.lock();
+        if slot
+            .as_ref()
+            .is_some_and(|(current, _)| *current == installed)
+        {
+            *slot = None;
+        }
     }
 
     fn abandon_host_calls(&self) {
@@ -649,6 +674,10 @@ struct DesktopTab {
     frame_request: u64,
     pending_frame: Option<Rect>,
     slot_frame: Option<Rect>,
+    slot_holes: Vec<PageHole>,
+    app_places: bool,
+    slot_shown: bool,
+    slot_generation: u64,
     opener: Option<EngineTabId>,
     disposition: String,
     host_documents: u64,
@@ -658,6 +687,13 @@ struct DesktopTab {
     password_prompt: Option<PasswordPrompt>,
     password_prompts_seen: u64,
     autofill_prompt: Option<AutofillPrompt>,
+}
+
+impl DesktopTab {
+    pub(super) fn invalidate_slot_shown(&mut self) {
+        self.slot_shown = false;
+        self.slot_generation = self.slot_generation.wrapping_add(1);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -857,21 +893,10 @@ fn origin_of(url: &str) -> Option<String> {
     })
 }
 
-fn forget_closed_windows(
-    waiting: &mut std::collections::VecDeque<EngineEvent>,
-    windows: &BTreeMap<EngineWindowId, DesktopWindow>,
-) {
-    waiting.retain(|held| {
-        held.window()
-            .is_some_and(|window| windows.contains_key(&window))
-    });
-}
-
 struct DesktopShared {
     bus: EventBus,
     policy: RwLock<Arc<dyn HostPolicy>>,
     state: Mutex<DesktopState>,
-    waiting_confirmations: Mutex<std::collections::VecDeque<EngineEvent>>,
     rejected: AtomicU64,
 }
 
@@ -958,6 +983,46 @@ impl DesktopShared {
         log::debug!("dropped a message from the desktop host: {why}");
     }
 
+    fn answer(&self, question: &Value) -> Option<Value> {
+        let Value::Object(question) = question else {
+            return None;
+        };
+        if question.get("question").and_then(Value::as_str) == Some("holdsTerminate") {
+            return None;
+        }
+        let mut question = question.clone();
+        {
+            let state = self.state.try_lock()?;
+            let tab = match question.remove("tab") {
+                None | Some(Value::Null) => None,
+                Some(key) => Some(*state.keys.get(key.as_str()?)?),
+            };
+            let window = match question.remove("window") {
+                None | Some(Value::Null) => None,
+                Some(handle) => {
+                    let native = handle.as_str()?.parse::<u64>().ok()?;
+                    let (id, _) = state
+                        .windows
+                        .iter()
+                        .find(|(_, window)| window.native == native)?;
+                    Some(*id)
+                }
+            };
+            if let Some(tab) = tab {
+                question.insert("tab".into(), json!(tab.get()));
+            }
+            if let Some(window) = window {
+                question.insert("window".into(), json!(window.get()));
+            }
+        }
+        let policy = self.policy.read().clone();
+        crate::policy::answer(
+            &*policy,
+            &|| self.bus.has_subscribers(),
+            &Value::Object(question),
+        )
+    }
+
     fn deliver(&self, topic: &str, payload: HostPayload<'_>) {
         let json = match payload {
             HostPayload::Json(json) if admits(topic, json.as_bytes()) => json,
@@ -982,7 +1047,6 @@ impl DesktopShared {
             }
             _ => self.bus.publish(abi::decode_service_event(topic, json)),
         }
-        self.release_waiting_confirmations();
     }
 
     fn deliver_relaunch(&self, json: &str) {
@@ -1009,7 +1073,6 @@ impl DesktopShared {
         {
             return self.reject("an event the bridge topic doesn't carry on desktop");
         }
-        let confirmation = name == "confirmCloseWithDownloads";
         if name == "menuCommand" {
             let terminate = matches!(
                 event.get("command").and_then(Value::as_str),
@@ -1097,69 +1160,11 @@ impl DesktopShared {
             return self.reject("a bridge event naming a tab with another window or profile");
         }
         match decode_bridge_value(&Value::Object(event)) {
-            Some(decoded) if confirmation && self.must_wait_for_a_slot(&decoded) => {
-                self.hold_confirmation(decoded);
-            }
             Some(mut decoded) => {
                 self.remember_prompt(&mut decoded);
                 self.bus.publish(decoded);
             }
             None => self.reject("a bridge event its decoder refused"),
-        }
-    }
-
-    fn must_wait_for_a_slot(&self, event: &EngineEvent) -> bool {
-        let EngineEvent::ConfirmCloseWithDownloads { request, .. } = event else {
-            return false;
-        };
-        if self
-            .bus
-            .has_open_prompt(&PromptKey::CloseWithDownloads(*request))
-        {
-            return false;
-        }
-        self.bus.open_confirmations() >= PENDING_CONFIRMATION_LIMIT
-            || !self.waiting_confirmations.lock().is_empty()
-    }
-
-    fn hold_confirmation(&self, event: EngineEvent) {
-        let EngineEvent::ConfirmCloseWithDownloads { request, .. } = &event else {
-            return;
-        };
-        let state = self.state.lock();
-        let mut waiting = self.waiting_confirmations.lock();
-        forget_closed_windows(&mut waiting, &state.windows);
-        drop(state);
-        let same_request = waiting.iter().position(|held| {
-            matches!(held, EngineEvent::ConfirmCloseWithDownloads { request: other, .. } if other == request)
-        });
-        match same_request {
-            Some(at) => waiting[at] = event,
-            None if waiting.len() >= WAITING_CONFIRMATION_LIMIT => {
-                drop(waiting);
-                self.reject("too many download confirmations waiting for a slot");
-            }
-            None => waiting.push_back(event),
-        }
-    }
-
-    fn release_waiting_confirmations(&self) {
-        loop {
-            let next = {
-                let state = self.state.lock();
-                let mut waiting = self.waiting_confirmations.lock();
-                forget_closed_windows(&mut waiting, &state.windows);
-                drop(state);
-                if waiting.is_empty() || self.bus.open_confirmations() >= PENDING_CONFIRMATION_LIMIT
-                {
-                    return;
-                }
-                waiting.pop_front()
-            };
-            let Some(next) = next else {
-                return;
-            };
-            self.bus.publish(next);
         }
     }
 
@@ -1216,7 +1221,7 @@ impl DesktopShared {
             Some(_) => return self.reject("a tab offer whose profile isn't a name"),
         };
         let opener = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             let Some(profile_id) = state.profile_id(&profile) else {
                 drop(state);
                 return self.reject("a tab offer in a profile the app never loaded");
@@ -1228,6 +1233,28 @@ impl DesktopShared {
             {
                 drop(state);
                 return self.reject("a tab offer whose opener is in another profile");
+            }
+            if flag("foreground") {
+                let target_window = opener
+                    .and_then(|tab| state.tabs.get(&tab))
+                    .and_then(|tab| tab.window)
+                    .or_else(|| {
+                        let parent = text("parent").parse::<u64>().ok().filter(|id| *id != 0)?;
+                        state
+                            .windows
+                            .iter()
+                            .find(|(_, entry)| entry.native == parent)
+                            .map(|(window, _)| *window)
+                    });
+                if let Some(window) = target_window {
+                    for tab in state
+                        .tabs
+                        .values_mut()
+                        .filter(|tab| tab.window == Some(window))
+                    {
+                        tab.invalidate_slot_shown();
+                    }
+                }
             }
             opener
         };
@@ -1568,6 +1595,9 @@ impl DesktopShared {
             if !state.is_current(tab, request, visible) {
                 return;
             }
+            if !visible && let Some(entry) = state.tabs.get_mut(&tab) {
+                entry.invalidate_slot_shown();
+            }
             let Some(window) = state.tabs.get(&tab).and_then(|entry| entry.window) else {
                 return;
             };
@@ -1606,6 +1636,7 @@ impl<T: DesktopTransport> Drop for DesktopEngine<T> {
         let _abandoned = Finally::new(|| self.transport.abandon_host_calls());
         if self.on_owner().is_ok() {
             let _detached = Finally::new(|| self.transport.remove_sink());
+            let _unasked = Finally::new(|| self.transport.remove_questions());
             let open: Vec<(String, u64)> = {
                 let mut state = self.shared.state.lock();
                 state.keys.clear();
@@ -1643,10 +1674,26 @@ fn show_args(key: &str, frame: Option<Rect>) -> Value {
     args
 }
 
-fn slot_args(key: &str, frame: Option<Rect>) -> Value {
+fn slot_args(key: &str, frame: Option<Rect>, holes: &[PageHole]) -> Value {
     let mut args = show_args(key, frame);
     if frame.is_some() {
         args["unit"] = json!("px");
+        let cut: Vec<Value> = holes
+            .iter()
+            .filter(|hole| hole.is_valid())
+            .map(|hole| {
+                json!([
+                    hole.frame.x,
+                    hole.frame.y,
+                    hole.frame.width,
+                    hole.frame.height,
+                    hole.radius
+                ])
+            })
+            .collect();
+        if !cut.is_empty() {
+            args["holes"] = Value::Array(cut);
+        }
     }
     args
 }
@@ -1661,7 +1708,6 @@ impl<T: DesktopTransport> DesktopEngine<T> {
             bus,
             policy: RwLock::new(Arc::new(DefaultPolicy::new())),
             state: Mutex::new(DesktopState::default()),
-            waiting_confirmations: Mutex::new(std::collections::VecDeque::new()),
             rejected: AtomicU64::new(0),
         });
         let weak: Weak<DesktopShared> = Arc::downgrade(&shared);
@@ -1670,6 +1716,14 @@ impl<T: DesktopTransport> DesktopEngine<T> {
                 shared.deliver(topic, payload);
             }
         }))?;
+        let weak: Weak<DesktopShared> = Arc::downgrade(&shared);
+        let owner = std::thread::current().id();
+        transport.install_questions(Arc::new(move |question| {
+            if std::thread::current().id() != owner {
+                return None;
+            }
+            weak.upgrade()?.answer(question)
+        }));
         Ok(Self {
             shared,
             transport: Arc::new(transport),
@@ -1706,6 +1760,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         if self.on_owner().is_err() {
             return;
         }
+        self.transport.remove_questions();
         self.transport.remove_sink();
         let attached: Vec<u64> = {
             let mut state = self.shared.state.lock();
@@ -1776,6 +1831,9 @@ impl<T: DesktopTransport> DesktopEngine<T> {
                 .request_visibility(tab, frame.is_some())
                 .expect("checked above");
             let entry = state.tabs.get_mut(&tab).expect("checked above");
+            if frame.is_none() {
+                entry.invalidate_slot_shown();
+            }
             if let Phase::Opening { close, .. } = entry.phase {
                 if frame.is_some() {
                     entry.pending_frame = frame;
@@ -2061,7 +2119,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
             state.tabs.get(&tab).and_then(|entry| {
                 entry
                     .slot_frame
-                    .map(|frame| slot_args(key, Some(frame)))
+                    .map(|frame| slot_args(key, Some(frame), &entry.slot_holes))
                     .or_else(|| entry.frame.map(|frame| show_args(key, Some(frame))))
             })
         };
@@ -2112,7 +2170,6 @@ impl<T: DesktopTransport> DesktopEngine<T> {
             }
         }
         self.shared.bus.settle_prompt(&prompt);
-        self.shared.release_waiting_confirmations();
         Ok(())
     }
 
@@ -2513,7 +2570,6 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
                 self.shared
                     .bus
                     .publish(EngineEvent::WindowClosed { window });
-                self.shared.release_waiting_confirmations();
                 failed.map_or(Ok(()), Err)
             }
             WindowCommand::PrepareProfile { profile } => {
@@ -2584,6 +2640,8 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         }
         if let Some(entry) = self.shared.state.lock().tabs.get_mut(&tab) {
             entry.moving_to = Some(window);
+            entry.app_places = false;
+            entry.invalidate_slot_shown();
         }
         let moved = self.sync("tab.create", json!({ "key": key }), native);
         if let Some(entry) = self.shared.state.lock().tabs.get_mut(&tab) {
@@ -2635,6 +2693,9 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
             if let Some(entry) = state.tabs.get_mut(&tab) {
                 entry.window = Some(window);
                 entry.slot_frame = None;
+                entry.slot_holes.clear();
+                entry.app_places = false;
+                entry.invalidate_slot_shown();
             }
             state.request_visibility(tab, false);
             if let Some(entry) = state.windows.get_mut(&window) {
@@ -2707,8 +2768,15 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
 
     fn native_view_handle(&self, tab: EngineTabId) -> EngineResult<NativeView> {
         self.shared.state.lock().tab(tab)?;
-        self.native_view_op(tab, 0)?
-            .ok_or_else(|| EngineError::failed("the tab has no page view yet"))
+        let view = self
+            .native_view_op(tab, 0)?
+            .ok_or_else(|| EngineError::failed("the tab has no page view yet"))?;
+        if self.transport.backend() == EngineBackend::Linux
+            && let Some(entry) = self.shared.state.lock().tabs.get_mut(&tab)
+        {
+            entry.app_places = true;
+        }
+        Ok(view)
     }
 
     fn devtools_view_handle(&self, tab: EngineTabId) -> EngineResult<Option<NativeView>> {
@@ -2846,6 +2914,7 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
                                 .map_or(0, |w| w.native)
                         };
                         let entry = state.tabs.get_mut(&tab).expect("checked above");
+                        entry.invalidate_slot_shown();
                         if let Phase::Opening { close, .. } = entry.phase {
                             entry.phase = Phase::Opening { close, show: false };
                             return Ok(());
@@ -2971,6 +3040,7 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         window: EngineWindowId,
         tab: EngineTabId,
         frame: Option<Rect>,
+        holes: &[PageHole],
     ) -> EngineResult<()> {
         self.on_owner()?;
         if frame.is_some_and(|frame| !frame.is_valid() || frame.width <= 0.0 || frame.height <= 0.0)
@@ -2979,15 +3049,29 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
                 "the page slot must be finite and nonempty",
             ));
         }
-        let (key, native) = {
-            let state = self.shared.state.lock();
+        let (key, native, generation) = {
+            let mut state = self.shared.state.lock();
             let entry = state.live_tab(tab)?;
             if entry.window != Some(window) {
                 return Err(EngineError::UnknownTab(tab));
             }
-            (entry.key.clone(), state.window(window)?.native)
+            let only_moved = frame.is_some()
+                && entry.app_places
+                && entry.slot_shown
+                && entry.slot_frame.is_some()
+                && entry.slot_holes == holes;
+            let key = entry.key.clone();
+            let generation = entry.slot_generation;
+            let native = state.window(window)?.native;
+            if only_moved {
+                if let Some(entry) = state.tabs.get_mut(&tab) {
+                    entry.slot_frame = frame;
+                }
+                return Ok(());
+            }
+            (key, native, generation)
         };
-        let answer = self.sync("tab.show", slot_args(&key, frame), native)?;
+        let answer = self.sync("tab.show", slot_args(&key, frame, holes), native)?;
         acknowledged("tab.show", &answer)?;
         let mut state = self.shared.state.lock();
         if let Some(entry) = state
@@ -2996,6 +3080,15 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
             .filter(|entry| entry.window == Some(window))
         {
             entry.slot_frame = frame;
+            if frame.is_some() {
+                if entry.slot_generation == generation {
+                    entry.slot_shown = true;
+                }
+                entry.slot_holes = holes.to_vec();
+            } else {
+                entry.invalidate_slot_shown();
+                entry.slot_holes = Vec::new();
+            }
         }
         if frame.is_none()
             && let Some(window) = state.windows.get_mut(&window)
@@ -3122,13 +3215,24 @@ mod tests {
         bad_replies: Mutex<Vec<String>>,
         replies_once: Mutex<Vec<(String, Value)>>,
         during: Mutex<Option<(String, Value)>>,
+        during_topic: Mutex<Option<(String, String, Value)>>,
+        linux: Mutex<bool>,
+        v2: Mutex<bool>,
     }
 
     struct FakeTransport(Arc<FakeHost>);
 
     impl DesktopTransport for FakeTransport {
         fn backend(&self) -> EngineBackend {
-            EngineBackend::Windows
+            if *self.0.linux.lock() {
+                EngineBackend::Linux
+            } else {
+                EngineBackend::Windows
+            }
+        }
+
+        fn speaks_v2(&self) -> bool {
+            *self.0.v2.lock()
         }
 
         fn has_host_calls(&self) -> bool {
@@ -3183,6 +3287,18 @@ mod tests {
             if let Some((_, event)) = during {
                 let sink = self.0.sink.lock().clone().unwrap();
                 sink("bridge", HostPayload::Json(&event.to_string()));
+            }
+            let during_topic = {
+                let mut during = self.0.during_topic.lock();
+                during
+                    .as_ref()
+                    .is_some_and(|(on, _, _)| on == verb)
+                    .then(|| during.take())
+                    .flatten()
+            };
+            if let Some((_, topic, event)) = during_topic {
+                let sink = self.0.sink.lock().clone().unwrap();
+                sink(&topic, HostPayload::Json(&event.to_string()));
             }
             let bad = {
                 let mut bad = self.0.bad_replies.lock();
@@ -3474,7 +3590,7 @@ mod tests {
         ];
         let events = engine.subscribe();
         for (tab, frame) in frames {
-            engine.set_tab_slot(window, tab, Some(frame)).unwrap();
+            engine.set_tab_slot(window, tab, Some(frame), &[]).unwrap();
         }
         assert!(
             !events
@@ -3492,15 +3608,130 @@ mod tests {
         };
         assert_eq!(
             shows(),
-            frames.map(|(tab, frame)| slot_args(&key_of(&engine, tab), Some(frame)))
+            frames.map(|(tab, frame)| slot_args(&key_of(&engine, tab), Some(frame), &[]))
         );
         assert_eq!(shows()[0]["unit"], json!("px"));
+        assert!(shows()[0].get("holes").is_none());
         engine.activate_tab(window, right).unwrap();
         assert_eq!(shows().len(), 2);
-        engine.set_tab_slot(window, left, None).unwrap();
+        engine.set_tab_slot(window, left, None, &[]).unwrap();
         assert_eq!(
             shows().last(),
             Some(&json!({"key": key_of(&engine, left), "visible": false}))
+        );
+    }
+
+    #[test]
+    fn a_linux_page_the_app_places_moves_without_a_tab_show_per_frame() {
+        for linux in [true, false] {
+            let (engine, host, window, profile) = desktop();
+            *host.linux.lock() = linux;
+            *host.v2.lock() = true;
+            host.replies
+                .lock()
+                .insert("tab.op:".into(), json!({ "handle": "4660" }));
+            let tab = open(&engine, window, profile, true);
+            let shows = || {
+                host.calls
+                    .lock()
+                    .iter()
+                    .filter(|(verb, _, _)| verb == "tab.show")
+                    .count()
+            };
+            engine
+                .set_tab_slot(window, tab, Some(Rect::new(0.0, 0.0, 400.0, 600.0)), &[])
+                .unwrap();
+            engine.native_view_handle(tab).unwrap();
+            let before = shows();
+            for step in 1..=30 {
+                let x = f64::from(step) * 4.0;
+                engine
+                    .set_tab_slot(window, tab, Some(Rect::new(x, 0.0, 400.0 - x, 600.0)), &[])
+                    .unwrap();
+            }
+            let moved = shows() - before;
+            if linux {
+                assert_eq!(
+                    moved, 0,
+                    "the app moves the page itself, so the engine isn't asked each frame"
+                );
+            } else {
+                assert_eq!(
+                    moved, 30,
+                    "Windows places pages from the slot, so every frame is sent"
+                );
+            }
+            BrowserEngine::note_shown(&engine, tab, false).unwrap();
+            let hidden = shows();
+            engine
+                .set_tab_slot(window, tab, Some(Rect::new(8.0, 0.0, 392.0, 600.0)), &[])
+                .unwrap();
+            assert_eq!(
+                shows(),
+                hidden + 1,
+                "after the page was hidden, the next slot shows it again"
+            );
+            let before_offer = shows();
+            send(
+                &host,
+                "tab.opened",
+                json!({ "adopt": "offered:77", "url": "https://linked.test/", "foreground": true, "opener": key_of(&engine, tab) }),
+            );
+            engine
+                .set_tab_slot(window, tab, Some(Rect::new(12.0, 0.0, 388.0, 600.0)), &[])
+                .unwrap();
+            assert_eq!(
+                shows(),
+                before_offer + 1,
+                "a foreground tab opened natively can take the browser, so the next slot shows this one again"
+            );
+            engine.set_tab_slot(window, tab, None, &[]).unwrap();
+            let hidden = shows();
+            engine
+                .set_tab_slot(window, tab, Some(Rect::new(0.0, 0.0, 400.0, 600.0)), &[])
+                .unwrap();
+            assert_eq!(
+                shows(),
+                hidden + 1,
+                "showing it again after a hide always asks the engine"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_page_slots_cut_holes_for_ui_drawn_over_the_page() {
+        let (engine, host, window, profile) = desktop();
+        let tab = open(&engine, window, profile, true);
+        let frame = Rect::new(189.0, 62.0, 800.0, 601.0);
+        let menu = PageHole::new(Rect::new(170.0, 300.0, 240.0, 320.0), 12.0);
+        let bar = PageHole::new(Rect::new(300.0, 120.0, 600.0, 48.0), 0.0);
+        let empty = PageHole::new(Rect::new(10.0, 10.0, 0.0, 40.0), 0.0);
+        let broken = PageHole::new(Rect::new(f64::NAN, 10.0, 20.0, 40.0), 0.0);
+        engine
+            .set_tab_slot(window, tab, Some(frame), &[menu, empty, broken, bar])
+            .unwrap();
+        let last_show = || {
+            host.calls
+                .lock()
+                .iter()
+                .rev()
+                .find(|(verb, _, _)| verb == "tab.show")
+                .map(|(_, args, _)| args.clone())
+                .unwrap()
+        };
+        let shown = last_show();
+        assert_eq!(shown["unit"], json!("px"));
+        assert_eq!(
+            shown["holes"],
+            json!([
+                [170.0, 300.0, 240.0, 320.0, 12.0],
+                [300.0, 120.0, 600.0, 48.0, 0.0]
+            ])
+        );
+        engine.set_tab_slot(window, tab, None, &[menu]).unwrap();
+        assert_eq!(
+            last_show(),
+            json!({"key": key_of(&engine, tab), "visible": false})
         );
     }
 
@@ -4391,90 +4622,36 @@ mod tests {
     }
 
     #[test]
-    fn download_confirmations_past_the_pending_limit_wait_for_a_slot() {
+    fn a_download_confirmation_is_answered_once_and_never_after_its_window_closes() {
         let (engine, host, window, _) = desktop();
+        let second = engine
+            .attach_window(NativeWindowHandle(0x6000 as *mut c_void))
+            .unwrap();
         let events = engine.subscribe();
-        let confirm = |request: u64, count: u64| {
+        let confirm = |handle: &str, request: u64| {
             send(
                 &host,
                 "bridge",
-                json!({ "event": "confirmCloseWithDownloads", "windowHandle": "20480", "count": count, "request": request.to_string() }),
+                json!({ "event": "confirmCloseWithDownloads", "windowHandle": handle, "count": 1, "request": request.to_string() }),
             );
         };
-        let limit = PENDING_CONFIRMATION_LIMIT as u64;
-        for request in 0..limit + 3 {
-            confirm(request, 1);
-        }
-        assert_eq!(events.drain().len(), PENDING_CONFIRMATION_LIMIT);
-        assert_eq!(
-            engine.events().open_prompts().len(),
-            PENDING_CONFIRMATION_LIMIT
-        );
-        assert_eq!(engine.rejected_host_input(), 0, "nothing is dropped");
-        confirm(0, 2);
-        confirm(limit + 1, 5);
+        confirm("20480", 1 << 40);
+        confirm("24576", 7);
         assert_eq!(
             events.drain(),
-            vec![EngineEvent::ConfirmCloseWithDownloads {
-                window,
-                count: 2,
-                request: 0
-            }],
-            "an update to a confirmation already open still arrives, and one still waiting stays waiting"
+            vec![
+                EngineEvent::ConfirmCloseWithDownloads {
+                    window,
+                    count: 1,
+                    request: 1 << 40
+                },
+                EngineEvent::ConfirmCloseWithDownloads {
+                    window: second,
+                    count: 1,
+                    request: 7
+                },
+            ]
         );
-        engine.resolve_close_with_downloads(0, true).unwrap();
-        assert_eq!(
-            events.drain(),
-            vec![EngineEvent::ConfirmCloseWithDownloads {
-                window,
-                count: 1,
-                request: limit
-            }],
-            "the freed slot takes the oldest waiting request"
-        );
-        engine.resolve_close_with_downloads(1, true).unwrap();
-        assert_eq!(
-            events.drain(),
-            vec![EngineEvent::ConfirmCloseWithDownloads {
-                window,
-                count: 5,
-                request: limit + 1
-            }],
-            "a waiting request arrives with its latest update"
-        );
-        for request in 0..WAITING_CONFIRMATION_LIMIT as u64 {
-            confirm(request + (1 << 40), 1);
-        }
-        assert_eq!(
-            engine.rejected_host_input(),
-            1,
-            "past the waiting limit a request is dropped and counted"
-        );
-        engine.window_command(window, WindowCommand::Close).unwrap();
-        assert!(
-            events
-                .drain()
-                .iter()
-                .all(|event| !matches!(event, EngineEvent::ConfirmCloseWithDownloads { .. })),
-            "requests for a closed window are never published"
-        );
-    }
-
-    #[test]
-    fn answering_a_download_confirmation_frees_its_slot() {
-        let (engine, host, window, _) = desktop();
-        let events = engine.subscribe();
-        let confirm = |request: u64| {
-            send(
-                &host,
-                "bridge",
-                json!({ "event": "confirmCloseWithDownloads", "windowHandle": "20480", "count": 1, "request": request.to_string() }),
-            );
-        };
-        for request in 0..PENDING_CONFIRMATION_LIMIT as u64 {
-            confirm(request + (1 << 40));
-        }
-        events.drain();
         engine.resolve_close_with_downloads(1 << 40, true).unwrap();
         let (verb, args, _) = host.calls.lock().last().cloned().unwrap();
         assert_eq!(verb, "engine.op");
@@ -4482,24 +4659,16 @@ mod tests {
             args,
             json!({ "op": "resolveCloseWithDownloads", "request": "1099511627776", "closeAnyway": true })
         );
-        confirm(7);
-        assert_eq!(
-            events.drain(),
-            vec![EngineEvent::ConfirmCloseWithDownloads {
-                window,
-                count: 1,
-                request: 7
-            }],
-            "the answered confirmation's slot takes the next one"
-        );
+        engine.window_command(second, WindowCommand::Close).unwrap();
         let calls = host.calls.lock().len();
         engine.resolve_close_with_downloads(1 << 40, false).unwrap();
+        engine.resolve_close_with_downloads(7, true).unwrap();
         assert_eq!(
             host.calls.lock().len(),
             calls,
-            "an answered confirmation isn't answered twice"
+            "neither an answered confirmation nor one for a closed window is answered"
         );
-        assert_eq!(engine.rejected_host_input(), 1);
+        assert_eq!(engine.rejected_host_input(), 2);
     }
 
     #[test]
@@ -4951,46 +5120,6 @@ mod tests {
     }
 
     #[test]
-    fn waiting_confirmations_for_a_closed_window_free_the_waiting_queue() {
-        let (engine, host, _, _) = desktop();
-        let second = engine
-            .attach_window(NativeWindowHandle(0x6000 as *mut c_void))
-            .unwrap();
-        engine
-            .attach_window(NativeWindowHandle(0x7000 as *mut c_void))
-            .unwrap();
-        let confirm = |handle: &str, request: u64| {
-            send(
-                &host,
-                "bridge",
-                json!({ "event": "confirmCloseWithDownloads", "windowHandle": handle, "count": 1, "request": request.to_string() }),
-            );
-        };
-        for request in 0..PENDING_CONFIRMATION_LIMIT as u64 {
-            confirm("20480", request);
-        }
-        for request in 0..WAITING_CONFIRMATION_LIMIT as u64 {
-            confirm("24576", request + 1000);
-        }
-        engine.window_command(second, WindowCommand::Close).unwrap();
-        let events = engine.subscribe();
-        confirm("28672", 5000);
-        assert_eq!(
-            engine.rejected_host_input(),
-            0,
-            "requests for a closed window never hold a waiting place"
-        );
-        engine.resolve_close_with_downloads(0, true).unwrap();
-        assert!(
-            events.drain().iter().any(|event| matches!(
-                event,
-                EngineEvent::ConfirmCloseWithDownloads { request: 5000, .. }
-            )),
-            "the live window's request takes the freed slot"
-        );
-    }
-
-    #[test]
     fn an_autofill_prompt_without_its_id_is_dropped() {
         let (engine, host, window, profile) = desktop();
         let tab = open(&engine, window, profile, true);
@@ -5076,6 +5205,111 @@ mod tests {
         );
         assert!(events.drain().is_empty());
         assert_eq!(engine.rejected_host_input(), 1);
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_next_slot_to_show_the_page_again() {
+        let (engine, host, window, profile) = desktop();
+        *host.linux.lock() = true;
+        *host.v2.lock() = true;
+        host.replies
+            .lock()
+            .insert("tab.op:".into(), json!({ "handle": "4660" }));
+        let other = engine
+            .attach_window(NativeWindowHandle(0x6000 as *mut c_void))
+            .unwrap();
+        let tab = open(&engine, window, profile, true);
+        engine
+            .set_tab_slot(window, tab, Some(Rect::new(0.0, 0.0, 400.0, 600.0)), &[])
+            .unwrap();
+        engine.native_view_handle(tab).unwrap();
+        host.bad_replies.lock().push("tab.create".into());
+        assert!(engine.adopt_tab(other, tab).is_err());
+        host.bad_replies.lock().clear();
+        let shows = || {
+            host.calls
+                .lock()
+                .iter()
+                .filter(|(verb, _, _)| verb == "tab.show")
+                .count()
+        };
+        let before = shows();
+        engine
+            .set_tab_slot(window, tab, Some(Rect::new(4.0, 0.0, 396.0, 600.0)), &[])
+            .unwrap();
+        assert_eq!(
+            shows(),
+            before + 1,
+            "after a move that was put back, the next slot asks the engine to show the page"
+        );
+    }
+
+    #[test]
+    fn a_foreground_offer_during_tab_show_keeps_the_next_slot_from_skipping() {
+        let (engine, host, window, profile) = desktop();
+        *host.linux.lock() = true;
+        *host.v2.lock() = true;
+        host.replies
+            .lock()
+            .insert("tab.op:".into(), json!({ "handle": "4660" }));
+        let tab = open(&engine, window, profile, true);
+        engine.native_view_handle(tab).unwrap();
+        *host.during_topic.lock() = Some((
+            "tab.show".into(),
+            "tab.opened".into(),
+            json!({
+                "adopt": "offered:88",
+                "url": "https://linked.test/",
+                "foreground": true,
+                "opener": key_of(&engine, tab),
+            }),
+        ));
+        engine
+            .set_tab_slot(window, tab, Some(Rect::new(0.0, 0.0, 400.0, 600.0)), &[])
+            .unwrap();
+        let shows = || {
+            host.calls
+                .lock()
+                .iter()
+                .filter(|(verb, _, _)| verb == "tab.show")
+                .count()
+        };
+        let after_first = shows();
+        engine
+            .set_tab_slot(window, tab, Some(Rect::new(10.0, 0.0, 390.0, 600.0)), &[])
+            .unwrap();
+        assert_eq!(
+            shows(),
+            after_first + 1,
+            "an offer that arrived during tab.show must not be overwritten by its acknowledgement"
+        );
+        let after_recovery = shows();
+        engine
+            .set_tab_slot(window, tab, Some(Rect::new(20.0, 0.0, 380.0, 600.0)), &[])
+            .unwrap();
+        assert_eq!(
+            shows(),
+            after_recovery,
+            "once a clean tab.show completes, frame-only moves skip again"
+        );
+        send(
+            &host,
+            "tab.opened",
+            json!({
+                "adopt": "offered:89",
+                "url": "https://parent-only.test/",
+                "foreground": true,
+                "parent": "20480",
+            }),
+        );
+        engine
+            .set_tab_slot(window, tab, Some(Rect::new(24.0, 0.0, 376.0, 600.0)), &[])
+            .unwrap();
+        assert_eq!(
+            shows(),
+            after_recovery + 1,
+            "a foreground offer matched by parent window also ends the frame-only skip"
+        );
     }
 
     #[test]
@@ -5300,66 +5534,11 @@ mod tests {
     }
 
     #[test]
-    fn per_kind_limits_apply_before_the_payload_is_copied() {
+    fn oversized_prompts_and_offers_from_the_engine_are_dropped() {
         let prompt = format!(
             "{{\"request\":{{\"note\":\"{}\"}},\"event\":\"permissionRequest\"}}",
             "x".repeat(MAX_PROMPT_EVENT_BYTES)
         );
-        assert!(
-            !admits("bridge", prompt.as_bytes()),
-            "the name is found after the payload"
-        );
-        let nested = format!(
-            "{{\"event\":\"pageMessage\",\"payload\":{{\"event\":\"permissionRequest\"}},\"json\":\"{}\"}}",
-            "x".repeat(MAX_PROMPT_EVENT_BYTES)
-        );
-        assert!(
-            admits("bridge", nested.as_bytes()),
-            "only the top-level name counts"
-        );
-        let quoted = format!(
-            "{{\"json\":\"\\\"event\\\":\\\"permissionRequest\\\"{}\",\"event\":\"pageMessage\"}}",
-            "x".repeat(MAX_PROMPT_EVENT_BYTES)
-        );
-        assert!(
-            admits("bridge", quoted.as_bytes()),
-            "a name inside a string doesn't count"
-        );
-        let escaped = format!(
-            "{{\"event\":\"perm\\u0069ssionRequest\",\"request\":{{\"note\":\"{}\"}}}}",
-            "x".repeat(MAX_PROMPT_EVENT_BYTES)
-        );
-        assert!(
-            !admits("bridge", escaped.as_bytes()),
-            "an escaped name gets the prompt limit"
-        );
-        let unnamed = format!(
-            "{{\"\\u0065vent\":\"permissionRequest\",\"x\":\"{}\"}}",
-            "x".repeat(MAX_PROMPT_EVENT_BYTES)
-        );
-        assert!(
-            !admits("bridge", unnamed.as_bytes()),
-            "a large event with no plain name gets the prompt limit"
-        );
-        let duplicated = format!(
-            "{{\"event\":\"pageMessage\",\"x\":\"{}\",\"event\":\"permissionRequest\"}}",
-            "x".repeat(MAX_PROMPT_EVENT_BYTES)
-        );
-        assert!(
-            !admits("bridge", duplicated.as_bytes()),
-            "the last name counts, as the decoder reads it"
-        );
-        let respelled = format!(
-            "{{\"event\":\"pageMessage\",\"x\":\"{}\",\"\\u0065vent\":\"permissionRequest\"}}",
-            "x".repeat(MAX_PROMPT_EVENT_BYTES)
-        );
-        assert!(
-            !admits("bridge", respelled.as_bytes()),
-            "an escaped key may respell the name, so the prompt limit applies"
-        );
-        let offer = vec![b'x'; MAX_OFFER_EVENT_BYTES + 1];
-        assert!(!admits("tab.opened", &offer));
-        assert!(admits("engine", &offer));
         let _attached = ATTACHING.lock();
         let good = table(
             ARDIA_ENGINE_API_VERSION,

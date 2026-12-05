@@ -70,9 +70,9 @@ export function destinationStandsIn(liftedId: string, shownId: string, previewSh
   return previewShown > 0 && liftedId !== "" && liftedId !== shownId;
 }
 
-type DestinationState = { prepared: string | null; arriving: string | null; cover: string | null; spent: Readonly<Record<string, number>> };
+type DestinationState = { prepared: string | null; arriving: string | null; cover: string | null; cardWidth: number | null; spent: Readonly<Record<string, number>> };
 
-export const useDestination = create<DestinationState>()(() => ({ prepared: null, arriving: null, cover: null, spent: {} }));
+export const useDestination = create<DestinationState>()(() => ({ prepared: null, arriving: null, cover: null, cardWidth: null, spent: {} }));
 
 const spentAfter = (spent: Readonly<Record<string, number>>, id: string | null) => (id === null ? spent : { ...spent, [id]: (spent[id] ?? 0) + 1 });
 
@@ -132,7 +132,7 @@ export function prepareDestination(id: string) {
     stopWaiting();
     destination.cover.value = { id: "", name: "" };
   }
-  useDestination.setState({ prepared: id, arriving: null, cover: null, spent: spentAfter(now.spent, now.arriving) });
+  useDestination.setState({ prepared: id, arriving: null, cover: null, cardWidth: null, spent: spentAfter(now.spent, now.arriving) });
 }
 
 let coverSeq = 0;
@@ -171,14 +171,14 @@ export function routeBarToDestination(shownId: string, action: BarAction): boole
 
 export const takeDestinationAction = (id: string): BarAction | null => takeBarAction(deckScope(destination.turn.value), id);
 
-export function arriveFromDeck(id: string, held: BarAction | null = null) {
+export function arriveFromDeck(id: string, held: BarAction | null, cardWidth: number) {
   stopWaiting();
   if (held && currentTabs().selectedId === id) commitBarAction(id, held);
   coverSeq += 1;
   const cover = `${DESTINATION_COVER_ID}-${coverSeq}`;
   runOnUI(bindArrival)(id, cover);
   const replaced = useDestination.getState().arriving;
-  useDestination.setState((now) => ({ prepared: id, arriving: id, cover, spent: replaced !== null && replaced !== id ? spentAfter(now.spent, replaced) : now.spent }));
+  useDestination.setState((now) => ({ prepared: id, arriving: id, cover, cardWidth, spent: replaced !== null && replaced !== id ? spentAfter(now.spent, replaced) : now.spent }));
   destination.cover.value = { id, name: cover };
   const failed = () => {
     if (pageNavigation(id)?.failure && useDestination.getState().cover === cover) releaseDestination(id);
@@ -210,34 +210,36 @@ export function arriveFromDeck(id: string, held: BarAction | null = null) {
     stopFailure();
     stopCover();
   };
+  failed();
 }
 
 export function releaseDestination(id: string | null = null) {
   const now = useDestination.getState();
   if (id !== null && now.prepared !== id && now.arriving !== id) return;
   if (id === null || now.arriving === id) stopWaiting();
-  useDestination.setState({ prepared: null, arriving: null, cover: null });
+  useDestination.setState({ prepared: null, arriving: null, cover: null, cardWidth: null });
   destination.cover.value = { id: "", name: "" };
-  runOnUI((released: string | null, spent: string | null, cover: string | null) => {
+  runOnUI((released: string | null, spent: string | null, cover: string | null, turn: number) => {
     "worklet";
-    const newerLift = cover !== null && (destination.bound.value.cover !== cover || destination.bound.value.turn !== destination.turn.value);
+    const newerLift = cover === null ? destination.turn.value !== turn : destination.bound.value.cover !== cover || destination.bound.value.turn !== destination.turn.value;
     if (!newerLift && (released === null || destination.id.value === released)) {
       destination.id.value = "";
       destination.pending.value = 0;
     }
     if (spent !== null) runOnJS(spendFace)(spent);
-  })(id, now.arriving, now.arriving !== null ? now.cover : null);
+  })(id, now.arriving, now.arriving !== null ? now.cover : null, destination.turn.value);
 }
 
 export function dropPreparedDestination() {
   const now = useDestination.getState();
   if (now.arriving !== null) return;
   if (now.prepared !== null) useDestination.setState({ prepared: null });
-  runOnUI(() => {
+  runOnUI((turn: number) => {
     "worklet";
+    if (destination.turn.value !== turn) return;
     destination.id.value = "";
     destination.pending.value = 0;
-  })();
+  })(destination.turn.value);
 }
 
 export function destinationPageFailed(id: string) {

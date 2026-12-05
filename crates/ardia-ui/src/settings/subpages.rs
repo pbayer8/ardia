@@ -708,7 +708,7 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
             &p,
             format!("settings:passwords:{profile}"),
             &view.scroll,
-            shown.items.clone(),
+            &shown,
             |ix| {
                 let index = shown.rows[ix];
                 let saved = &saved_rows[index].saved;
@@ -757,7 +757,7 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
             &p,
             format!("settings:neverSaved:{profile}"),
             &view.scroll,
-            never.items.clone(),
+            &never,
             |ix| {
                 let origin = &never.rows[ix];
                 row(format!("never:{origin}"), &p)
@@ -971,7 +971,7 @@ fn sites_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
             &p,
             format!("settings:sites:{profile}"),
             &view.scroll,
-            list.items.clone(),
+            list,
             |ix| {
                 let origin = &list.rows[ix];
                 let emit = view.emit.clone();
@@ -1004,7 +1004,7 @@ fn sites_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
             &p,
             format!("settings:zooms:{profile}"),
             &view.scroll,
-            zooms.items.clone(),
+            &zooms,
             |ix| {
                 let (host, level) = &zooms.rows[ix];
                 row(format!("zoom:{host}"), &p)
@@ -1402,7 +1402,9 @@ pub fn installed_extensions_list(view: &SettingsWindowView, profile: &ProfileId)
         return div().into_any_element();
     };
     virtual_list(format!("settings:extensions:{profile}"), &view.scroll)
-        .items(listed.items.clone())
+        .items_with(listed.revision, listed.items.len(), |ix| {
+            listed.items[ix].clone()
+        })
         .render(|ix, _| {
             let ExtensionRow {
                 ext,

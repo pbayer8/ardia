@@ -49,7 +49,7 @@ const REVIEWED: &[(&str, &str)] = &[
         "download_hooks.rs recover_download_moves thread",
         "token-captured",
     ),
-    ("favicons.rs start thread", "token-captured"),
+    ("favicons.rs start_with_prune_idle thread", "token-captured"),
     ("file_coordination.rs moving block", "synchronous"),
     ("file_coordination.rs read block", "synchronous"),
     ("file_coordination.rs with_deadline thread", "no-telemetry"),
@@ -57,6 +57,10 @@ const REVIEWED: &[(&str, &str)] = &[
     ("folder_watch.rs drop dispatch", "per-event"),
     ("folder_watch.rs post dispatch", "per-event"),
     ("folder_watch.rs post dispatch", "per-event"),
+    (
+        "full_screen_menu_bar.rs observe_space_changes block",
+        "per-event",
+    ),
     ("global_hotkey.rs watch_activation block", "per-event"),
     ("hidden_frames.rs nudge_on_demand executor", "per-event"),
     ("import.rs save_imported_folders thread", "no-telemetry"),
@@ -230,7 +234,6 @@ const REVIEWED: &[(&str, &str)] = &[
     ("webkit/page.rs fallback_find block", "no-telemetry"),
     ("webkit/page.rs fallback_find block", "no-telemetry"),
     ("webkit/page.rs find block", "no-telemetry"),
-    ("webkit/page_safety.rs show_next_dialog block", "per-event"),
     (
         "webkit/site_data/native.rs all_cookies block",
         "no-telemetry",
@@ -268,6 +271,8 @@ const QUEUE_REASONS: &[&str] = &[
 ];
 
 const REVIEWED_QUEUES: &[(&str, &str)] = &[
+    ("app_link_tabs.rs notes", "no-telemetry"),
+    ("app_link_tabs.rs openings", "no-telemetry"),
     ("capture/save.rs items", "data"),
     ("control_doorbell.rs queued", "token-captured"),
     ("control_events.rs queues", "data"),

@@ -16,6 +16,7 @@ pub mod notification_workers;
 pub mod notifications;
 pub mod page;
 pub mod page_events;
+pub mod page_file;
 pub mod page_text;
 pub mod passkeys;
 pub mod permissions;

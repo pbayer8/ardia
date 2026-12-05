@@ -2687,7 +2687,13 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         }))?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
             NativeViewBounds {
-                bounds: native_view.bounds,
+                bounds: if native_view.round_visible_clip {
+                    native_view
+                        .bounds
+                        .intersect(&native_view.content_mask.bounds)
+                } else {
+                    native_view.bounds
+                },
                 content_mask: native_view.content_mask,
                 opacity: erased_opacity(native_view.opacity),
                 hole_corner_radii: native_view.hole_corner_radii,

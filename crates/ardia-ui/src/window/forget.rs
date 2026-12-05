@@ -37,6 +37,8 @@ pub fn forget_window(window: &WindowId, cx: &mut App) {
         let gpui_window = gpui::AnyWindowHandle::from(handle).window_id();
         crate::sidebar::group_list::motion::forget_window(gpui_window, cx);
         crate::primitives::hover_fill::forget_window(gpui_window);
+        crate::content::pane_drag::forget_window(gpui_window, cx);
+        crate::popovers::context_menu::forget_focus_back(gpui_window);
     }
     crate::sidebar::tab_strip::forget_window(window);
     crate::sidebar::selected_pill::forget_window(key);

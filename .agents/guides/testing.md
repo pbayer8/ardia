@@ -349,7 +349,7 @@ prints each row with its tests.
 
 ## GPUI CI
 
-Before pushing Rust changes, run `scripts/gpui-checks.sh --touched fmt clippy test`. The guard
+Before pushing Rust changes, run `scripts/gpui-checks.sh --touched fmt lint clippy test`. The guard
 records the Rust inputs and directly changed crates that Clippy and tests checked. Pass
 `--crates all` for the complete local suite.
 

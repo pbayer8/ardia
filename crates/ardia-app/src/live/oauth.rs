@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use ardia_state::live::{LiveError, LiveErrorKind, LiveSourceId};
@@ -14,9 +17,17 @@ use super::{LiveHub, now_ms};
 use crate::net::{encode, form};
 
 pub const GOOGLE_REDIRECT: &str = "http://127.0.0.1:53682/ardia-oauth";
+pub const GOOGLE_LISTEN: (&str, u16) = ("127.0.0.1", 53682);
+const GOOGLE_PATH: &str = "/ardia-oauth";
+const REQUEST_HEAD_LIMIT: usize = 8 * 1024;
+const REQUEST_WAIT: Duration = Duration::from_secs(2);
+const SIGN_IN_HANDOFF: Duration = Duration::from_secs(5);
+static GOOGLE_SIGN_IN: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 const GOOGLE_SCOPE: &str = "https://www.googleapis.com/auth/drive.metadata.readonly";
 const GOOGLE_WAIT: Duration = Duration::from_secs(15 * 60);
 const POLL: Duration = Duration::from_millis(250);
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
+const REQUESTS_AT_ONCE: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceStart {
@@ -45,11 +56,9 @@ pub fn pkce_challenge(verifier: &str) -> String {
         .encode(sha2::Sha256::digest(verifier.as_bytes()))
 }
 
-pub fn is_google_redirect(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix(GOOGLE_REDIRECT) else {
-        return false;
-    };
-    rest.is_empty() || rest.starts_with('?') || rest.starts_with('#')
+pub fn is_google_callback_address(url: &str) -> bool {
+    url.strip_prefix(GOOGLE_REDIRECT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['?', '#']))
 }
 
 pub fn query_of(url: &str) -> Vec<(String, String)> {
@@ -64,11 +73,74 @@ pub fn query_of(url: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    params
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
+fn read_request_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    stream.set_nonblocking(false).ok()?;
+    stream.set_write_timeout(Some(REQUEST_WAIT)).ok()?;
+    let deadline = Instant::now() + REQUEST_WAIT;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        let read = stream.read(&mut chunk).ok().filter(|&n| n > 0)?;
+        head.extend_from_slice(&chunk[..read]);
+        if head.len() > REQUEST_HEAD_LIMIT {
+            return None;
+        }
+    }
+    Some(head)
+}
+
+fn request_target(head: &[u8]) -> Option<&str> {
+    let end = head.windows(2).position(|w| w == b"\r\n")?;
+    let line = &head[..end];
+    if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    let mut parts = std::str::from_utf8(line).ok()?.split(' ');
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    (method == "GET" && matches!(version, "HTTP/1.0" | "HTTP/1.1") && parts.next().is_none())
+        .then_some(target)
+}
+
+fn is_google_callback(target: &str) -> bool {
+    target.split_once('?').map_or(target, |(path, _)| path) == GOOGLE_PATH
+}
+
+fn google_code_of(target: &str, state: &str) -> Option<Result<String, LiveError>> {
+    let params = query_of(target);
+    let only = |key: &str| {
+        let mut values = params.iter().filter(|(k, _)| k == key).map(|(_, v)| v);
+        let first = values.next();
+        values.next().is_none().then_some(first).flatten()
+    };
+    if only("state").map(String::as_str) != Some(state) {
+        return None;
+    }
+    Some(
+        only("code")
+            .filter(|code| !code.is_empty())
+            .cloned()
+            .ok_or_else(|| signed_out("Google didn't grant access")),
+    )
+}
+
+fn google_callback_of(head: &[u8]) -> Option<&str> {
+    request_target(head).filter(|target| is_google_callback(target))
+}
+
+fn answer_google_request(mut stream: TcpStream, state: &str) -> Option<Result<String, LiveError>> {
+    let head = read_request_head(&mut stream);
+    let target = head.as_deref().and_then(google_callback_of);
+    let reply: &[u8] = if target.is_some() {
+        b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    } else {
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    };
+    let _ = stream.write_all(reply);
+    target.and_then(|target| google_code_of(target, state))
 }
 
 pub fn device_start_of(json: &Value) -> Option<DeviceStart> {
@@ -281,6 +353,22 @@ impl LiveHub {
             .store
             .clone()
             .ok_or_else(|| LiveError::new(LiveErrorKind::Other, "Open a browser window first"))?;
+        let port_busy = || {
+            ardia_telemetry::counts::count("live_google_sign_in_port_busy");
+            LiveError::new(
+                LiveErrorKind::Other,
+                "Another sign-in is using Google's sign-in port",
+            )
+        };
+        let one_sign_in = GOOGLE_SIGN_IN
+            .try_lock_for(SIGN_IN_HANDOFF)
+            .ok_or_else(port_busy)?;
+        let listener = TcpListener::bind(GOOGLE_LISTEN)
+            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+            .map_err(|problem| {
+                log::warn!("couldn't listen for Google's sign-in reply: {problem}");
+                port_busy()
+            })?;
         let verifier = random_hex(64);
         let state = random_hex(32);
         let url = self.google_consent_url(client_id, &pkce_challenge(&verifier), &state);
@@ -302,8 +390,12 @@ impl LiveHub {
                 });
             }
         };
+        let state: Arc<str> = Arc::from(state);
+        let (replied, replies) = mpsc::channel();
+        let answering = Arc::new(AtomicUsize::new(0));
+        let mut accept_failed = false;
         let started = Instant::now();
-        let address = loop {
+        let callback = loop {
             if cancel.load(Ordering::Relaxed) {
                 close(&store);
                 return Err(signed_out("Cancelled"));
@@ -312,23 +404,56 @@ impl LiveHub {
                 close(&store);
                 return Err(signed_out("Sign-in was cancelled"));
             }
-            let snapshot = store.snapshot();
-            let Some(current) = snapshot.tab(tab.as_str()) else {
+            if store.snapshot().tab(tab.as_str()).is_none() {
                 return Err(signed_out("Sign-in was cancelled"));
-            };
-            if is_google_redirect(&current.url) {
-                break current.url.clone();
             }
-            std::thread::sleep(POLL);
+            match listener.accept() {
+                Ok((stream, _)) if answering.load(Ordering::Acquire) >= REQUESTS_AT_ONCE => {
+                    if let Some(callback) = answer_google_request(stream, &state) {
+                        break callback;
+                    }
+                }
+                Ok((stream, _)) => {
+                    answering.fetch_add(1, Ordering::AcqRel);
+                    let (state, replied, done) =
+                        (Arc::clone(&state), replied.clone(), Arc::clone(&answering));
+                    let spawned = crate::counted::thread_under(
+                        "google-sign-in-reply",
+                        crate::counted::token(),
+                        move || {
+                            if let Some(callback) = answer_google_request(stream, &state) {
+                                let _ = replied.send(callback);
+                            }
+                            done.fetch_sub(1, Ordering::AcqRel);
+                        },
+                    );
+                    if spawned.is_err() {
+                        answering.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if let Ok(callback) = replies.try_recv() {
+                        break callback;
+                    }
+                    continue;
+                }
+                Err(problem) if problem.kind() == ErrorKind::WouldBlock => {}
+                Err(problem) => {
+                    if !std::mem::replace(&mut accept_failed, true) {
+                        log::warn!("Google's sign-in reply couldn't be accepted: {problem}");
+                    }
+                }
+            }
+            if let Ok(callback) = replies.recv_timeout(ACCEPT_POLL) {
+                break callback;
+            }
         };
+        drop(listener);
+        drop(one_sign_in);
         close(&store);
-        let params = query_of(&address);
-        if param(&params, "state") != Some(state.as_str()) {
-            return Err(signed_out("Sign-in didn't match this request"));
+        ardia_telemetry::counts::count("live_google_sign_in_replies");
+        if cancel.load(Ordering::Relaxed) {
+            return Err(signed_out("Cancelled"));
         }
-        let code =
-            param(&params, "code").ok_or_else(|| signed_out("Google didn't grant access"))?;
-        self.exchange_google_code(client_id, client_secret, code, &verifier)
+        self.exchange_google_code(client_id, client_secret, &callback?, &verifier, cancel)
     }
 
     fn exchange_google_code(
@@ -337,6 +462,7 @@ impl LiveHub {
         client_secret: &str,
         code: &str,
         verifier: &str,
+        cancel: &AtomicBool,
     ) -> Result<(), LiveError> {
         let net = self.net()?;
         let body = form(&[
@@ -375,15 +501,6 @@ impl LiveHub {
             expires_at: now_ms() + expires_in * 1000,
             client_secret: client_secret.to_owned(),
         };
-        if !self.secrets.set(
-            &self.endpoints.account(LiveSourceId::Gdrive),
-            &stored_google_tokens(&tokens),
-        ) {
-            return Err(LiveError::new(
-                LiveErrorKind::Other,
-                "The Keychain didn't save the sign-in",
-            ));
-        }
         let about = net
             .request(
                 "GET",
@@ -402,6 +519,18 @@ impl LiveHub {
         };
         let login = user("emailAddress").unwrap_or_else(|| "Google Drive".into());
         let linked = account(login, user("displayName"), user("photoLink"), now_ms());
+        if cancel.load(Ordering::Acquire) {
+            return Err(signed_out("Cancelled"));
+        }
+        if !self.secrets.set(
+            &self.endpoints.account(LiveSourceId::Gdrive),
+            &stored_google_tokens(&tokens),
+        ) {
+            return Err(LiveError::new(
+                LiveErrorKind::Other,
+                "The Keychain didn't save the sign-in",
+            ));
+        }
         self.update(true, |s| {
             s.config.google_client_id = client_id.to_owned();
             s.set_account(LiveSourceId::Gdrive, Some(linked));
@@ -415,6 +544,13 @@ impl LiveHub {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
 
     #[test]
     fn pkce_challenges_match_rfc_7636() {
@@ -430,6 +566,38 @@ mod tests {
         assert_eq!(param(&params, "state"), Some("ab"));
         assert_eq!(param(&params, "code"), Some("4/0A x"));
         assert_eq!(param(&params, "missing"), None);
+    }
+
+    #[test]
+    fn hostile_requests_never_reach_the_token_exchange() {
+        let state = "0123456789abcdef0123456789abcdef";
+        let exchanged = |head: &str| {
+            google_callback_of(head.as_bytes())
+                .and_then(|target| google_code_of(target, state))
+                .and_then(Result::ok)
+        };
+        assert_eq!(
+            exchanged(&format!(
+                "GET /ardia-oauth?state={state}&code=4%2Fgood HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )),
+            Some("4/good".to_owned())
+        );
+        for raw in crate::control_ops::tests::shared_hostile_raw() {
+            let value = encode(&raw);
+            for head in [
+                format!("GET /ardia-oauth?state={value}&code=4/x HTTP/1.1\r\n\r\n"),
+                format!("GET /ardia-oauth?state={state}&state={value}&code=4/x HTTP/1.1\r\n\r\n"),
+                format!("GET /ardia-oauth?state={state}&code=4/x&code={value} HTTP/1.1\r\n\r\n"),
+                format!("GET /ardia-oauth/{value}?state={state}&code=4/x HTTP/1.1\r\n\r\n"),
+                format!("GET /ardia-oauth?state={state}&code=4/x HTTP/{value}\r\n\r\n"),
+                format!("{raw} /ardia-oauth?state={state}&code=4/x HTTP/1.1\r\n\r\n"),
+                format!("GET {raw} HTTP/1.1\r\n\r\n"),
+                format!("GET /ardia-oauth?state={state}&code=4/x HTTP/1.1\r{value}\r\n\r\n"),
+                format!("GET /ardia-oauth?state={state}&code=4/x HTTP/1.1\n{value}\r\n\r\n"),
+            ] {
+                assert_eq!(exchanged(&head), None, "{head:?}");
+            }
+        }
     }
 
     #[test]

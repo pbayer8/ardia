@@ -304,6 +304,20 @@ fn is_template(template: &str) -> bool {
         && provider_url(Some(&template.replace(QUERY_SLOT, "q"))).is_some()
 }
 
+fn ends_at_host_boundary(rest: &str) -> bool {
+    let after_port = match rest.strip_prefix(':') {
+        Some(port) => {
+            let digits = port.bytes().take_while(u8::is_ascii_digit).count();
+            if !(1..=5).contains(&digits) {
+                return false;
+            }
+            &port[digits..]
+        }
+        None => rest,
+    };
+    after_port.starts_with(['/', '?'])
+}
+
 fn is_remote_endpoint(template: &str) -> bool {
     if !template.contains(QUERY_SLOT) {
         return false;
@@ -312,7 +326,7 @@ fn is_remote_endpoint(template: &str) -> bool {
     let lower = sample.to_ascii_lowercase();
     let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
         .iter()
-        .any(|p| lower.starts_with(p));
+        .any(|p| lower.strip_prefix(p).is_some_and(ends_at_host_boundary));
     provider_url(Some(&sample)).is_some() && (lower.starts_with("https://") || loopback)
 }
 
@@ -739,6 +753,17 @@ mod tests {
             provider_approval_key(&json!({ "a": [true, "x"], "b": 1 }))
         );
         assert!(remote_request_allowed("https://api.example.com/s?q=a"));
+        assert!(is_remote_endpoint("http://localhost:8080/s?q={query}"));
+        assert!(is_remote_endpoint("http://127.0.0.1/s?q={query}"));
+        assert!(is_remote_endpoint("http://[::1]:9000/s?q={query}"));
+        assert!(!is_remote_endpoint("http://localhost.evil.com/s?q={query}"));
+        assert!(!is_remote_endpoint("http://127.0.0.1.nip.io/s?q={query}"));
+        assert!(!is_remote_endpoint("http://[::1]evil/s?q={query}"));
+        assert!(!is_remote_endpoint("http://localhost#{query}"));
+        assert!(!is_remote_endpoint("http://localhost:123456/s?q={query}"));
+        assert!(!is_remote_endpoint(
+            "http://127.0.0.1:80@evil.com/s?q={query}"
+        ));
         assert!(!remote_request_allowed("http://api.example.com/s?q=a"));
         assert!(!remote_request_allowed("https://localhost/s"));
         assert!(!remote_request_allowed("https://box.local/s"));

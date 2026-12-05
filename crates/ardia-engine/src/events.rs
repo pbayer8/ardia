@@ -848,7 +848,10 @@ impl QueueState {
             && event.prompt().is_none()
             && !matches!(
                 event,
-                EngineEvent::PasswordPrompt { .. } | EngineEvent::AutofillPrompt { .. }
+                EngineEvent::PasswordPrompt { .. }
+                    | EngineEvent::AutofillPrompt { .. }
+                    | EngineEvent::DeviceChooser { .. }
+                    | EngineEvent::CastDialog { .. }
             );
         if over_bytes || (self.live >= self.capacity && droppable) {
             self.dropped += 1;
@@ -1168,16 +1171,6 @@ impl EventBus {
             .open
             .iter()
             .any(|(open, _, _, _)| open == key)
-    }
-
-    pub fn open_confirmations(&self) -> usize {
-        self.inner
-            .ledger
-            .lock()
-            .open
-            .iter()
-            .filter(|(key, _, _, _)| matches!(key, PromptKey::CloseWithDownloads(_)))
-            .count()
     }
 
     pub fn quit_cancellations(&self) -> u64 {
@@ -2382,8 +2375,25 @@ mod tests {
             prompt,
         };
         bus.publish(shown.clone());
+        let closed = EngineEvent::CastDialog {
+            tab: Some(tab(1)),
+            dialog: CastDialog {
+                id: 3,
+                open: false,
+                sinks: vec![
+                    CastSink {
+                        name: "x".repeat(100),
+                        ..CastSink::default()
+                    };
+                    1024
+                ],
+                ..CastDialog::default()
+            },
+        };
+        bus.publish(closed.clone());
         let drained = stalled.drain();
         assert!(drained.contains(&shown), "the prompt waits in the queue");
+        assert!(drained.contains(&closed), "so does a cast dialog closing");
     }
 
     #[test]

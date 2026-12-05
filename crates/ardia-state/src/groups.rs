@@ -26,6 +26,40 @@ fn group_color<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Grou
     Ok(value.as_str().and_then(GroupColor::from_key))
 }
 
+pub const FOLDER_LOOKS: &str = "folderLooks";
+const MAX_FOLDER_LOOK_TEXT: usize = 1024;
+
+pub(crate) fn bounded_folder_looks(table: &Value) -> Option<Value> {
+    let rows: serde_json::Map<String, Value> = table
+        .as_object()?
+        .iter()
+        .filter(|(folder, _)| !folder.is_empty() && folder.len() <= MAX_FOLDER_LOOK_TEXT)
+        .filter_map(|(folder, row)| Some((folder.clone(), bounded_folder_look(row)?)))
+        .collect();
+    (!rows.is_empty()).then_some(Value::Object(rows))
+}
+
+fn bounded_folder_look(row: &Value) -> Option<Value> {
+    let row = row.as_object()?;
+    let text = |key: &str| match row.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if s.len() <= MAX_FOLDER_LOOK_TEXT => Some(Some(s.clone())),
+        _ => None,
+    };
+    let color = match row.get("color") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(key)) => Some(GroupColor::from_key(key)?),
+        _ => return None,
+    };
+    FolderLook::new(text("icon")?, color)?;
+    text("engine")?;
+    let kept: serde_json::Map<String, Value> = ["icon", "color", "engine"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), row.get(key)?.clone())))
+        .collect();
+    Some(Value::Object(kept))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FolderLook {
     pub icon: Option<String>,
@@ -197,35 +231,76 @@ pub fn ancestors(groups: &Groups, id: &str) -> Vec<GroupId> {
     seen
 }
 
-fn depths(groups: &Groups) -> HashMap<&str, usize> {
-    let mut known: HashMap<&str, usize> = HashMap::with_capacity(groups.len());
-    for start in groups.keys() {
-        let mut path: Vec<&str> = Vec::new();
-        let mut on_path: HashSet<&str> = HashSet::new();
-        let mut at = start.as_str();
-        let base = loop {
-            if let Some(d) = known.get(at) {
-                break Some(*d);
+enum DepthHit {
+    Root,
+    Known(usize),
+    Cycle(usize),
+}
+
+fn depths_by_index(groups: &Groups) -> Vec<usize> {
+    const UNSET: usize = usize::MAX;
+    let mut known = vec![UNSET; groups.len()];
+    let mut in_path = vec![UNSET; groups.len()];
+    let mut path: Vec<usize> = Vec::new();
+    for start in 0..groups.len() {
+        if known[start] != UNSET {
+            continue;
+        }
+        let mut at = start;
+        let hit = loop {
+            if known[at] != UNSET {
+                break DepthHit::Known(known[at]);
             }
-            if !on_path.insert(at) {
-                break None;
+            if in_path[at] != UNSET {
+                break DepthHit::Cycle(in_path[at]);
             }
+            in_path[at] = path.len();
             path.push(at);
             match groups[at]
                 .parent_id
                 .as_ref()
-                .filter(|p| groups.contains_key(p.as_str()))
+                .and_then(|p| groups.get_index_of(p.as_str()))
             {
-                Some(parent) => at = parent.as_str(),
-                None => break None,
+                Some(parent) => at = parent,
+                None => break DepthHit::Root,
             }
         };
-        let first = base.map_or(0, |d| d + 1);
-        for (depth, id) in (first..).zip(path.into_iter().rev()) {
-            known.insert(id, depth);
+        match hit {
+            DepthHit::Root => {
+                for (depth, &idx) in path.iter().rev().enumerate() {
+                    known[idx] = depth;
+                }
+            }
+            DepthHit::Known(base) => {
+                for (i, &idx) in path.iter().rev().enumerate() {
+                    known[idx] = base + 1 + i;
+                }
+            }
+            DepthHit::Cycle(cycle_start) => {
+                let cycle_depth = path.len() - cycle_start - 1;
+                for &idx in &path[cycle_start..] {
+                    known[idx] = cycle_depth;
+                }
+                for (i, &idx) in path[..cycle_start].iter().rev().enumerate() {
+                    known[idx] = cycle_depth + 1 + i;
+                }
+            }
         }
+        for &idx in &path {
+            in_path[idx] = UNSET;
+        }
+        path.clear();
     }
     known
+}
+
+fn depths(groups: &Groups) -> HashMap<&str, usize> {
+    let by_index = depths_by_index(groups);
+    groups
+        .keys()
+        .zip(by_index)
+        .map(|(id, depth)| (id.as_str(), depth))
+        .collect()
 }
 
 fn on_loops(groups: &Groups) -> HashSet<&str> {
@@ -376,11 +451,26 @@ pub struct GroupIndex {
 
 const GROUP_INDEXES_KEPT: usize = 4;
 
-type KeptGroupIndex = (Vec<Arc<TabGroup>>, Arc<GroupIndex>);
+struct KeptGroupIndex {
+    owner: Option<std::sync::Weak<Groups>>,
+    seen: Vec<Arc<TabGroup>>,
+    index: Arc<GroupIndex>,
+}
 
 thread_local! {
     static GROUP_INDEX: std::cell::RefCell<Vec<KeptGroupIndex>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static EMPTY_GROUP_INDEX: Arc<GroupIndex> = Arc::new(GroupIndex::default());
+}
+
+fn empty_group_index() -> Arc<GroupIndex> {
+    EMPTY_GROUP_INDEX.with(Arc::clone)
+}
+
+fn same_owner(owner: &Option<std::sync::Weak<Groups>>, ptr: *const Groups) -> bool {
+    owner
+        .as_ref()
+        .is_some_and(|w| w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), ptr))
 }
 
 fn same_groups(seen: &[Arc<TabGroup>], groups: &Groups) -> bool {
@@ -391,21 +481,70 @@ fn same_groups(seen: &[Arc<TabGroup>], groups: &Groups) -> bool {
             .all(|(seen, group)| Arc::ptr_eq(seen, group))
 }
 
+fn promote_kept(kept: &mut Vec<KeptGroupIndex>, at: usize) -> Arc<GroupIndex> {
+    if at + 1 != kept.len() {
+        let hit = kept.remove(at);
+        kept.push(hit);
+    }
+    Arc::clone(&kept[kept.len() - 1].index)
+}
+
 pub fn group_index(groups: &Groups) -> Arc<GroupIndex> {
+    if groups.is_empty() {
+        return empty_group_index();
+    }
+    let ptr = groups as *const Groups;
     GROUP_INDEX.with(|cell| {
         let mut kept = cell.borrow_mut();
-        if let Some(at) = kept.iter().position(|(seen, _)| same_groups(seen, groups)) {
-            let hit = kept.remove(at);
-            let index = Arc::clone(&hit.1);
-            kept.push(hit);
-            return index;
+        if let Some(at) = kept
+            .iter()
+            .rposition(|entry| same_owner(&entry.owner, ptr) || same_groups(&entry.seen, groups))
+        {
+            return promote_kept(&mut kept, at);
         }
         let index = Arc::new(GroupIndex {
             innermost: build_innermost_index(groups),
             pinned: pinned_group_members(groups),
         });
-        let identity = groups.values().cloned().collect();
-        kept.push((identity, Arc::clone(&index)));
+        let seen = groups.values().cloned().collect();
+        kept.push(KeptGroupIndex {
+            owner: None,
+            seen,
+            index: Arc::clone(&index),
+        });
+        let over = kept.len().saturating_sub(GROUP_INDEXES_KEPT);
+        kept.drain(..over);
+        index
+    })
+}
+
+pub fn group_index_arc(groups: &Arc<Groups>) -> Arc<GroupIndex> {
+    if groups.is_empty() {
+        return empty_group_index();
+    }
+    let ptr = Arc::as_ptr(groups);
+    GROUP_INDEX.with(|cell| {
+        let mut kept = cell.borrow_mut();
+        if let Some(at) = kept.iter().rposition(|entry| same_owner(&entry.owner, ptr)) {
+            return promote_kept(&mut kept, at);
+        }
+        if let Some(at) = kept
+            .iter()
+            .rposition(|entry| same_groups(&entry.seen, groups))
+        {
+            kept[at].owner = Some(Arc::downgrade(groups));
+            return promote_kept(&mut kept, at);
+        }
+        let index = Arc::new(GroupIndex {
+            innermost: build_innermost_index(groups),
+            pinned: pinned_group_members(groups),
+        });
+        let seen = groups.values().cloned().collect();
+        kept.push(KeptGroupIndex {
+            owner: Some(Arc::downgrade(groups)),
+            seen,
+            index: Arc::clone(&index),
+        });
         let over = kept.len().saturating_sub(GROUP_INDEXES_KEPT);
         kept.drain(..over);
         index
@@ -422,23 +561,31 @@ pub fn innermost_index_builds() -> u64 {
 
 fn build_innermost_index(groups: &Groups) -> HashMap<TabId, GroupId> {
     INNERMOST_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    let mut best: HashMap<TabId, (usize, GroupId)> = HashMap::new();
-    for group in groups.values() {
-        let at = depth(groups, group.id.as_str());
-        for tab in &group.tab_ids {
-            match best.get_mut(tab) {
-                Some((deepest, id)) if at >= *deepest => {
-                    *deepest = at;
-                    *id = group.id.clone();
-                }
-                Some(_) => {}
-                None => {
-                    best.insert(tab.clone(), (at, group.id.clone()));
-                }
+    if groups.is_empty() {
+        return HashMap::new();
+    }
+    let mut out: HashMap<TabId, GroupId> = HashMap::new();
+    if groups.values().all(|g| g.parent_id.is_none()) {
+        for group in groups.values() {
+            for tab in &group.tab_ids {
+                out.insert(tab.clone(), group.id.clone());
             }
         }
+        return out;
     }
-    best.into_iter().map(|(tab, (_, id))| (tab, id)).collect()
+    let depth_of = depths_by_index(groups);
+    let mut order: Vec<(usize, &Arc<TabGroup>)> = groups
+        .values()
+        .enumerate()
+        .map(|(i, g)| (depth_of[i], g))
+        .collect();
+    order.sort_by_key(|(d, _)| *d);
+    for (_, group) in order {
+        for tab in &group.tab_ids {
+            out.insert(tab.clone(), group.id.clone());
+        }
+    }
+    out
 }
 
 pub fn pinned_group_members(groups: &Groups) -> HashSet<TabId> {
@@ -650,26 +797,61 @@ pub fn nest_groups(groups: &Groups) -> Groups {
     next
 }
 
+fn group_tabs_ordered(tab_ids: &[TabId], at: &HashMap<&TabId, usize>) -> bool {
+    tab_ids
+        .windows(2)
+        .all(|pair| match (at.get(&pair[0]), at.get(&pair[1])) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        })
+        && tab_ids.iter().all(|t| at.contains_key(t))
+}
+
+pub fn synced_group_order(
+    groups: &Groups,
+    window: &WindowId,
+    tab_order: &[TabId],
+) -> Option<Groups> {
+    if !groups.values().any(|g| &g.window_id == window) {
+        return None;
+    }
+    let at: HashMap<&TabId, usize> = tab_order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id, i))
+        .collect();
+    let mut next: Option<Groups> = None;
+    for (id, group) in groups {
+        if &group.window_id != window || group_tabs_ordered(&group.tab_ids, &at) {
+            continue;
+        }
+        let members: HashSet<&TabId> = group.tab_ids.iter().collect();
+        let tab_ids: Vec<TabId> = tab_order
+            .iter()
+            .filter(|t| members.contains(t))
+            .cloned()
+            .collect();
+        if tab_ids != group.tab_ids {
+            let out = next.get_or_insert_with(|| groups.clone());
+            if let Some(target) = out.get_mut(id) {
+                Arc::make_mut(target).tab_ids = tab_ids;
+            }
+        }
+    }
+    next
+}
+
 pub fn sync_group_order(groups: &mut Groups, window: &WindowId, tab_order: &[TabId]) {
+    if !groups.values().any(|g| &g.window_id == window) {
+        return;
+    }
     let at: HashMap<&TabId, usize> = tab_order
         .iter()
         .enumerate()
         .map(|(i, id)| (id, i))
         .collect();
     for group in groups.values_mut() {
-        if &group.window_id != window {
-            continue;
-        }
-        let ordered =
-            group
-                .tab_ids
-                .windows(2)
-                .all(|pair| match (at.get(&pair[0]), at.get(&pair[1])) {
-                    (Some(a), Some(b)) => a < b,
-                    _ => false,
-                })
-                && group.tab_ids.iter().all(|t| at.contains_key(t));
-        if ordered {
+        if &group.window_id != window || group_tabs_ordered(&group.tab_ids, &at) {
             continue;
         }
         let members: HashSet<&TabId> = group.tab_ids.iter().collect();
@@ -701,29 +883,56 @@ pub fn place_block(tab_ids: &[TabId], block: &[TabId]) -> Vec<TabId> {
 }
 
 pub fn place_groups(mut tab_ids: Vec<TabId>, groups: &Groups, window: &WindowId) -> Vec<TabId> {
-    let mut own: Vec<&Arc<TabGroup>> = groups.values().filter(|g| &g.window_id == window).collect();
-    own.sort_by_key(|g| depth(groups, g.id.as_str()));
-    for group in own {
-        let at: HashMap<&TabId, usize> =
-            tab_ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
-        let spots: Vec<usize> = group
-            .tab_ids
-            .iter()
-            .filter_map(|t| at.get(t).copied())
-            .collect();
-        let (Some(low), Some(high)) = (spots.iter().min(), spots.iter().max()) else {
-            continue;
-        };
-        if high - low + 1 == spots.len() {
+    let mut own: Vec<(usize, &Arc<TabGroup>)> = groups
+        .values()
+        .enumerate()
+        .filter(|(_, g)| &g.window_id == window)
+        .collect();
+    if own.is_empty() {
+        return tab_ids;
+    }
+    if own.len() > 1 && groups.values().any(|g| g.parent_id.is_some()) {
+        let depth_of = depths_by_index(groups);
+        own.sort_by_key(|(i, _)| depth_of[*i]);
+    }
+    let mut at: HashMap<TabId, usize> = tab_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.clone(), i))
+        .collect();
+    for (_, group) in own {
+        let mut low = usize::MAX;
+        let mut high = 0usize;
+        let mut count = 0usize;
+        for tab in &group.tab_ids {
+            if let Some(&pos) = at.get(tab) {
+                low = low.min(pos);
+                high = high.max(pos);
+                count += 1;
+            }
+        }
+        if count == 0 || high - low + 1 == count {
             continue;
         }
         let members: HashSet<&TabId> = group.tab_ids.iter().collect();
-        let block: Vec<TabId> = tab_ids
-            .iter()
-            .filter(|t| members.contains(t))
-            .cloned()
-            .collect();
-        tab_ids = place_block(&tab_ids, &block);
+        let span = &mut tab_ids[low..=high];
+        let mut reordered = Vec::with_capacity(span.len());
+        for tab in span.iter() {
+            if members.contains(tab) {
+                reordered.push(tab.clone());
+            }
+        }
+        for tab in span.iter() {
+            if !members.contains(tab) {
+                reordered.push(tab.clone());
+            }
+        }
+        span.clone_from_slice(&reordered);
+        for (offset, id) in tab_ids[low..=high].iter().enumerate() {
+            if let Some(slot) = at.get_mut(id) {
+                *slot = low + offset;
+            }
+        }
     }
     tab_ids
 }
@@ -878,5 +1087,65 @@ mod tests {
         let mut synced = groups;
         sync_group_order(&mut synced, &WindowId::new("w"), &ids(&["4", "1", "2"]));
         assert_eq!(synced["a"].tab_ids, ids(&["4", "2"]));
+    }
+
+    #[test]
+    fn depths_by_index_handles_deep_child_first_chains_and_cycle_tails() {
+        const CHAIN_LEN: usize = 2000;
+        let mut groups = Groups::new();
+        for i in (0..CHAIN_LEN).rev() {
+            let id = format!("g-{i}");
+            let parent = (i > 0).then(|| format!("g-{}", i - 1));
+            let (gid, g) = group(&id, parent.as_deref(), &[]);
+            groups.insert(gid, g);
+        }
+        let extra = [
+            group("tail-1", Some("tail-0"), &[]),
+            group("tail-0", Some("cyc-0"), &[]),
+            group("cyc-0", Some("cyc-1"), &[]),
+            group("cyc-1", Some("cyc-0"), &[]),
+            group("self", Some("self"), &[]),
+        ];
+        for (gid, g) in extra {
+            groups.insert(gid, g);
+        }
+
+        let by_index = depths_by_index(&groups);
+        for i in 0..CHAIN_LEN {
+            let id = format!("g-{i}");
+            let idx = groups.get_index_of(id.as_str()).unwrap();
+            assert_eq!(by_index[idx], i);
+        }
+        for (id, expected) in [
+            ("tail-1", 3),
+            ("tail-0", 2),
+            ("cyc-0", 1),
+            ("cyc-1", 1),
+            ("self", 0),
+        ] {
+            let idx = groups.get_index_of(id).unwrap();
+            assert_eq!(by_index[idx], expected, "{id}");
+            assert_eq!(by_index[idx], depth(&groups, id), "{id}");
+        }
+    }
+
+    #[test]
+    fn build_innermost_index_sizes_to_distinct_tabs_not_ancestor_memberships() {
+        let tabs: Vec<String> = (0..64).map(|i| format!("t-{i}")).collect();
+        let tab_refs: Vec<&str> = tabs.iter().map(String::as_str).collect();
+        let mut groups = Groups::new();
+        for level in 0..=MAX_GROUP_DEPTH {
+            let id = format!("nested-{level}");
+            let parent = (level > 0).then(|| format!("nested-{}", level - 1));
+            let (gid, g) = group(&id, parent.as_deref(), &tab_refs);
+            groups.insert(gid, g);
+        }
+        let innermost = build_innermost_index(&groups);
+        assert_eq!(innermost.len(), tabs.len());
+        assert_eq!(
+            innermost.get("t-0"),
+            Some(&GroupId::new(format!("nested-{MAX_GROUP_DEPTH}")))
+        );
+        assert!(innermost.capacity() < tabs.len() * 4);
     }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { Platform, StyleSheet, Text, View } from "react-native";
 import Animated, { runOnJS, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
 import { placeholderIndex } from "../../lib/tabFace";
 import { forgetPicturePainted, notePicturePainted, noteSnapshotAspect, noteSnapshotLoaded, noteSnapshotShown, pictureKey, snapshotAspect, snapshotLoadedOnce, snapshotWasShown } from "../../lib/shownSnapshots";
@@ -20,14 +20,13 @@ export function tabFill(tab: TabFaceTab, tone: string | null, roles: ColorRoles)
   return tab.themeColorHex ?? tone ?? placeholderTint(tab.url, roles);
 }
 
-type Props = { tab: TabFaceTab; title: string; host: string; tone: string | null; roles: ColorRoles; compact?: boolean; paintedAs?: string };
+type Props = { tab: TabFaceTab; title: string; host: string; tone: string | null; roles: ColorRoles; compact?: boolean; paintedAs?: string; picture?: string | null };
 
 type Pictures = { shown: string | null; under: string | null; loaded: string | null };
 
-export function TabFace({ tab, title, host, tone, roles, compact, paintedAs }: Props) {
+export function TabFace({ tab, title, host, tone, roles, compact, paintedAs, picture = tab.snapshotFileName }: Props) {
   const fill = tabFill(tab, tone, roles);
   const face = <PlainFace tab={tab} title={title} host={host} fill={fill} roles={roles} compact={compact} />;
-  const picture = tab.snapshotFileName;
   const [pictures, setPictures] = useState<Pictures>({ shown: picture, under: null, loaded: null });
   if (pictures.shown !== picture) {
     const lastLoaded = pictures.loaded === pictures.shown ? pictures.shown : pictures.under;
@@ -89,15 +88,16 @@ function Snapshot({ uri, fill, under, paintedAs, over = false, onLoaded, onPaint
   const [failed, setFailed] = useState(false);
   const appear = useSharedValue(wasShown ? 1 : 0);
   const appearing = useAnimatedStyle(() => ({ opacity: appear.value }));
+  const drawable = Platform.OS === "android" && paintedAs?.startsWith("deck:") ? loaded && !covered && !failed : loaded || failed;
   useEffect(() => {
-    if (!loaded && !failed) return;
+    if (!drawable) return;
     const key = paintedAs ? pictureKey(paintedAs, uri) : uri;
     const frame = requestAnimationFrame(() => notePicturePainted(key));
     return () => {
       cancelAnimationFrame(frame);
       forgetPicturePainted(key);
     };
-  }, [loaded, failed, aspect, uri, paintedAs]);
+  }, [drawable, aspect, uri, paintedAs]);
   const replacesPrevious = loaded && !covered && onPainted !== undefined;
   useEffect(() => {
     if (!replacesPrevious) return;

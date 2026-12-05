@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -17,7 +18,11 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import runtime_files
 
-TABLE = CHECKOUT / 'packages/ardiacore/prebuilt-engines-linux.tsv'
+TABLES = {'x64': CHECKOUT / 'packages/ardiacore/prebuilt-engines-linux.tsv',
+          'arm64': CHECKOUT / 'packages/ardiacore/prebuilt-engines-linux-arm64.tsv'}
+HOST_CPUS = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64', 'arm64': 'arm64'}
+CROSS_PREFIXES = {'x64': 'x86_64-linux-gnu-', 'arm64': 'aarch64-linux-gnu-'}
+CROSS_PACKAGES = {'x64': 'binutils-x86-64-linux-gnu', 'arm64': 'binutils-aarch64-linux-gnu'}
 DEFAULT_REPO = 'ardia-browser/ardia'
 LOCK_WAIT = '30'
 HEX40 = re.compile(r'^[0-9a-f]{40}$')
@@ -135,13 +140,43 @@ def chromium_version(out, source):
     return match.group(1)
 
 
-def stage_from_out(out, source, stage):
-    engine = stage / runtime_files.ARCHIVE_ROOT
-    runtime_files.copy(out, engine)
-    (engine / 'manifest.json').unlink(missing_ok=True)
+def host_cpu(machine=None):
+    return HOST_CPUS.get((machine or platform.machine()).lower())
+
+
+def binutils(cpu, machine=None):
+    prefix = '' if host_cpu(machine) == cpu else CROSS_PREFIXES[cpu]
+    return {'strip': prefix + 'strip', 'objcopy': prefix + 'objcopy'}
+
+
+def require_binutils(cpu, tools):
+    missing = [tool for tool in tools.values() if not shutil.which(tool)]
+    if missing:
+        raise PublishError(f'{", ".join(missing)} not found: a {cpu} engine on this host needs {CROSS_PACKAGES[cpu]}')
+
+
+def target_cpu(args_gn_text, machine=None):
+    match = re.search(r'^\s*target_cpu\s*=\s*"([^"]*)"', args_gn_text, re.M)
+    return match.group(1) if match else host_cpu(machine)
+
+
+def check_machines(engine, cpu):
+    wanted = runtime_files.ELF_MACHINES[cpu]
+    wrong = [str(path.relative_to(engine)) for path in runtime_files.elf_files(engine) if runtime_files.elf_machine(path) != wanted]
+    if wrong:
+        raise PublishError(f'{", ".join(wrong)} not built for {cpu}: refusing to pack them as a {cpu} engine')
+
+
+def stage_from_out(out, source, stage, cpu):
     args_gn = out / 'args.gn'
     if not args_gn.is_file():
         raise PublishError(f'no args.gn in {out}')
+    built_for = target_cpu(args_gn.read_text())
+    if built_for != cpu:
+        raise PublishError(f'{out} is built for target_cpu {built_for or "unknown"}, not {cpu}')
+    engine = stage / runtime_files.archive_root(cpu)
+    runtime_files.copy(out, engine)
+    (engine / 'manifest.json').unlink(missing_ok=True)
     facts = {
         'args_gn_sha256': sha256(args_gn),
         'chromium_version': chromium_version(out, source),
@@ -150,11 +185,11 @@ def stage_from_out(out, source, stage):
     (stage / 'facts.json').write_text(json.dumps(facts))
 
 
-def stage_locked(out, source, stage):
+def stage_locked(out, source, stage, cpu):
     locked = CHECKOUT / 'scripts/agent/locked'
     env = dict(os.environ, AC_LOCK_ROOT=os.environ.get('AC_LOCK_ROOT', '/tmp'))
     command = [str(locked), 'chromium', '--wait', LOCK_WAIT, '--', sys.executable, str(pathlib.Path(__file__).resolve()),
-               '--stage-into', str(stage), '--out', str(out), '--source', str(source)]
+               '--stage-into', str(stage), '--out', str(out), '--source', str(source), '--cpu', cpu]
     result = subprocess.run(command, env=env)
     if result.returncode == 75:
         raise LockBusy('the chromium lock is held (a build is running): publish once it finishes')
@@ -176,7 +211,7 @@ def build_id(path):
     return found
 
 
-def keep_symbols(engine, into):
+def keep_symbols(engine, into, tools):
     kept = []
     for path in runtime_files.strippable(engine):
         found = read_build_id(path)
@@ -185,7 +220,7 @@ def keep_symbols(engine, into):
             continue
         target = into / '.build-id' / found[:2] / f'{found[2:]}.debug'
         target.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(['objcopy', '--only-keep-debug', str(path), str(target)], check=True)
+        subprocess.run([tools['objcopy'], '--only-keep-debug', str(path), str(target)], check=True)
         kept.append({'file': path.name, 'build_id': found})
     (into / 'symbols.json').write_text(json.dumps(sorted(kept, key=lambda entry: entry['file']), indent=2) + '\n')
     when = (engine / 'chrome').stat().st_mtime_ns
@@ -193,14 +228,14 @@ def keep_symbols(engine, into):
         os.utime(path, ns=(when, when))
 
 
-def strip(engine):
+def strip(engine, tools):
     for path in runtime_files.strippable(engine):
         mode = path.stat().st_mode
-        subprocess.run(['strip', '--strip-unneeded', str(path)], check=True)
+        subprocess.run([tools['strip'], '--strip-unneeded', str(path)], check=True)
         path.chmod(mode)
 
 
-def write_archive(stage, destination, root=runtime_files.ARCHIVE_ROOT):
+def write_archive(stage, destination, root):
     partial = destination.with_name('.' + destination.name + '.partial')
     with partial.open('xb') as handle:
         tar = subprocess.Popen(['tar', '--sort=name', '--owner=0', '--group=0', '--numeric-owner', '-C', str(stage), '-cf', '-', root], stdout=subprocess.PIPE)
@@ -234,42 +269,75 @@ def pending_assets(repo, tag, assets, archive, checksum):
     return [str(archive), str(checksum)]
 
 
-def upload(repo, key, source_commit, pairs, row):
+def has_commit(commit):
+    return git('cat-file', '-e', f'{commit}^{{commit}}', cwd=CHECKOUT, check=False).returncode == 0
+
+
+def tag_commit(repo, tag):
+    found = gh('api', f'repos/{repo}/commits/refs/tags/{tag}', '--jq', '.sha', check=False)
+    commit = found.stdout.strip()
+    if found.returncode != 0 or not HEX40.match(commit):
+        raise PublishError(f'could not read the commit {tag} points at in {repo}: {found.stderr.strip()}')
+    return commit
+
+
+def check_tag(repo, tag, key, source_commit):
+    commit = tag_commit(repo, tag)
+    if commit == source_commit:
+        return
+    if not has_commit(commit):
+        git('fetch', '-q', 'origin', 'main', cwd=CHECKOUT, check=False)
+    if not has_commit(commit):
+        raise PublishError(f'{tag} points at {commit[:12]}, which is not a commit on main: check the tag by hand')
+    tagged = commit_key(CHECKOUT, commit)
+    if tagged != key:
+        raise PublishError(f'{tag} points at {commit[:12]}, whose engine key is {tagged[:12] or "missing"}, not {key[:12]}: refusing to upload into it')
+
+
+def upload(repo, key, source_commit, pairs, row, cpu):
     tag = runtime_files.release_tag(key)
     view = gh('release', 'view', tag, '-R', repo, '--json', 'assets', check=False)
     if view.returncode != 0:
-        notes = f'Prebuilt Linux x64 ArdiaCore engine for engine key {key} (engine/engine-key.sh --platform linux), built from {source_commit or "an unrecorded commit"}.'
-        say(f'creating the prerelease {tag} in {repo}')
-        gh('release', 'create', tag, '-R', repo, '--prerelease', '--latest=false', '--title', f'Engine {key[:12]}', '--notes', notes)
-        assets = set()
-    else:
-        assets = {asset['name'] for asset in json.loads(view.stdout).get('assets', [])}
+        if source_commit is None:
+            raise PublishError(f'{tag} does not exist and this engine has no recorded source commit to tag: publish from a git checkout')
+        notes = f'Prebuilt Linux ArdiaCore engines for engine key {key} (engine/engine-key.sh --platform linux), built from {source_commit}.'
+        say(f'creating the prerelease {tag} at {source_commit[:12]} in {repo}')
+        created = gh('release', 'create', tag, '-R', repo, '--prerelease', '--latest=false', '--target', source_commit,
+                     '--title', f'Engine {key[:12]}', '--notes', notes, check=False)
+        if created.returncode != 0:
+            say(f'{tag} could not be created ({created.stderr.strip()}); reading the release another job created')
+        view = gh('release', 'view', tag, '-R', repo, '--json', 'assets')
+    check_tag(repo, tag, key, source_commit)
+    assets = {asset['name'] for asset in json.loads(view.stdout).get('assets', [])}
     pending = [path for archive, checksum in pairs for path in pending_assets(repo, tag, assets, archive, checksum)]
     if pending:
         say(f'uploading {", ".join(pathlib.Path(path).name for path in pending)} to {repo} {tag}')
         gh('release', 'upload', tag, '-R', repo, *pending)
-    lines = TABLE.read_text().splitlines() if TABLE.is_file() else []
+    table = TABLES[cpu]
+    lines = table.read_text().splitlines() if table.is_file() else []
     rows = [line.split('\t') for line in lines if line.strip()]
     existing = [fields for fields in rows if fields[0] == key]
     if existing and existing[0] != row.split('\t'):
-        raise PublishError(f'{TABLE.name} already lists {key[:12]} differently: {chr(9).join(existing[0])}')
+        raise PublishError(f'{table.name} already lists {key[:12]} differently: {chr(9).join(existing[0])}')
     if not existing:
-        with TABLE.open('a') as handle:
+        with table.open('a') as handle:
             handle.write(row + '\n')
-        say(f'added {key[:12]} to {TABLE.relative_to(CHECKOUT)}: commit it')
+        say(f'added {key[:12]} to {table.relative_to(CHECKOUT)}: commit it')
 
 
-def publish(out, source, dest, repo, do_upload):
+def publish(out, source, dest, repo, do_upload, cpu):
     runtime_files.select(out)
+    tools = binutils(cpu)
+    require_binutils(cpu, tools)
     key, source_commit = engine_identity(source)
     if not HEX40.match(key):
         raise PublishError(f'unexpected engine key {key!r}')
     if dest is None:
         dest = pathlib.Path(tempfile.mkdtemp(prefix='ardia-linux-engine-'))
     dest.mkdir(parents=True, exist_ok=True)
-    archive = dest / runtime_files.archive_name(key)
+    archive = dest / runtime_files.archive_name(key, cpu)
     checksum = dest / (archive.name + '.sha256')
-    symbols = dest / runtime_files.symbols_name(key)
+    symbols = dest / runtime_files.symbols_name(key, cpu)
     symbols_checksum = dest / (symbols.name + '.sha256')
     for path in (archive, checksum, symbols, symbols_checksum):
         if path.exists():
@@ -277,20 +345,21 @@ def publish(out, source, dest, repo, do_upload):
     say(f'engine key {key} from {source_commit or "an unrecorded commit"}')
     with tempfile.TemporaryDirectory(prefix='ardia-engine-stage-') as scratch, tempfile.TemporaryDirectory(prefix='ardia-engine-symbols-') as symbols_scratch:
         stage = pathlib.Path(scratch)
-        facts = stage_locked(out, source, stage)
-        engine = stage / runtime_files.ARCHIVE_ROOT
+        facts = stage_locked(out, source, stage, cpu)
+        engine = stage / runtime_files.archive_root(cpu)
+        check_machines(engine, cpu)
         unstripped = (engine / 'chrome').stat().st_size
         symbols_stage = pathlib.Path(symbols_scratch)
-        keep_symbols(engine, symbols_stage / runtime_files.SYMBOLS_ROOT)
-        write_archive(symbols_stage, symbols, runtime_files.SYMBOLS_ROOT)
-        strip(engine)
+        keep_symbols(engine, symbols_stage / runtime_files.symbols_root(cpu), tools)
+        write_archive(symbols_stage, symbols, runtime_files.symbols_root(cpu))
+        strip(engine, tools)
         chrome = engine / 'chrome'
         manifest = {
             'format': runtime_files.MANIFEST_FORMAT,
             'engine_key': key,
             'source_commit': source_commit,
             'target_os': runtime_files.TARGET_OS,
-            'target_cpu': runtime_files.TARGET_CPU,
+            'target_cpu': cpu,
             'chromium_version': facts['chromium_version'],
             'args_gn_sha256': facts['args_gn_sha256'],
             'chrome_sha256': sha256(chrome),
@@ -300,14 +369,14 @@ def publish(out, source, dest, repo, do_upload):
         }
         (engine / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         say(f'chrome {unstripped} bytes, {chrome.stat().st_size} stripped')
-        write_archive(stage, archive)
+        write_archive(stage, archive, runtime_files.archive_root(cpu))
     digest = sha256(archive)
     checksum.write_text(f'{digest}  {archive.name}\n')
     symbols_checksum.write_text(f'{sha256(symbols)}  {symbols.name}\n')
     row = f'{key}\t{runtime_files.release_tag(key)}\t{digest}'
     say(f'{archive.name}: {archive.stat().st_size} bytes; {symbols.name}: {symbols.stat().st_size} bytes')
     if do_upload:
-        upload(repo, key, source_commit, [(archive, checksum), (symbols, symbols_checksum)], row)
+        upload(repo, key, source_commit, [(archive, checksum), (symbols, symbols_checksum)], row, cpu)
     print(archive)
     print(row)
 
@@ -319,14 +388,15 @@ def main():
     parser.add_argument('--dest', type=pathlib.Path)
     parser.add_argument('--repo', default=os.environ.get('ARDIACORE_PREBUILT_REPO') or DEFAULT_REPO)
     parser.add_argument('--upload', action='store_true')
+    parser.add_argument('--cpu', choices=sorted(TABLES), default='x64')
     parser.add_argument('--stage-into', type=pathlib.Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     out, source = args.out.resolve(), args.source.resolve()
     try:
         if args.stage_into is not None:
-            stage_from_out(out, source, args.stage_into)
+            stage_from_out(out, source, args.stage_into, args.cpu)
             return
-        publish(out, source, args.dest.resolve() if args.dest else None, args.repo, args.upload)
+        publish(out, source, args.dest.resolve() if args.dest else None, args.repo, args.upload, args.cpu)
     except (PublishError, ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
         print(f'publish-engine.sh: {error}', file=sys.stderr)
         sys.exit(75 if isinstance(error, LockBusy) else 1)

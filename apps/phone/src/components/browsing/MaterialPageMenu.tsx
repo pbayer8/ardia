@@ -6,6 +6,8 @@ import { withAlpha } from "../../lib/color";
 import { copy } from "../../lib/platformCopy";
 import { actionWords, blockingWords } from "../../lib/sharedWords";
 import {
+  addCurrentToHomeScreen,
+  canAddPagesToHomeScreen,
   canPrintPages,
   canSummarizePages,
   closeMenuSubpage,
@@ -94,6 +96,7 @@ export function MaterialPageMenuItems({ tabId, model, onTranslate, onFind = show
   const large = useWindowDimensions().fontScale >= copy().menuLargeTextScale;
   const devices = useSendTargets(tabId);
   const offersSummary = usePageSummariesEnabled() && canSummarizePages();
+  const tab = useTab(tabId);
   return (
     <>
       {large ? (
@@ -115,6 +118,7 @@ export function MaterialPageMenuItems({ tabId, model, onTranslate, onFind = show
           {offersSummary ? <ListRow icon="sparkles" title="Summarize Page" enabled={model.summarize} onPress={summarizeCurrentPage} /> : null}
           {model.isWebPage && devices.length ? <SendRow devices={devices} /> : null}
           {canPrintPages() ? <ListRow icon="printer" title="Print" enabled={model.print} onPress={printCurrentPage} /> : null}
+          {model.isWebPage && !tab?.isPrivate && canAddPagesToHomeScreen() ? <ListRow icon="addToHomeScreen" title="Add to Home screen" enabled={model.addToHomeScreen} onPress={addCurrentToHomeScreen} /> : null}
         </Group>
         <Group>
           {model.pageRows ? <ListRow icon="translate" title={model.translateTitle} enabled={model.translate} onPress={onTranslate} /> : null}

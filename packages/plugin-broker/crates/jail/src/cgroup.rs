@@ -156,12 +156,13 @@ impl CgroupDelegate {
             write_at(dir.as_raw_fd(), "memory.max", &memory_max.to_string())?;
             let _ = write_at(dir.as_raw_fd(), "memory.swap.max", "0");
         }
-        let procs = sys::openat(
+        let opened = sys::openat(
             dir.as_raw_fd(),
             Path::new("cgroup.procs"),
             libc::O_WRONLY,
             0,
         )?;
+        let procs = crate::spawn::lift(opened.as_raw_fd())?;
         let parent = self.root.try_clone()?;
         Ok(RunCgroup {
             parent,

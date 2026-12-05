@@ -4,5 +4,12 @@
     <string name="ardia_logins_fill">Fill password</string>
     <string name="ardia_logins_no_username">No username</string>
     <string name="ardia_logins_prompt_title">Fill password from your desktop</string>
+    <string name="ardia_logins_save_title">Save Password?</string>
+    <string name="ardia_logins_update_title">Update Password?</string>
+    <string name="ardia_logins_save">Save</string>
+    <string name="ardia_logins_update">Update</string>
+    <string name="ardia_logins_not_now">Not Now</string>
+    <string name="ardia_logins_never">Never for This Site</string>
+    <string name="ardia_logins_save_failed">Ardia couldn’t save this password.</string>
     <string name="ardia_logins_fill_failed">That password couldn’t be filled. Ardia is getting your passwords again; try once more in a moment.</string>
 </resources>

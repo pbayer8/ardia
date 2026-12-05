@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -364,7 +364,7 @@ test("the block names the command to run", () => {
   commitFile(tree, "crates/ardia-ui/src/lib.rs", "pub fn more() {}\n");
   const message = blockMessage(tree);
   assert.match(message, /merge base with origin\/main/);
-  assert.match(message, /scripts\/gpui-checks\.sh --touched fmt clippy test\b(?! schema)/);
+  assert.match(message, /scripts\/gpui-checks\.sh --touched fmt lint clippy test\b(?! schema)/);
   assert.match(message, /cargo clippy --locked --no-deps -p ardia-ui --all-targets -- -D warnings/);
   assert.match(message, /scripts\/gpui-checks\.sh --record/);
   assert.doesNotMatch(message, /predates the push record/);
@@ -448,6 +448,56 @@ test("a manifest change among thousands of crate changes still asks for every cr
   assert.match(result.stdout, /touched crates: all/);
   assert.match(readFileSync(markerOf(tree), "utf8"), /^tested all$/m);
   assert.equal(push(tree), "allowed");
+});
+
+test("a test lane stopped mid-selection starts no further selection and leaves none running", () => {
+  const { base, tree } = rustFixture();
+  const lane = join(base, "lane");
+  const bin = join(lane, "bin");
+  mkdirSync(bin, { recursive: true });
+  for (const fifo of ["gap", "next", "never"]) execFileSync("mkfifo", [join(lane, fifo)]);
+  writeFileSync(join(bin, "cargo"), `#!/bin/sh
+case "$*" in
+  *"--skip race_lab::"*)
+    echo $$ >> "$LANE/pids"
+    ps -o ppid= -p "$PPID" | tr -d ' ' > "$LANE/lane"
+    kill -TERM "$(cat "$LANE/main.pid")"
+    read gap < "$LANE/gap" ;;
+  *--bins*)
+    echo $$ >> "$LANE/pids"
+    echo up > "$LANE/next"
+    read never < "$LANE/never" ;;
+esac
+exit 0
+`);
+  writeFileSync(join(bin, "pgrep"), `#!/bin/sh
+echo $$ >> "$LANE/helpers"
+found=$("$REAL_PGREP" "$@")
+if [ "$2" = "$(cat "$LANE/lane" 2>/dev/null)" ]; then echo go > "$LANE/gap"; read up < "$LANE/next"; fi
+[ -z "$found" ] || echo "$found"
+`);
+  chmodSync(join(bin, "cargo"), 0o755);
+  chmodSync(join(bin, "pgrep"), 0o755);
+  const realPgrep = execFileSync("sh", ["-c", "command -v pgrep"], { encoding: "utf8" }).trim();
+  const env = quietEnv({ PATH: `${bin}:${process.env.PATH}`, GPUI_CHECKS_HERE: "1", LANE: lane, REAL_PGREP: realPgrep });
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const started = () => (existsSync(join(lane, "pids")) ? readFileSync(join(lane, "pids"), "utf8").split("\n").filter(Boolean).map(Number) : []);
+  try {
+    const result = spawnSync("bash", ["-c", 'echo $$ > "$LANE/main.pid"; exec "$0" --crates ardia-ui test', join(tree, "scripts", "gpui-checks.sh")], { cwd: tree, encoding: "utf8", env, timeout: 60000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 143, result.stderr);
+    assert.deepEqual(started().filter(alive), [], "a selection the lane started while it was being stopped is still running");
+  } finally {
+    const helpers = existsSync(join(lane, "helpers")) ? readFileSync(join(lane, "helpers"), "utf8").split("\n").filter(Boolean).map(Number) : [];
+    for (const pid of [...started(), ...helpers].filter(alive)) process.kill(pid, "SIGKILL");
+    for (const fifo of ["gap", "next", "never"]) closeSync(openSync(join(lane, fifo), constants.O_RDWR | constants.O_NONBLOCK));
+  }
 });
 
 test("a failing run removes the record", () => {
@@ -2355,4 +2405,19 @@ test("a graft never makes an unchecked stacked base look like part of origin/mai
   const blob = rustGit(tree, "rev-parse", "HEAD:crates/ardia-ui/src/lib.rs");
   writeFileSync(markerOf(tree), `head ${rustGit(tree, "rev-parse", "HEAD")}\nsteps fmt clippy test\ntested ardia-ui\nbase ${unchecked}\nchange ${blob} crates/ardia-ui/src/lib.rs\n`);
   assert.equal(push(tree), "blocked");
+});
+
+test("every gpui-checks step the guard names is one gpui-checks.sh runs", () => {
+  const checksSource = readFileSync(join(dirname(source), "..", "gpui-checks.sh"), "utf8");
+  const dispatch = checksSource.match(/^  case "\$step" in\n([\s\S]*?)^  esac$/m);
+  assert.ok(dispatch, "gpui-checks.sh dispatches its steps in a case on $step");
+  const accepted = new Set([...dispatch[1].matchAll(/^    ([a-z][a-z |]*)\)/gm)].flatMap((arm) => arm[1].split("|").map((name) => name.trim())));
+  assert.ok(accepted.has("clippy") && accepted.has("test"), [...accepted].join(" "));
+  const guardSource = readFileSync(source, "utf8");
+  const advised = guardSource.match(/^CHECK_COMMAND = "scripts\/gpui-checks\.sh ((?:--\S+ )*)([^"]+)"$/m);
+  assert.ok(advised, "guard-git names CHECK_COMMAND");
+  const ciSteps = guardSource.match(/^CI_STEPS = \(([^)]*)\)$/m);
+  assert.ok(ciSteps, "guard-git names CI_STEPS");
+  const named = [...advised[2].split(/\s+/), ...[...ciSteps[1].matchAll(/"([^"]+)"/g)].map((step) => step[1])];
+  assert.deepEqual(named.filter((step) => !accepted.has(step)), []);
 });

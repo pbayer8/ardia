@@ -339,6 +339,28 @@ class DownloadRulesTest {
     }
 
     @Test
+    fun aDownloadServedWithAnExtendedNameIsSavedUnderItAndAnyOtherKeepsTheGuess() {
+        val guess = { "cdutf.bin" }
+        assertEquals("résumé final (v2).txt", DownloadRules.servedName("attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%20final%20%28v2%29.txt", guess))
+        assertEquals("naïve plan.txt", DownloadRules.servedName("attachment; filename=\"fallback.txt\"; filename*=utf-8''na%C3%AFve%20plan.txt", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment; filename=\"report-2026.csv\"", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment; filename*=UTF-8''%E0%A4%A", guess))
+        assertEquals("résumé.txt", DownloadRules.servedName("attachment; filename*=UTF-8'en'r%C3%A9sum%C3%A9.txt", guess))
+        assertEquals("résumé.txt", DownloadRules.servedName("attachment; filename*=iso-8859-1''r%E9sum%E9.txt", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment; filename=\"report; filename*=UTF-8''final.txt\"", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment; filename=\"report filename*=final.txt\"", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment; filename*=no-such-charset''x.txt", guess))
+        assertEquals("report.pdf", DownloadRules.servedName("attachment; filename*=UTF-8''dir%2F..%2Freport.pdf", guess))
+        for (hostile in listOf("%2F", "..", "%00", "", "%E2%80%AE")) {
+            assertEquals(hostile, "cdutf.bin", DownloadRules.servedName("attachment; filename=\"report.pdf\"; filename*=UTF-8''$hostile", guess))
+        }
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment; filename=\"report.pdf\"; filename*=UTF-8'en-broken", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment; filename=\"report.pdf\"; filename*=plain.txt", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName("attachment", guess))
+        assertEquals("cdutf.bin", DownloadRules.servedName(null, guess))
+    }
+
+    @Test
     fun linkDownloadsAreNamedFromTheResponseOrTheAddress() {
         val none: (String) -> String? = { null }
         assertEquals("Marine_ecosystem.html", DownloadRules.linkName("https://en.m.wikipedia.org/wiki/Marine_ecosystem", null, "text/html; charset=UTF-8", none))

@@ -376,6 +376,15 @@ pub fn battery_saver_wanted(
     (on, low)
 }
 
+fn battery_saver_reply_counter<E>(on: bool, reply: &Result<Value, E>) -> Option<&'static str> {
+    match reply {
+        Ok(answer) if answer.get("active").and_then(Value::as_bool) == Some(on) => {
+            on.then_some("battery_saver_on")
+        }
+        Ok(_) | Err(_) => Some("battery_saver_switch_failed"),
+    }
+}
+
 pub fn memory_saver_request(settings: &Settings) -> Value {
     json!({
         "state": if settings.memory_saver { "on" } else { "off" },
@@ -481,11 +490,29 @@ struct SeenSinceWake {
     heard: HashSet<TabId>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TabLifecycleFlags {
+    audible: bool,
+    loading: bool,
+    discarded: bool,
+}
+
+impl TabLifecycleFlags {
+    fn of(tab: &Tab) -> Self {
+        Self {
+            audible: tab.live.audible,
+            loading: tab.live.loading,
+            discarded: tab.live.discarded,
+        }
+    }
+}
+
 #[derive(Default)]
 struct LifecycleWake {
     notified: Mutex<bool>,
     condvar: Condvar,
     seen: Mutex<SeenSinceWake>,
+    tab_flags: Mutex<HashMap<TabId, TabLifecycleFlags>>,
 }
 
 impl std::fmt::Debug for LifecycleWake {
@@ -495,13 +522,54 @@ impl std::fmt::Debug for LifecycleWake {
 }
 
 impl LifecycleWake {
+    fn seed_tab_flags(&self, state: &BrowserState) {
+        let mut flags = self.tab_flags.lock();
+        flags.clear();
+        for (id, tab) in state.tabs.iter() {
+            flags.insert(id.clone(), TabLifecycleFlags::of(tab));
+        }
+    }
+
+    fn note_page_details(&self, state: &BrowserState, tabs: &[TabId]) -> bool {
+        let mut flags = self.tab_flags.lock();
+        let mut changed = false;
+        let mut newly_heard = Vec::new();
+        for id in tabs {
+            let Some(tab) = state.tab(id.as_str()) else {
+                if flags.remove(id).is_some() {
+                    changed = true;
+                }
+                continue;
+            };
+            let current = TabLifecycleFlags::of(tab);
+            if flags.insert(id.clone(), current) != Some(current) {
+                changed = true;
+                if current.audible {
+                    newly_heard.push(id.clone());
+                }
+            }
+        }
+        drop(flags);
+        if !newly_heard.is_empty() {
+            self.seen.lock().heard.extend(newly_heard);
+        }
+        changed
+    }
+
     fn note_update(&self, state: &BrowserState) {
         let profiles = crate::idle_profiles::shown_engine_profiles(state);
-        let heard = state
-            .tabs
-            .values()
-            .filter(|tab| tab.live.audible)
-            .map(|tab| tab.id.clone());
+        let mut heard = Vec::new();
+        {
+            let mut flags = self.tab_flags.lock();
+            flags.clear();
+            for (id, tab) in state.tabs.iter() {
+                let current = TabLifecycleFlags::of(tab);
+                if current.audible {
+                    heard.push(id.clone());
+                }
+                flags.insert(id.clone(), current);
+            }
+        }
         let mut seen = self.seen.lock();
         seen.profiles.extend(profiles);
         seen.heard.extend(heard);
@@ -845,7 +913,7 @@ impl LifecycleTicker {
             } else if now_instant < self.boot_until {
                 Some(self.boot_until.saturating_duration_since(now_instant))
             } else {
-                let system = crate::system_state::current();
+                let system = crate::system_state::current_for(coordinator.config.force_low_power);
                 let now = ardia_state::store::now_ms();
                 let state = coordinator.store().snapshot();
                 coordinator.next_lifecycle_wait(&state, system, now, now_instant)
@@ -855,7 +923,7 @@ impl LifecycleTicker {
         let Some(coordinator) = self.after_min_gap(me, wake) else {
             return me.strong_count() > 0;
         };
-        let system = crate::system_state::current();
+        let system = crate::system_state::current_for(coordinator.config.force_low_power);
         let now = ardia_state::store::now_ms();
         let state = coordinator.store().snapshot();
         coordinator.note_seen_since_wake(wake, &state, now);
@@ -910,6 +978,7 @@ impl AppCoordinator {
     }
 
     fn subscribe_lifecycle_store(&self, wake: Arc<LifecycleWake>) -> Subscription {
+        wake.seed_tab_flags(&self.store().snapshot());
         self.store().subscribe(
             Interest::Topics(
                 Topics::TABS
@@ -922,6 +991,16 @@ impl AppCoordinator {
                     | Topics::LIVE,
             ),
             move |update| {
+                let live_only = (Topics::TABS | Topics::LIVE).contains(update.changes.topics);
+                if live_only && update.changes.progress_only {
+                    return;
+                }
+                if live_only && update.changes.page_details_only {
+                    if wake.note_page_details(&update.state, &update.changes.tabs) {
+                        wake.notify();
+                    }
+                    return;
+                }
                 wake.note_update(&update.state);
                 wake.notify();
             },
@@ -968,7 +1047,7 @@ impl AppCoordinator {
             system_wake.notify();
         }));
         let store_watch = self.subscribe_lifecycle_store(Arc::clone(&wake));
-        let system = crate::system_state::current();
+        let system = crate::system_state::current_for(self.config.force_low_power);
         {
             let mut bridge = self.bridge.lock();
             bridge.lifecycle.system = Some(system);
@@ -1211,8 +1290,17 @@ impl AppCoordinator {
                 &json!({ "mode": if on { "on" } else { "off" } }).to_string(),
             );
             self.spawn(async move {
-                if let Err(problem) = reply.await {
-                    log::debug!("Battery Saver didn't switch: {problem}");
+                let outcome = reply.await;
+                match &outcome {
+                    Ok(answer) => {
+                        log::info!("Battery Saver {}: {answer}", if on { "on" } else { "off" });
+                    }
+                    Err(problem) => {
+                        log::debug!("Battery Saver didn't switch: {problem}");
+                    }
+                }
+                if let Some(counter) = battery_saver_reply_counter(on, &outcome) {
+                    ardia_telemetry::counts::count(counter);
                 }
             });
         }
@@ -2107,6 +2195,42 @@ pub(crate) mod tests {
         assert_eq!(
             battery_saver_wanted(BatterySaverWhen::LowBattery, None, true),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn battery_saver_reply_counter_records_mismatched_active_state_as_a_failure() {
+        assert_eq!(
+            battery_saver_reply_counter::<&str>(true, &Ok(json!({ "active": true }))),
+            Some("battery_saver_on")
+        );
+        assert_eq!(
+            battery_saver_reply_counter::<&str>(true, &Ok(json!({ "active": false }))),
+            Some("battery_saver_switch_failed")
+        );
+        assert_eq!(
+            battery_saver_reply_counter::<&str>(true, &Ok(json!({}))),
+            Some("battery_saver_switch_failed")
+        );
+        assert_eq!(
+            battery_saver_reply_counter::<&str>(false, &Ok(json!({ "active": false }))),
+            None
+        );
+        assert_eq!(
+            battery_saver_reply_counter::<&str>(false, &Ok(json!({ "active": true }))),
+            Some("battery_saver_switch_failed")
+        );
+        assert_eq!(
+            battery_saver_reply_counter::<&str>(false, &Ok(json!({}))),
+            Some("battery_saver_switch_failed")
+        );
+        assert_eq!(
+            battery_saver_reply_counter(true, &Err("engine error")),
+            Some("battery_saver_switch_failed")
+        );
+        assert_eq!(
+            battery_saver_reply_counter(false, &Err("engine error")),
+            Some("battery_saver_switch_failed")
         );
     }
 
@@ -3619,6 +3743,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn battery_saver_switch_counts_inactive_reply_after_enable_as_failed() {
+        let _started = crate::telemetry::test_client::start(true);
+        let consent = ardia_telemetry::consent_now();
+        let world = World::new(0);
+        world.pump();
+        let _ = taken(consent.as_ref());
+
+        let active_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reply_flag = Arc::clone(&active_reply);
+        world
+            .engine
+            .set_service_handler("ac_battery_saver", move |_, _| {
+                Ok(json!({ "active": reply_flag.load(std::sync::atomic::Ordering::SeqCst) }))
+            });
+
+        let ac = SystemState {
+            on_battery: false,
+            battery_level: Some(1.0),
+            low_power_mode: false,
+            memory_pressure: MemoryPressure::Normal,
+            physical_memory: 16 << 30,
+        };
+        let low_power = SystemState {
+            low_power_mode: true,
+            ..ac
+        };
+        let t0: Millis = 1_000 * UNUSED_SWEEP_MS + 10_000;
+
+        world.app.lifecycle_tick_at(low_power, None, t0);
+        world.pump();
+        let counts = taken(consent.as_ref());
+        assert_eq!(field(&counts, "battery_saver_on"), 0);
+        assert_eq!(field(&counts, "battery_saver_switch_failed"), 1);
+
+        world.app.lifecycle_tick_at(ac, None, t0 + 1_000);
+        world.pump();
+        let counts = taken(consent.as_ref());
+        assert_eq!(field(&counts, "battery_saver_on"), 0);
+        assert_eq!(field(&counts, "battery_saver_switch_failed"), 0);
+
+        active_reply.store(true, std::sync::atomic::Ordering::SeqCst);
+        world.app.lifecycle_tick_at(low_power, None, t0 + 2_000);
+        world.pump();
+        let counts = taken(consent.as_ref());
+        assert_eq!(field(&counts, "battery_saver_on"), 1);
+        assert_eq!(field(&counts, "battery_saver_switch_failed"), 0);
+
+        world.app.lifecycle_tick_at(ac, None, t0 + 3_000);
+        world.pump();
+        let counts = taken(consent.as_ref());
+        assert_eq!(field(&counts, "battery_saver_on"), 0);
+        assert_eq!(field(&counts, "battery_saver_switch_failed"), 1);
+    }
+
+    #[test]
     fn sleeping_tabs_over_budget_do_not_defeat_the_idle_lifecycle_gate() {
         let world = World::new(7);
         world.app.dispatch_quietly(Action::UpdateSettings {
@@ -3763,7 +3942,8 @@ pub(crate) mod tests {
             let mut bridge = app.bridge.lock();
             bridge.lifecycle.wake_signal = std::sync::Arc::clone(&wake);
             bridge.lifecycle.watch.wake = Some(std::sync::Arc::clone(&wake));
-            bridge.lifecycle.system = Some(crate::system_state::current());
+            bridge.lifecycle.system =
+                Some(crate::system_state::current_for(app.config.force_low_power));
         }
         app.dispatch_quietly(Action::UpdateSettings {
             patch: ardia_state::settings::SettingsPatch::new()
@@ -4122,7 +4302,7 @@ pub(crate) mod tests {
         };
         assert_eq!(misses, 1);
         assert!(retry_at.is_some());
-        let system = crate::system_state::current();
+        let system = crate::system_state::current_for(false);
         world
             .app
             .lifecycle_tick_at(system, None, ardia_state::store::now_ms());
@@ -4178,7 +4358,7 @@ pub(crate) mod tests {
         let now = ardia_state::store::now_ms();
         world
             .app
-            .lifecycle_tick_at(crate::system_state::current(), None, now);
+            .lifecycle_tick_at(crate::system_state::current_for(false), None, now);
         assert_eq!(
             world
                 .app
@@ -4377,6 +4557,68 @@ pub(crate) mod tests {
             wake.wait(Some(Duration::from_millis(100))),
             "orphaned profile insertion must wake parked lifecycle"
         );
+    }
+
+    #[test]
+    fn lifecycle_store_subscription_ignores_progress_and_cosmetic_updates() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = World::new(2);
+        let wake = private_wake(&world);
+        let _store_watch = world
+            .app
+            .subscribe_lifecycle_store(std::sync::Arc::clone(&wake));
+        wake.wait(Some(Duration::ZERO));
+
+        for step in 1..=20 {
+            world.app.dispatch_quietly(Action::UpdatePage {
+                tab: world.front.clone(),
+                update: PageUpdate {
+                    progress: Some(step as f32 / 20.0),
+                    ..PageUpdate::default()
+                },
+            });
+        }
+        assert!(
+            !wake.wait(Some(Duration::ZERO)),
+            "progress-only updates must not wake tab lifecycle"
+        );
+
+        world.app.dispatch_quietly(Action::UpdatePage {
+            tab: world.front.clone(),
+            update: PageUpdate {
+                title: Some("Updated Title".into()),
+                ..PageUpdate::default()
+            },
+        });
+        assert!(
+            !wake.wait(Some(Duration::ZERO)),
+            "cosmetic page-detail updates must not wake tab lifecycle"
+        );
+
+        world.app.dispatch_quietly(Action::UpdatePage {
+            tab: world.front.clone(),
+            update: PageUpdate {
+                loading: Some(true),
+                ..PageUpdate::default()
+            },
+        });
+        assert!(
+            wake.wait(Some(Duration::ZERO)),
+            "loading state changes must wake tab lifecycle"
+        );
+
+        world.app.dispatch_quietly(Action::UpdatePage {
+            tab: world.front.clone(),
+            update: PageUpdate {
+                audible: Some(true),
+                ..PageUpdate::default()
+            },
+        });
+        assert!(
+            wake.wait(Some(Duration::ZERO)),
+            "audible state changes must wake tab lifecycle"
+        );
+        assert!(wake.take_seen().heard.contains(&world.front));
     }
 }
 

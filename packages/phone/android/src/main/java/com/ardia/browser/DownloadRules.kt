@@ -275,13 +275,38 @@ object DownloadRules {
         return "$segment.$guessed"
     }
 
+    fun extendedName(header: String?): String? {
+        val extended = parameters(header ?: return null).firstOrNull { it.first.equals("filename*", ignoreCase = true) }?.second?.trim('"') ?: return null
+        val fields = extended.split('\'', limit = 3)
+        if (fields.size < 3) return null
+        val charset = runCatching { java.nio.charset.Charset.forName(fields[0].trim()) }.getOrNull() ?: return null
+        return percentDecoded(fields[2], charset)?.trim()?.ifEmpty { null }
+    }
+
+    private fun parameters(header: String): List<Pair<String, String>> {
+        val parts = mutableListOf<String>()
+        val part = StringBuilder()
+        var quoted = false
+        var escaped = false
+        for (char in header) {
+            if (char == ';' && !quoted) {
+                parts += part.toString()
+                part.clear()
+                continue
+            }
+            if (char == '"' && !escaped) quoted = !quoted
+            escaped = quoted && char == '\\' && !escaped
+            part.append(char)
+        }
+        parts += part.toString()
+        return parts.filter { '=' in it }.map { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
+    }
+
+    fun servedName(contentDisposition: String?, guess: () -> String): String = safeFileName(extendedName(contentDisposition), "").ifEmpty(guess)
+
     fun dispositionName(header: String?): String? {
         if (header == null) return null
-        val extended = Regex("filename\\*\\s*=\\s*([^;]+)", RegexOption.IGNORE_CASE).find(header)?.groupValues?.get(1)?.trim()
-        if (extended != null) {
-            val encoded = extended.substringAfter("''", extended).trim('"')
-            percentDecoded(encoded)?.trim()?.ifEmpty { null }?.let { return it }
-        }
+        extendedName(header)?.let { return it }
         val plain = Regex("filename\\s*=\\s*(\"[^\"]*\"|[^;]+)", RegexOption.IGNORE_CASE).find(header)?.groupValues?.get(1)?.trim()?.trim('"')
         return plain?.trim()?.ifEmpty { null }
     }
@@ -293,8 +318,8 @@ object DownloadRules {
         return percentDecoded(segment)?.trim()?.ifEmpty { null }
     }
 
-    private fun percentDecoded(value: String): String? = runCatching {
-        java.net.URLDecoder.decode(value.replace("+", "%2B"), Charsets.UTF_8.name())
+    private fun percentDecoded(value: String, charset: java.nio.charset.Charset = Charsets.UTF_8): String? = runCatching {
+        java.net.URLDecoder.decode(value.replace("+", "%2B"), charset.name())
     }.getOrNull()
 
     private val commonExtensions = mapOf(

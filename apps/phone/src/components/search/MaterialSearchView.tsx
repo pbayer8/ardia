@@ -9,7 +9,7 @@ import { activateRow, cancelSearch, submitSearch, toggleTrayIncognito } from "..
 import { menuOpenedHaptic, trayRowActions, trayRowHoldAction } from "../../state/browse/tabMenus";
 import { rowMenuItems, useRowConfirm } from "./rowConfirm";
 import { useSurface } from "../../state/browse/hooks";
-import { useSearchCompletedFor, useSearchCompletion, useSearchFieldVersion, useSearchFromDockedMenu, useSearchInitialText, useSearchOpen, useSearchRows, useSearchSession, useSearchText } from "../../state/search/hooks";
+import { useSearchCompletedFor, useSearchCompletion, useSearchFieldVersion, useSearchFromDockedMenu, useSearchInitialText, useSearchOpen, useSearchRows, useSearchSession, useSearchText, useSearchToneCoverage } from "../../state/search/hooks";
 import { refinedText, type TrayRow } from "../../state/search/omnibox";
 import { searchState, setSearchText, typeSearch } from "../../state/search/store";
 import { coverTray, useTrayCovers } from "../../state/search/trayBack";
@@ -30,6 +30,7 @@ import { useMaterialTheme } from "../ui/materialTheme";
 import { MATERIAL_SEGMENT_GAP, materialBottomBar, materialDuration, materialSegmentCorners, materialShape, materialSize, materialType } from "../ui/materialTokens";
 import { SuggestionRow } from "./SuggestionRow";
 import { NewTabPins } from "./NewTabPins";
+import { usePrepareTabPage } from "./useTrayKeyboard";
 
 const SHEET_ABOVE_KEYBOARD = 340;
 const FOCUS_AFTER_ENTER_MS = 32;
@@ -54,6 +55,7 @@ export function useMaterialSheetSearch(searching: boolean): MaterialSheetSearch 
   const surface = useSurface();
   const { height, width, fontScale } = useWindowDimensions();
   const keyboard = useAnimatedKeyboard({ isStatusBarTranslucentAndroid: true, isNavigationBarTranslucentAndroid: true });
+  usePrepareTabPage(searching, keyboard.state);
   const preferred = SHEET_ABOVE_KEYBOARD + materialBottomBar.field * (fontScale - 1);
   const bodyMaxHeight = trayMaxHeight(preferred, height - insets.top, insets.bottom, materialSize.topAppBar);
   const keyboardPeak = useSharedValue(0);
@@ -88,6 +90,7 @@ export function MaterialSearchTray() {
 }
 
 function StandaloneMaterialSearch({ open, onHidden }: { open: boolean; onHidden: () => void }) {
+  useSearchToneCoverage(true);
   useMaterialSearchBarVisible();
   const search = useMaterialSheetSearch(true);
   const scrollY = useSharedValue(0);

@@ -4,6 +4,7 @@ import { createContext, memo, useContext, useEffect, useMemo, useState } from "r
 import { Image, Platform, StyleSheet, Text, View } from "react-native";
 import { FAVICON_USER_AGENT, faviconCandidates, firstUsable, monogram, type FaviconBacking, type FaviconLookResult } from "../../lib/favicon";
 import { linearGradientCss } from "../../lib/gradient";
+import { countUsage } from "../../state/telemetry/telemetry";
 import { Symbol } from "./Symbol";
 import { useTheme } from "./theme";
 import { faviconInk, faviconLayout, smoothCorners } from "./tokens";
@@ -70,6 +71,34 @@ export const Favicon = memo(function Favicon({ iconUrl, pageUrl, size }: Props) 
   }, [asked, loads]);
   const corner = size * faviconLayout.cornerShare;
   if (!chosen || chosen === "none") return <MonogramTile pageUrl={pageUrl} size={size} corner={corner} />;
+  return (
+    <SiteIcon
+      key={chosen.url}
+      chosen={chosen}
+      loads={loads}
+      pageUrl={pageUrl}
+      size={size}
+      corner={corner}
+      onFailed={() => {
+        failedIcons.add(chosen.url);
+        setFailures((count) => count + 1);
+      }}
+    />
+  );
+});
+
+type SiteIconProps = { chosen: Exclude<Chosen, "none" | null>; loads: boolean; pageUrl: string | null; size: number; corner: number; onFailed: () => void };
+
+function SiteIcon({ chosen, loads, pageUrl, size, corner, onFailed }: SiteIconProps) {
+  const [mountedInStandby] = useState(!loads);
+  const [missedCache, setMissedCache] = useState(false);
+  const [fetchedAfterMiss, setFetchedAfterMiss] = useState(false);
+  const cacheOnly = !chosen.image && mountedInStandby && !missedCache;
+  const coveredByMonogram = missedCache && !fetchedAfterMiss;
+  const missCache = () => {
+    countUsage("standby_icons_uncached");
+    setMissedCache(true);
+  };
   const plate = chosen.backing ? (chosen.backing === "light" ? faviconInk.lightPlate : faviconInk.darkPlate) : null;
   const inset = plate ? size * faviconLayout.plateInset : 0;
   return (
@@ -78,20 +107,30 @@ export const Favicon = memo(function Favicon({ iconUrl, pageUrl, size }: Props) 
       importantForAccessibility="no-hide-descendants"
       style={[styles.icon, { width: size, height: size, borderRadius: corner, backgroundColor: plate ?? undefined, padding: inset }]}
     >
-      <Image
-        key={chosen.url}
-        source={chosen.image ? { uri: chosen.image } : { uri: chosen.url, headers: { "User-Agent": FAVICON_USER_AGENT, Accept: "image/*" } }}
-        onError={() => {
-          failedIcons.add(chosen.url);
-          setFailures((count) => count + 1);
-        }}
-        style={styles.fill}
-        resizeMode="contain"
-        resizeMethod="resize"
-      />
+      {coveredByMonogram && !loads ? null : (
+        <Image
+          key={cacheOnly ? "cached" : "fetched"}
+          source={
+            chosen.image
+              ? { uri: chosen.image }
+              : { uri: chosen.url, headers: { "User-Agent": FAVICON_USER_AGENT, Accept: "image/*" }, cache: cacheOnly ? "only-if-cached" : undefined }
+          }
+          onError={cacheOnly ? missCache : onFailed}
+          onLoad={coveredByMonogram ? () => setFetchedAfterMiss(true) : undefined}
+          fadeDuration={mountedInStandby ? 0 : undefined}
+          style={styles.fill}
+          resizeMode="contain"
+          resizeMethod="resize"
+        />
+      )}
+      {coveredByMonogram ? (
+        <View style={StyleSheet.absoluteFill}>
+          <MonogramTile pageUrl={pageUrl} size={size} corner={corner} />
+        </View>
+      ) : null}
     </View>
   );
-});
+}
 
 function MonogramTile({ pageUrl, size, corner }: { pageUrl: string | null; size: number; corner: number }) {
   const tile = useMemo(() => monogram(pageUrl), [pageUrl]);

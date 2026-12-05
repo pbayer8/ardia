@@ -295,6 +295,15 @@ impl Folder {
         Ok(())
     }
 
+    pub fn move_into(&self, name: &str, into: &Folder) -> Result<()> {
+        let name = c_name(name)?;
+        let (from, to) = (self.fd.as_raw_fd(), into.fd.as_raw_fd());
+        if unsafe { libc::renameat(from, name.as_ptr(), to, name.as_ptr()) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn create_folder(&self, name: &str) -> Result<()> {
         let name = c_name(name)?;
         if unsafe { libc::mkdirat(self.fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {

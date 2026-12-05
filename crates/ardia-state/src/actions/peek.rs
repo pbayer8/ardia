@@ -79,6 +79,9 @@ impl Tx<'_> {
         if w.kind == WindowKind::LittleArdia {
             return Err(ActionError::Invalid("Little Ardia doesn't peek"));
         }
+        if !w.kind.has_tabs() {
+            return Err(ActionError::Invalid("this window doesn't hold tabs"));
+        }
         let source = source.or_else(|| w.active_tab().cloned());
         if let Some(source) = &source
             && !w.tab_ids.contains(source)
@@ -126,7 +129,11 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(super) fn promote_peek(&mut self, window: &WindowId) -> Result<TabId, ActionError> {
+    pub(super) fn promote_peek(
+        &mut self,
+        window: &WindowId,
+        behind: bool,
+    ) -> Result<TabId, ActionError> {
         let w = self.require_window(window)?;
         let peek = w
             .chrome
@@ -143,9 +150,11 @@ impl Tx<'_> {
         let shown_top_app = w
             .active_tab_ids
             .get(&tab.profile_id)
+            .filter(|_| !behind)
             .and_then(|id| self.shown_top_app(id));
         if let Some(t) = self.tab_mut(&peek.tab_id) {
             t.live.peek = false;
+            t.unseen = behind;
             t.close_return_to = shown_top_app;
         }
         if let Some(w) = self.window_mut(window) {
@@ -154,7 +163,9 @@ impl Tx<'_> {
             w.tab_ids.insert(at, peek.tab_id.clone());
         }
         self.reorder_window(window);
-        self.activate(&peek.tab_id);
+        if !behind {
+            self.activate(&peek.tab_id);
+        }
         Ok(peek.tab_id)
     }
 }

@@ -168,9 +168,9 @@ export type SnapshotTiming = "now" | "quiet";
 export const snapshotPage = (id: string, windowCopy = true, timing: SnapshotTiming = "now"): Promise<PageSnapshot | RefusedSnapshot | null> =>
   settled(() => pages.snapshot(id, { maxWidth: 600, quality: 72, ...(windowCopy ? {} : { windowCopy }), ...(timing === "quiet" ? { quiet: true } : {}) }), null);
 
-export function snapshotIsCurrent(id: string): boolean | null {
+export function snapshotIsCurrent(id: string, uri: string): boolean | null {
   try {
-    return pages.snapshotIsCurrent(id);
+    return pages.snapshotIsCurrent(id, uri);
   } catch {
     return null;
   }

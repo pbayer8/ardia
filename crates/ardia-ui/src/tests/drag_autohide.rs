@@ -13,6 +13,11 @@ fn peeking_sidebar(cx: &mut TestAppContext) -> (Browser, Vec<TabId>) {
     let tabs: Vec<TabId> = (0..4)
         .map(|i| browser.new_tab(cx, &format!("https://auto{i}.test/")))
         .collect();
+    reveal_floating_sidebar(&browser, cx);
+    (browser, tabs)
+}
+
+fn reveal_floating_sidebar(browser: &Browser, cx: &mut TestAppContext) {
     browser.settle_rows(cx);
     browser.keys(cx, "cmd-s");
     browser
@@ -35,7 +40,6 @@ fn peeking_sidebar(cx: &mut TestAppContext) -> (Browser, Vec<TabId>) {
         browser.bounds(cx, "peek-sidebar").is_some(),
         "the floating sidebar is out"
     );
-    (browser, tabs)
 }
 
 fn still_a_sidebar_drag(visual: &mut VisualTestContext, window: &str, step: &str) {
@@ -140,4 +144,76 @@ fn once_the_floating_sidebar_closes_mid_drag_its_old_band_is_page_again(cx: &mut
         on_page && page_target,
         "with the sidebar gone, its old band is page again and offers a split (on page {on_page}, target {page_target})"
     );
+}
+
+#[gpui::test]
+fn a_pane_dragged_over_the_floating_sidebar_aims_no_pane_under_it(cx: &mut TestAppContext) {
+    use crate::sidebar::motion_clock;
+    motion_clock::step_by_hand();
+    let browser = Browser::open(cx);
+    let left = browser.active();
+    let right = browser.new_tab(cx, "https://right.test/");
+    browser.act(
+        cx,
+        ardia_state::Action::SplitTabs {
+            tabs: vec![left, right.clone()],
+            orientation: ardia_state::model::Orientation::Horizontal,
+        },
+    );
+    browser.act(cx, ardia_state::Action::ActivateTab { tab: right.clone() });
+    reveal_floating_sidebar(&browser, cx);
+    let page = browser.bounds(cx, "split-view").expect("the split");
+    let sidebar = browser
+        .bounds(cx, "peek-sidebar")
+        .expect("the floating sidebar");
+    let over_sidebar = point(sidebar.center().x, page.center().y);
+    assert!(
+        page.contains(&over_sidebar),
+        "the floating sidebar lies over the split"
+    );
+    let look = crate::content::pane_drag::PaneButtonLook {
+        size: 30.0,
+        radius: 7.0,
+        glyph: crate::primitives::icons::Icon::Split,
+        glyph_size: 13.0,
+        fill: gpui::black(),
+        ink: gpui::white(),
+    };
+    let start = point(page.right() - px(200.), page.center().y);
+    let left_pane_uncovered = point(page.center().x - px(30.), page.center().y);
+    assert!(
+        left_pane_uncovered.x > sidebar.right(),
+        "the left pane shows beside the floating sidebar"
+    );
+    browser
+        .handle
+        .update(cx, |_, window, cx| {
+            let down = gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            crate::content::pane_drag::press(right.clone(), look, &down, window, cx);
+        })
+        .expect("open");
+    let mut preview_after_move = |to| {
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+        motion_clock::advance(crate::content::split_view::DROP_PREVIEW_FADE * 2);
+        browser.redraw(cx);
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.debug_bounds("pane-drop-preview").is_some()
+    };
+    assert!(
+        preview_after_move(left_pane_uncovered),
+        "a pane dragged onto the uncovered part of its neighbour aims it"
+    );
+    assert!(
+        !preview_after_move(over_sidebar),
+        "a pane dragged over the floating sidebar aims nothing under it"
+    );
+    motion_clock::run_freely();
 }

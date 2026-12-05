@@ -150,6 +150,7 @@ impl Tx<'_> {
             return Ok(());
         }
         self.bookmarks_mut(&profile).restore_removed(&removed);
+        self.remember_folder_looks(removed.looks);
         Ok(())
     }
 }
@@ -157,6 +158,7 @@ impl Tx<'_> {
 #[cfg(test)]
 mod tests {
     use crate::bookmarks::{BookmarkNode, MAX_BOOKMARK_DEPTH};
+    use crate::groups::{FolderLook, GroupColor};
     use crate::ids::IdGen;
     use crate::{Action, BookmarkId, BrowserState, BrowserStore, ProfileId};
 
@@ -446,5 +448,63 @@ mod tests {
             .unwrap();
         assert_eq!(titles(&store, &profile, &bar), ["a", "b", "c", "d", "Work"]);
         assert_eq!(titles(&store, &profile, &work), ["inner"]);
+    }
+
+    #[test]
+    fn a_deleted_folders_look_goes_only_once_gone_and_comes_back_on_undo() {
+        let (store, profile) = store();
+        let folder = store
+            .dispatch(Action::AddBookmarkFolder {
+                profile: profile.clone(),
+                parent: None,
+                title: "Work".into(),
+                index: None,
+            })
+            .unwrap()
+            .bookmark
+            .unwrap();
+        let look =
+            FolderLook::new(Some("symbol:star.fill".into()), Some(GroupColor::Blue)).unwrap();
+        store
+            .dispatch(Action::RememberFolderLooks {
+                looks: vec![(folder.clone(), look.clone())],
+            })
+            .unwrap();
+        let engine = store.snapshot().engine_profile(&profile);
+        let forget = |engine: &str| {
+            store
+                .dispatch(Action::ForgetFolderLooks {
+                    engine: engine.into(),
+                    folders: vec![folder.clone()],
+                })
+                .unwrap();
+        };
+        forget(&engine);
+        assert_eq!(
+            store.snapshot().folder_look(&folder),
+            Some(look.clone()),
+            "still in the tree"
+        );
+        let state = store.snapshot();
+        let mut removed = state
+            .bookmarks_of(&profile)
+            .unwrap()
+            .removal_of(std::slice::from_ref(&folder));
+        removed.looks = state.folder_looks_of(removed.nodes.iter().map(|n| n.id()));
+        store
+            .dispatch(Action::RemoveBookmarks {
+                profile: profile.clone(),
+                ids: vec![folder.clone()],
+            })
+            .unwrap();
+        forget("another engine");
+        assert!(store.snapshot().folder_look(&folder).is_some());
+        forget(&engine);
+        assert_eq!(store.snapshot().folder_look(&folder), None);
+        store
+            .dispatch(Action::RestoreBookmarks { profile, removed })
+            .unwrap();
+        assert_eq!(store.snapshot().folder_look(&folder), Some(look));
+        assert!(store.snapshot().orphaned_folder_looks(&engine).is_empty());
     }
 }

@@ -1,16 +1,16 @@
 export function canonical(value: unknown): string {
-  return JSON.stringify(sortKeys(value));
+  return write(value) as string;
 }
 
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
+function write(value: unknown): string | undefined {
+  if (Array.isArray(value)) return `[${Array.from(value, (item) => write(item) ?? "null").join(",")}]`;
   if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    const members: string[] = [];
     for (const key of Object.keys(value).sort()) {
-      const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) out[key] = sortKeys(v);
+      const member = write((value as Record<string, unknown>)[key]);
+      if (member !== undefined) members.push(`${JSON.stringify(key)}:${member}`);
     }
-    return out;
+    return `{${members.join(",")}}`;
   }
-  return value;
+  return JSON.stringify(value);
 }

@@ -20,10 +20,7 @@ use super::nodes::{
     FuzzyQuery, actions_in, bool_prop, flatten_node_refs, handler_of, is_web_url, node_key,
     node_of_value, num_prop, plugin_file_url, records_of, str_of, str_prop, strings_of, text_of,
 };
-use super::shortcuts::{
-    Binding, PluginShortcut, bindings_of, gpui_key_press, merge_bindings, pressed_binding,
-    shortcut_text,
-};
+use super::shortcuts::{Binding, PluginShortcut, bindings_of, merge_bindings, pressed_binding};
 use super::tokens::{
     LIST_ROW_PAD, LIST_ROW_RADIUS, ROW_HEIGHT, Role, fill_tone_of, icon_named, size_of, space_of,
     surface, symbol, tone_of,
@@ -47,9 +44,7 @@ pub fn plugin_host(host: &Arc<dyn UiHost>) -> Option<Arc<dyn PluginHost>> {
 
 pub fn held_by_ardia(host: &Arc<dyn UiHost>, shortcut: &PluginShortcut) -> bool {
     let platform = ardia_state::shortcuts::Platform::current();
-    let Some(parsed) =
-        ardia_state::shortcuts::Shortcut::parse_combo(&shortcut_text(shortcut), platform)
-    else {
+    let Some(parsed) = super::shortcuts::as_shortcut(shortcut) else {
         return false;
     };
     !host
@@ -62,7 +57,7 @@ pub fn held_by_ardia(host: &Arc<dyn UiHost>, shortcut: &PluginShortcut) -> bool 
 
 pub fn shortcut_label(shortcut: &PluginShortcut) -> String {
     let platform = ardia_state::shortcuts::Platform::current();
-    ardia_state::shortcuts::Shortcut::parse_combo(&shortcut_text(shortcut), platform)
+    super::shortcuts::as_shortcut(shortcut)
         .map(|parsed| parsed.format(platform))
         .unwrap_or_else(|| super::shortcuts::shortcut_hint(shortcut))
 }
@@ -206,6 +201,7 @@ fn section_height(title: &Option<String>, subtitle: &Option<String>) -> f32 {
 struct ListEntries {
     entries: Vec<Entry>,
     rows: Vec<VirtualItem>,
+    revision: u64,
     first_index_of: HashMap<String, usize>,
     first_item: Option<usize>,
 }
@@ -239,6 +235,7 @@ impl ListEntries {
         ListEntries {
             entries,
             rows,
+            revision: virtual_list::next_revision(),
             first_index_of,
             first_item,
         }
@@ -278,6 +275,7 @@ struct ListCache {
     children: Vec<Child>,
     query: String,
     filtering: bool,
+    caption_line_height_bits: u32,
     entries: Arc<ListEntries>,
 }
 
@@ -457,7 +455,9 @@ impl PluginSurfaceView {
     }
 
     pub fn press(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let press = gpui_key_press(&event.keystroke);
+        let Some(press) = super::shortcuts::plugin_press_of(event) else {
+            return false;
+        };
         let Some(hit) = pressed_binding(&self.bindings, &press).cloned() else {
             return false;
         };
@@ -632,8 +632,10 @@ impl PluginSurfaceView {
 
     fn list_entries_of(&mut self, path: &str, node: &PluginNode, query: &str) -> Arc<ListEntries> {
         let filtering = list_filtering(node);
+        let caption_line_height_bits = TypeSize::Caption.line_height().to_bits();
         if let Some(cache) = self.list_cache.get(path)
             && cache.filtering == filtering
+            && cache.caption_line_height_bits == caption_line_height_bits
             && cache.query == query
             && cache.children == node.children
         {
@@ -646,6 +648,7 @@ impl PluginSurfaceView {
                 children: node.children.clone(),
                 query: query.to_owned(),
                 filtering,
+                caption_line_height_bits,
                 entries: Arc::clone(&entries),
             },
         );
@@ -1322,7 +1325,9 @@ impl PluginSurfaceView {
         let selected_key = effective_index.map(|index| entries.rows[index].key.clone());
         let list_body = if !entries.entries.is_empty() {
             let body = virtual_list(list_key.clone(), &scroll)
-                .items(entries.rows.iter().cloned())
+                .items_with(entries.revision, entries.rows.len(), |index| {
+                    entries.rows[index].clone()
+                })
                 .keep(selected_key.clone())
                 .render(|index, _| match &entries.entries[index] {
                     Entry::Section {

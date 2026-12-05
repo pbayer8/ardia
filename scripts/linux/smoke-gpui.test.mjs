@@ -6,7 +6,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { backtraceCommand, captureBacktrace, checkLayout, crashedBeforeSocket, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, runSmoke, statusReady, tabLoaded, watchProcessFamily } from "./smoke-gpui.mjs";
+import { backtraceCommand, captureBacktrace, checkLayout, COMPOSITED_START, launchCommand, crashedBeforeSocket, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, runSmoke, statusReady, tabLoaded, watchProcessFamily } from "./smoke-gpui.mjs";
 
 function makeTempDir(t, beforeRemoving = () => {}) {
   const dir = mkdtempSync(join(tmpdir(), "smoke-gpui-test-"));
@@ -94,6 +94,8 @@ test("parseArgs validates required flags and options", () => {
   assert.equal(parsed.xvfb, false);
   assert.equal(parsed.requireUbo, true);
   assert.equal(parsed.layoutOnly, true);
+  assert.equal(parsed.compositor, false);
+  assert.equal(parseArgs(["--app", "/tmp/app", "--out", "/tmp/out", "--compositor"]).compositor, true);
   assert.throws(() => parseArgs(["--out", "/tmp/out"]), /exactly one of --app and --package/);
   assert.throws(() => parseArgs(["--app", "/tmp/a", "--package", "/tmp/b.tar.xz", "--out", "/tmp/out"]), /exactly one/);
   assert.throws(() => parseArgs(["--app", "/tmp/a"]), /--out is required/);
@@ -610,4 +612,219 @@ test("a child whose readable environment lacks the run marker is never adopted",
   const family = watchProcessFamily(root, { marker: "run", table, marks, everyMs: 60_000 });
   await family.stop(200);
   assert.equal(alive(bystander.pid), true);
+});
+
+test("a composited launch runs the launcher through composited-start, which keeps its arguments", (t) => {
+  const [command, args] = launchCommand({ launcher: "/opt/ardia/ardia", args: ["--no-onboarding"], xvfb: true, compositor: true });
+  assert.equal(command, "xvfb-run");
+  assert.deepEqual(args.slice(3), [COMPOSITED_START, "/opt/ardia/ardia", "--no-onboarding"]);
+  assert.deepEqual(launchCommand({ launcher: "/opt/ardia/ardia", args: ["--x"], xvfb: true, compositor: false })[1].slice(3), ["/opt/ardia/ardia", "--x"]);
+  assert.deepEqual(launchCommand({ launcher: "/opt/ardia/ardia", args: ["--x"], xvfb: false, compositor: false }), ["/opt/ardia/ardia", ["--x"]]);
+  const dir = makeTempDir(t);
+  const chrome = join(dir, "chrome");
+  writeFileSync(chrome, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  const [gdbCommand, gdbArgs] = backtraceCommand({ debuggerPath: "gdb", launcher: chrome, args: [], xvfb: true, compositor: true });
+  assert.equal(gdbCommand, "xvfb-run");
+  assert.deepEqual(gdbArgs.slice(3, 5), [COMPOSITED_START, "gdb"]);
+  assert.deepEqual(gdbArgs.slice(-2), ["--args", chrome]);
+});
+
+function compositedSetup(t, compositorBody, launcherBody = "printf '%s|' \"$@\"", { screen = "0", owned = false } = {}) {
+  const dir = makeTempDir(t);
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const display = join(dir, "display");
+  mkdirSync(display);
+  writeFileSync(join(display, "screen"), screen);
+  const owner = join(display, "owner");
+  if (owned) writeFileSync(owner, "");
+  const launched = join(dir, "launched");
+  const marks = (body) => body.replaceAll("OWNED", owner).replaceAll("LAUNCHED", launched);
+  const compositor = join(dir, "compositor");
+  writeFileSync(join(bin, "xcompmgr"), `#!/bin/sh\nprintf '%s\\n' "$*" > "${compositor}.args"\necho $$ > "${compositor}.pid"\n${marks(compositorBody)}\n`, { mode: 0o755 });
+  const launcher = join(dir, "launcher");
+  writeFileSync(launcher, `#!/bin/sh\n${marks(launcherBody)}\n`, { mode: 0o755 });
+  const [command, args] = launchCommand({ launcher, args: ["--a b", "-n"], xvfb: false, compositor: true });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, COMPOSITED_START_SECONDS: "3", COMPOSITED_START_FAKE_DISPLAY: display };
+  return { command, args, env, compositor, launched, display };
+}
+
+function compositedRun(t, compositorBody, launcherBody, options) {
+  const setup = compositedSetup(t, compositorBody, launcherBody, options);
+  const run = spawnSync(setup.command, setup.args, { encoding: "utf8", timeout: 20000, env: setup.env });
+  return { run, ...setup };
+}
+
+async function appears(path, within = 10000) {
+  const until = Date.now() + within;
+  while (!existsSync(path) || readFileSync(path, "utf8").trim() === "") {
+    if (Date.now() > until) throw new Error(`${path} never appeared`);
+    await new Promise((done) => setTimeout(done, 20));
+  }
+  return Number(readFileSync(path, "utf8").trim());
+}
+
+async function compositedStart(t, compositorBody, launcherBody, options) {
+  const setup = compositedSetup(t, compositorBody, launcherBody, options);
+  const child = spawn(setup.command, setup.args, { env: setup.env, stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const ended = once(child, "exit").then(([code, signal]) => ({ code, signal, stderr }));
+  t.after(() => child.kill("SIGKILL"));
+  return { child, ended, ...setup };
+}
+
+async function endsWithin(ended, ms) {
+  let timer;
+  const late = new Promise((_, fail) => {
+    timer = setTimeout(() => fail(new Error(`the wrapper didn't end within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([ended, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const TAKES_THE_SELECTION = ": > OWNED\nexec sleep 30";
+
+test("a composited launch starts xcompmgr, waits for it to own the selection, then runs the launcher with its arguments", (t) => {
+  const { run, compositor } = compositedRun(t, "sleep 0.3\n: > OWNED\nexec sleep 30");
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "--a b|-n|");
+  assert.equal(readFileSync(`${compositor}.args`, "utf8").trim(), "-n");
+  assert.equal(alive(Number(readFileSync(`${compositor}.pid`, "utf8"))), false, "the compositor outlived the launch");
+});
+
+test("a compositing manager already on the display is used, not a second one", (t) => {
+  const { run, compositor } = compositedRun(t, TAKES_THE_SELECTION, undefined, { owned: true });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "--a b|-n|");
+  assert.equal(existsSync(`${compositor}.pid`), false, "xcompmgr started beside a running compositing manager");
+});
+
+test("a compositing manager the launch didn't start that leaves while it runs fails the launch", (t) => {
+  const { run } = compositedRun(t, TAKES_THE_SELECTION, "rm -f OWNED", { owned: true });
+  assert.equal(run.status, 71, run.stderr);
+  assert.match(run.stderr, /went away while the command ran/);
+});
+
+test("the selection probed is the one of the display's default screen", (t) => {
+  for (const screen of ["0", "1", "3"]) {
+    const { run, display } = compositedRun(t, TAKES_THE_SELECTION, undefined, { screen });
+    assert.equal(run.status, 0, `${screen}: ${run.stderr}`);
+    assert.deepEqual([...new Set(readFileSync(join(display, "selections"), "utf8").trim().split("\n"))], [`_NET_WM_CM_S${screen}`]);
+  }
+});
+
+test("a composited launch keeps the launcher's exit status, a signal's included, and still stops the compositor", (t) => {
+  const failed = compositedRun(t, TAKES_THE_SELECTION, "exit 7");
+  assert.equal(failed.run.status, 7, failed.run.stderr);
+  assert.equal(alive(Number(readFileSync(`${failed.compositor}.pid`, "utf8"))), false);
+  const trapped = compositedRun(t, TAKES_THE_SELECTION, "kill -TRAP $$");
+  assert.equal(trapped.run.status, 128 + 5, trapped.run.stderr);
+  assert.equal(crashedBeforeSocket({ code: trapped.run.status, signal: null }), true);
+  assert.equal(alive(Number(readFileSync(`${trapped.compositor}.pid`, "utf8"))), false);
+});
+
+test("a composited launch fails instead of running uncomposited when the compositor never comes up", (t) => {
+  const died = compositedRun(t, "exit 1");
+  assert.equal(died.run.status, 70);
+  assert.equal(died.run.stdout, "");
+  assert.match(died.run.stderr, /xcompmgr exited before a compositing manager took _NET_WM_CM_S0/);
+  const silent = compositedRun(t, "exec sleep 10");
+  assert.equal(silent.run.status, 70);
+  assert.equal(silent.run.stdout, "");
+  assert.match(silent.run.stderr, /no compositing manager took _NET_WM_CM_S0 within 3 s/);
+  assert.equal(alive(Number(readFileSync(`${silent.compositor}.pid`, "utf8"))), false);
+});
+
+test("a compositor that exits while the launcher runs stops the launcher and fails the launch", async (t) => {
+  const waitsForTheLauncher = ": > OWNED\nfor attempt in $(seq 1 400); do [ -s LAUNCHED ] && exit 0; sleep 0.025; done\nexit 0";
+  const run = await compositedStart(t, waitsForTheLauncher, "echo $$ > LAUNCHED\nexec sleep 30");
+  const launcher = await appears(run.launched);
+  const { code, stderr } = await endsWithin(run.ended, 8000);
+  assert.equal(code, 71, stderr);
+  assert.match(stderr, /xcompmgr exited while the command ran/);
+  assert.equal(alive(launcher), false, "the launcher outlived its compositor");
+});
+
+test("a signal during startup ends the wrapper and stops the compositor it started", async (t) => {
+  for (const [signal, number] of [["SIGTERM", 15], ["SIGINT", 2], ["SIGHUP", 1]]) {
+    const run = await compositedStart(t, "exec sleep 30", "echo $$ > LAUNCHED");
+    const compositor = await appears(`${run.compositor}.pid`);
+    run.child.kill(signal);
+    const { code, stderr } = await endsWithin(run.ended, 8000);
+    assert.equal(code, 128 + number, `${signal}: ${stderr}`);
+    assert.equal(alive(compositor), false, `${signal} left the compositor running`);
+    assert.equal(existsSync(run.launched), false, `${signal} still started the launcher`);
+  }
+});
+
+test("a signal while the launcher runs reaches it, SIGINT included, and the compositor is stopped after", async (t) => {
+  for (const [signal, number] of [["SIGINT", 2], ["SIGTERM", 15], ["SIGHUP", 1]]) {
+    const run = await compositedStart(t, TAKES_THE_SELECTION, "echo $$ > LAUNCHED\nexec sleep 30");
+    const launcher = await appears(run.launched);
+    const compositor = await appears(`${run.compositor}.pid`);
+    run.child.kill(signal);
+    const { code, stderr } = await endsWithin(run.ended, 8000);
+    assert.equal(code, 128 + number, `${signal}: ${stderr}`);
+    assert.equal(alive(launcher), false, `${signal} didn't reach the launcher`);
+    assert.equal(alive(compositor), false, `${signal} left the compositor running`);
+  }
+});
+
+const ON_PATH = (tool) => spawnSync("sh", ["-c", `command -v ${tool}`]).status === 0;
+const REAL_X = ON_PATH("xvfb-run") && ON_PATH("xcompmgr") && ON_PATH("python3");
+const NEEDS_REAL_X = { skip: !REAL_X && "needs xvfb-run, xcompmgr and python3 (the Linux workflow installs them)" };
+const SELECTION_OWNED = `import ctypes, sys
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x.XDefaultScreen.argtypes = [ctypes.c_void_p]
+x.XInternAtom.restype = ctypes.c_ulong
+x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XGetSelectionOwner.restype = ctypes.c_ulong
+x.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+display = x.XOpenDisplay(None)
+name = ("_NET_WM_CM_S%d" % x.XDefaultScreen(display)).encode()
+sys.exit(0 if x.XGetSelectionOwner(display, x.XInternAtom(display, name, 0)) else 1)
+`;
+
+function onRealX(t, script, screens = "-screen 0 640x480x24") {
+  const dir = makeTempDir(t);
+  const probe = join(dir, "selection-owned.py");
+  writeFileSync(probe, SELECTION_OWNED);
+  const run = spawnSync("xvfb-run", ["-a", "-s", screens, "sh", "-c", script, COMPOSITED_START, probe], {
+    encoding: "utf8",
+    timeout: 90000,
+    env: { ...process.env, COMPOSITED_START_SECONDS: "20" },
+  });
+  return { status: run.status, output: `${run.stdout ?? ""}${run.stderr ?? ""}` };
+}
+
+test("on a real X server the wrapper probes the default screen's selection, :N.1 and :N.01 alike", NEEDS_REAL_X, (t) => {
+  for (const screen of ["1", "01"]) {
+    const run = onRealX(t, `DISPLAY="\${DISPLAY%.*}.${screen}" exec "$0" sh -c 'python3 -I "$1" && printf "owned %s" "$DISPLAY"' sh "$1"`, "-screen 0 640x480x24 -screen 1 640x480x24");
+    assert.equal(run.status, 0, `${screen}: ${run.output}`);
+    assert.match(run.output, new RegExp(`owned :\\d+\\.${screen}`));
+  }
+});
+
+test("on a real X server a compositor already running is reused, and one that restarts mid-run fails the launch", NEEDS_REAL_X, (t) => {
+  const external = (launcher) =>
+    onRealX(
+      t,
+      `xcompmgr -n & C=$!; export C; for attempt in $(seq 1 200); do python3 -I "$1" && break; sleep 0.05; done; "$0" sh -c '${launcher}' sh "$1"; status=$?; kill "$C" 2>/dev/null; exit "$status"`,
+    );
+  const steady = external('test -z "$(pgrep -P "$PPID" -x xcompmgr)" && python3 -I "$1"');
+  assert.equal(steady.status, 0, steady.output);
+  const restarted = external(
+    'kill "$C"; for attempt in $(seq 1 200); do python3 -I "$1" || break; sleep 0.05; done; (xcompmgr -n &); for attempt in $(seq 1 200); do python3 -I "$1" && exit 0; sleep 0.05; done; exit 3',
+  );
+  assert.equal(restarted.status, 71, restarted.output);
+  assert.match(restarted.output, /went away while the command ran \(it exited 0\)/);
 });

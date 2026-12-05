@@ -20,10 +20,79 @@
   }
   if (!chosen.size) return;
 
+  const braceQuantifier = /\{(\d+)(,(\d*))?\}/y;
+  const leadingZeros = /^0+(?=\d)/;
+  const repeatsAGroupThatVaries = (source, unicode) => {
+    const outer = [];
+    let varies = false;
+    const quantifierAt = (at) => {
+      const c = source[at];
+      let found;
+      let end = at + 1;
+      if (c === "*" || c === "+") found = { repeats: true, varies: true };
+      else if (c === "?") found = { repeats: false, varies: true };
+      else if (c === "{") {
+        braceQuantifier.lastIndex = at;
+        const brace = braceQuantifier.exec(source);
+        if (!brace) return null;
+        end = braceQuantifier.lastIndex;
+        const least = brace[1].replace(leadingZeros, "");
+        const most = brace[2] === undefined ? least : brace[3] === "" ? null : brace[3].replace(leadingZeros, "");
+        found = { repeats: most === null || (most !== "0" && most !== "1"), varies: most !== least };
+      } else return null;
+      found.end = source[end] === "?" ? end + 1 : end;
+      return found;
+    };
+    const skipBraces = (at) => {
+      while (at < source.length && source[at] !== "}") at += source[at] === "\\" ? 2 : 1;
+      return at;
+    };
+    for (let i = 0; i < source.length; i++) {
+      const c = source[i];
+      if (c === "\\") {
+        const escaped = source[++i];
+        if ((escaped >= "1" && escaped <= "9") || escaped === "k") varies = true;
+        if (unicode && "pPu".includes(escaped) && source[i + 1] === "{") i = skipBraces(i + 1);
+      } else if (c === "[") {
+        while (++i < source.length && source[i] !== "]") {
+          if (source[i] === "\\") i = unicode && "pPu".includes(source[i + 1]) && source[i + 2] === "{" ? skipBraces(i + 2) : i + 1;
+        }
+      } else if (c === "(") {
+        outer.push(varies);
+        varies = false;
+        if (source[i + 1] === "?") {
+          i++;
+          if (source[i + 1] === "<" && (source[i + 2] === "=" || source[i + 2] === "!")) i += 2;
+          else while (i + 1 < source.length && !":=!>".includes(source[i])) i++;
+        }
+      } else if (c === ")") {
+        const quantifier = quantifierAt(i + 1);
+        if (varies && quantifier && quantifier.repeats) return true;
+        varies = outer.pop() || varies || (quantifier !== null && quantifier.varies);
+        if (quantifier) i = quantifier.end - 1;
+      } else if (c === "|") {
+        varies = true;
+      } else {
+        const quantifier = quantifierAt(i);
+        if (quantifier) {
+          varies = varies || quantifier.varies;
+          i = quantifier.end - 1;
+        }
+      }
+    }
+    return false;
+  };
   const toRegExp = (pattern) => {
     const literal = /^\/(.+)\/([dgimsuvy]*)$/.exec(pattern);
-    if (literal) return new RegExp(literal[1], literal[2].replace(/[gy]/g, ""));
-    return new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    if (!literal) return new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const [, source, flags] = literal;
+    try {
+      new RegExp(source, flags);
+    } catch (e) {
+      return null;
+    }
+    if (flags.includes("v") || repeatsAGroupThatVaries(source, flags.includes("u"))) return null;
+    return new RegExp(source, flags.replace(/[gy]/g, ""));
   };
   const options = (list) => {
     const out = {};
@@ -68,12 +137,13 @@
       if (rest.length % 2 !== 0) return;
       const extra = options(rest);
       if (Object.keys(extra).some((key) => key !== "condition")) return;
-      const condition = extra.condition === undefined ? null : toRegExp(extra.condition);
+      const condition = extra.condition === undefined ? undefined : toRegExp(extra.condition);
+      if (condition === null) return;
       const replaced = (args) => {
         const at = index >= 0 ? index : args.length + index;
         if (at < 0 || at >= args.length) return args;
         const value = args[at];
-        if (condition !== null && !(typeof value === "string" && matches(condition, value))) return args;
+        if (condition !== undefined && !(typeof value === "string" && matches(condition, value))) return args;
         const out = arrayFrom(args);
         out[at] = replacement.value;
         return out;

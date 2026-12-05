@@ -28,6 +28,10 @@ on:
         description: Also build the pinned iPhone TestFlight version. Enable only when the owner asks for TestFlight. A real run uploads to Internal after the Mac release publishes.
         type: boolean
         default: false
+      engine_floor:
+        description: Optional Chromium version floor override (RELEASE_ENGINE_FLOOR) when shipping a nightly on an older patch of the same milestone than the latest stable.
+        type: string
+        default: ""
 
 concurrency:
   group: release
@@ -42,6 +46,7 @@ env:
   TURBO_TELEMETRY_DISABLED: 1
   VERSION: ${{ inputs.version }}
   DRY_RUN: ${{ inputs.dry_run }}
+  RELEASE_ENGINE_FLOOR: ${{ inputs.engine_floor }}
 
 jobs:
   preflight:
@@ -135,8 +140,8 @@ jobs:
 
   checks:
     needs: preflight
-    runs-on: blacksmith-6vcpu-macos-27
-    timeout-minutes: 30
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -147,18 +152,49 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: timeout and the Metal toolchain, which Blacksmith's macOS image leaves out
-        run: |
-          command -v timeout >/dev/null || brew install coreutils
-          scripts/ci/metal-toolchain.sh
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: .turbo/cache
-          key: turbo-${{ github.sha }}
-          restore-keys: turbo-
+          key: turbo-linux-${{ github.sha }}
+          restore-keys: turbo-linux-
       - run: pnpm typecheck
       - if: ${{ !cancelled() }}
-        run: pnpm test
+        run: pnpm run test:portable
+      - name: ArdiaCore prerender posts C++ test
+        if: ${{ !cancelled() }}
+        run: |
+          c++ -std=c++20 -Wall -Werror packages/ardiacore/tests/prerender-posts.test.cc -o "$RUNNER_TEMP/ardiacore-prerender-posts-test"
+          "$RUNNER_TEMP/ardiacore-prerender-posts-test"
+
+  checks-macos:
+    needs: preflight
+    runs-on: blacksmith-6vcpu-macos-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: timeout, which Blacksmith's macOS image leaves out
+        run: command -v timeout >/dev/null || brew install coreutils
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packages/core-rs/target
+          key: core-rs-${{ runner.os }}-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/core-rs/Cargo.lock') }}
+          restore-keys: core-rs-${{ runner.os }}-
+      - run: pnpm --filter @ardia/sync test
+      - if: ${{ !cancelled() }}
+        run: pnpm --filter @ardia/ardiacore test:portable
+      - if: ${{ !cancelled() }}
+        run: pnpm run test:root
 
   build:
     needs: preflight
@@ -188,14 +224,23 @@ jobs:
           if ! (cd "$tree" && rustup show active-toolchain); then (cd "$tree" && rustup toolchain install); fi
           "$GITHUB_WORKSPACE/scripts/ci/metal-toolchain.sh"
           echo "- GPUI port: \`$(git -C "$tree" rev-parse HEAD)\`, engine \`$("$tree/engine/engine-key.sh" --platform macos | cut -c1-12)\`" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: xcode
+        run: scripts/ci/xcode-cache-build.sh
+      - id: gpui-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             .gpui-target
-          key: gpui-release-target-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: gpui-release-target-
+          key: gpui-release-target-v2-${{ steps.xcode.outputs.build }}-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.preflight.outputs.port_sha }}
+          restore-keys: |
+            gpui-release-target-v2-${{ steps.xcode.outputs.build }}-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
+            gpui-release-target-v2-${{ steps.xcode.outputs.build }}-
+      - name: Reuse Cargo artifacts for unchanged sources
+        env:
+          PORT_SHA: ${{ needs.preflight.outputs.port_sha }}
+        run: (cd "$GPUI_TREE" && python3 -I "$GITHUB_WORKSPACE/scripts/ci/gpui-cache-times.py" restore "$PORT_SHA" "$GPUI_TARGET_DIR/gpui-source-times.json")
       - id: paths
         run: |
           if [ "$DRY_RUN" = true ]; then dist="dist/$VERSION-rc"; else dist="dist/$VERSION"; fi
@@ -218,12 +263,10 @@ jobs:
             echo "::error::${tag:-the fetched engine} can't name the crashes of the engine this release would ship: publish its symbols (.agents/guides/releasing-reference.md) or publish the engine again with scripts/publish-engine.sh"
             exit 1
           fi
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          package-manager-cache: false
       - name: Build
         run: |
           args=("$VERSION" --phase build)
@@ -233,6 +276,19 @@ jobs:
             export APPCAST_BASE=none
           fi
           scripts/release.sh "${args[@]}"
+      - name: Record cached source timestamps
+        if: ${{ success() && steps.gpui-cache.outputs.cache-hit != 'true' }}
+        env:
+          PORT_SHA: ${{ needs.preflight.outputs.port_sha }}
+        run: (cd "$GPUI_TREE" && python3 -I "$GITHUB_WORKSPACE/scripts/ci/gpui-cache-times.py" record "$PORT_SHA" "$GPUI_TARGET_DIR/gpui-source-times.json")
+      - if: ${{ success() && steps.gpui-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .gpui-target
+          key: gpui-release-target-v2-${{ steps.xcode.outputs.build }}-${{ hashFiles('gpui/Cargo.lock', 'gpui/rust-toolchain.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.preflight.outputs.port_sha }}
       - name: Pack the build
         env:
           DIST: ${{ steps.paths.outputs.dist }}
@@ -254,7 +310,7 @@ jobs:
 
   sign:
     needs: [preflight, build]
-    runs-on: blacksmith-6vcpu-macos-27
+    runs-on: blacksmith-12vcpu-macos-27
     timeout-minutes: 150
     env:
       APPCAST_DELTAS: ${{ vars.APPCAST_DELTAS }}
@@ -349,6 +405,10 @@ jobs:
         env:
           DIST: ${{ steps.paths.outputs.dist }}
         run: .github/release/check-sparkle.sh "$DIST" "$VERSION"
+      - name: Package layout
+        env:
+          DIST: ${{ steps.paths.outputs.dist }}
+        run: scripts/release/check-packages.sh "$DIST" "$VERSION"
       - name: The app's symbols
         env:
           DIST: ${{ steps.paths.outputs.dist }}
@@ -356,6 +416,17 @@ jobs:
           for file in "$DIST/Ardia-$VERSION-symbols.tar.xz" "$DIST/Ardia-$VERSION-uuids.txt"; do
             [ -f "$file" ] && [ -s "$file" ] || { echo "::error::no $file: release.sh --phase sign packs the app's symbols, and a release without them can't name its crashes"; exit 1; }
           done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-smoke
+          path: |
+            ${{ steps.paths.outputs.dist }}/Ardia-${{ inputs.version }}.zip
+            ${{ steps.paths.outputs.dist }}/*.delta
+            ${{ steps.paths.outputs.dist }}/appcast.xml
+            ${{ steps.paths.outputs.dist }}/provenance.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release
@@ -382,7 +453,7 @@ jobs:
   gpui-smoke:
     needs: [preflight, sign]
     runs-on: blacksmith-6vcpu-macos-26
-    timeout-minutes: 60
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -393,9 +464,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: release
+          name: release-smoke
           path: ${{ runner.temp }}/release
       - name: GPUI UI, navigation and idle invariants
         run: |
@@ -417,6 +489,22 @@ jobs:
           path: ${{ runner.temp }}/gpui-ux.log
           if-no-files-found: ignore
           retention-days: 14
+
+  gpui-update-smoke:
+    needs: [preflight, sign]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-smoke
+          path: ${{ runner.temp }}/release
       - name: timeout, which Blacksmith's macOS image leaves out
         run: command -v timeout >/dev/null || brew install coreutils
       - name: Sparkle's SDK, for the test host
@@ -532,9 +620,9 @@ jobs:
       version: ${{ inputs.version }}
 
   publish:
-    needs: [preflight, checks, sign, gpui-smoke, linux, linux-sign, windows]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.sign.result == 'success' && needs.gpui-smoke.result == 'success' }}
-    runs-on: blacksmith-6vcpu-macos-15
+    needs: [preflight, checks, checks-macos, sign, gpui-smoke, gpui-update-smoke, linux, linux-sign, windows]
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.checks-macos.result == 'success' && needs.sign.result == 'success' && needs.gpui-smoke.result == 'success' && needs.gpui-update-smoke.result == 'success' }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     permissions:
       contents: write
@@ -542,6 +630,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: release
@@ -606,7 +698,7 @@ jobs:
               awk -v name="$file" '{ hash = substr($0, 1, 64); named = (length(hash) == 64 && hash !~ /[^0-9a-f]/ && substr($0, 65, 1) == " " && substr($0, 66, 1) ~ /[ *]/ && substr($0, 67) == name) } END { exit !(NR == 1 && named) }' "$windows/$file.sha256" \
                 || { echo "::error::$file.sha256 isn't one checksum line naming $file, so v$VERSION isn't tagged"; exit 1; }
             done
-            (cd "$windows" && shasum -a 256 -c --quiet "Ardia-$VERSION-windows-x64-setup.exe.sha256" "Ardia-$VERSION-windows-arm64-setup.exe.sha256" "Ardia-$VERSION-windows-source.tar.xz.sha256") || { echo "::error::the Windows files don't match their .sha256 files, so v$VERSION isn't tagged"; exit 1; }
+            (cd "$windows" && sha256sum -c --quiet "Ardia-$VERSION-windows-x64-setup.exe.sha256" "Ardia-$VERSION-windows-arm64-setup.exe.sha256" "Ardia-$VERSION-windows-source.tar.xz.sha256") || { echo "::error::the Windows files don't match their .sha256 files, so v$VERSION isn't tagged"; exit 1; }
             echo "- Windows: x64 and arm64 installers with the engine's source" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: The app's symbols
@@ -622,12 +714,13 @@ jobs:
       - name: Publish
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          PUBLISH_PACKAGES_CHECKED: "1"
         run: |
           export RELEASE_DIST="$GITHUB_WORKSPACE/dist/$VERSION"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -n "$TAP_TOKEN" ]; then
             git config --global url."https://x-access-token:$TAP_TOKEN@github.com/ardia-browser/homebrew-tap".insteadOf https://github.com/ardia-browser/homebrew-tap
-            git config --global user.name "github-actions[bot]"
-            git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           else
             export PUBLISH_TAP=0
           fi

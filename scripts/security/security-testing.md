@@ -2,7 +2,7 @@
 
 These tests guard the places where data the user didn't type reaches a privileged part of the browser: a page's
 messages and events, values a page returns from evaluated script, other devices' sync records, links from other apps,
-plugin calls and the control socket. They run in the normal checks (`pnpm -C apps/browser test`, the packages'
+plugin calls and the control socket. They run in the normal checks (`pnpm run test:root`, the packages'
 portable tests and CI on every pull request) and add about 9 seconds. [Outbound secrets](#outbound-secrets) covers
 the reverse: secrets Ardia holds never leaving through telemetry, logs, sync files or the control socket.
 

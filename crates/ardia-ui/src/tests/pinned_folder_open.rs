@@ -6,6 +6,7 @@ use gpui::{
     Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
 
+use super::support::MacGlass;
 use super::support::{Browser, CLICK_REACH};
 
 const PANE_GOES_QUIET: Duration = Duration::from_millis(1100);
@@ -437,7 +438,7 @@ fn the_panel_sits_under_its_tile_with_the_address_bar_in_the_sidebar_and_glass_o
             from_sync: false,
         },
     );
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
+    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     pinned_folder(
         &browser,

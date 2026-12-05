@@ -1,3 +1,13 @@
+function reachesRoot(parentOf: Map<string, string>, rooted: Set<string>, from: string): boolean {
+  const seen = new Set<string>();
+  for (let at = from; parentOf.has(at); at = parentOf.get(at)!) {
+    if (rooted.has(at)) return true;
+    if (seen.has(at)) return false;
+    seen.add(at);
+  }
+  return true;
+}
+
 export function folderChildren(parentOf: Map<string, string>, keys: string[], fallback: string): Map<string, string[]> {
   const rooted = new Set<string>();
   for (const key of keys) {
@@ -7,6 +17,7 @@ export function folderChildren(parentOf: Map<string, string>, keys: string[], fa
     for (let at = parentOf.get(key)!; parentOf.has(at) && !rooted.has(at); at = parentOf.get(at)!) {
       if (seen.has(at)) {
         parentOf.set(key, fallback);
+        if (!reachesRoot(parentOf, rooted, fallback)) parentOf.delete(fallback);
         looped = true;
         break;
       }

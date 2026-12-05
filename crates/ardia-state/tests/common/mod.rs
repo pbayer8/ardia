@@ -170,9 +170,23 @@ pub fn check_invariants(state: &BrowserState) {
                 state.active_tab(id.as_str()).is_some(),
                 "window {id} shows no tab"
             );
+        } else {
+            assert!(w.tab_ids.is_empty(), "{:?} window {id} lists tabs", w.kind);
+            assert!(w.chrome.peek.is_none(), "{:?} window {id} peeks", w.kind);
         }
         if w.kind == WindowKind::Incognito {
             assert!(w.profile_id.is_incognito());
+            for t in &w.tab_ids {
+                assert!(state.tabs[t].pin.is_none(), "incognito tab {t} is pinned");
+            }
+        }
+        if w.kind == WindowKind::Main {
+            for t in &w.tab_ids {
+                assert!(
+                    !state.tabs[t].profile_id.is_incognito(),
+                    "incognito tab {t} sits in main window {id}"
+                );
+            }
         }
         let mut seen_regular = false;
         for t in &w.tab_ids {
@@ -219,6 +233,16 @@ pub fn check_invariants(state: &BrowserState) {
             panes.len()
         );
         let first = &state.tabs[&panes[0]];
+        for slot in &split.slots {
+            let mut sizes = vec![slot.size()];
+            if let ardia_state::splits::SplitSlot::Stack { stack_sizes, .. } = slot {
+                sizes.extend(stack_sizes);
+            }
+            assert!(
+                sizes.iter().all(|s| s.is_finite() && *s > 0.0),
+                "split {id} has a slot sized {sizes:?}"
+            );
+        }
         for p in &panes {
             let tab = state
                 .tabs
@@ -254,7 +278,17 @@ pub fn check_invariants(state: &BrowserState) {
                 .get(t)
                 .unwrap_or_else(|| panic!("group {id} holds missing tab {t}"));
             assert_eq!(tab.window_id, group.window_id);
+            assert_eq!(
+                tab.profile_id, group.profile_id,
+                "tab {t} is in group {id} of another profile"
+            );
             assert!(tab.pin.is_none(), "pinned tab {t} is in group {id}");
+        }
+        if group.pinned {
+            assert!(
+                !group.profile_id.is_incognito(),
+                "incognito group {id} is pinned"
+            );
         }
         if let Some(parent) = &group.parent_id {
             let p = state
@@ -289,13 +323,38 @@ pub fn check_invariants(state: &BrowserState) {
             );
         }
     }
-    for id in state.window_order.iter() {
-        assert!(state.windows.contains_key(id));
-    }
-    for id in state.focus_order.iter() {
-        assert!(state.windows.contains_key(id));
-    }
-    assert_eq!(state.profile_order.len(), state.profiles.len());
+    let windows: HashSet<&WindowId> = state.windows.keys().collect();
+    let window_order: HashSet<&WindowId> = state.window_order.iter().collect();
+    assert_eq!(
+        window_order.len(),
+        state.window_order.len(),
+        "window order repeats"
+    );
+    assert_eq!(window_order, windows, "window order disagrees with windows");
+    let focus_order: HashSet<&WindowId> = state.focus_order.iter().collect();
+    assert_eq!(
+        focus_order.len(),
+        state.focus_order.len(),
+        "focus order repeats"
+    );
+    assert_eq!(focus_order, windows, "focus order disagrees with windows");
+    assert!(!state.profiles.is_empty(), "there are no profiles");
+    let profiles: HashSet<&ProfileId> = state.profiles.keys().collect();
+    let profile_order: HashSet<&ProfileId> = state.profile_order.iter().collect();
+    assert_eq!(
+        profile_order.len(),
+        state.profile_order.len(),
+        "profile order repeats"
+    );
+    assert_eq!(
+        profile_order, profiles,
+        "profile order disagrees with profiles"
+    );
+    let default = ProfileId::new(&state.settings.default_profile_id);
+    assert!(
+        state.profiles.contains_key(&default) && !default.is_incognito(),
+        "default profile {default} is unknown"
+    );
 }
 
 pub fn differences(

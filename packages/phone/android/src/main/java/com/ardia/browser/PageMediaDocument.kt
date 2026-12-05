@@ -9,7 +9,7 @@ internal class PageMediaDocument<R : Any>(
     private val later: (Long, () -> Unit) -> Unit,
     private val changed: () -> Unit,
     private val retire: (R) -> Unit,
-    private val receive: (R, String) -> Unit,
+    private val receive: (R, Boolean, String) -> Unit,
 ) {
     private class Frame(val document: String) {
         var probe: Probe? = null
@@ -77,7 +77,7 @@ internal class PageMediaDocument<R : Any>(
         if (!data.startsWith(PageMediaScript.PREFIX) && !data.startsWith(PageSound.PREFIX)) return false
         if (data.length > MAX_REPORT_LENGTH) return true
         if (main === reply) {
-            receive(reply, data)
+            receive(reply, true, data)
         } else {
             val frame = frames[reply]
             if (frame?.admitted == true && frame.queued.size < MAX_QUEUED_REPORTS) {
@@ -122,7 +122,7 @@ internal class PageMediaDocument<R : Any>(
             frame.admitted = true
             post(reply, REFRESH)
         }
-        for (report in frame.queued) receive(reply, report)
+        for (report in frame.queued) receive(reply, false, report)
         frame.queued.clear()
     }
 

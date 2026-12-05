@@ -223,6 +223,10 @@ class FakeEngine(private val engines: FakeEngines, override var storage: SyncSto
 
     override fun wrapPasswordKey(public: PublicKey, binding: ByteArray): ByteArray? = engines.wrapper.wrap(public, binding)
 
+    override fun sealPassword(password: CharArray, origin: String, username: String): String? = null
+
+    override fun saveLogin(origin: String, username: String, sealed: String, profileSyncId: String, owner: String) = Unit
+
     override fun cycle(local: LocalBrowsing, retiring: Boolean): CycleOutcome {
         if (retired) throw SyncError.Retired
         cycledOn += storage

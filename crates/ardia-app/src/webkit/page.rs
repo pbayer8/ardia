@@ -42,6 +42,7 @@ pub fn next_generation() -> u64 {
 }
 
 pub type Evaluated = Box<dyn FnOnce(Option<String>) + Send>;
+pub type Pictured = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
 pub const FALLBACK_SAFARI_VERSION: &str = "18.6";
 pub const EVALUATE_TIMEOUT_MS: u32 = 3000;
@@ -338,17 +339,21 @@ mod mac {
         AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
         msg_send, sel,
     };
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSView};
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventModifierFlags, NSEventType,
+        NSImage, NSResponder, NSView,
+    };
     use objc2_foundation::{
-        NSDictionary, NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUUID,
+        NSDictionary, NSError, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
+        NSUUID,
     };
     use objc2_web_kit::{
         WKAudiovisualMediaTypes, WKContentMode, WKContentWorld, WKFindConfiguration, WKFindResult,
         WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
         WKNavigationDelegate, WKNavigationType, WKPreferences, WKScriptMessage,
-        WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
-        WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebpagePreferences,
-        WKWebsiteDataStore, WKWindowFeatures,
+        WKScriptMessageHandler, WKSnapshotConfiguration, WKUIDelegate, WKUserContentController,
+        WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
+        WKWebpagePreferences, WKWebsiteDataStore, WKWindowFeatures,
     };
 
     use super::super::{WebKitEvent, WebKitNavigation, WebKitSink, next_zoom};
@@ -796,7 +801,23 @@ mod mac {
 
             #[unsafe(method(ardiaShowNextDialog))]
             fn show_next_dialog_now(&self) {
-                show_next_dialog(self);
+                show_next_dialog_later(self);
+            }
+
+            #[unsafe(method(ardiaAnswerDialog:))]
+            fn answer_dialog_button(&self, sender: &AnyObject) {
+                let response: isize = unsafe { msg_send![sender, tag] };
+                answer_dialog_from(self, sender, response);
+            }
+
+            #[unsafe(method(control:textView:doCommandBySelector:))]
+            fn dialog_field_command_now(
+                &self,
+                control: &AnyObject,
+                _view: &AnyObject,
+                command: Sel,
+            ) -> Bool {
+                Bool::new(dialog_field_command(self, control, command))
             }
 
             #[unsafe(method(ardiaSaveHistory))]
@@ -1798,8 +1819,20 @@ mod mac {
                 hit
             }
 
+            #[unsafe(method(becomeFirstResponder))]
+            fn become_first_responder(&self) -> Bool {
+                let became: Bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if became.as_bool() {
+                    dialog_takes_focus_from(self);
+                }
+                became
+            }
+
             #[unsafe(method(keyDown:))]
             fn key_down(&self, event: &NSEvent) {
+                if dialog_takes_key(self, event) {
+                    return;
+                }
                 let key = self as *const Self as usize;
                 let plain = event_is_plain_escape(event);
                 PLAIN_ESCAPE_PENDING.with(|pending| {
@@ -1817,6 +1850,9 @@ mod mac {
 
             #[unsafe(method(performKeyEquivalent:))]
             fn perform_key_equivalent(&self, event: &NSEvent) -> Bool {
+                if dialog_holds_keys(self) {
+                    return Bool::NO;
+                }
                 if !event_is_plain_escape(event) {
                     let key = self as *const Self as usize;
                     PLAIN_ESCAPE_PENDING.with(|pending| {
@@ -1833,6 +1869,36 @@ mod mac {
                     pending.borrow_mut().remove(&key);
                 });
                 unsafe { msg_send![super(self), resignFirstResponder] }
+            }
+
+            #[unsafe(method_id(accessibilityAttributeValue:))]
+            fn accessibility_attribute_value(
+                &self,
+                attribute: &NSString,
+            ) -> Option<Retained<AnyObject>> {
+                let base: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] };
+                if attribute.to_string() == "AXChildren" {
+                    dialog_accessibility_children(self, base)
+                } else {
+                    base
+                }
+            }
+
+            #[unsafe(method_id(accessibilityFocusedUIElement))]
+            fn accessibility_focused_element(&self) -> Option<Retained<AnyObject>> {
+                match dialog_accessibility_focus(self) {
+                    Some(focused) => Some(focused),
+                    None => unsafe { msg_send![super(self), accessibilityFocusedUIElement] },
+                }
+            }
+
+            #[unsafe(method_id(accessibilityHitTest:))]
+            fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+                match dialog_accessibility_hit(self, point) {
+                    Some(hit) => Some(hit),
+                    None => unsafe { msg_send![super(self), accessibilityHitTest: point] },
+                }
             }
 
             #[unsafe(method(cancelOperation:))]
@@ -2688,6 +2754,7 @@ mod mac {
 
     pub fn hold_retiring(tab: &TabId) -> Option<NativeViewHandle> {
         let page = PAGES.with(|pages| pages.borrow_mut().remove(tab))?;
+        retire_dialogs(&page.delegate);
         forget_external_asks_for_delegate(&page.delegate);
         *page.delegate.ivars().sink.borrow_mut() = None;
         let handle = handle_of(&page.web);
@@ -2726,19 +2793,35 @@ mod mac {
     }
 
     pub fn load(tab: &TabId, url: &str) {
-        with_page(tab, |page| start_loading(&page.web, url));
+        with_page(tab, |page| {
+            if !url.is_empty() && NSURL::URLWithString(&NSString::from_str(url)).is_some() {
+                cancel_dialogs(&page.delegate);
+            }
+            start_loading(&page.web, url);
+        });
     }
 
     pub fn go_back(tab: &TabId) {
-        with_page(tab, |page| unsafe { page.web.goBack() });
+        with_page(tab, |page| unsafe {
+            if page.web.canGoBack() {
+                cancel_dialogs(&page.delegate);
+            }
+            page.web.goBack();
+        });
     }
 
     pub fn go_forward(tab: &TabId) {
-        with_page(tab, |page| unsafe { page.web.goForward() });
+        with_page(tab, |page| unsafe {
+            if page.web.canGoForward() {
+                cancel_dialogs(&page.delegate);
+            }
+            page.web.goForward();
+        });
     }
 
     pub fn reload(tab: &TabId, ignore_cache: bool) {
         with_page(tab, |page| unsafe {
+            cancel_dialogs(&page.delegate);
             if reload_error(&page.delegate, &page.web) {
                 return;
             }
@@ -2993,6 +3076,50 @@ mod mac {
         }
     }
 
+    pub fn picture(tab: &TabId, scale: f64, done: Pictured) {
+        let Some(web) = with_page(tab, |p| p.web.clone()) else {
+            done(None);
+            return;
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            done(None);
+            return;
+        };
+        let size = web.bounds().size;
+        let width = (size.width * scale).round();
+        let drawable = size.width.is_finite() && size.height.is_finite() && size.height >= 1.0;
+        if !drawable || !width.is_finite() || width < 1.0 || !shown_in_window(tab) {
+            done(None);
+            return;
+        }
+        let slot = Cell::new(Some(done));
+        let carried = crate::counted::carried();
+        let reply = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
+            let _counting = carried.enter();
+            let bytes = unsafe { image.as_ref() }.and_then(picture_jpeg);
+            if let Some(done) = slot.take() {
+                done(bytes);
+            }
+        });
+        unsafe {
+            let configuration = WKSnapshotConfiguration::new(mtm);
+            configuration.setSnapshotWidth(Some(&NSNumber::new_f64(width)));
+            web.takeSnapshotWithConfiguration_completionHandler(Some(&configuration), &reply);
+        }
+    }
+
+    fn picture_jpeg(image: &NSImage) -> Option<Vec<u8>> {
+        let tiff = image.TIFFRepresentation()?;
+        let bitmap = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        let jpeg = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::JPEG,
+                &NSDictionary::new(),
+            )
+        }?;
+        Some(jpeg.to_vec())
+    }
+
     pub fn set_visible(tab: &TabId, visible: bool) {
         with_page(tab, |page| page.web.setHidden(!visible));
     }
@@ -3022,6 +3149,9 @@ mod mac {
 
     pub fn focus(tab: &TabId) -> Option<bool> {
         with_page(tab, |page| unsafe {
+            if focus_dialog(&page.delegate) {
+                return Some(true);
+            }
             let window: Option<Retained<AnyObject>> = msg_send![&*page.web, window];
             window.map(|window| -> bool { msg_send![&*window, makeFirstResponder: &*page.web] })
         })
@@ -3139,7 +3269,7 @@ mod mac {
         }));
         let since_ms = since_ms.filter(|ms| ms.is_finite() && *ms > 0.0);
         if history && !profile.contains('@') {
-            clear_history(profile, since_ms);
+            clear_history(profile, since_ms, clear_part(&join));
         }
         if site_data && !profile.contains('@') {
             crate::webkit::certs::forget_transport(
@@ -3199,8 +3329,8 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::{
     adopt_held, close, count, drop_held, end_private_session, evaluate, find, focus, go_back,
-    go_forward, has, held_count, load, open, reload, set_muted, set_visible, set_zoom, stop,
-    stop_capture, stop_finding, view, zoom_step,
+    go_forward, has, held_count, load, open, picture, reload, set_muted, set_visible, set_zoom,
+    stop, stop_capture, stop_finding, view, zoom_step,
 };
 #[cfg(target_os = "macos")]
 pub use mac::{
@@ -3381,6 +3511,11 @@ mod stub {
 
     pub fn evaluate(tab: &TabId, script: &str, done: Evaluated) {
         let _ = (tab, script);
+        done(None);
+    }
+
+    pub fn picture(tab: &TabId, scale: f64, done: Pictured) {
+        let _ = (tab, scale);
         done(None);
     }
 

@@ -45,10 +45,10 @@ impl Tx<'_> {
                 "grouped tabs must share a window and profile",
             ));
         }
-        let had_rows = self.house_pinned_rows(&members);
-        if first.profile_id.is_incognito() && false {
-            return Err(ActionError::Invalid("unreachable"));
+        if pinned && first.profile_id.is_incognito() {
+            return Err(ActionError::Invalid("incognito groups can't be pinned"));
         }
+        let had_rows = self.house_pinned_rows(&members);
         let id = self.ids.group();
         let mut group = TabGroup::new(
             id.clone(),
@@ -142,6 +142,31 @@ impl Tx<'_> {
                 t.pinned_url = Some(t.url.clone());
             }
         }
+    }
+
+    pub(super) fn drop_into_group(
+        &mut self,
+        group: GroupId,
+        tabs: Vec<TabId>,
+    ) -> Result<(), ActionError> {
+        let g = self
+            .s
+            .groups
+            .get(&group)
+            .cloned()
+            .ok_or_else(|| ActionError::NoGroup(group.to_string()))?;
+        let tabs: Vec<TabId> = self
+            .with_split_partners(tabs)
+            .into_iter()
+            .filter(|t| {
+                self.is_listed(t)
+                    && self.s.tabs.get(t).is_some_and(|tab| {
+                        tab.window_id == g.window_id && tab.profile_id == g.profile_id
+                    })
+            })
+            .collect();
+        self.unpin_into(&group, &tabs);
+        self.add_to_group(group, tabs)
     }
 
     pub(super) fn unpin_into(&mut self, group: &GroupId, tabs: &[TabId]) {
@@ -710,6 +735,15 @@ impl Tx<'_> {
         group: GroupId,
         patch: GroupPatch,
     ) -> Result<(), ActionError> {
+        if patch.pinned == Some(true)
+            && self
+                .s
+                .groups
+                .get(&group)
+                .is_some_and(|g| g.profile_id.is_incognito())
+        {
+            return Err(ActionError::Invalid("incognito groups can't be pinned"));
+        }
         let before = patch.pinned.is_some().then(|| self.s.clone());
         let g = self
             .group_mut(&group)

@@ -19,6 +19,7 @@ import { UiFrameMark, uiFrameMarkStyle } from "../ui/UiFrameMark";
 import { NotSecureLock } from "./NotSecureLock";
 import { haptics } from "../../state/app/haptics";
 import { TabsMenuTrigger } from "./tabsMenu";
+import { AddressMenuTrigger, BrowsingPlusMenuTrigger } from "./addressMenu";
 import { display } from "../../state/search/omnibox";
 import type { BrowserTab } from "../../state/tabs/tabModels";
 import { BarPlusGlyph, capsule, chromeLayout, ChromeSurface, floatingBarLayout, LoadWash, PlateInk, PressInPlace, Symbol, useWashTint, type ColorRoles, type LoadWashValues } from "../ui";
@@ -316,7 +317,11 @@ export function FloatingBar({ tab, preview = null, standsIn = false, privateLook
         {wash ? <LoadWash testID="floatingBarLoadWash" values={wash} tint={washTint} cornerRadius={capsule(floatingBarLayout.control)} /> : null}
         <Animated.View testID="floatingBarAddressFade" collapsable={false} style={[styles.addressFade, addressFade]} pointerEvents={squeezed ? "none" : "box-none"} importantForAccessibility={squeezed ? "no-hide-descendants" : "auto"} accessibilityElementsHidden={squeezed}>
         <Animated.View testID="floatingBarAddressStack" collapsable={false} style={[styles.addressStack, landedHere, previewHides]} pointerEvents="box-none">
-          <AddressFace address={address} testIDPrefix="floatingBar" style={styles.addressHit} onPress={onAddress} onPressIn={haptics.barPress} pressRef={addressButton} spoken={SPEAKS_LANDED_ADDRESS && tabSwitchCuts() ? spoken : undefined} />
+          <AddressMenuTrigger tab={tab} onMore={() => openPageMenuFrom(() => menuButton.current, onMore)} style={styles.addressStack}>
+            {({ onLongPress, screenReaderActions }) => (
+              <AddressFace address={address} testIDPrefix="floatingBar" style={styles.addressHit} onPress={onAddress} onLongPress={onLongPress} onPressIn={haptics.barPress} actions={screenReaderActions} hasMenu pressRef={addressButton} spoken={SPEAKS_LANDED_ADDRESS && tabSwitchCuts() ? spoken : undefined} />
+            )}
+          </AddressMenuTrigger>
         </Animated.View>
         {preview ? (
           <Animated.View testID="floatingBarPreview" collapsable={false} pointerEvents="none" importantForAccessibility="no-hide-descendants" accessibilityElementsHidden style={[StyleSheet.absoluteFill, styles.addressStack, previewShows]}>
@@ -327,7 +332,7 @@ export function FloatingBar({ tab, preview = null, standsIn = false, privateLook
         {swipe ? landedLeaves(swipe, tab).map((leaf) => <LandedLeaf key={leaf.tab.id} tab={leaf.tab} side={leaf.side} ownerId={tab.id} cursor={swipe.cursor} />) : null}
         </Animated.View>
         {squeezed ? null : <DownloadIndicator testID="floatingBarDownloads" />}
-        <PressInPlace ref={menuButton} label={squeezed ? `Page Menu, ${spokenAddress(address)}` : "Page Menu"} busy={squeezed ? squeezedBusy : undefined} onPress={() => openPageMenuFrom(() => menuButton.current, onMore)} onPressIn={haptics.barPress} style={styles.menu}>
+        <PressInPlace ref={menuButton} label={squeezed ? `Page Menu, ${spokenAddress(address)}` : "Page Menu"} busy={squeezed ? squeezedBusy : undefined} onPress={() => openPageMenuFrom(() => menuButton.current, onMore)} onPressIn={haptics.barPress} round style={styles.menu}>
           <Animated.View style={[styles.menuGlyph, dotsFade]}>
             <PlateInk>{(plate) => <Symbol name="ellipsis" size={floatingBarLayout.menuSymbol} color={plate.chrome.foreground} />}</PlateInk>
           </Animated.View>
@@ -463,6 +468,7 @@ export function FloatingTabsButton({ tab, order, roles, dark, testID, glass, gly
           onPressIn={haptics.barPress}
           onLongPress={onLongPress ? pressHeld : undefined}
           dims="glyph"
+          round
           style={styles.circleHit}
         >
           <ChromeSurface testID={testID} shape="circle" cornerRadius={capsule(floatingBarLayout.control)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={glass?.shown} shownMs={glass?.shownMs} style={styles.circle}>
@@ -503,55 +509,79 @@ export function FloatingPlusButton({ tab, dark, testID, glass, glyphs, fold = nu
   const layout = useStandbyLayout();
   const touch = useSharedValue<PlusTouch>(IDLE_PLUS_TOUCH);
   const swipeOffset = swipe?.offset ?? null;
-  const plusTouch = useMemo(
-    () =>
-      Gesture.Manual()
-        .withTestId(`${testID}Touch`)
-        .enabled(tabSwitchCuts() && !hidden)
-        .onTouchesDown((event) => {
-          touch.value = plusTouchDown(touch.value, event.numberOfTouches);
-        })
-        .onTouchesUp((event, manager) => {
-          const lifted = event.changedTouches[0];
-          const step = plusTouchUp(touch.value, event.numberOfTouches, lifted?.x ?? -Infinity, lifted?.y ?? -Infinity, floatingBarLayout.control);
-          touch.value = step.touch;
-          if (event.numberOfTouches > 0) return;
-          manager.fail();
-          if (!step.accepted) return;
-          const settled = swipeOffset === null || Math.abs(swipeOffset.value) < 0.5;
-          runOnJS(pressAccepted)(settled ? revealStandbyOnPress(tabId, layout, incognito) : NO_EARLY_REVEAL);
-        })
-        .onTouchesCancelled((_event, manager) => {
-          touch.value = IDLE_PLUS_TOUCH;
-          manager.fail();
-        })
-        .onFinalize(() => {
-          touch.value = IDLE_PLUS_TOUCH;
-        }),
-    [incognito, tabId, layout, testID, touch, swipeOffset, pressAccepted, hidden],
-  );
+  const holdNow = useRef<((event?: GestureResponderEvent) => void) | undefined>(undefined);
+  const holdPlus = useCallback((pageX: number, pageY: number) => {
+    holdNow.current?.({ nativeEvent: { pageX, pageY } } as GestureResponderEvent);
+  }, []);
+  const pressHeld = useCallback((event?: GestureResponderEvent) => {
+    if (tabSwitchCuts() && isTouchRelease(event)) return;
+    holdNow.current?.(event);
+  }, []);
+  const plusGesture = useMemo(() => {
+    const hold = Gesture.LongPress()
+      .withTestId(`${testID}Hold`)
+      .minDuration(TABS_LONG_PRESS_MS)
+      .maxDistance(TABS_PRESS_DRIFT)
+      .shouldCancelWhenOutside(false)
+      .enabled(tabSwitchCuts() && !hidden)
+      .onStart((event) => {
+        touch.value = IDLE_PLUS_TOUCH;
+        runOnJS(holdPlus)(event.absoluteX, event.absoluteY);
+      });
+    const tap = Gesture.Manual()
+      .withTestId(`${testID}Touch`)
+      .enabled(tabSwitchCuts() && !hidden)
+      .onTouchesDown((event) => {
+        touch.value = plusTouchDown(touch.value, event.numberOfTouches);
+      })
+      .onTouchesUp((event, manager) => {
+        const lifted = event.changedTouches[0];
+        const step = plusTouchUp(touch.value, event.numberOfTouches, lifted?.x ?? -Infinity, lifted?.y ?? -Infinity, floatingBarLayout.control);
+        touch.value = step.touch;
+        if (event.numberOfTouches > 0) return;
+        manager.fail();
+        if (!step.accepted) return;
+        const settled = swipeOffset === null || Math.abs(swipeOffset.value) < 0.5;
+        runOnJS(pressAccepted)(settled ? revealStandbyOnPress(tabId, layout, incognito) : NO_EARLY_REVEAL);
+      })
+      .onTouchesCancelled((_event, manager) => {
+        touch.value = IDLE_PLUS_TOUCH;
+        manager.fail();
+      })
+      .onFinalize(() => {
+        touch.value = IDLE_PLUS_TOUCH;
+      });
+    return Gesture.Race(hold, tap);
+  }, [incognito, tabId, layout, testID, touch, swipeOffset, pressAccepted, holdPlus, hidden]);
   return (
     <View testID={`${testID}Slot`} collapsable={false} pointerEvents={hidden ? "none" : "box-none"} importantForAccessibility={hidden ? "no-hide-descendants" : "auto"} accessibilityElementsHidden={hidden} style={[styles.circleHit, hidden ? styles.plusHidden : null]}>
-    <GestureDetector gesture={plusTouch}>
-    <PressInPlace label={newTabLabel(tab.isPrivate)} onPress={pressFromButton} onPressIn={haptics.barPress} dims="glyph" style={styles.circleHit}>
-      <ChromeSurface testID={testID} shape="circle" cornerRadius={capsule(floatingBarLayout.control)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={hidden ? false : glass?.shown} shownMs={glass?.shownMs} style={styles.circle}>
-        <PullGlyphs>
-          <Animated.View collapsable={false} style={foldGlyphs}>
-            <PressedGlyph>
-              <Animated.View testID={`${testID}Glyphs`} pointerEvents="none" style={glyphs}>
-                <PlateInk>{(plate) => <BarPlusGlyph testID={`${testID}Glyph`} color={plate.chrome.foreground} />}</PlateInk>
+    <BrowsingPlusMenuTrigger incognito={tab.isPrivate}>
+      {({ onLongPress }) => {
+        holdNow.current = onLongPress;
+        return (
+        <GestureDetector gesture={plusGesture}>
+        <PressInPlace label={newTabLabel(tab.isPrivate)} hint="Touch and hold for more options." onPress={pressFromButton} onLongPress={onLongPress ? pressHeld : undefined} onPressIn={haptics.barPress} dims="glyph" round style={styles.circleHit}>
+          <ChromeSurface testID={testID} shape="circle" cornerRadius={capsule(floatingBarLayout.control)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={hidden ? false : glass?.shown} shownMs={glass?.shownMs} style={styles.circle}>
+            <PullGlyphs>
+              <Animated.View collapsable={false} style={foldGlyphs}>
+                <PressedGlyph>
+                  <Animated.View testID={`${testID}Glyphs`} pointerEvents="none" style={glyphs}>
+                    <PlateInk>{(plate) => <BarPlusGlyph testID={`${testID}Glyph`} color={plate.chrome.foreground} />}</PlateInk>
+                  </Animated.View>
+                </PressedGlyph>
               </Animated.View>
-            </PressedGlyph>
-          </Animated.View>
-        </PullGlyphs>
-        {ghost ? (
-          <PullGhost style={styles.ghost}>
-            <PlusGlyph />
-          </PullGhost>
-        ) : null}
-      </ChromeSurface>
-    </PressInPlace>
-    </GestureDetector>
+            </PullGlyphs>
+            {ghost ? (
+              <PullGhost style={styles.ghost}>
+                <PlusGlyph />
+              </PullGhost>
+            ) : null}
+          </ChromeSurface>
+        </PressInPlace>
+        </GestureDetector>
+        );
+      }}
+    </BrowsingPlusMenuTrigger>
     </View>
   );
 }

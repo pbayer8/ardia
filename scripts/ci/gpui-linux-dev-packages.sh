@@ -3,7 +3,7 @@ set -euo pipefail
 archives=$1
 mkdir -p "$archives/partial"
 libraries=(xvfb xauth libxcb1-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
-  libwayland-dev libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers libasound2-dev libssl-dev dbus gnome-keyring pkg-config)
+  libwayland-dev libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers libasound2-dev libssl-dev dbus gnome-keyring pkg-config lld bubblewrap)
 options=(-o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
   -o "Dir::Cache::archives=$archives")
 installed() {

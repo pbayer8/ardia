@@ -169,6 +169,7 @@ struct Placement {
     /// The container's alpha value.
     alpha: f64,
     layer: Option<LayerScale>,
+    round_visible_clip: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -256,6 +257,7 @@ impl Placement {
                 view,
                 alpha,
                 layer: None,
+                round_visible_clip: native_view.round_visible_clip,
             });
         }
         let positive_or_one = |scale: f32| {
@@ -324,6 +326,7 @@ impl Placement {
                     center: local_center,
                     clip,
                 }),
+                round_visible_clip: false,
             });
         }
         let bounds = [container[2] / scale_x, container[3] / scale_y];
@@ -348,6 +351,7 @@ impl Placement {
             view,
             alpha,
             layer: None,
+            round_visible_clip: false,
         })
     }
 
@@ -357,7 +361,11 @@ impl Placement {
     }
 
     fn mask_view(&self) -> [f64; 4] {
-        self.view
+        if self.round_visible_clip {
+            self.clip_rect()
+        } else {
+            self.view
+        }
     }
 
     fn mask_radii(&self, radii: [f64; 4]) -> [f64; 4] {
@@ -558,6 +566,7 @@ pub(super) unsafe fn attach(
     let container = unsafe {
         let container: Retained<NSView> = msg_send![container_class(), new];
         let _: () = msg_send![&*container, setClipsToBounds: true];
+        let _: () = msg_send![&*container, setAutoresizesSubviews: Bool::NO];
         container.setHidden(true);
         if held_elsewhere {
             for placeholder in &placeholders {
@@ -1105,12 +1114,12 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                 composited.retire_unplaced(&layout.composited);
                 units
             });
-            window_state.lock().visual_effects = Some(effects);
+            super::restore_visual_effects(window_state, Some(effects));
             units
         }
         (_, effects) => {
             if effects.is_some() {
-                window_state.lock().visual_effects = effects;
+                super::restore_visual_effects(window_state, effects);
             }
             Vec::new()
         }
@@ -3039,6 +3048,7 @@ mod tests {
                 view: [0., 0., 100., 200.],
                 alpha: 1.,
                 layer: None,
+                round_visible_clip: false,
             })
         );
 
@@ -3053,8 +3063,17 @@ mod tests {
                 view: [-10., 0., 100., 200.],
                 alpha: 1.,
                 layer: None,
+                round_visible_clip: false,
             })
         );
+
+        for (edge, width) in [(120., 90.), (150., 75.)] {
+            let mut native = native_view(bounds, scaled(edge, 100., 800., 600.));
+            native.round_visible_clip = true;
+            let placement = Placement::new(&native, 2., gpui_frame).unwrap();
+            assert_eq!(placement.view[2..], [100., 200.]);
+            assert_eq!(placement.mask_view(), [0., 0., width, 170.]);
+        }
 
         let hidden = place(scaled(0., 500., 800., 100.));
         assert_eq!(hidden, None);
@@ -3410,6 +3429,7 @@ mod tests {
             view: [0., 0., 100., 200.],
             alpha: 1.,
             layer: None,
+            round_visible_clip: false,
         };
         assert_eq!(
             CornerShape::new(&whole, [10.; 4]),
@@ -3440,6 +3460,7 @@ mod tests {
             view: [-10., 0., 100., 200.],
             alpha: 1.,
             layer: None,
+            round_visible_clip: false,
         };
         assert_eq!(
             CornerShape::new(&clipped, [10., 10., 0., 0.]),
@@ -3486,6 +3507,7 @@ mod tests {
                     view: [0., 0., 40., 40.],
                     alpha: 1.,
                     layer: None,
+                    round_visible_clip: false,
                 },
                 [20.; 4],
             )
@@ -3573,6 +3595,7 @@ mod tests {
                 view: [0., 0., 100., 200.],
                 alpha: f64::from(0.4f32),
                 layer: None,
+                round_visible_clip: false,
             })
         );
 
@@ -3587,6 +3610,7 @@ mod tests {
                 view: [0., -100., 100., 200.],
                 alpha: f64::from(0.4f32),
                 layer: None,
+                round_visible_clip: false,
             })
         );
     }
@@ -3614,6 +3638,7 @@ mod tests {
                     center: [50., 100.],
                     clip: [0., 0., 100., 200.],
                 }),
+                round_visible_clip: false,
             }
         );
         assert_eq!(
@@ -3823,6 +3848,7 @@ mod tests {
                 view: [0., 0., 100., 100.],
                 alpha: 1.,
                 layer: None,
+                round_visible_clip: false,
             })
         );
 
@@ -3934,6 +3960,7 @@ mod tests {
                 view: [0., 0., 100., 50.],
                 alpha: 0.5,
                 layer: None,
+                round_visible_clip: false,
             };
             place(&container, &page, &animated);
             assert_eq!(container.alphaValue(), 0.5);
@@ -3963,6 +3990,7 @@ mod tests {
                 view: [0., 0., 100., 50.],
                 alpha: 1.,
                 layer: None,
+                round_visible_clip: false,
             };
             place(&container, &page, &identity);
             assert_eq!(container.alphaValue(), 1.);
@@ -3985,6 +4013,7 @@ mod tests {
             view: [0., 0., 100., 200.],
             alpha: 1.,
             layer: None,
+            round_visible_clip: false,
         };
         assert_eq!(
             CornerShape::new(&scaled, [10.; 4]),
@@ -4020,6 +4049,7 @@ mod tests {
             view: [0., 0., 400., 300.],
             alpha: 1.,
             layer: None,
+            round_visible_clip: false,
         };
         let resized = Placement {
             container: [50., 50., 600., 500.],
@@ -4027,6 +4057,7 @@ mod tests {
             view: [0., 0., 600., 500.],
             alpha: 1.,
             layer: None,
+            round_visible_clip: false,
         };
         unsafe {
             let content: Retained<NSView> = msg_send![class!(NSView), new];
@@ -4312,6 +4343,7 @@ mod tests {
             view: [0., 0., 400., 300.],
             alpha,
             layer: None,
+            round_visible_clip: false,
         };
         assert!(still_warming(true, Some(&placed_at(0.))));
         assert!(!still_warming(true, Some(&placed_at(1.))));

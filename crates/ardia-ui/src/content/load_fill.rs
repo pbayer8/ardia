@@ -542,12 +542,16 @@ fn rim_layer(
     let slices = CORNER_TAPER.len() as f32;
     for right in [false, true] {
         let x = if right { width - corner } else { corner };
+        let alpha = fade_at(plate, width, travel, x);
+        if alpha <= 0.0 {
+            continue;
+        }
         let mut box_ = div()
             .absolute()
             .bottom_0()
             .size(px(corner))
             .overflow_hidden()
-            .opacity(fade_at(plate, width, travel, x));
+            .opacity(alpha);
         box_ = if right { box_.right_0() } else { box_.left_0() };
         for (i, taper) in CORNER_TAPER.iter().enumerate() {
             let top = corner * i as f32 / slices;
@@ -578,55 +582,72 @@ fn rim_layer(
     rim
 }
 
+fn layer_alphas(frame: LoadFrame) -> (f32, f32) {
+    let opacity = frame.opacity.clamp(0.0, 1.0);
+    let comet = frame.comet.clamp(0.0, 1.0);
+    (opacity * (1.0 - comet), opacity * comet)
+}
+
 pub fn layers(frame: LoadFrame, color: Hsla, width: f32, height: f32, radius: f32) -> gpui::Div {
     let corner = rim_radius(width, height, radius);
     let shapes = plates(width, height);
     let travel = -width * (1.0 - frame.filled);
-    let steady = 1.0 - frame.comet;
+    let (steady_alpha, comet_alpha) = layer_alphas(frame);
+    let steady_color = color.opacity(steady_alpha);
+    let comet_color = color.opacity(comet_alpha);
     div()
         .absolute()
         .inset_0()
         .rounded(px(radius))
         .overflow_hidden()
-        .opacity(frame.opacity)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .opacity(steady)
-                .child(plate_layer(
-                    color,
-                    &shapes.tail.glow,
-                    &shapes.tail,
-                    width,
-                    travel,
-                    corner,
-                ))
-                .child(plate_layer(
-                    color,
-                    &drop_line(&shapes.cap.glow),
-                    &shapes.cap,
-                    width,
-                    travel,
-                    corner,
-                )),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .opacity(frame.comet)
-                .child(plate_layer(
-                    color,
-                    &drop_line(&shapes.comet.glow),
-                    &shapes.comet,
-                    width,
-                    travel,
-                    corner,
-                )),
-        )
-        .child(rim_layer(color, &shapes.cap, width, height, corner, travel).opacity(steady))
-        .child(rim_layer(color, &shapes.comet, width, height, corner, travel).opacity(frame.comet))
+        .when(steady_alpha > 0.0, |this| {
+            this.child(plate_layer(
+                steady_color,
+                &shapes.tail.glow,
+                &shapes.tail,
+                width,
+                travel,
+                corner,
+            ))
+            .child(plate_layer(
+                steady_color,
+                &drop_line(&shapes.cap.glow),
+                &shapes.cap,
+                width,
+                travel,
+                corner,
+            ))
+        })
+        .when(comet_alpha > 0.0, |this| {
+            this.child(plate_layer(
+                comet_color,
+                &drop_line(&shapes.comet.glow),
+                &shapes.comet,
+                width,
+                travel,
+                corner,
+            ))
+        })
+        .when(steady_alpha > 0.0, |this| {
+            this.child(rim_layer(
+                steady_color,
+                &shapes.cap,
+                width,
+                height,
+                corner,
+                travel,
+            ))
+        })
+        .when(comet_alpha > 0.0, |this| {
+            this.child(rim_layer(
+                comet_color,
+                &shapes.comet,
+                width,
+                height,
+                corner,
+                travel,
+            ))
+        })
 }
 
 pub fn edge_layers(
@@ -638,25 +659,23 @@ pub fn edge_layers(
 ) -> gpui::Div {
     let shapes = plates(width, height);
     let travel = -width * (1.0 - frame.filled);
-    let steady = 1.0 - frame.comet;
+    let (steady_alpha, comet_alpha) = layer_alphas(frame);
     let glow = edge_glow(height);
-    let layer = |stops: &[Stop], plate: &Plate, opacity: f32| {
-        div()
-            .absolute()
-            .inset_0()
-            .opacity(opacity)
-            .child(gradient_fill(color, stops).fade(&front_fade(plate, width, travel, side)))
+    let layer = |stops: &[Stop], plate: &Plate, alpha: f32| {
+        div().absolute().inset_0().child(
+            gradient_fill(color.opacity(alpha), stops)
+                .fade(&front_fade(plate, width, travel, side)),
+        )
     };
     div()
         .absolute()
         .inset_0()
-        .opacity(frame.opacity)
-        .when(steady > 0.0, |this| {
-            this.child(layer(&tail_part(&glow), &shapes.tail, steady))
-                .child(layer(&cap_part(&glow), &shapes.cap, steady))
+        .when(steady_alpha > 0.0, |this| {
+            this.child(layer(&tail_part(&glow), &shapes.tail, steady_alpha))
+                .child(layer(&cap_part(&glow), &shapes.cap, steady_alpha))
         })
-        .when(frame.comet > 0.0, |this| {
-            this.child(layer(&glow, &shapes.comet, frame.comet))
+        .when(comet_alpha > 0.0, |this| {
+            this.child(layer(&glow, &shapes.comet, comet_alpha))
         })
 }
 
@@ -875,5 +894,153 @@ mod tests {
         assert_eq!(drop_line(&shapes.cap.glow).len(), GLOW.len());
         assert!(fade_at(&shapes.cap, 400.0, 0.0, 8.0) > 0.99);
         assert_eq!(fade_at(&shapes.cap, 400.0, -1000.0, 8.0), 0.0);
+    }
+
+    fn render_quad_count(
+        cx: &mut gpui::TestAppContext,
+        width: f32,
+        height: f32,
+        build: impl Fn() -> gpui::Div + 'static,
+    ) -> usize {
+        use gpui::{AppContext as _, Context, Render};
+
+        struct Host {
+            width: f32,
+            height: f32,
+            build: Box<dyn Fn() -> gpui::Div>,
+        }
+
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .relative()
+                    .w(gpui::px(self.width))
+                    .h(gpui::px(self.height))
+                    .child((self.build)())
+            }
+        }
+
+        let handle = cx.add_window(|_, _| Host {
+            width,
+            height,
+            build: Box::new(build),
+        });
+        cx.update_window(handle.into(), |_, window, _| {
+            window.refresh();
+        })
+        .expect("window");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, _| window.painted_quads().len())
+            .expect("quads")
+    }
+
+    #[gpui::test]
+    fn load_fill_layers_keep_quad_counts_bounded_across_phases(cx: &mut gpui::TestAppContext) {
+        let color = gpui::hsla(0.8, 0.6, 0.5, 1.0);
+        let hidden = render_quad_count(cx, 600.0, 30.0, move || {
+            layers(
+                LoadFrame {
+                    filled: 0.55,
+                    opacity: 0.0,
+                    comet: 0.0,
+                },
+                color,
+                600.0,
+                30.0,
+                8.0,
+            )
+        });
+        assert_eq!(hidden, 0);
+
+        let loading = render_quad_count(cx, 600.0, 30.0, move || {
+            layers(
+                LoadFrame {
+                    filled: 0.55,
+                    opacity: 1.0,
+                    comet: 0.0,
+                },
+                color,
+                600.0,
+                30.0,
+                8.0,
+            )
+        });
+        assert!(
+            loading > 0 && loading < 600,
+            "loading emitted {loading} quads"
+        );
+
+        let finishing = render_quad_count(cx, 600.0, 30.0, move || {
+            layers(
+                LoadFrame {
+                    filled: 0.72,
+                    opacity: 1.0,
+                    comet: 0.5,
+                },
+                color,
+                600.0,
+                30.0,
+                8.0,
+            )
+        });
+        assert!(
+            finishing > 0 && finishing < 1100,
+            "finishing emitted {finishing} quads"
+        );
+
+        let edge_hidden = render_quad_count(cx, 280.0, 48.0, move || {
+            edge_layers(
+                LoadFrame {
+                    filled: 0.55,
+                    opacity: 0.0,
+                    comet: 0.0,
+                },
+                color,
+                280.0,
+                48.0,
+                &centred_fade(0.4),
+            )
+        });
+        assert_eq!(edge_hidden, 0);
+
+        let edge_loading = render_quad_count(cx, 280.0, 48.0, move || {
+            edge_layers(
+                LoadFrame {
+                    filled: 0.55,
+                    opacity: 1.0,
+                    comet: 0.0,
+                },
+                color,
+                280.0,
+                48.0,
+                &centred_fade(0.4),
+            )
+        });
+        assert!(
+            edge_loading > 0 && edge_loading < 1400,
+            "edge loading emitted {edge_loading} quads"
+        );
+
+        let edge_finishing = render_quad_count(cx, 280.0, 48.0, move || {
+            edge_layers(
+                LoadFrame {
+                    filled: 0.72,
+                    opacity: 1.0,
+                    comet: 0.5,
+                },
+                color,
+                280.0,
+                48.0,
+                &centred_fade(0.4),
+            )
+        });
+        assert!(
+            edge_finishing > 0 && edge_finishing < 2000,
+            "edge finishing emitted {edge_finishing} quads"
+        );
     }
 }

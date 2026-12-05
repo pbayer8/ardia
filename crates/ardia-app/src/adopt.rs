@@ -42,6 +42,9 @@ pub const PENDING_FIELDS: &[&str] = &[
     BESIDE_REFUSALS,
     ENGINE_REFUSALS,
     FOREIGN_REFUSALS,
+    crate::webui_import::IMPORTS,
+    crate::webui_import::IMPORT_FAILURES,
+    crate::webui_import::RECOVERIES,
 ];
 pub const MAX_PENDING: u64 = 10_000;
 pub const MAX_ASKS: usize = 32;
@@ -437,7 +440,7 @@ pub fn decide_with(data_dir: &Path, adopts: bool, startup: Startup) -> Prepared 
     if !adopts {
         return Prepared::Scratch;
     }
-    if adopted(data_dir) {
+    if adopted(data_dir) || crate::webui_import::has_valid_marker(data_dir) {
         return Prepared::AlreadyAdopted;
     }
     let unreadable = match holds_a_session(data_dir) {
@@ -2346,6 +2349,15 @@ mod tests {
         assert!(copied.success(), "copying sleep as Ardia: {copied}");
         let mut other =
             crate::spawn::spawn(std::process::Command::new(&executable).arg("30")).unwrap();
+        let exec_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !executable_of(other.id()).is_some_and(|path| is_app_executable(&path)) {
+            assert!(
+                std::time::Instant::now() < exec_deadline,
+                "the copied sleep never ran as Ardia: {:?}",
+                executable_of(other.id())
+            );
+            std::thread::yield_now();
+        }
         let host = this_host().unwrap();
         std::os::unix::fs::symlink(
             format!("{host}-{}", other.id()),

@@ -136,7 +136,8 @@ built static for `x86_64-unknown-linux-musl` by `scripts/linux/update-verify.sh`
 (`ardia-update-verify.exe`, built static with `+crt-static`): `version <V>`, `manifest` and `package` over
 `verify_linux_update`, and `windows-manifest` and `windows-package` over `verify_windows_update`, with no rule of its
 own besides reading the key's PEM, capping and refusing to follow its inputs (including Windows reparse points), and
-hashing the package. It links `ardia-update-core` as a Rust crate, not `libardia_update`, and nothing in `BUILD.gn`
+hashing the package. `--channel stable` makes both refuse a signed nightly manifest (`manifest`, from
+`UpdateError::Channel`); `nightly`, the default, takes both, as the C entry points do. It links `ardia-update-core` as a Rust crate, not `libardia_update`, and nothing in `BUILD.gn`
 builds it, so no engine key moves.
 
 `tests/update-vectors.json` holds the shared vectors (`ARDIA_WRITE_UPDATE_VECTORS=1 cargo test -p ardia-update-core

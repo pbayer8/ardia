@@ -1,6 +1,9 @@
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::primitives::a11y::{Accessible, Role};
+use crate::primitives::cover_probe::CoverProbe;
 use crate::scale::px;
 use ardia_state::BookmarkId;
 use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
@@ -11,12 +14,12 @@ use gpui::{
 
 use super::fit::{self, ItemHit, Spot, ZoneItem};
 use super::{
-    BarCtx, BarDrag, FOLDER_MANY, Panel, chip_icon, measure, open_bookmark_url, open_mode_for,
-    panel_key,
+    BarCtx, BarDrag, FOLDER_MANY, MenuListCache, Panel, chip_icon, measure, open_bookmark_url,
+    open_mode_for, panel_key,
 };
 use crate::pages::bookmarks::edits;
 use crate::pages::bookmarks::open::OpenAll;
-use crate::primitives::virtual_list::{VirtualItem, virtual_list};
+use crate::primitives::virtual_list::{self, VirtualItem, virtual_list};
 
 thread_local! {
     static PANEL_OPENED: std::cell::RefCell<std::collections::HashMap<String, Option<std::time::Instant>>> =
@@ -470,7 +473,7 @@ fn action_row(
 
 pub fn render_panels(
     ctx: &BarCtx,
-    tree: &BookmarkTree,
+    tree: &Arc<BookmarkTree>,
     layer: fit::Rect,
     window_handle: AnyWindowHandle,
     window: &mut Window,
@@ -519,12 +522,38 @@ pub fn render_panels(
             }
             crate::primitives::tokens::Curve::Enter.ease(t)
         };
-        let ids: Vec<BookmarkId> = tree
-            .children(panel.parent.as_str())
-            .iter()
-            .skip(panel.from)
-            .cloned()
-            .collect();
+        let scroll_key = format!(
+            "bookmark-folder:{}:{}",
+            ctx.window,
+            super::appear_key(panel)
+        );
+        let (ids, revision) = ctx.ui.update(cx, |ui, _| {
+            if let Some(cached) = ui.menu_lists.get(&scroll_key)
+                && Arc::ptr_eq(&cached.tree, tree)
+                && cached.parent == panel.parent
+                && cached.from == panel.from
+            {
+                return (Rc::clone(&cached.ids), cached.revision);
+            }
+            let ids: Rc<[BookmarkId]> = tree
+                .children(panel.parent.as_str())
+                .iter()
+                .skip(panel.from)
+                .cloned()
+                .collect();
+            let revision = virtual_list::next_revision();
+            ui.menu_lists.insert(
+                scroll_key.clone(),
+                MenuListCache {
+                    tree: Arc::clone(tree),
+                    parent: panel.parent.clone(),
+                    from: panel.from,
+                    ids: Rc::clone(&ids),
+                    revision,
+                },
+            );
+            (ids, revision)
+        });
         let height = ctx
             .ui
             .read(cx)
@@ -586,26 +615,22 @@ pub fn render_panels(
             (slid, sliding)
         });
         animating |= sliding;
-        let scroll_key = format!(
-            "bookmark-folder:{}:{}",
-            ctx.window,
-            super::appear_key(panel)
-        );
         let opened_at = appear.get(&super::appear_key(panel)).copied();
         if opened_at.is_some()
             && PANEL_OPENED.with(|seen| {
                 seen.borrow_mut().insert(scroll_key.clone(), opened_at) != Some(opened_at)
             })
         {
-            crate::primitives::virtual_list::forget(&scroll_key);
+            virtual_list::forget(&scroll_key);
         }
-        let scroll = crate::primitives::virtual_list::scroll_handle(scroll_key.clone());
-        let row_items: Vec<VirtualItem> = ids
-            .iter()
-            .map(|id| VirtualItem::new(SharedString::from(id.as_str().to_owned()), fit::MENU_ROW))
-            .collect();
+        let scroll = virtual_list::scroll_handle(scroll_key.clone());
         let rows = virtual_list(scroll_key, &scroll)
-            .items(row_items)
+            .items_with(revision, ids.len(), |index| {
+                VirtualItem::new(
+                    SharedString::from(ids[index].as_str().to_owned()),
+                    fit::MENU_ROW,
+                )
+            })
             .render_all(cx.has_active_drag())
             .render(|index, _| {
                 let id = &ids[index];
@@ -710,6 +735,28 @@ pub fn render_panels(
         let link_dropper = ctx.clone();
         let link_tracked = panel.clone();
         let link_ids = ids.clone();
+        let probe = CoverProbe::default();
+        let link_probe = probe.clone();
+        let marker = probe.marker();
+        if !*fading && (line_slot.is_some() || into.as_ref().is_some_and(|id| ids.contains(id))) {
+            let watcher = ctx.clone();
+            let watched_probe = probe.clone();
+            let watched_spot = spot.clone();
+            let level = panel.level + 1;
+            window.on_next_frame(move |window, cx| {
+                if watcher.ui.read(cx).spot != watched_spot {
+                    return;
+                }
+                let dragging = cx.has_active_drag();
+                if !dragging || !watched_probe.uncovered_at(window.mouse_position(), window) {
+                    if dragging {
+                        ardia_telemetry::counts::count("bookmark_menu_covered_drop_markers");
+                    }
+                    let dragged = watcher.ui.read(cx).dragging.clone();
+                    super::set_spot(&watcher, None, dragged, level, cx);
+                }
+            });
+        }
         let menu_key = format!("menu:{}", panel.level);
         let selector = format!("bookmark-folder-menu:{}", panel.level);
         let tail_line = line_slot.is_some() && line_row.is_none() && !ids.is_empty();
@@ -743,8 +790,9 @@ pub fn render_panels(
                                 cx.notify();
                             });
                         })
-                        .on_drag_move::<BarDrag>(move |event, _, cx| {
-                            let inside = event.bounds.contains(&event.event.position);
+                        .on_drag_move::<BarDrag>(move |event, window, cx| {
+                            let inside = event.bounds.contains(&event.event.position)
+                                && probe.uncovered_at(event.event.position, window);
                             let dragged = event.drag(cx).id.clone();
                             track_panel(
                                 &mover,
@@ -756,8 +804,9 @@ pub fn render_panels(
                                 cx,
                             );
                         })
-                        .on_drag_move::<gpui::ExternalItems>(move |event, _, cx| {
-                            let inside = event.bounds.contains(&event.event.position);
+                        .on_drag_move::<gpui::ExternalItems>(move |event, window, cx| {
+                            let inside = event.bounds.contains(&event.event.position)
+                                && link_probe.uncovered_at(event.event.position, window);
                             track_panel(
                                 &link_mover,
                                 &link_tracked,
@@ -801,13 +850,25 @@ pub fn render_panels(
                                     )
                                 }),
                         )
-                        .children(footer),
+                        .children(footer)
+                        .child(marker),
                     ),
             )
             .with_priority(4 + panel.level)
             .into_any_element(),
         );
     }
+    ctx.ui.update(cx, |ui, _| {
+        ui.menu_lists.retain(|key, _| {
+            shown.iter().any(|(panel, _)| {
+                format!(
+                    "bookmark-folder:{}:{}",
+                    ctx.window,
+                    super::appear_key(panel)
+                ) == *key
+            })
+        });
+    });
     if animating {
         window.request_animation_frame();
     }

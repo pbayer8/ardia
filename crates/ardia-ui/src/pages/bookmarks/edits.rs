@@ -211,10 +211,11 @@ pub fn remove_many(
     profile: &ProfileId,
     ids: &[BookmarkId],
 ) -> Option<RemovedBookmarks> {
-    let removed = store
-        .snapshot()
+    let state = store.snapshot();
+    let mut removed = state
         .bookmarks_of(profile)
         .map(|tree| tree.removal_of(ids))?;
+    removed.looks = state.folder_looks_of(removed.nodes.iter().map(|node| node.id()));
     if removed.places.is_empty() {
         return None;
     }

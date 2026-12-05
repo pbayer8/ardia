@@ -746,6 +746,7 @@ struct MacWindowState {
     backdrop_gradients: gpui::BackdropGradients,
     liquid_glass: Option<liquid_glass::GlassHost>,
     visual_effects: Option<visual_effect::EffectHost>,
+    effect_backings_stale: bool,
     composited_groups: composited_groups::CompositedHost,
     host: Option<hosted::Host>,
     material_change_presents: u64,
@@ -1470,6 +1471,7 @@ impl MacWindow {
                 backdrop_gradients: gpui::BackdropGradients::default(),
                 liquid_glass: Some(liquid_glass::GlassHost::default()),
                 visual_effects: Some(visual_effect::EffectHost::default()),
+                effect_backings_stale: false,
                 composited_groups: composited_groups::CompositedHost::default(),
                 host: None,
                 material_change_presents: 0,
@@ -2846,17 +2848,19 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_keeps_key_appearance(&self, keeps: bool) {
-        let this = self.0.lock();
+        let mut this = self.0.lock();
         let window = this.native_window();
         if keeps && this.host.is_some() && !key_appearance::patch_hosted_class(window) {
             log::warn!("hosted window can't keep its key appearance");
             return;
         }
         key_appearance::set_keeps(window, keeps);
+        let looks_key = backdrop_looks_key_window(window);
         if let Some(backdrop) = &this.backdrop {
             backdrop.set_keeps_key(keeps);
-            backdrop.set_key(backdrop_looks_key_window(window));
+            backdrop.set_key(looks_key);
         }
+        sync_effect_backings(&mut this, looks_key);
     }
 
     fn set_traffic_light_origin(&self, origin: Point<Pixels>) {
@@ -3509,6 +3513,29 @@ impl rwh::HasDisplayHandle for MacWindow {
 
 fn backdrop_looks_key_window(window: &NSWindow) -> bool {
     window.isKeyWindow() || key_appearance::forces(window)
+}
+
+fn sync_effect_backings(state: &mut MacWindowState, looks_key: bool) {
+    visual_effect::EffectHost::sync_or_defer_backings(
+        state.visual_effects.as_ref(),
+        &mut state.effect_backings_stale,
+        looks_key,
+    );
+}
+
+fn restore_visual_effects(
+    window_state: &Mutex<MacWindowState>,
+    effects: Option<visual_effect::EffectHost>,
+) {
+    let mut lock = window_state.lock();
+    let looks_key = backdrop_looks_key_window(lock.native_window());
+    let state = &mut *lock;
+    state.visual_effects = effects;
+    visual_effect::EffectHost::flush_deferred_backings(
+        state.visual_effects.as_ref(),
+        &mut state.effect_backings_stale,
+        looks_key,
+    );
 }
 
 fn update_backdrop(window_state: &Mutex<MacWindowState>) {
@@ -4483,7 +4510,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let lock = window_state.lock();
+    let mut lock = window_state.lock();
     let is_active = lock.native_window().isKeyWindow();
 
     // AppKit also unhides the cursor on activation changes, so mirror that here.
@@ -4508,9 +4535,11 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
     }
 
     let executor = lock.foreground_executor.clone();
+    let looks_key = backdrop_looks_key_window(lock.native_window());
     if let Some(backdrop) = &lock.backdrop {
-        backdrop.set_key(backdrop_looks_key_window(lock.native_window()));
+        backdrop.set_key(looks_key);
     }
+    sync_effect_backings(&mut lock, looks_key);
     drop(lock);
 
     let is_focused = {
@@ -5299,6 +5328,15 @@ extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
         if let Some(mut callback) = appearance_changed_callback {
             callback();
             state.lock().appearance_changed_callback = Some(callback);
+        }
+
+        {
+            let mut lock = state.lock();
+            let looks_key = backdrop_looks_key_window(lock.native_window());
+            if let Some(backdrop) = &lock.backdrop {
+                backdrop.sync_backing(looks_key);
+            }
+            sync_effect_backings(&mut lock, looks_key);
         }
 
         let (executor, closed) = {

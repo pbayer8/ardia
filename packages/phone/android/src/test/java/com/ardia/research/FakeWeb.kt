@@ -1,6 +1,7 @@
 package com.ardia.research
 
 import java.io.Closeable
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -16,6 +17,7 @@ class FakeWeb : Closeable {
     private val routes = java.util.concurrent.ConcurrentHashMap<String, String>()
     val requested = CopyOnWriteArrayList<String>()
     val seenHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+    private val ourClientPorts = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
 
     val names = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> = when (val host = hostname) {
@@ -29,7 +31,17 @@ class FakeWeb : Closeable {
 
     val sockets = object : SocketFactory() {
         override fun createSocket(): Socket = object : Socket() {
-            override fun connect(endpoint: SocketAddress, timeout: Int) = super.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), server.localPort), timeout)
+            override fun connect(endpoint: SocketAddress, timeout: Int) {
+                if (!isBound) bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                val port = localPort
+                ourClientPorts += port
+                try {
+                    super.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), server.localPort), timeout)
+                } catch (error: IOException) {
+                    ourClientPorts -= port
+                    throw error
+                }
+            }
         }
 
         override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
@@ -42,6 +54,10 @@ class FakeWeb : Closeable {
         thread(isDaemon = true) {
             while (!server.isClosed) {
                 val socket = runCatching { server.accept() }.getOrNull() ?: break
+                if (!ourClientPorts.remove(socket.port)) {
+                    runCatching { socket.close() }
+                    continue
+                }
                 thread(isDaemon = true) { answer(socket) }
             }
         }

@@ -227,6 +227,36 @@ fn little_ardia_has_history_buttons_and_icon_actions(cx: &mut TestAppContext) {
     let little = host
         .open_window(WindowKind::LittleArdia, Some("https://news.example/story"))
         .expect("a little window");
+    let tab = host
+        .store()
+        .snapshot()
+        .active_tab(little.as_str())
+        .expect("a little tab")
+        .id
+        .clone();
+    host.stage(|staged| {
+        staged.navigation.insert(
+            tab.clone(),
+            ["https://news.example/", "https://news.example/story"]
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, url)| crate::window::page_overlays::NavigationStep {
+                        url: (*url).into(),
+                        title: format!("Page {index}"),
+                        current: index == 1,
+                    },
+                )
+                .collect(),
+        );
+    });
+    host.dispatch(Action::UpdatePage {
+        tab,
+        update: ardia_state::actions::PageUpdate {
+            can_go_back: Some(true),
+            ..Default::default()
+        },
+    });
     let shared: Arc<dyn UiHost> = host;
     let handle = cx
         .update(|cx| {
@@ -260,6 +290,22 @@ fn little_ardia_has_history_buttons_and_icon_actions(cx: &mut TestAppContext) {
     assert_eq!(x(field), crate::little_ardia::field_left());
     assert_eq!(x(open) - x(copy), 30.0);
     assert!(visual.debug_bounds("little-profile").is_none());
+    assert!(visual.debug_bounds("history-menu").is_none());
+    visual.simulate_mouse_down(
+        back.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        back.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("history-item-0").is_some());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("history-menu").is_none());
     visual.simulate_click(copy.center(), gpui::Modifiers::none());
     visual.run_until_parked();
     assert_eq!(
@@ -1524,5 +1570,61 @@ fn page_commands_with_a_peek_open_act_on_the_peek(cx: &mut TestAppContext) {
             .as_deref(),
         Some("https://peeked-page-commands.example/"),
         "Copy URL copies the Peek's address, even with tabs selected under it"
+    );
+}
+
+#[gpui::test]
+fn find_with_a_peek_open_searches_the_peek(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let source = browser.active();
+    browser.act(
+        cx,
+        Action::OpenPeek {
+            window: browser.window.clone(),
+            url: "https://peek.example/page".into(),
+            source: Some(source.clone()),
+        },
+    );
+    browser.open_peek_fully(cx);
+    let peeked = browser
+        .state()
+        .shown_peek(browser.window.as_str())
+        .expect("a peek")
+        .tab_id
+        .clone();
+    browser.keys(cx, "cmd-f");
+    browser.typed(cx, "nee");
+    browser.typed(cx, "dle");
+    let find_of = |tab: &ardia_state::TabId| {
+        browser
+            .state()
+            .tab(tab.as_str())
+            .expect("a tab")
+            .live
+            .find
+            .clone()
+    };
+    assert!(find_of(&peeked).open);
+    assert_eq!(find_of(&peeked).query, "needle");
+    assert!(!find_of(&source).open);
+    let bar = browser.bounds(cx, "find-bar").expect("a find bar");
+    let page = browser.bounds(cx, "peek-page").expect("the peek page");
+    assert!(page.contains(&bar.origin));
+    gpui::VisualTestContext::from_window(browser.handle.into(), cx)
+        .simulate_resize(gpui::size(gpui::px(500.0), gpui::px(600.0)));
+    browser.redraw(cx);
+    let bar = browser.bounds(cx, "find-bar").expect("a find bar");
+    let page = browser.bounds(cx, "peek-page").expect("the peek page");
+    assert!(
+        bar.left() >= page.left() && bar.right() <= page.right(),
+        "a narrow Peek keeps its whole find bar: bar {bar:?}, page {page:?}"
+    );
+    browser.keys(cx, "escape");
+    assert!(!find_of(&peeked).open);
+    assert!(
+        browser
+            .state()
+            .shown_peek(browser.window.as_str())
+            .is_some()
     );
 }

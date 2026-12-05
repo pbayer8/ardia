@@ -83,11 +83,6 @@ pub fn small_button(c: &Chrome, button: SmallButton) -> AnyElement {
     shaped_small_button(c, button, SMALL_BUTTON_RADIUS)
 }
 
-pub fn small_nav_button(c: &Chrome, button: SmallButton) -> AnyElement {
-    let weight = crate::content::nav_buttons::navigation_weight(button.glyph);
-    weighted_small_button(c, button, SMALL_BUTTON_RADIUS, weight)
-}
-
 pub fn shaped_small_button(c: &Chrome, button: SmallButton, radius: f32) -> AnyElement {
     weighted_small_button(
         c,

@@ -45,7 +45,7 @@ fn text(v: &Value, key: &str) -> Option<String> {
 fn pin_value(v: &Value) -> PinValue {
     PinValue {
         g: text(v, "g"),
-        u: text(v, "u").unwrap_or_default(),
+        u: ardia_state::tabs::app_new_tab_address(text(v, "u").unwrap_or_default()),
         t: text(v, "t"),
         i: text(v, "i"),
         ti: text(v, "ti").unwrap_or_default(),
@@ -1126,3 +1126,22 @@ pub fn pinned_state(
 }
 
 const PIN_HOME_KEY: &str = super::PIN_HOME;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn synced_pins_bring_chromiums_new_tab_address_home_as_ardias() {
+        let pin = pin_value(&json!({"u": "chrome://newtab/", "ti": "New Tab"}));
+        assert_eq!(pin.u, ardia_state::tabs::NEW_TAB_ADDRESS);
+        let kept = pin_value(&json!({"u": "https://mail.example/"}));
+        assert_eq!(kept.u, "https://mail.example/");
+        assert_eq!(
+            synced_home(Some(&json!("CHROME-NATIVE://newtab"))).as_deref(),
+            Some(ardia_state::tabs::NEW_TAB_ADDRESS)
+        );
+        assert_eq!(synced_home(Some(&json!(""))), None);
+    }
+}

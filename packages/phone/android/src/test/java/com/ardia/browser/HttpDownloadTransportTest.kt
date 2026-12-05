@@ -5,6 +5,7 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -21,7 +22,8 @@ class HttpDownloadTransportTest {
     private class Server(private val respond: (String) -> String?) : AutoCloseable {
         private val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         val requests: MutableList<String> = Collections.synchronizedList(ArrayList())
-        val url: String get() = "http://127.0.0.1:${socket.localPort}"
+        private val prefix = "/${UUID.randomUUID()}"
+        val url: String get() = "http://127.0.0.1:${socket.localPort}$prefix"
 
         init {
             thread(isDaemon = true) {
@@ -35,9 +37,11 @@ class HttpDownloadTransportTest {
         private fun serve(client: java.net.Socket) = client.use {
             val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1))
             val line = reader.readLine() ?: return@use
+            if (line.split(' ').getOrNull(1)?.startsWith("$prefix/") != true) return@use
             while (reader.readLine()?.isNotEmpty() == true) Unit
-            requests += line
-            val answer = respond(line) ?: return@use
+            val request = line.replaceFirst(prefix, "")
+            requests += request
+            val answer = respond(request) ?: return@use
             client.getOutputStream().apply {
                 write(answer.toByteArray(Charsets.ISO_8859_1))
                 flush()

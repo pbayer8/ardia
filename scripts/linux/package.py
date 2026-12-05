@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -188,7 +189,7 @@ def check_plugin_launcher(path, require_executable=True):
         raise ValueError(f'{path} {problem}')
 
 
-def package(output, app_lib, destination, content_blocker=None, version=None, cli=None, deb=None, appimage=None, update_verify=None, rpm=None, plugin_host=None, plugin_launcher=None, xz_level=6):
+def package(output, app_lib, destination, content_blocker=None, version=None, cli=None, deb=None, appimage=None, update_verify=None, rpm=None, flatpak=None, plugin_host=None, plugin_launcher=None, xz_level=6):
     if version is not None:
         check_version(version)
     if deb is not None:
@@ -202,6 +203,10 @@ def package(output, app_lib, destination, content_blocker=None, version=None, cl
     if rpm is not None:
         if version is None:
             raise ValueError('a package with an .rpm needs --version')
+        linux_formats.rpm_version(version)
+    if flatpak is not None:
+        if version is None:
+            raise ValueError('a package with a Flatpak needs --version')
         linux_formats.rpm_version(version)
     cli_digest = None
     if cli is not None:
@@ -222,7 +227,7 @@ def package(output, app_lib, destination, content_blocker=None, version=None, cl
         glibc_baseline.check(plugin_host)
     if not os.access(output / 'chrome', os.X_OK):
         raise ValueError('chrome is not executable')
-    for path in (destination, deb, appimage, rpm):
+    for path in (destination, deb, appimage, rpm, flatpak):
         if path is not None and path.exists():
             raise ValueError(f'refusing to overwrite {path}')
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -288,13 +293,22 @@ def package(output, app_lib, destination, content_blocker=None, version=None, cl
         if plugin_launcher is not None:
             check_plugin_launcher(runtime / 'ardia-plugin-launcher')
         normalize_modes(root)
-        write_archive(root, destination, xz_level)
+        tasks = [(write_archive, (root, destination, xz_level))]
         if deb is not None:
-            linux_formats.build_deb(root, deb, version)
+            tasks.append((linux_formats.build_deb, (root, deb, version)))
         if appimage is not None:
-            linux_formats.build_appimage(root, appimage)
+            tasks.append((linux_formats.build_appimage, (root, appimage)))
         if rpm is not None:
-            linux_formats.build_rpm(root, rpm, version)
+            tasks.append((linux_formats.build_rpm, (root, rpm, version)))
+        if flatpak is not None:
+            tasks.append((linux_formats.build_flatpak_from_dir, (root, flatpak, version)))
+        if len(tasks) == 1:
+            tasks[0][0](*tasks[0][1])
+        else:
+            with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                futures = [pool.submit(fn, *fn_args) for fn, fn_args in tasks]
+                for future in futures:
+                    future.result()
     return destination
 
 
@@ -336,6 +350,7 @@ def main():
     parser.add_argument('--plugin-launcher', type=pathlib.Path, help='the static x86_64 ardia-plugin-launcher to bundle in lib/ardia (required unless --without-plugin-launcher)')
     parser.add_argument('--without-plugin-launcher', action='store_true', help='build a package with no lib/ardia/ardia-plugin-launcher, where desktop plugins cannot run')
     parser.add_argument('--rpm', type=pathlib.Path, help='also build an .rpm at this path (rpmbuild; needs --version)')
+    parser.add_argument('--flatpak', type=pathlib.Path, help='also build a Flatpak bundle at this path (flatpak-builder; needs --version)')
     args = parser.parse_args()
     if args.plugin_launcher is None and not args.without_plugin_launcher:
         parser.error('a package needs --plugin-launcher (packages/plugin-broker/plugins.md says how to build it), or --without-plugin-launcher for one that runs no desktop plugins')
@@ -343,7 +358,7 @@ def main():
         parser.error('--plugin-launcher and --without-plugin-launcher contradict each other')
     if args.cli is not None and args.version is None:
         parser.error('--cli needs --version')
-    for flag in ('deb', 'rpm'):
+    for flag in ('deb', 'rpm', 'flatpak'):
         if getattr(args, flag) is not None and args.version is None:
             parser.error(f'--{flag} needs --version')
     try:
@@ -359,8 +374,9 @@ def main():
         if plugin_launcher is None:
             print('package.py: no --plugin-launcher, so this package has no lib/ardia/ardia-plugin-launcher and desktop plugins cannot run', file=sys.stderr)
         rpm = args.rpm.resolve() if args.rpm else None
+        flatpak = args.flatpak.resolve() if args.flatpak else None
         print(package(args.out.resolve(), args.app_lib.resolve(), args.destination.resolve(), blocker, args.version, cli, deb, appimage,
-                      update_verify=update_verify, rpm=rpm, plugin_host=plugin_host, plugin_launcher=plugin_launcher, xz_level=args.xz_level))
+                      update_verify=update_verify, rpm=rpm, flatpak=flatpak, plugin_host=plugin_host, plugin_launcher=plugin_launcher, xz_level=args.xz_level))
     except (ValueError, OSError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

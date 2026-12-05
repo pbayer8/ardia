@@ -138,6 +138,9 @@ pub fn extension_popup(
         .border(px(0.5))
         .border_color(border(c))
         .shadow(card_shadow(c.p))
+        .when(sized, |this| {
+            this.child(crate::content::web_slot::page_hole(panel::RADIUS))
+        })
         .child(
             div()
                 .size_full()

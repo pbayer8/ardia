@@ -315,24 +315,13 @@ impl AppCoordinator {
         let Some(source) = source else {
             return;
         };
-        let shown = state
-            .active_tab(window.as_str())
-            .map(|t| t.id.clone())
-            .unwrap_or_else(|| source.clone());
-        if self
-            .dispatch_action(ardia_state::Action::PromotePeek {
-                window: window.clone(),
-            })
-            .is_err()
-        {
+        if let Err(problem) = self.dispatch_action(ardia_state::Action::PromotePeekBehind {
+            window: window.clone(),
+        }) {
+            log::debug!("a blocked link's peek stayed a peek: {problem}");
             return;
         }
-        if let Err(problem) =
-            self.dispatch_action(ardia_state::Action::ActivateTab { tab: shown.clone() })
-        {
-            log::debug!("the tab in front of a blocked link stayed hidden: {problem}");
-        }
-        log::info!("{listed} landed on the blocked page, so it opens behind {shown}");
+        log::info!("{listed} landed on the blocked page, so it opens behind {source}");
         ardia_telemetry::counts::count("content_blocker_pages_behind");
         self.note_background_tab(&window, &listed, source);
     }

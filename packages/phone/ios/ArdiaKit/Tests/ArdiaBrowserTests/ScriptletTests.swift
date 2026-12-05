@@ -102,6 +102,12 @@ let adShieldBody = ["trusted-replace-argument", "Element.prototype.setAttribute"
     #expect(list.scriptlets.isEmpty)
   }
 
+  @Test func aDirectiveIndentedWithAnyWhitespaceOpensItsBlock() {
+    let text = "\u{00A0}!#if env_chromium\n||nbsp-chromium.example^\n\u{00A0}!#endif\n!#if\tenv_chromium\n||tab-chromium.example^\n!#endif\n||after.example^"
+    let list = FilterListConverter.parse(text, id: "ublock-filters")
+    #expect(list.blockedDomains == ["after.example"])
+  }
+
   @Test func deepOrLongPreparserExpressionsAreFalseNotACrash() {
     #expect(Preparser.holds(Substring(String(repeating: "!", count: 100_000) + "env_safari")) == false)
     #expect(Preparser.holds(Substring(String(repeating: "(", count: 100_000) + "env_safari" + String(repeating: ")", count: 100_000))) == false)

@@ -245,7 +245,7 @@ impl TimelineView {
         let enabled = pending.is_some();
         let id = "history-restore-snapshot".into();
         let focus = keyboard_focus(&id, enabled, window, cx);
-        let radius = crate::sidebar::FIELD_RADIUS;
+        let radius = crate::sidebar::row_look::chrome_radius();
         let height = if top {
             26.
         } else {

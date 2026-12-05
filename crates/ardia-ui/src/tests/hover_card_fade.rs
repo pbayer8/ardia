@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use super::support::Browser;
+use super::support::MacGlass;
 
 #[derive(Debug)]
 struct CardPaint {
@@ -151,18 +152,44 @@ fn the_hover_card_fades_in_and_out_as_one_layer(cx: &mut TestAppContext) {
     assert_one_faded_layer(&fading_out, rest_fill, "fade out");
 }
 
-fn card_glass(browser: &Browser, cx: &mut TestAppContext, card: Bounds<Pixels>) -> Vec<f32> {
+#[derive(Debug)]
+struct CardGlass {
+    native: Vec<f32>,
+    erased_in_group: usize,
+    painted_in_group: usize,
+}
+
+fn card_glass(browser: &Browser, cx: &mut TestAppContext, card: Bounds<Pixels>) -> CardGlass {
     cx.update_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         let scale = window.scale_factor();
-        window
-            .rendered_scene()
-            .liquid_glass_regions
+        let scene = window.rendered_scene();
+        let on_card = |bounds: Bounds<ScaledPixels>| {
+            encloses(card_scaled(card, scale), 1.0, pixel_bounds(bounds))
+        };
+        let group = scene
+            .groups
             .iter()
-            .filter(|region| encloses(card_scaled(card, scale), 1.0, pixel_bounds(region.bounds)))
-            .map(|region| region.alpha)
-            .collect()
+            .find(|group| encloses(group.bounds, scale, card));
+        CardGlass {
+            native: scene
+                .liquid_glass_regions
+                .iter()
+                .filter(|region| on_card(region.bounds))
+                .map(|region| region.alpha)
+                .collect(),
+            erased_in_group: group.map_or(0, |group| group.content.borrow().native_views.len()),
+            painted_in_group: group.map_or(0, |group| {
+                group
+                    .content
+                    .borrow()
+                    .quads
+                    .iter()
+                    .filter(|quad| on_card(quad.bounds))
+                    .count()
+            }),
+        }
     })
     .expect("the window is open")
 }
@@ -179,9 +206,11 @@ fn pixel_bounds(bounds: Bounds<ScaledPixels>) -> Bounds<Pixels> {
 }
 
 #[gpui::test]
-fn the_hover_cards_tiles_are_native_glass_that_fades_with_the_card(cx: &mut TestAppContext) {
+fn the_hover_cards_tiles_are_native_glass_at_rest_and_frost_while_the_card_fades(
+    cx: &mut TestAppContext,
+) {
     let browser = Browser::open(cx);
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
+    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     let first = browser.new_tab(cx, "https://example.org/");
     browser.new_tab(cx, "https://example.net/");
@@ -220,16 +249,25 @@ fn the_hover_cards_tiles_are_native_glass_that_fades_with_the_card(cx: &mut Test
     let rest = card_glass(&browser, cx, card);
     let strength = crate::primitives::glass::CONTROL_GLASS_STRENGTH;
     assert!(
-        rest.len() >= 2,
+        rest.native.len() >= 2,
         "each action tile is native glass: {rest:?}"
     );
     assert!(
-        rest.iter().all(|alpha| (alpha - strength).abs() < 1e-5),
+        rest.native
+            .iter()
+            .all(|alpha| (alpha - strength).abs() < 1e-5),
         "{rest:?}"
     );
-    assert_eq!(fading.len(), rest.len(), "the tiles stay native mid-fade");
     assert!(
-        fading.iter().all(|alpha| *alpha > 0.0 && *alpha < strength),
-        "the tiles fade with the card: {fading:?}"
+        fading.native.is_empty(),
+        "a tile lifted out of the fading card would refract the page instead of the card: {fading:?}"
+    );
+    assert_eq!(
+        fading.erased_in_group, 0,
+        "nothing erases the card fill under a tile mid-fade: {fading:?}"
+    );
+    assert!(
+        fading.painted_in_group > rest.native.len(),
+        "the tiles are frost painted inside the card's group: {fading:?}"
     );
 }

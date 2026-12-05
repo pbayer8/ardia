@@ -133,7 +133,7 @@ def main():
             sys.exit(f"snapshot: restored tree differs from the saved one: {len(missing)} missing, {len(differ)} differ "
                      f"(first: {(missing + differ)[:5]})")
     elif a.command == "index":
-        if not re.fullmatch(r"engine-(mac|win-arm64)-[A-Za-z0-9._-]+", a.prefix) or not re.fullmatch(r"[0-9]+(-[0-9]+)+", a.run):
+        if not re.fullmatch(r"engine-(mac|mac-x64|win-arm64)-[A-Za-z0-9._-]+", a.prefix) or not re.fullmatch(r"[0-9]+(-[0-9]+)+", a.run):
             sys.exit("snapshot: bad --prefix or --run")
         index = {"format": 1, "prefix": a.prefix, "run": a.run, "commit": a.commit, "complete": a.complete == "true",
                  "base": {"sha256": a.base_sha, "count": int(a.base_count),

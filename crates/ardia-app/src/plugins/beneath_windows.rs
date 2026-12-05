@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -325,77 +325,6 @@ impl Folder {
             .map(Self::new)
     }
 
-    pub(crate) fn owned_folder_at(&self, name: &str) -> io::Result<Self> {
-        let file = self.entry(
-            name,
-            READ_DIRECTORY | fs::READ_CONTROL,
-            nt::FILE_OPEN,
-            nt::FILE_DIRECTORY_FILE,
-        )?;
-        if !file.metadata()?.is_dir() || !ours(&file) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(Self::new(file))
-    }
-
-    fn open_unfollowed(&self, name: &str, access: u32) -> io::Result<Option<File>> {
-        let mut name = name_utf16(name)?;
-        let byte_len = (2 * name.len()) as u16;
-        let name = win::UNICODE_STRING {
-            Length: byte_len,
-            MaximumLength: byte_len,
-            Buffer: name.as_mut_ptr(),
-        };
-        let attributes = OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: self.file.as_raw_handle(),
-            ObjectName: &name,
-            Attributes: win::OBJ_CASE_INSENSITIVE | win::OBJ_DONT_REPARSE,
-            ..Default::default()
-        };
-        let mut handle = null_mut();
-        let mut result = IO_STATUS_BLOCK::default();
-        let status = unsafe {
-            nt::NtCreateFile(
-                &mut handle,
-                access | fs::SYNCHRONIZE | fs::FILE_READ_ATTRIBUTES,
-                &attributes,
-                &mut result,
-                null(),
-                fs::FILE_ATTRIBUTE_NORMAL,
-                SHARING,
-                nt::FILE_OPEN,
-                nt::FILE_SYNCHRONOUS_IO_NONALERT | nt::FILE_OPEN_REPARSE_POINT,
-                null(),
-                0,
-            )
-        };
-        absent(nt_status(status).map(|()| unsafe { File::from_raw_handle(handle) }))
-    }
-
-    pub(crate) fn remove_reparse_point(&self, name: &str) -> io::Result<bool> {
-        let Some(file) = self.open_unfollowed(name, fs::DELETE)? else {
-            return Ok(false);
-        };
-        if file.metadata()?.file_attributes() & fs::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-            return Ok(false);
-        }
-        dispose(file)?;
-        Ok(true)
-    }
-
-    pub(crate) fn rename_link(&self, from: &str, to: &str) -> io::Result<()> {
-        let Some(file) = self.open_unfollowed(from, fs::DELETE)? else {
-            return Err(io::ErrorKind::NotFound.into());
-        };
-        let meta = file.metadata()?;
-        let link = meta.file_attributes() & fs::FILE_ATTRIBUTE_REPARSE_POINT != 0;
-        if !link && !meta.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        rename_entry(&file, None, &name_utf16(to)?, false)
-    }
-
     pub fn create_folder(&self, name: &str) -> io::Result<()> {
         self.entry(
             name,
@@ -441,19 +370,6 @@ impl Folder {
             nt::FILE_OPEN_IF,
             nt::FILE_NON_DIRECTORY_FILE,
         )
-    }
-
-    pub(crate) fn open_owned_lock(&self, name: &str) -> io::Result<File> {
-        let file = self.entry(
-            name,
-            fs::FILE_GENERIC_READ | fs::FILE_GENERIC_WRITE | fs::READ_CONTROL,
-            nt::FILE_OPEN_IF,
-            nt::FILE_NON_DIRECTORY_FILE,
-        )?;
-        if !file.metadata()?.is_file() || !ours(&file) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(file)
     }
 
     pub fn read_bounded(&self, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {

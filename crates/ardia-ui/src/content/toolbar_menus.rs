@@ -68,6 +68,44 @@ pub fn shareable(url: &str) -> bool {
     site_origin(url).is_some()
 }
 
+fn may_copy_screenshot_with_capture(
+    state: &BrowserState,
+    tab: &TabId,
+    captures_page: bool,
+) -> bool {
+    if !captures_page {
+        return false;
+    }
+    let Some(shown) = state.tab(tab.as_str()) else {
+        return false;
+    };
+    let window = shown.window_id.as_str();
+    let main_window = state
+        .window(window)
+        .is_some_and(|w| w.kind == ardia_state::windows::WindowKind::Main);
+    let on_screen = match state.fullscreen_tab(window) {
+        Some(full) => full.id == shown.id,
+        None => state.active_tab(window).is_some_and(|active| {
+            active.id == shown.id
+                || state
+                    .split_of(active.id.as_str())
+                    .is_some_and(|split| split.contains(shown.id.as_str()))
+        }),
+    };
+    main_window
+        && on_screen
+        && !shown.profile_id.is_incognito()
+        && shown.page.has_page()
+        && shown.live.navigation.is_none()
+        && shareable(&shown.url)
+        && ardia_state::engines::tab_engine(state, tab.as_str())
+            == ardia_state::model::PageEngine::Chromium
+}
+
+pub fn may_copy_screenshot(state: &BrowserState, tab: &TabId) -> bool {
+    may_copy_screenshot_with_capture(state, tab, cfg!(target_os = "macos"))
+}
+
 pub fn url_bar_menu(
     state: &BrowserState,
     tab: &TabId,
@@ -88,6 +126,14 @@ pub fn url_bar_menu(
         )
         .entry();
     let mut first = vec![copy];
+    if may_copy_screenshot(state, tab) {
+        first.push(
+            MenuItem::new("copyScreenshot", "Copy Screenshot")
+                .icon(Icon::CameraViewfinder)
+                .msg(Msg::CopyScreenshot(tab.clone()))
+                .entry(),
+        );
+    }
     if let Some(paste) = paste {
         let (title, glyph) = match paste {
             PasteAction::Go(_) => ("Paste and Go", Icon::ArrowUp),
@@ -334,6 +380,91 @@ mod tests {
         );
         assert_eq!(site_origin("ardia://settings"), None);
         assert_eq!(site_origin("file:///tmp/x"), None);
+    }
+
+    #[test]
+    fn copy_screenshot_is_offered_only_for_a_loaded_chromium_web_page_on_screen() {
+        use ardia_state::model::TabPage;
+        use ardia_state::settings::EngineMode;
+        use ardia_state::tabs::Tab;
+        use ardia_state::windows::{BrowserWindow, WindowKind};
+        use ardia_state::{ProfileId, WindowId};
+        use std::sync::Arc;
+
+        let profile = ProfileId::default_profile();
+        let window = WindowId::new("w");
+        let active = TabId::new("a");
+        let background = TabId::new("b");
+        let mut state = BrowserState::default();
+        let mut shown = BrowserWindow::new(window.clone(), WindowKind::Main, profile.clone(), 0);
+        shown.active_tab_ids.insert(profile.clone(), active.clone());
+        Arc::make_mut(&mut state.windows).insert(window.clone(), Arc::new(shown));
+        for id in [&active, &background] {
+            let tab = Tab::new(
+                id.clone(),
+                window.clone(),
+                profile.clone(),
+                "https://example.com/",
+                0,
+            );
+            Arc::make_mut(&mut state.tabs).insert(tab.id.clone(), Arc::new(tab));
+        }
+
+        let offered = |state: &BrowserState, tab: &TabId| {
+            titles(&url_bar_menu(state, tab, None)).contains(&"Copy Screenshot".to_owned())
+        };
+
+        assert_eq!(offered(&state, &active), cfg!(target_os = "macos"));
+        assert!(may_copy_screenshot_with_capture(&state, &active, true));
+        assert!(!may_copy_screenshot_with_capture(&state, &active, false));
+        assert!(!may_copy_screenshot_with_capture(&state, &background, true));
+        assert!(!offered(&state, &background));
+
+        for url in ["ardia://settings", "file:///tmp/a.html"] {
+            let mut copy = state.clone();
+            let tab = Arc::make_mut(Arc::make_mut(&mut copy.tabs).get_mut(&active).unwrap());
+            tab.url = url.into();
+            tab.page = TabPage::loaded_at(url);
+            assert!(!may_copy_screenshot_with_capture(&copy, &active, true));
+            assert!(!offered(&copy, &active));
+        }
+
+        {
+            let mut copy = state.clone();
+            Arc::make_mut(Arc::make_mut(&mut copy.tabs).get_mut(&active).unwrap()).page =
+                TabPage::IDLE;
+            assert!(!may_copy_screenshot_with_capture(&copy, &active, true));
+            assert!(!offered(&copy, &active));
+        }
+
+        {
+            let mut copy = state.clone();
+            Arc::make_mut(&mut copy.settings).engine_mode = EngineMode::Webkit;
+            assert!(!may_copy_screenshot_with_capture(&copy, &active, true));
+            assert!(!offered(&copy, &active));
+        }
+
+        {
+            let mut copy = state.clone();
+            let private_profile = ProfileId::incognito(&window, &profile);
+            let win = Arc::make_mut(Arc::make_mut(&mut copy.windows).get_mut(&window).unwrap());
+            win.kind = WindowKind::Incognito;
+            win.profile_id = private_profile.clone();
+            win.active_tab_ids
+                .insert(private_profile.clone(), active.clone());
+            Arc::make_mut(Arc::make_mut(&mut copy.tabs).get_mut(&active).unwrap()).profile_id =
+                private_profile;
+            assert!(!may_copy_screenshot_with_capture(&copy, &active, true));
+            assert!(!offered(&copy, &active));
+        }
+
+        {
+            let mut copy = state.clone();
+            Arc::make_mut(Arc::make_mut(&mut copy.windows).get_mut(&window).unwrap()).kind =
+                WindowKind::LittleArdia;
+            assert!(!may_copy_screenshot_with_capture(&copy, &active, true));
+            assert!(!offered(&copy, &active));
+        }
     }
 
     #[test]

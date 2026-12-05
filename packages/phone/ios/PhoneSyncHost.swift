@@ -138,6 +138,14 @@ public final class PhoneSyncHost {
     return loginsRevoked
   }
 
+  func profileSavingLogins(forPage pageID: String) -> String? {
+    switch try? source.tabProfile(pageID) {
+    case .profile(let syncId)?: syncId
+    case .unassigned?: service.selectedProfile?.syncId
+    case nil: nil
+    }
+  }
+
   func clearIncoming() {
     incoming = []
   }

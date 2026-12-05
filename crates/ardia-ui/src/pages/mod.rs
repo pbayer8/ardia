@@ -79,9 +79,9 @@ fn clean(text: String, limit: usize) -> String {
 
 impl InternalPage {
     pub fn of(url: &str) -> Option<Self> {
-        let rest = url.trim().get(SCHEME.len()..).filter(|_| {
-            url.trim()
-                .get(..SCHEME.len())
+        let url = ardia_state::tabs::app_new_tab_address(url.trim().to_owned());
+        let rest = url.get(SCHEME.len()..).filter(|_| {
+            url.get(..SCHEME.len())
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
         })?;
         let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -196,7 +196,7 @@ pub fn plan_open(state: &BrowserState, window: &WindowId, kind: PageKind) -> Ope
         return OpenPlan::Activate(existing.clone());
     }
     match state.active_tab(window.as_str()) {
-        Some(active) if active.url.is_empty() || active.url.starts_with("ardia://newtab") => {
+        Some(active) if ardia_state::tabs::is_new_tab_url(&active.url) => {
             OpenPlan::NavigateIn(active.id.clone())
         }
         _ => OpenPlan::NewTab,
@@ -239,10 +239,21 @@ mod tests {
 
     #[test]
     fn internal_urls_parse_and_round_trip() {
-        assert_eq!(
-            InternalPage::of("ardia://newtab"),
-            Some(InternalPage::NewTab)
-        );
+        for new_tab in [
+            "ardia://newtab",
+            "chrome://newtab/",
+            "CHROME://NEWTAB",
+            "chrome-native://newtab/",
+        ] {
+            assert_eq!(
+                InternalPage::of(new_tab),
+                Some(InternalPage::NewTab),
+                "{new_tab}"
+            );
+        }
+        assert_eq!(InternalPage::of("chrome://newtab-page/"), None);
+        assert_eq!(InternalPage::of("ardia://newtab-page/"), None);
+        assert_eq!(InternalPage::of("chrome://history/"), None);
         assert_eq!(
             InternalPage::of("ARDIA://History?q=rust%20gpui"),
             Some(InternalPage::History {

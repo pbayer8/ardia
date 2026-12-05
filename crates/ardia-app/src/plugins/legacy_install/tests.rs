@@ -3,7 +3,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 use crate::plugins::programs::tests::{plugin_folder, programs_of, scratch};
-use crate::plugins::programs::{CURRENT, install_adopting, link_target};
+use crate::plugins::programs::{CURRENT, LEASES, install_adopting, link_target};
 use crate::plugins::records::approval_hash;
 
 fn old_home(root: &Path, versions: &[&str], current: Option<&str>) -> LegacyInstall {
@@ -271,10 +271,7 @@ fn each_platform_adopts_the_folder_its_old_installer_used() {
             "Library/Application Support/Ardia/CLI".to_owned()
         ))
     );
-    assert_eq!(
-        legacy_root_for("windows", Some(home), None),
-        Some((home.to_path_buf(), "AppData/Local/Ardia/CLI".to_owned()))
-    );
+    assert_eq!(legacy_root_for("windows", Some(home), None), None);
     assert_eq!(
         legacy_root_for("linux", Some(home), None),
         Some((home.to_path_buf(), ".local/share/ardia/cli".to_owned()))

@@ -427,6 +427,21 @@ fn respond(posted: &Active, action: Option<&str>, responder: Option<&Responder>)
     }
 }
 
+struct WinRtApartment(std::marker::PhantomData<*const ()>);
+
+impl WinRtApartment {
+    fn enter() -> windows::core::Result<Self> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+
+impl Drop for WinRtApartment {
+    fn drop(&mut self) {
+        unsafe { RoUninitialize() };
+    }
+}
+
 fn worker(
     inbox: mpsc::Receiver<counted::Counted<Job>>,
     jobs: mpsc::Sender<counted::Counted<Job>>,
@@ -434,7 +449,7 @@ fn worker(
     cancellations: PostCancellations,
     responder: Option<Responder>,
 ) {
-    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let apartment = WinRtApartment::enter();
     let mut notifier_handle = None;
     let mut activator = None;
     let mut active = VecDeque::<Active>::new();
@@ -462,7 +477,7 @@ fn worker(
                     if cancellation.explicitly_cancelled() {
                         return Ok(None);
                     }
-                    initialized.clone()?;
+                    apartment.as_ref().map_err(Clone::clone)?;
                     if responder.is_some() && activator.is_none() {
                         activator = Some(RegisteredActivator::new(&jobs)?);
                     }
@@ -569,9 +584,7 @@ fn worker(
     }
     drop(notifier_handle);
     drop(activator);
-    if initialized.is_ok() {
-        unsafe { RoUninitialize() };
-    }
+    drop(apartment);
 }
 
 #[derive(Default)]
@@ -708,6 +721,230 @@ impl DesktopNotifications {
 mod tests {
     use super::*;
 
+    const APARTMENT_CHILD: &str = "ARDIA_APARTMENT_TEST_CHILD";
+    const RUNS: usize = 20;
+    const RUNS_DEADLINE: Duration = Duration::from_secs(180);
+
+    trait AmbiguousWhenSendOrSync<Which> {
+        const PINNED: () = ();
+    }
+    struct WhenSend;
+    struct WhenSync;
+    impl<T: ?Sized> AmbiguousWhenSendOrSync<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousWhenSendOrSync<WhenSend> for T {}
+    impl<T: ?Sized + Sync> AmbiguousWhenSendOrSync<WhenSync> for T {}
+    const _: () = <WinRtApartment as AmbiguousWhenSendOrSync<_>>::PINNED;
+
+    const RUNS_POLL: Duration = Duration::from_millis(50);
+
+    struct ReapedOnDrop(Vec<std::process::Child>);
+
+    impl Drop for ReapedOnDrop {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    struct Run {
+        status: Option<std::process::ExitStatus>,
+        stdout: String,
+        stderr: String,
+    }
+
+    fn named_child(name: &str) -> bool {
+        std::env::var_os(APARTMENT_CHILD).is_some_and(|child| child == name)
+    }
+
+    fn alone_in_its_apartment(name: &str, body: fn()) {
+        if named_child(name) {
+            body();
+            return;
+        }
+        let failures = run_alone(name, RUNS, RUNS_DEADLINE);
+        assert!(
+            failures.is_empty(),
+            "{} of {RUNS} runs of {name} failed:\n{}",
+            failures.len(),
+            failures.join("\n\n")
+        );
+        println!("{RUNS} of {RUNS} runs of {name} passed alone");
+    }
+
+    fn run_processes(
+        name: &str,
+        child: &str,
+        extra: &[&str],
+        runs: usize,
+        deadline: Duration,
+    ) -> Vec<Run> {
+        let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+        let exe = std::env::current_exe().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let output = |index: usize, stream: &str| folder.path().join(format!("{index}.{stream}"));
+        let mut children = ReapedOnDrop(Vec::with_capacity(runs));
+        for index in 0..runs {
+            let stdout = std::fs::File::create(output(index, "out")).unwrap();
+            let stderr = std::fs::File::create(output(index, "err")).unwrap();
+            children.0.push(
+                std::process::Command::new(&exe)
+                    .args([&format!("{module}::{name}"), "--exact", "--test-threads=1"])
+                    .args(extra)
+                    .env(APARTMENT_CHILD, child)
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn()
+                    .unwrap_or_else(|problem| {
+                        panic!("run {index} of {name} didn't start: {problem}")
+                    }),
+            );
+        }
+        let ends = Instant::now() + deadline;
+        let mut statuses = vec![None; runs];
+        loop {
+            for (status, child) in statuses.iter_mut().zip(children.0.iter_mut()) {
+                if status.is_none() {
+                    *status = child.try_wait().unwrap_or_else(|problem| {
+                        panic!("a run of {name} couldn't be checked: {problem}")
+                    });
+                }
+            }
+            if statuses.iter().all(Option::is_some) || Instant::now() >= ends {
+                break;
+            }
+            std::thread::sleep(RUNS_POLL);
+        }
+        drop(children);
+        statuses
+            .into_iter()
+            .enumerate()
+            .map(|(index, status)| Run {
+                status,
+                stdout: std::fs::read_to_string(output(index, "out")).unwrap_or_default(),
+                stderr: std::fs::read_to_string(output(index, "err")).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn run_alone(name: &str, runs: usize, deadline: Duration) -> Vec<String> {
+        run_processes(name, name, &[], runs, deadline)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, run)| {
+                let Run { status, stdout, stderr } = run;
+                match status {
+                    Some(status) if status.success() && stdout.contains("1 passed") => None,
+                    Some(status) => Some(format!(
+                        "run {index} exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                    )),
+                    None => Some(format!(
+                        "run {index} was still running after {deadline:?} and was stopped\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                    )),
+                }
+            })
+            .collect()
+    }
+
+    const FIXTURE_READY: &str = "ardia-apartment-fixture-ready";
+
+    fn mark_fixture_ready() {
+        use std::io::Write as _;
+
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{FIXTURE_READY}").unwrap();
+        stdout.flush().unwrap();
+    }
+
+    fn close_standard_streams() {
+        use std::io::Write as _;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        };
+
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+
+        let mut detached: Vec<HANDLE> = Vec::with_capacity(2);
+        for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = unsafe { GetStdHandle(stream) };
+            assert!(!handle.is_null() && handle != INVALID_HANDLE_VALUE);
+            assert_ne!(unsafe { SetStdHandle(stream, INVALID_HANDLE_VALUE) }, 0);
+            if !detached.contains(&handle) {
+                detached.push(handle);
+            }
+        }
+        for handle in detached {
+            assert_ne!(unsafe { CloseHandle(handle) }, 0);
+        }
+    }
+
+    #[test]
+    fn fixture_child_that_never_finishes() {
+        if named_child("fixture_child_that_never_finishes") {
+            mark_fixture_ready();
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_child_that_closes_its_streams_and_never_finishes() {
+        if named_child("fixture_child_that_closes_its_streams_and_never_finishes") {
+            mark_fixture_ready();
+            close_standard_streams();
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    #[test]
+    fn runs_that_never_finish_are_stopped_at_the_deadline_with_their_output() {
+        let started = Instant::now();
+        for fixture in [
+            "fixture_child_that_never_finishes",
+            "fixture_child_that_closes_its_streams_and_never_finishes",
+        ] {
+            let failures = run_alone(fixture, 2, Duration::from_secs(5));
+            assert_eq!(failures.len(), 2, "{fixture}: {failures:?}");
+            assert!(
+                failures.iter().all(|failure| {
+                    failure.contains("was still running after") && failure.contains(FIXTURE_READY)
+                }),
+                "{fixture}: {failures:?}"
+            );
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn running_one_apartment_test_by_name_still_runs_its_body_in_children() {
+        let name = "toast_xml_contains_safe_text_site_icon_and_silence";
+        let runs = run_processes(name, "", &["--nocapture"], 1, RUNS_DEADLINE * 2);
+        let run = &runs[0];
+        assert!(
+            run.status.is_some_and(|status| status.success())
+                && run
+                    .stdout
+                    .contains(&format!("{RUNS} of {RUNS} runs of {name} passed alone")),
+            "{:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status,
+            run.stdout,
+            run.stderr
+        );
+    }
+
+    #[test]
+    fn a_child_is_chosen_only_by_its_own_name() {
+        assert!(!named_child("a_test_no_child_names"));
+    }
+
     #[test]
     fn timed_out_toasts_keep_their_activation_and_com_reports_the_live_token() {
         assert_eq!(dismissal_action(ToastDismissalReason::TimedOut, true), None);
@@ -745,7 +982,14 @@ mod tests {
 
     #[test]
     fn a_clean_start_menu_gets_an_ardia_app_id_without_replacing_other_shortcuts() {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
+        alone_in_its_apartment(
+            "a_clean_start_menu_gets_an_ardia_app_id_without_replacing_other_shortcuts",
+            start_menu_shortcuts_in_the_apartment,
+        );
+    }
+
+    fn start_menu_shortcuts_in_the_apartment() {
+        let _apartment = WinRtApartment::enter().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let exe = std::env::current_exe().unwrap();
         let primary = folder.path().join("Ardia.lnk");
@@ -760,7 +1004,6 @@ mod tests {
         std::fs::remove_file(&primary).unwrap();
         ensure_shortcut(folder.path(), &exe).unwrap();
         assert_eq!(shortcut_identity(&primary).unwrap().to_string(), APP_ID);
-        unsafe { RoUninitialize() };
     }
 
     #[test]
@@ -805,8 +1048,14 @@ mod tests {
 
     #[test]
     fn toast_xml_contains_safe_text_site_icon_and_silence() {
-        let setup = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-        setup.unwrap();
+        alone_in_its_apartment(
+            "toast_xml_contains_safe_text_site_icon_and_silence",
+            toast_xml_in_the_apartment,
+        );
+    }
+
+    fn toast_xml_in_the_apartment() {
+        let _apartment = WinRtApartment::enter().unwrap();
         let note = RichNotification {
             title: "a\0<&".into(),
             subtitle: Some("Site".into()),
@@ -834,6 +1083,5 @@ mod tests {
             "unexpected xml: {xml:?}"
         );
         assert!(xml.contains("silent=\"true\""), "unexpected xml: {xml:?}");
-        unsafe { RoUninitialize() };
     }
 }

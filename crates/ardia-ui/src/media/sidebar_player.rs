@@ -826,7 +826,7 @@ pub fn sidebar_player(
     if current {
         note_shown_profile(c.window.id.as_str(), profile, stationary.is_some());
     }
-    let now = Instant::now();
+    let now = crate::sidebar::motion_clock::now();
     let seeking = seek_dragging(&format!("{key}:seek"));
     let (p, pin, expanded, slot_expanded, pinned, moving, want) = with_motion(&motion_key, |m| {
         let want = m.hovered || seeking;

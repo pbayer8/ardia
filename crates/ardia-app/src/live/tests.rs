@@ -302,7 +302,7 @@ fn a_scheduled_save_runs_under_the_consent_of_the_change_that_scheduled_it() {
 }
 
 #[test]
-fn the_google_sign_in_tab_closes_without_leaving_its_code_in_recently_closed() {
+fn the_google_sign_in_takes_its_code_from_the_loopback_listener_not_the_tab() {
     let dir = tempfile::tempdir().expect("dir");
     let store = Arc::new(BrowserStore::in_memory(
         ardia_state::BrowserState::from_session(
@@ -326,7 +326,7 @@ fn the_google_sign_in_tab_closes_without_leaving_its_code_in_recently_closed() {
     let transport = StubTransport::new(Box::new(|_, _, _| {
         reply(400, json!({"error": "invalid_grant"}))
     }));
-    let hub = hub_with(dir.path(), transport, Some(Arc::clone(&store)));
+    let hub = hub_with(dir.path(), transport.clone(), Some(Arc::clone(&store)));
     let signing_in = {
         let hub = Arc::clone(&hub);
         std::thread::spawn(move || {
@@ -356,19 +356,25 @@ fn the_google_sign_in_tab_closes_without_leaving_its_code_in_recently_closed() {
         );
         std::thread::yield_now();
     };
-    let redirect = format!(
-        "{}?state={state}&code=4/secret-code",
-        super::oauth::GOOGLE_REDIRECT
+    let mut browser =
+        std::net::TcpStream::connect(super::oauth::GOOGLE_LISTEN).expect("the sign-in listens");
+    browser
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("read timeout");
+    std::io::Write::write_all(
+        &mut browser,
+        format!(
+            "GET /ardia-oauth?state={state}&code=4/secret-code HTTP/1.1\r\nHost: 127.0.0.1:53682\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("the redirect is sent");
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut browser, &mut answer).expect("the listener answers");
+    assert!(
+        answer.starts_with("HTTP/1.1 204 "),
+        "the redirect is answered with nothing to commit: {answer}"
     );
-    store
-        .dispatch(Action::UpdatePage {
-            tab: tab.clone(),
-            update: ardia_state::PageUpdate {
-                url: Some(redirect),
-                ..Default::default()
-            },
-        })
-        .expect("redirect lands");
     let _ = signing_in.join().expect("sign-in thread");
     let state = store.snapshot();
     assert!(state.tab(tab.as_str()).is_none(), "the sign-in tab closes");
@@ -380,29 +386,12 @@ fn the_google_sign_in_tab_closes_without_leaving_its_code_in_recently_closed() {
             .all(|closed| !closed.tab.url.contains("secret-code")),
         "the redirect carrying the code isn't kept in Recently Closed"
     );
-}
-
-#[test]
-fn google_redirect_match_requires_path_boundary() {
-    assert!(super::oauth::is_google_redirect(
-        super::oauth::GOOGLE_REDIRECT
-    ));
-    assert!(super::oauth::is_google_redirect(&format!(
-        "{}?code=abc&state=123",
-        super::oauth::GOOGLE_REDIRECT
-    )));
-    assert!(super::oauth::is_google_redirect(&format!(
-        "{}#frag",
-        super::oauth::GOOGLE_REDIRECT
-    )));
-    assert!(!super::oauth::is_google_redirect(&format!(
-        "{}-extra?code=abc",
-        super::oauth::GOOGLE_REDIRECT
-    )));
-    assert!(!super::oauth::is_google_redirect(&format!(
-        "{}/other?code=abc",
-        super::oauth::GOOGLE_REDIRECT
-    )));
+    assert!(
+        transport.calls.lock().iter().any(|(_, _, _, body)| body
+            .as_deref()
+            .is_some_and(|body| String::from_utf8_lossy(body).contains("secret-code"))),
+        "the code reaches the token exchange"
+    );
 }
 
 #[test]

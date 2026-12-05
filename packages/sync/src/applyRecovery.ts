@@ -1,7 +1,7 @@
 import { canonical } from "./canon.ts";
 import { ABSENT, launchOf, queueRecovered } from "./applyBatches.ts";
 import { dropBase, putBase, visible } from "./scopeKeys.ts";
-import type { ApplyBatch, Extraction, ScopeOptions, ScopeState } from "./scopeState.ts";
+import { own, type ApplyBatch, type Extraction, type ScopeOptions, type ScopeState } from "./scopeState.ts";
 
 type Step = { at: number; from: string; to: string; partial: boolean };
 export type ExtractWith = (baseJson: (key: string) => string | undefined) => Promise<Extraction | null>;
@@ -45,10 +45,10 @@ async function tryHypothesis(state: ScopeState, chains: Map<string, Step[]>, hyp
   const overrides = new Map<string, string>();
   for (const [key, chain] of chains) overrides.set(key, valueAt(chain, hypothesis));
   const baseJson = (key: string) => {
-    const json = overrides.has(key) ? overrides.get(key)! : state.base[key];
+    const json = overrides.has(key) ? overrides.get(key)! : own(state.base, key);
     return json === ABSENT ? undefined : json;
   };
-  const same = [...overrides].every(([key, json]) => (state.base[key] ?? ABSENT) === json);
+  const same = [...overrides].every(([key, json]) => (own(state.base, key) ?? ABSENT) === json);
   const extraction = same || !extractWith ? first : await extractWith(baseJson);
   if (!extraction) return { hypothesis, extraction: first, matches: -1, baseJson };
   let matches = 0;

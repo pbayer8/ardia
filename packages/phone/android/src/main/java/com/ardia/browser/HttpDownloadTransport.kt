@@ -2,6 +2,8 @@ package com.ardia.browser
 
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.security.KeyStore
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -13,6 +15,7 @@ import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
+import okhttp3.EventListener
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -24,6 +27,14 @@ class HttpDownloadTransport(private val timeoutMillis: Long = 30_000) : Download
     private val scoped = ConcurrentHashMap<String, ConnectionScope>()
 
     internal val retainedScopeCount: Int get() = scoped.size
+
+    internal val connectAttempts = AtomicInteger()
+
+    private val countConnectAttempts = object : EventListener() {
+        override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+            connectAttempts.incrementAndGet()
+        }
+    }
 
     @Volatile
     internal var afterScopeChosen: (() -> Unit)? = null
@@ -123,6 +134,7 @@ class HttpDownloadTransport(private val timeoutMillis: Long = 30_000) : Download
             .cookieJar(CookieJar.NO_COOKIES)
             .cache(null)
             .addNetworkInterceptor(OneNetworkAttempt)
+            .eventListener(countConnectAttempts)
             .connectTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
             .build()

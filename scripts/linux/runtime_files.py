@@ -21,16 +21,25 @@ SYMBOLS_ROOT = 'ardiacore-linux-x64-symbols'
 MANIFEST_FORMAT = 2
 TARGET_OS = 'linux'
 TARGET_CPU = 'x64'
+ELF_MACHINES = {'x64': 62, 'arm64': 183}
 HEX40 = re.compile(r'^[0-9a-f]{40}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 
 
-def archive_name(key):
-    return f'ArdiaCore-{key[:12]}-linux-{TARGET_CPU}.tar.xz'
+def archive_root(cpu=TARGET_CPU):
+    return f'ardiacore-linux-{cpu}'
 
 
-def symbols_name(key):
-    return f'ArdiaCore-{key[:12]}-linux-{TARGET_CPU}-symbols.tar.xz'
+def symbols_root(cpu=TARGET_CPU):
+    return f'ardiacore-linux-{cpu}-symbols'
+
+
+def archive_name(key, cpu=TARGET_CPU):
+    return f'ArdiaCore-{key[:12]}-linux-{cpu}.tar.xz'
+
+
+def symbols_name(key, cpu=TARGET_CPU):
+    return f'ArdiaCore-{key[:12]}-linux-{cpu}-symbols.tar.xz'
 
 
 def release_tag(key):
@@ -149,8 +158,20 @@ def is_elf(path):
         return handle.read(4) == b'\x7fELF'
 
 
+def elf_machine(path):
+    with path.open('rb') as handle:
+        header = handle.read(20)
+    if len(header) < 20 or header[:4] != b'\x7fELF':
+        return None
+    return int.from_bytes(header[18:20], 'little' if header[5] == 1 else 'big')
+
+
 def strippable(directory):
     return [directory / name for name in REQUIRED + OPTIONAL if name not in NEVER_STRIPPED and is_elf(directory / name)]
+
+
+def elf_files(directory):
+    return sorted(path for path in directory.rglob('*') if is_elf(path))
 
 
 def check_manifest(directory, key):

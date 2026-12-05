@@ -44,6 +44,11 @@ sentinel="$(mktemp "${TMPDIR:-/tmp}/deadline-run.XXXXXX")"
 record="$(mktemp "${TMPDIR:-/tmp}/deadline-seen.XXXXXX")"
 perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or do { print STDERR "deadline: can'"'"'t run $ARGV[0]: $!\n"; exit 127 }' "$@" 0<&0 223< "$sentinel" &
 leader=$!
+leader_reaped=0
+listing_complete=1
+if [[ -e /proc/self/mountinfo ]]; then
+  awk '$5 == "/proc" { for (i = 7; i <= NF && $i != "-"; i++) continue; if ($(i + 1) != "proc") next; procfs = 1; n = split($(i + 3), options, ","); for (j = 1; j <= n; j++) if (options[j] ~ /^hidepid=/ && options[j] !~ /^hidepid=(0|off)$/) hidden = 1 } END { exit hidden || !procfs }' /proc/self/mountinfo 2> /dev/null || listing_complete=0
+fi
 
 holders() {
   if command -v lsof > /dev/null; then
@@ -77,6 +82,14 @@ finish() {
     for pid in $pids; do kill -0 "$pid" 2> /dev/null && return 0; done
     return 1
   }
+  only_zombies() {
+    local group="" signalled="" pid table
+    [[ "$leader_reaped" == 1 && "$listing_complete" == 1 ]] || return 1
+    kill -0 -- "-$leader" 2> /dev/null && group="$leader"
+    for pid in $pids; do kill -0 "$pid" 2> /dev/null && signalled="$signalled $pid"; done
+    table="$(ps -A -o pid=,pgid=,stat= 2> /dev/null)" || return 1
+    awk -v group="$group" -v pids="$signalled" 'BEGIN { n = split(pids, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 } { up = $3 !~ /^Z/ || $3 ~ /l/ } group != "" && $2 == group { seen_group = 1; if (up) alive = 1 } $1 in want { seen[$1] = 1; if (up) alive = 1 } END { if (group != "" && !seen_group) alive = 1; for (p in want) if (!(p in seen)) alive = 1; exit alive ? 3 : 0 }' <<< "$table"
+  }
   adopt() {
     local fresh pid
     fresh="$(owned)"
@@ -92,6 +105,10 @@ finish() {
       sleep 0.5
       adopt
       still || break
+      if only_zombies; then
+        adopt
+        only_zombies && break
+      fi
     done
     adopt
     kill -KILL -- "-$leader" $pids 2> /dev/null
@@ -101,6 +118,7 @@ trap 'finish; rm -f "$flag" "$sentinel" "$record"; exit 130' INT TERM HUP
 
 wait "$leader"
 status=$?
+leader_reaped=1
 finish
 if [[ -e "$flag" ]]; then
   echo "deadline: stopped $1 and everything it started at the $timeout s deadline" >&2

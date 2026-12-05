@@ -394,12 +394,13 @@ pub fn without_javascript_scheme(text: &str) -> &str {
 pub fn fixup_url(raw: &str) -> Option<String> {
     fixup(raw)
         .filter(|url| !is_javascript_url(url))
-        .map(|url| to_app_url(&url))
+        .map(|url| crate::tabs::app_new_tab_address(to_app_url(&url)))
 }
 
 pub fn preserve_chrome_scheme(input: &str, url: String) -> String {
     let trimmed = input.trim();
-    if starts_with_ci(trimmed, "chrome:") || about_page(trimmed).is_some() {
+    let chrome_page = starts_with_ci(trimmed, "chrome:") || about_page(trimmed).is_some();
+    if chrome_page && !crate::tabs::is_new_tab_address(&url) {
         to_engine_url(&url)
     } else {
         url
@@ -543,6 +544,7 @@ pub fn is_time_machine_url(url: &str) -> bool {
 }
 
 pub fn app_url_route(url: &str) -> Option<AppRoute> {
+    let url = &crate::tabs::app_new_tab_address(url.to_owned());
     let rest = url
         .strip_prefix("ardia://")
         .filter(|r| !r.is_empty() && !r.starts_with(['/', '?', '#']))?;
@@ -585,87 +587,8 @@ pub fn host_of(url: &str) -> String {
     host.strip_prefix("www.").map(str::to_owned).unwrap_or(host)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Script {
-    Common,
-    Latin,
-    Greek,
-    Cyrillic,
-    Other(u32),
-}
-
-fn script_of(c: char) -> Script {
-    let n = c as u32;
-    match n {
-        0x30..=0x39 | 0x2D => Script::Common,
-        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x1E00..=0x1EFF => Script::Latin,
-        0x370..=0x3FF | 0x1F00..=0x1FFF => Script::Greek,
-        0x400..=0x52F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Script::Cyrillic,
-        _ => Script::Other(n >> 7),
-    }
-}
-
-fn mixed_scripts(label: &str) -> bool {
-    let mut seen: Option<Script> = None;
-    for script in label
-        .chars()
-        .map(script_of)
-        .filter(|s| *s != Script::Common)
-    {
-        match seen {
-            None => seen = Some(script),
-            Some(previous) if previous != script => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 pub fn display_host(host: &str) -> String {
-    if !host.split('.').any(|label| starts_with_ci(label, "xn--")) {
-        return host.to_owned();
-    }
-    let labels: Vec<String> = host.to_lowercase().split('.').map(str::to_owned).collect();
-    let tld = labels
-        .iter()
-        .rev()
-        .find(|l| !l.is_empty())
-        .cloned()
-        .unwrap_or_default();
-    let cyrillic_tld = [
-        "ru",
-        "su",
-        "ua",
-        "by",
-        "kz",
-        "bg",
-        "rs",
-        "mk",
-        "mn",
-        "xn--p1ai",
-        "xn--90ais",
-        "xn--j1amh",
-    ]
-    .contains(&tld.as_str());
-    let shown: Vec<String> = labels
-        .iter()
-        .map(|label| {
-            let Some(code) = label.strip_prefix("xn--") else {
-                return label.clone();
-            };
-            match idna::punycode::decode_to_string(code) {
-                Some(unicode)
-                    if !mixed_scripts(&unicode)
-                        && (cyrillic_tld
-                            || !unicode.chars().any(|c| script_of(c) == Script::Cyrillic)) =>
-                {
-                    unicode
-                }
-                _ => label.clone(),
-            }
-        })
-        .collect();
-    shown.join(".")
+    crate::host_idn::display_host(host)
 }
 
 fn app_url_for_display(url: &str) -> Option<String> {
@@ -1196,6 +1119,33 @@ mod tests {
             Some(AppRoute::Settings(Some("appearance".into())))
         );
         assert_eq!(app_url_route("ardia://newtab"), Some(AppRoute::NewTab));
+        for typed in [
+            "chrome://newtab",
+            "chrome://newtab/",
+            "CHROME://NEWTAB",
+            "chrome-native://newtab/",
+            "ardia://newtab/",
+        ] {
+            let url = fixup_url(typed).expect("a URL");
+            assert_eq!(url, crate::tabs::NEW_TAB_ADDRESS, "{typed}");
+            assert_eq!(
+                preserve_chrome_scheme(typed, url.clone()),
+                crate::tabs::NEW_TAB_ADDRESS,
+                "{typed}"
+            );
+            assert_eq!(app_url_route(&url), Some(AppRoute::NewTab), "{typed}");
+        }
+        assert_eq!(
+            fixup_url("chrome://newtab-page/").as_deref(),
+            Some("ardia://newtab-page/")
+        );
+        for routed in [
+            "chrome://newtab/",
+            "chrome-native://newtab/",
+            "ARDIA://NEWTAB/",
+        ] {
+            assert_eq!(app_url_route(routed), Some(AppRoute::NewTab), "{routed}");
+        }
         assert_eq!(
             app_url_route("ardia://gpu"),
             Some(AppRoute::Engine("chrome://gpu".into()))
@@ -1226,6 +1176,10 @@ mod tests {
         assert_eq!(display_host("xn--80ak6aa92e.ru"), "аррӏе.ru");
         assert_eq!(display_host("example.com"), "example.com");
         assert_eq!(display_host("xn--ab$.com"), "xn--ab$.com");
+        assert_eq!(display_host("xn--mxa1ak.com"), "xn--mxa1ak.com");
+        assert_eq!(display_host("xn--mxapd.com"), "xn--mxapd.com");
+        assert_eq!(display_host("xn--gogle-0ta.com"), "xn--gogle-0ta.com");
+        assert_eq!(display_host("xn--80ak6aa92e.."), "xn--80ak6aa92e..");
     }
 
     #[test]

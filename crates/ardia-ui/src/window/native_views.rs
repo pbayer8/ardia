@@ -139,6 +139,12 @@ fn defers_attach(pointer: usize, window: &Window, cx: &App) -> bool {
     true
 }
 
+fn view_holds_focus(pointer: usize, window: &Window, cx: &App) -> bool {
+    cx.try_global::<NativeOwners>()
+        .and_then(|owners| owners.views.get(&pointer))
+        .is_some_and(|owned| owned.view.focus_handle(cx).is_focused(window))
+}
+
 fn release(pointer: usize, owner: WindowId, cx: &mut App) -> bool {
     if let Some(owners) = cx.try_global::<NativeOwners>()
         && owners
@@ -295,16 +301,28 @@ impl NativeViews {
             .map(|owned| owned.view.focus_handle(cx))
     }
 
+    pub fn shows_page(&self, tab: &TabId, page: Option<NativeViewHandle>) -> bool {
+        page.filter(|page| !page.is_null())
+            .is_some_and(|page| self.slots.get(&(tab.clone(), false)) == Some(&key_of(page)))
+    }
+
+    pub fn page_holds_focus(&self, window: &Window, cx: &App) -> bool {
+        self.slots
+            .iter()
+            .any(|((_, devtools), &pointer)| !devtools && view_holds_focus(pointer, window, cx))
+    }
+
+    pub fn focused_slot(&self, window: &Window, cx: &App) -> Option<(TabId, bool)> {
+        self.slots
+            .iter()
+            .find(|&(_, &pointer)| view_holds_focus(pointer, window, cx))
+            .map(|((tab, devtools), _)| (tab.clone(), *devtools))
+    }
+
     pub fn holds_focus(&self, window: &Window, cx: &App) -> bool {
-        let Some(owners) = cx.try_global::<NativeOwners>() else {
-            return false;
-        };
-        self.slots.values().any(|pointer| {
-            owners
-                .views
-                .get(pointer)
-                .is_some_and(|owned| owned.view.focus_handle(cx).is_focused(window))
-        })
+        self.slots
+            .values()
+            .any(|&pointer| view_holds_focus(pointer, window, cx))
     }
 
     pub fn focus(&self, tab: &TabId, window: &mut Window, cx: &mut App) -> bool {

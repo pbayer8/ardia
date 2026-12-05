@@ -735,6 +735,7 @@ impl Render for IconPickerView {
             .border_color(p.popover_border)
             .shadow(crate::primitives::controls::panel_shadows(&p))
             .occlude()
+            .child(crate::content::web_slot::page_hole(radius::sheet()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()

@@ -1,5 +1,5 @@
 use crate::closed::{ClosedGroup, ClosedLists, ClosedTab, ClosedWindow, ParkedPins};
-use crate::groups::TabGroup;
+use crate::groups::{FOLDER_LOOKS, TabGroup, bounded_folder_looks};
 use crate::ids::{GroupId, ProfileId, SplitId, TabId, WindowId};
 use crate::json::Fields;
 use crate::model::Millis;
@@ -162,6 +162,14 @@ fn upgraded(value: Value) -> Result<(Map<String, Value>, u64), &'static str> {
 
 type ReadSession = (Map<String, Value>, u64, Vec<u8>);
 
+pub fn usable_session(bytes: &[u8]) -> Result<u64, &'static str> {
+    if bytes.len() > Limits::SESSION.max_bytes {
+        return Err("too_large");
+    }
+    let value = guard::parse(bytes, Limits::SESSION).map_err(JsonProblem::code)?;
+    upgraded(value).map(|(_, from)| from)
+}
+
 fn read_session(dir: &DataDir, name: &str) -> Result<Option<ReadSession>, &'static str> {
     let bytes = match dir.read(name, Limits::SESSION.max_bytes) {
         Ok(None) => return Ok(None),
@@ -272,10 +280,11 @@ pub fn session_from_doc(mut doc: Map<String, Value>, options: LoadOptions) -> (S
     let mut profiles = IndexMap::new();
     for (key, row) in profiles_raw {
         let valid = crate::ids::is_own_id(&key)
+            && !ProfileId::new(&key).is_incognito()
             && row
                 .get("id")
                 .and_then(Value::as_str)
-                .is_some_and(crate::ids::is_own_id)
+                .is_some_and(|id| id == key && crate::ids::is_own_id(id))
             && row.get("name").is_some_and(Value::is_string);
         let cleared = row.get("theme").is_some_and(Value::is_null);
         match serde_json::from_value::<Profile>(row)
@@ -384,16 +393,66 @@ pub fn session_from_doc(mut doc: Map<String, Value>, options: LoadOptions) -> (S
             .filter(|(k, _)| {
                 !KNOWN_KEYS.contains(&k.as_str()) && !TRANSIENT_KEYS.contains(&k.as_str())
             })
+            .filter_map(|(k, v)| match k.as_str() {
+                FOLDER_LOOKS => bounded_folder_looks(&v).map(|v| (k, v)),
+                _ => Some((k, v)),
+            })
             .collect(),
     };
     (data, dropped)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FULL_BACKUP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn backup_session(dir: &DataDir, name: &str) -> Option<(Map<String, Value>, Millis)> {
+    #[cfg(test)]
+    FULL_BACKUP_READS.with(|reads| reads.set(reads.get() + 1));
     let value = dir.read_json(name, Limits::SESSION).ok()??;
     let at = value.get("backupAt").and_then(crate::json::as_millis)?;
     let session = value.get("session")?.clone();
     upgraded(session).ok().map(|(doc, _)| (doc, at))
+}
+
+#[derive(serde::Deserialize)]
+struct BackupStamp {
+    #[serde(rename = "backupAt")]
+    backup_at: Option<Value>,
+}
+
+fn backup_stamp(dir: &DataDir, name: &str) -> Option<Millis> {
+    let bytes = dir.read(name, Limits::SESSION.max_bytes).ok()??;
+    let stamp: BackupStamp = serde_json::from_slice(&bytes).ok()?;
+    stamp.backup_at.as_ref().and_then(crate::json::as_millis)
+}
+
+fn recent_backup_age(dir: &DataDir, prefix: &str, now: Millis) -> Option<Millis> {
+    let recent = |at: Millis| (now - at).abs() < BACKUP_EVERY_MS;
+    let mut candidates: Vec<(Millis, u64, String, bool)> = dir
+        .list(prefix)
+        .into_iter()
+        .filter_map(|name| {
+            let seq = backup_seq(prefix, &name)?;
+            let (at, read_in_full) = match backup_stamp(dir, &name) {
+                Some(at) => (at, false),
+                None => (backup_session(dir, &name)?.1, true),
+            };
+            recent(at).then_some((at, seq, name, read_in_full))
+        })
+        .collect();
+    candidates.sort_by_key(|(at, seq, _, _)| std::cmp::Reverse((*at, *seq)));
+    candidates
+        .into_iter()
+        .find_map(|(at, _, name, read_in_full)| {
+            if read_in_full {
+                return Some((now - at).abs());
+            }
+            backup_session(dir, &name)
+                .map(|(_, at)| (now - at).abs())
+                .filter(|age| *age < BACKUP_EVERY_MS)
+        })
 }
 
 fn backup_seq(prefix: &str, name: &str) -> Option<u64> {
@@ -684,11 +743,7 @@ impl SessionFiles {
 
     pub fn write_daily_backup(&mut self, json: &str, now: Millis) -> Result<(), PersistError> {
         if self.target == SESSION && now >= self.next_daily_check {
-            let recent = backups(&self.dir, &[DAILY_BACKUP], now)
-                .iter()
-                .map(|b| (now - b.at).abs())
-                .find(|age| *age < BACKUP_EVERY_MS);
-            if let Some(age) = recent {
+            if let Some(age) = recent_backup_age(&self.dir, DAILY_BACKUP, now) {
                 self.next_daily_check = now + BACKUP_EVERY_MS - age;
                 return Ok(());
             }
@@ -774,7 +829,14 @@ mod tests {
             "tabs": [{"id": "t1", "windowId": "w1", "profileId": "default", "url": "https://a.example/", "title": "A", "page": {"kind": "idle"}, "createdAt": 1, "lastActiveAt": 2}, {"id": "bad"}],
             "groups": [], "splits": [], "closedTabs": [], "closedWindows": [], "closedGroups": [], "deletedGroups": [], "cleanedTabs": [],
             "parkedPins": {}, "pinChoices": {}, "pinSync": {}, "topAppsMerged": "", "orphanedProfileData": [],
-            "launchTab": {"id": "t1"}, "somethingNew": [1, 2]
+            "launchTab": {"id": "t1"}, "somethingNew": [1, 2],
+            "folderLooks": {
+                "f1": {"icon": "symbol:star.fill", "color": "blue", "engine": ""},
+                "f2": {"icon": null, "color": "chartreuse"},
+                "f5": {"color": "red", "note": "extra"},
+                "f3": {"icon": null, "color": null},
+                "f4": "not a row"
+            }
         })
     }
 
@@ -788,9 +850,51 @@ mod tests {
         assert_eq!(data.profile_order, vec![ProfileId::new("default")]);
         assert_eq!(data.settings.page_frame(), 4);
         assert_eq!(data.settings.extra.get("futureSetting"), Some(&json!(1)));
-        assert_eq!(data.extra.keys().collect::<Vec<_>>(), vec!["somethingNew"]);
+        assert_eq!(
+            data.extra.keys().collect::<Vec<_>>(),
+            vec!["somethingNew", "folderLooks"]
+        );
+        assert_eq!(
+            data.extra["folderLooks"],
+            json!({
+                "f1": {"icon": "symbol:star.fill", "color": "blue", "engine": ""},
+                "f5": {"color": "red"}
+            })
+        );
         assert_eq!(data.tabs.len(), 1);
         assert!(!data.row_tables);
+    }
+
+    #[test]
+    fn chromiums_new_tab_address_loads_and_reopens_as_ardias_new_tab_page() {
+        use crate::tabs::NEW_TAB_ADDRESS;
+        let mut doc = sample();
+        doc["tabs"][0]["url"] = json!("chrome://newtab/");
+        doc["closedTabs"] = json!([{
+            "id": "c1", "windowId": "w1", "index": 1, "closedAt": 3,
+            "tab": {"url": "CHROME://NEWTAB?from=restore", "title": "New Tab", "profileId": "default"}
+        }]);
+        doc["closedWindows"] = json!([{
+            "id": "cw1", "closedAt": 2, "window": {"profileId": "default"},
+            "tabs": [{"url": "chrome-native://newtab/", "title": "New Tab", "profileId": "default", "active": true}]
+        }]);
+        let (data, _) = session_from_doc(doc.as_object().unwrap().clone(), LoadOptions::default());
+        assert_eq!(data.tabs[&TabId::new("t1")].url, NEW_TAB_ADDRESS);
+        assert_eq!(data.closed.tabs[0].tab.url, NEW_TAB_ADDRESS);
+        assert_eq!(data.closed.windows[0].tabs[0].snapshot.url, NEW_TAB_ADDRESS);
+        let store = crate::BrowserStore::in_memory(
+            crate::BrowserState::from_session(data, NOW),
+            crate::ids::IdGen::with_launch("ntp"),
+        );
+        let reopened = store
+            .dispatch(crate::actions::Action::ReopenClosed {
+                window: Some(WindowId::new("w1")),
+            })
+            .expect("reopened")
+            .tab
+            .expect("a tab");
+        let state = store.snapshot();
+        assert_eq!(state.tab(reopened.as_str()).unwrap().url, NEW_TAB_ADDRESS);
     }
 
     #[test]
@@ -1178,5 +1282,170 @@ mod tests {
             data.tabs.values().next().unwrap().url,
             "https://complete.example/"
         );
+    }
+
+    fn big_session(tabs: usize) -> Value {
+        let mut doc = sample();
+        let first = doc["tabs"][0].clone();
+        let mut rows = Vec::with_capacity(tabs);
+        let mut ids = Vec::with_capacity(tabs);
+        for i in 0..tabs {
+            let mut tab = first.clone();
+            tab["id"] = json!(format!("t{i}"));
+            tab["url"] = json!(format!(
+                "https://site{i}.example/a/fairly/long/path?with=query&n={i}"
+            ));
+            tab["title"] = json!(format!(
+                "A page title that is about as long as real ones get, number {i}"
+            ));
+            ids.push(json!(format!("t{i}")));
+            rows.push(tab);
+        }
+        doc["tabs"] = Value::Array(rows);
+        doc["windows"][0]["tabIds"] = Value::Array(ids);
+        doc["windows"][0]["activeTabIds"]["default"] = json!("t0");
+        doc
+    }
+
+    #[test]
+    fn the_launch_daily_check_reads_only_backups_that_can_answer_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(dir.path());
+        let session = big_session(2000);
+        let hour = 3_600_000;
+        put_backup(&data_dir, "session-backup-7.json", NOW - 2 * hour, &session);
+        for day in 1..DAILY_BACKUPS_KEPT as i64 {
+            put_backup(
+                &data_dir,
+                &format!("session-backup-{}.json", 7 - day),
+                NOW - day * BACKUP_EVERY_MS - 2 * hour,
+                &session,
+            );
+        }
+        let json = session.to_string();
+        let mut spent = Vec::new();
+        let mut reads = 0;
+        for _ in 0..5 {
+            let mut files = SessionFiles::new(data_dir.clone(), SESSION.to_owned());
+            let before = FULL_BACKUP_READS.with(std::cell::Cell::get);
+            let at = std::time::Instant::now();
+            files.write_daily_backup(&json, NOW).unwrap();
+            spent.push(at.elapsed());
+            reads = FULL_BACKUP_READS.with(std::cell::Cell::get) - before;
+        }
+        spent.sort();
+        println!(
+            "PERF\tdaily_check\t7 backups of 2000 tabs ({} KB each)\tfull_reads={reads}\tmedian_ms={:.1}",
+            json.len() / 1024,
+            spent[spent.len() / 2].as_secs_f64() * 1e3
+        );
+        assert_eq!(
+            data_dir.list(DAILY_BACKUP).len(),
+            DAILY_BACKUPS_KEPT,
+            "a backup from two hours ago is recent enough"
+        );
+        assert_eq!(
+            reads, 1,
+            "only the newest backup inside the last day is read in full"
+        );
+    }
+
+    #[test]
+    fn a_recent_backup_that_can_t_be_restored_doesn_t_count_as_today_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(dir.path());
+        let hour = 3_600_000;
+        data_dir
+            .write_atomic(
+                "session-backup-2.json",
+                format!("{{\"backupAt\":{},\"session\":\"cut off\"}}", NOW - hour).as_bytes(),
+            )
+            .unwrap();
+        data_dir
+            .write_atomic("session-backup-3.json", b"{\"session\":{}}")
+            .unwrap();
+        put_backup(
+            &data_dir,
+            "session-backup-1.json",
+            NOW - 2 * BACKUP_EVERY_MS,
+            &sample(),
+        );
+        let mut files = SessionFiles::new(data_dir.clone(), SESSION.to_owned());
+        files
+            .write_daily_backup(&sample().to_string(), NOW)
+            .unwrap();
+        assert!(
+            data_dir.list(DAILY_BACKUP).len() > 3,
+            "a damaged or unstamped backup from the last day doesn't stand in for a new one"
+        );
+    }
+
+    #[test]
+    fn the_newest_usable_backup_in_the_last_day_sets_the_next_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(dir.path());
+        let hour = 3_600_000;
+        put_backup(
+            &data_dir,
+            "session-backup-1.json",
+            NOW - 5 * hour,
+            &sample(),
+        );
+        data_dir
+            .write_atomic(
+                "session-backup-2.json",
+                format!("{{\"backupAt\":{},\"session\":[]}}", NOW - hour).as_bytes(),
+            )
+            .unwrap();
+        let mut files = SessionFiles::new(data_dir.clone(), SESSION.to_owned());
+        files
+            .write_daily_backup(&sample().to_string(), NOW)
+            .unwrap();
+        assert_eq!(data_dir.list(DAILY_BACKUP).len(), 2);
+        files
+            .write_daily_backup(&sample().to_string(), NOW + BACKUP_EVERY_MS - 5 * hour - 1)
+            .unwrap();
+        assert_eq!(data_dir.list(DAILY_BACKUP).len(), 2, "not due yet");
+        files
+            .write_daily_backup(&sample().to_string(), NOW + BACKUP_EVERY_MS - 5 * hour)
+            .unwrap();
+        assert_eq!(
+            data_dir.list(DAILY_BACKUP).len(),
+            3,
+            "due a day after the usable backup, not the damaged newer one"
+        );
+    }
+
+    #[test]
+    fn a_recent_backup_the_stamp_read_can_t_settle_still_counts() {
+        let hour = 3_600_000;
+        let bom = format!(
+            "\u{feff}{{\"backupAt\":{},\"session\":{}}}",
+            NOW - hour,
+            sample()
+        );
+        let twice = format!(
+            "{{\"backupAt\":{},\"backupAt\":{},\"session\":{}}}",
+            NOW - 3 * BACKUP_EVERY_MS,
+            NOW - hour,
+            sample()
+        );
+        for body in [bom, twice] {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = DataDir::new(dir.path());
+            data_dir
+                .write_atomic("session-backup-1.json", body.as_bytes())
+                .unwrap();
+            let mut files = SessionFiles::new(data_dir.clone(), SESSION.to_owned());
+            files
+                .write_daily_backup(&sample().to_string(), NOW)
+                .unwrap();
+            assert_eq!(
+                data_dir.list(DAILY_BACKUP).len(),
+                1,
+                "a backup from an hour ago is today's, however its stamp is written"
+            );
+            assert_eq!(files.next_daily_check, NOW + BACKUP_EVERY_MS - hour);
+        }
     }
 }

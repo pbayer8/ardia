@@ -157,6 +157,7 @@ pub struct ScopeSources<'a> {
     pub engines: &'a [SearchEngine],
     pub hosts: &'a [String],
     pub providers: &'a [KeywordProvider],
+    pub hosts_sorted: bool,
 }
 
 pub fn provider_scope(text: &str, providers: &[KeywordProvider]) -> Option<SearchScope> {
@@ -196,12 +197,9 @@ fn normalize(text: &str) -> String {
 }
 
 fn site_label(host: &str) -> &str {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() >= 2 {
-        parts[parts.len() - 2]
-    } else {
-        host
-    }
+    let mut parts = host.rsplit('.');
+    parts.next();
+    parts.next().unwrap_or(host)
 }
 
 fn engine_scope(engine: &SearchEngine) -> SearchScope {
@@ -258,11 +256,10 @@ pub fn find_scope(text: &str, sources: &ScopeSources<'_>) -> Option<SearchScope>
             && t.chars().count() >= 3
             && s.host.split('.').count() == 2
             && site_label(s.host) == t;
-        if s.host == host
-            || host.ends_with(&format!(".{}", s.host))
-            || s.keyword == Some(t.as_str())
-            || by_label
-        {
+        let subdomain = host
+            .strip_suffix(s.host)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+        if s.host == host || subdomain || s.keyword == Some(t.as_str()) || by_label {
             return Some(SearchScope {
                 kind: ScopeKind::Site,
                 name: s.name.to_owned(),
@@ -273,7 +270,13 @@ pub fn find_scope(text: &str, sources: &ScopeSources<'_>) -> Option<SearchScope>
             });
         }
     }
-    if host.contains('.') && sources.hosts.contains(&host) {
+    if host.contains('.')
+        && if sources.hosts_sorted {
+            sources.hosts.binary_search(&host).is_ok()
+        } else {
+            sources.hosts.contains(&host)
+        }
+    {
         return Some(SearchScope {
             kind: ScopeKind::History,
             name: host.clone(),
@@ -440,6 +443,7 @@ mod tests {
             engines,
             hosts,
             providers: &[],
+            hosts_sorted: false,
         }
     }
 

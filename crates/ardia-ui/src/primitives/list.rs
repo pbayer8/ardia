@@ -15,6 +15,16 @@ use crate::primitives::tokens::{
     THICK_HAIRLINE, Tween, empty_state as empty, line_height, radius, space, type_size,
 };
 
+pub fn wrapped_step(at: Option<usize>, count: usize, delta: i32) -> Option<usize> {
+    let count = count as i64;
+    match at {
+        _ if count == 0 => None,
+        Some(at) => Some((at as i64 + i64::from(delta)).rem_euclid(count) as usize),
+        None if delta > 0 => Some(0),
+        None => Some(count as usize - 1),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListRowState {
     pub hovered: bool,

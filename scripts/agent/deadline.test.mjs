@@ -65,6 +65,32 @@ test("a command that exits on its own keeps its status and its helpers are stopp
   assert.equal(alive(Number(readFileSync(pidFile, "utf8"))), false);
 });
 
+test("helpers left as zombies that nobody reaps don't hold the command's exit", { skip: process.platform !== "linux" && "subreapers are Linux-only" }, () => {
+  const pidFile = join(scratch, "zombie-helper.pid");
+  const subreaper = `import ctypes, os, subprocess, sys, time
+assert ctypes.CDLL(None).prctl(36, 1) == 0, "prctl(PR_SET_CHILD_SUBREAPER) failed"
+started = time.monotonic()
+status = subprocess.run(sys.argv[2:]).returncode
+took = round((time.monotonic() - started) * 1000)
+helper = int(open(sys.argv[1]).read())
+reaped, how = os.waitpid(helper, os.WNOHANG)
+if reaped == 0:
+    os.kill(helper, 9)
+print(status, took, "stopped" if reaped and os.WIFSIGNALED(how) else "running")
+while True:
+    try:
+        os.wait()
+    except ChildProcessError:
+        break
+`;
+  const run = spawnSync("python3", ["-c", subreaper, pidFile, deadline, "--timeout", "60", "--", "bash", "-c", 'sleep 30 & echo $! > "$1"; exit 0', "-", pidFile], { encoding: "utf8", timeout: 40000 });
+  assert.equal(run.status, 0, run.stderr);
+  const [status, took, helper] = run.stdout.trim().split(" ");
+  assert.equal(status, "0");
+  assert.equal(helper, "stopped");
+  assert.ok(Number(took) < 2500, `took ${took} ms`);
+});
+
 test("a passing command exits 0 at once instead of waiting for its deadline", () => {
   const started = Date.now();
   assert.equal(spawnSync(deadline, ["--timeout", "60", "--", "true"]).status, 0);

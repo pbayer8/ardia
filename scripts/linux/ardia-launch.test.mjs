@@ -16,7 +16,7 @@ function executable(path, body) {
   chmodSync(path, 0o755);
 }
 
-function launch(t, args, { command = "data", env = {}, folder = null, installed = "script", status = 0, flatpak = false, namespaces = true, appLibrary = false } = {}) {
+function launch(t, args, { command = "data", env = {}, folder = null, installed = "script", status = 0, flatpak = false, namespaces = true, appLibrary = false, setup = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), "ardia-launch-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const runtime = join(root, "lib/ardia");
@@ -41,11 +41,19 @@ function launch(t, args, { command = "data", env = {}, folder = null, installed 
   }
   writeFileSync(join(root, "page"), "");
   if (folder) mkdirSync(join(root, folder));
-  const variables = { PATH: `${join(root, "bin")}:${process.env.PATH}`, XDG_DATA_HOME: join(root, "data"), HOME: join(root, "home"), ...env };
+  if (setup) setup(root);
+  const variables = { PATH: `${join(root, "bin")}:${process.env.PATH}`, XDG_DATA_HOME: join(root, "data"), HOME: join(root, "home"), ...Object.fromEntries(Object.entries(env).map(([name, value]) => [name, value.replaceAll("ROOT", root)])) };
   if (variables.ARDIA_CLI_HOME) variables.ARDIA_CLI_HOME = join(root, variables.ARDIA_CLI_HOME);
-  const result = spawnSync(join(runtime, "ardia-launch"), args, { cwd: root, env: variables, encoding: "utf8" });
+  const result = spawnSync(join(runtime, "ardia-launch"), args.map((arg) => arg.replaceAll("ROOT", root)), { cwd: root, env: variables, encoding: "utf8" });
   assert.equal(result.status, status, result.stderr);
-  return result.stdout.trimEnd().split("\n");
+  return result.stdout.trimEnd().replaceAll(root, "ROOT").split("\n");
+}
+
+function earlierProfile(config = "home/.config") {
+  return (root) => {
+    mkdirSync(join(root, config, "ardia/Default/Ardia"), { recursive: true });
+    writeFileSync(join(root, config, "ardia/Local State"), "{}");
+  };
 }
 
 test("a command word reaches the installed ardia command, which this launcher shadows when it comes first on PATH", HANDS_OVER, (t) => {
@@ -122,4 +130,158 @@ test("switches after -- are positional, so they choose no platform and don't cou
   assert.deepEqual(launch(t, ["--", "--ozone-platform=wayland"], { appLibrary: true }), ["browser --ozone-platform=x11", "browser --", "browser --ozone-platform=wayland"]);
   assert.deepEqual(launch(t, ["--ozone-platform=wayland", "--", "page"], { appLibrary: true }), ["browser --ozone-platform=wayland", "browser --", "browser page"]);
   assert.deepEqual(launch(t, ["--", "--no-sandbox"], { command: null }), ["browser --", "browser --no-sandbox"]);
+});
+
+test("with the GPUI app library an installed launch keeps the earlier Linux app's Chromium profile where it is", (t) => {
+  const kept = "browser --user-data-dir=ROOT/home/.config/ardia";
+  assert.deepEqual(launch(t, ["https://example.com"], { appLibrary: true, setup: earlierProfile() }), ["browser --ozone-platform=x11", kept, "browser https://example.com"]);
+  assert.deepEqual(launch(t, ["https://example.com"], { appLibrary: true }), ["browser --ozone-platform=x11", "browser https://example.com"]);
+  assert.deepEqual(launch(t, ["https://example.com"], { setup: earlierProfile() }), ["browser https://example.com"]);
+  assert.deepEqual(
+    launch(t, [], { appLibrary: true, setup: earlierProfile("xdg"), env: { XDG_CONFIG_HOME: "ROOT/xdg" } }),
+    ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/xdg/ardia"],
+  );
+  assert.deepEqual(launch(t, [], { appLibrary: true, setup: earlierProfile(), env: { XDG_CONFIG_HOME: "relative" } }), ["browser --ozone-platform=x11", kept]);
+});
+
+test("a named data folder, a scratch folder or a chosen profile never gets the earlier Linux profile", (t) => {
+  const lines = (args, options = {}) => launch(t, args, { appLibrary: true, setup: earlierProfile(), ...options });
+  assert.deepEqual(lines([], { env: { ARDIA_DATA_DIR: "ROOT/scratch" } }), ["browser --ozone-platform=x11"]);
+  assert.deepEqual(lines(["--user-data-dir=ROOT/mine"]), ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/mine"]);
+  assert.deepEqual(lines(["--data-dir", "/nowhere/scratch"]), ["browser --ozone-platform=x11", "browser --data-dir", "browser /nowhere/scratch"]);
+  assert.deepEqual(lines(["--data-dir=/nowhere/scratch"]), ["browser --ozone-platform=x11", "browser --data-dir=/nowhere/scratch"]);
+  assert.deepEqual(lines(["--", "--user-data-dir=/nowhere"]), ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/home/.config/ardia", "browser --", "browser --user-data-dir=/nowhere"]);
+});
+
+test("a data folder naming the installed one, as a relaunch does, still keeps the earlier Linux profile", (t) => {
+  const installed = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+  };
+  assert.deepEqual(
+    launch(t, ["--data-dir=ROOT/data/ardia-gpui"], { appLibrary: true, setup: installed }),
+    ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/home/.config/ardia", "browser --data-dir=ROOT/data/ardia-gpui"],
+  );
+  assert.deepEqual(
+    launch(t, ["--data-dir", "ROOT/data/ardia-gpui/"], { appLibrary: true, setup: installed }),
+    ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/home/.config/ardia", "browser --data-dir", "browser ROOT/data/ardia-gpui/"],
+  );
+});
+
+test("a linked Local State doesn't count as the earlier Linux profile", (t) => {
+  const linked = (root) => {
+    mkdirSync(join(root, "home/.config/ardia"), { recursive: true });
+    writeFileSync(join(root, "elsewhere"), "{}");
+    symlinkSync(join(root, "elsewhere"), join(root, "home/.config/ardia/Local State"));
+  };
+  assert.deepEqual(launch(t, [], { appLibrary: true, setup: linked }), ["browser --ozone-platform=x11"]);
+});
+
+test("a launch the engine won't host the GPUI app in never gets the earlier Linux profile, so headless keeps its throwaway one", (t) => {
+  for (const switches of [["--headless"], ["--headless=new"], ["-headless"], ["--headless", "--dump-dom", "https://example.com"], ["--headless", "--screenshot"], ["--type=renderer"], ["--ardia-shell=webui"]]) {
+    const lines = launch(t, switches, { appLibrary: true, setup: earlierProfile() });
+    assert.ok(!lines.some((line) => line.startsWith("browser --user-data-dir=")), `${switches.join(" ")}: ${lines.join(" | ")}`);
+  }
+  for (const switches of [["--dump-dom"], ["--dump-dom", "https://example.com"], ["--print-to-pdf"], ["--print-to-pdf=ROOT/out.pdf"], ["--screenshot"], ["-screenshot=ROOT/out.png"]]) {
+    const lines = launch(t, switches, { appLibrary: true, setup: earlierProfile() });
+    assert.ok(lines.includes("browser --user-data-dir=ROOT/home/.config/ardia"), `without --headless the engine hosts the GPUI app for ${switches.join(" ")}: ${lines.join(" | ")}`);
+  }
+  assert.deepEqual(launch(t, ["--", "--headless"], { appLibrary: true, setup: earlierProfile() }), ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/home/.config/ardia", "browser --", "browser --headless"]);
+  assert.deepEqual(launch(t, ["--headless-ish"], { appLibrary: true, setup: earlierProfile() }), ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/home/.config/ardia", "browser --headless-ish"]);
+});
+
+test("switches padded with whitespace count as Chromium reads them, trimmed", (t) => {
+  for (const switches of [[" --headless=new"], ["--headless\t"], ["\n--type=renderer "], [" --ardia-shell=webui"], ["  --headless", "--dump-dom"], ["\v-headless "], [" --user-data-dir=ROOT/mine "]]) {
+    const lines = launch(t, switches, { appLibrary: true, setup: earlierProfile() });
+    assert.ok(!lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home")), `${JSON.stringify(switches)}: ${lines.join(" | ")}`);
+  }
+  assert.deepEqual(launch(t, [" -- ", "--headless"], { appLibrary: true, setup: earlierProfile() }).slice(0, 2), ["browser --ozone-platform=x11", "browser --user-data-dir=ROOT/home/.config/ardia"]);
+});
+
+test("a switch after --data-dir is never taken as its folder, so a later --data-dir can't make a headless launch look installed", (t) => {
+  const installed = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+  };
+  for (const switches of [["--data-dir", "-headless", "--data-dir", "ROOT/data/ardia-gpui"], ["--data-dir", "--headless", "--data-dir=ROOT/data/ardia-gpui"], ["--data-dir", " -type=renderer", "--data-dir", "ROOT/data/ardia-gpui"]]) {
+    const lines = launch(t, switches, { appLibrary: true, setup: installed });
+    assert.ok(!lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home")), `${JSON.stringify(switches)}: ${lines.join(" | ")}`);
+  }
+});
+
+test("a data folder whose name ends in a newline isn't the installed one", (t) => {
+  const both = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+    mkdirSync(join(root, "data/ardia-gpui\n"), { recursive: true });
+  };
+  for (const switches of [["--data-dir=ROOT/data/ardia-gpui\n"], ["--data-dir", "ROOT/data/ardia-gpui\n"]]) {
+    const lines = launch(t, switches, { appLibrary: true, setup: both });
+    assert.ok(!lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home")), `${JSON.stringify(switches)}: ${lines.join(" | ")}`);
+  }
+  assert.ok(launch(t, ["--data-dir=ROOT/data/ardia-gpui"], { appLibrary: true, setup: both }).some((line) => line.startsWith("browser --user-data-dir=ROOT/home")));
+});
+
+test("a bare - after --data-dir is a folder named -, as the engine and the app read it", (t) => {
+  const installed = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+  };
+  const lines = launch(t, ["--data-dir", "-"], { appLibrary: true, setup: installed });
+  assert.ok(!lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home")), lines.join(" | "));
+  assert.deepEqual(lines, ["browser --ozone-platform=x11", "browser --data-dir", "browser -"]);
+});
+
+test("the folder after --data-dir is taken as the engine reads it, a single-dash name included, while excluded switches still count", (t) => {
+  const installed = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+  };
+  const adopted = (lines) => lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home"));
+  assert.ok(!adopted(launch(t, ["--data-dir", "-scratch"], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, ["--data-dir", "-headless", "--data-dir", "ROOT/data/ardia-gpui"], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, ["--data-dir", "-user-data-dir=ROOT/mine"], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, ["--data-dir", "ROOT/data/ardia-gpui"], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, ["--data-dir", "-scratch", "--data-dir", "ROOT/data/ardia-gpui"], { appLibrary: true, setup: installed })));
+});
+
+test("the data folder is read from the raw arguments as the engine reads them, past a padded --", (t) => {
+  const installed = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+  };
+  const adopted = (lines) => lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home"));
+  assert.ok(!adopted(launch(t, [" -- ", "--data-dir=-scratch"], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, [" -- ", "--data-dir", "-scratch"], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, ["--", "--data-dir=-scratch"], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, [" --data-dir=ROOT/elsewhere"], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, [" --data-dir=ROOT/data/ardia-gpui"], { appLibrary: true, setup: installed })));
+});
+
+test("a later empty or bare data-dir switch clears an earlier one, as Chromium's last switch value does", (t) => {
+  const installed = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+  };
+  const adopted = (lines) => lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home"));
+  assert.ok(!adopted(launch(t, [" -data-dir=ROOT/elsewhere "], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, [" -data-dir=ROOT/elsewhere ", " -data-dir= "], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, [" -data-dir=ROOT/elsewhere ", " --data-dir "], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, [" --data-dir=ROOT/elsewhere ", " -data-dir "], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, [" -data-dir= ", " -data-dir=ROOT/elsewhere "], { appLibrary: true, setup: installed })));
+});
+
+test("the last --ardia-shell wins, as Chromium reads switches", (t) => {
+  const installed = (root) => {
+    earlierProfile()(root);
+    mkdirSync(join(root, "data/ardia-gpui"), { recursive: true });
+  };
+  const adopted = (lines) => lines.some((line) => line.startsWith("browser --user-data-dir=ROOT/home"));
+  assert.ok(adopted(launch(t, ["--ardia-shell=webui", "--ardia-shell=gpui"], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, ["--ardia-shell=gpui", "--ardia-shell=webui"], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, [" -ardia-shell=gpui", "--ardia-shell=webui "], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, ["--ardia-shell=webui", " -ardia-shell=gpui "], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, ["--ardia-shell=webui", "--ardia-shell"], { appLibrary: true, setup: installed })));
+  assert.ok(adopted(launch(t, ["--ardia-shell=webui", " -ardia-shell "], { appLibrary: true, setup: installed })));
+  assert.ok(!adopted(launch(t, ["--ardia-shell", "--ardia-shell=webui"], { appLibrary: true, setup: installed })));
 });

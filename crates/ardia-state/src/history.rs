@@ -7,7 +7,8 @@ use crate::model::Millis;
 use crate::omnibox::suggest::{PageRow, page_key};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -16,6 +17,115 @@ pub const MAX_VISIT_TIMES: usize = 50;
 const MAX_TAB_VISITS: usize = 4_096;
 const MAX_TAB_MOVES: usize = 256;
 const DAY_MS: i64 = 86_400_000;
+const TOP_K_HEAP_MAX: usize = 256;
+
+struct TopVisit<'a> {
+    last_visit: Millis,
+    idx: usize,
+    entry: &'a HistoryEntry,
+}
+
+impl PartialEq for TopVisit<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.last_visit == other.last_visit && self.idx == other.idx
+    }
+}
+
+impl Eq for TopVisit<'_> {}
+
+impl PartialOrd for TopVisit<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopVisit<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .last_visit
+            .cmp(&self.last_visit)
+            .then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+
+struct TopFrecency<'a> {
+    score: f64,
+    idx: usize,
+    entry: &'a HistoryEntry,
+}
+
+impl PartialEq for TopFrecency<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopFrecency<'_> {}
+
+impl PartialOrd for TopFrecency<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopFrecency<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let tail = &needle_lower[1..];
+    let end = haystack.len() - nlen;
+    let mut pos = 0;
+    if first.is_ascii_lowercase() {
+        let upper = first - 32;
+        while pos <= end {
+            let Some(rel) = haystack[pos..=end]
+                .iter()
+                .position(|&b| b == first || b == upper)
+            else {
+                return false;
+            };
+            let at = pos + rel;
+            if haystack[at + 1..at + nlen].eq_ignore_ascii_case(tail) {
+                return true;
+            }
+            pos = at + 1;
+        }
+    } else {
+        while pos <= end {
+            let Some(rel) = haystack[pos..=end].iter().position(|&b| b == first) else {
+                return false;
+            };
+            let at = pos + rel;
+            if haystack[at + 1..at + nlen].eq_ignore_ascii_case(tail) {
+                return true;
+            }
+            pos = at + 1;
+        }
+    }
+    false
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_is_ascii && haystack.is_ascii() {
+        contains_ascii_ci(haystack.as_bytes(), needle_lower.as_bytes())
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,17 +149,27 @@ pub struct HistoryEntry {
 
 impl HistoryEntry {
     pub fn frecency(&self, now: Millis) -> f64 {
-        let weight = |at: Millis| match (now - at) / DAY_MS {
-            0..=3 => 100.0,
-            4..=13 => 70.0,
-            14..=30 => 50.0,
-            31..=89 => 30.0,
-            _ => 10.0,
+        let weight = |at: Millis| {
+            let diff = now - at;
+            if diff <= -DAY_MS {
+                10.0
+            } else if diff < 4 * DAY_MS {
+                100.0
+            } else if diff < 14 * DAY_MS {
+                70.0
+            } else if diff < 31 * DAY_MS {
+                50.0
+            } else if diff < 90 * DAY_MS {
+                30.0
+            } else {
+                10.0
+            }
         };
-        let samples: Vec<Millis> = if self.visit_times.is_empty() {
-            vec![self.last_visit]
+        let fallback = [self.last_visit];
+        let samples = if self.visit_times.is_empty() {
+            fallback.as_slice()
         } else {
-            self.visit_times.clone()
+            self.visit_times.as_slice()
         };
         let mean = samples.iter().map(|&at| weight(at)).sum::<f64>() / samples.len() as f64;
         mean * f64::from(self.visits.max(1))
@@ -1037,11 +1157,37 @@ impl History {
     }
 
     fn trim(&mut self) {
-        if self.entries.len() <= MAX_ENTRIES {
+        let len = self.entries.len();
+        if len <= MAX_ENTRIES {
             return;
         }
-        Arc::make_mut(&mut self.entries).sort_by(|_, a, _, b| b.last_visit.cmp(&a.last_visit));
-        Arc::make_mut(&mut self.entries).truncate(MAX_ENTRIES);
+        let entries = Arc::make_mut(&mut self.entries);
+        if len == MAX_ENTRIES + 1 {
+            let victim = entries
+                .values()
+                .enumerate()
+                .min_by(|(ia, a), (ib, b)| a.last_visit.cmp(&b.last_visit).then_with(|| ib.cmp(ia)))
+                .map(|(i, _)| i);
+            if let Some(i) = victim {
+                entries.shift_remove_index(i);
+            }
+        } else {
+            let mut order: Vec<(Millis, usize)> = entries
+                .values()
+                .enumerate()
+                .map(|(i, e)| (e.last_visit, i))
+                .collect();
+            let cmp = |(va, ia): &(Millis, usize), (vb, ib): &(Millis, usize)| {
+                vb.cmp(va).then_with(|| ia.cmp(ib))
+            };
+            let (_, &mut (cut_visit, cut_idx), _) = order.select_nth_unstable_by(MAX_ENTRIES, cmp);
+            let mut idx = 0usize;
+            entries.retain(|_, e| {
+                let i = idx;
+                idx += 1;
+                e.last_visit > cut_visit || (e.last_visit == cut_visit && i < cut_idx)
+            });
+        }
         if !self.aliases.is_empty() {
             Arc::make_mut(&mut self.aliases)
                 .retain(|key, _| self.entries.contains_key(key.as_str()));
@@ -1062,17 +1208,94 @@ impl History {
     }
 
     pub fn recent(&self, limit: usize) -> Vec<&HistoryEntry> {
-        let mut list: Vec<&HistoryEntry> = self.entries.values().collect();
-        list.sort_by_key(|e| std::cmp::Reverse(e.last_visit));
-        list.truncate(limit);
-        list
+        if limit == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+        if limit <= TOP_K_HEAP_MAX {
+            let mut heap: BinaryHeap<TopVisit<'_>> = BinaryHeap::with_capacity(limit);
+            for (idx, entry) in self.entries.values().enumerate() {
+                if heap.len() < limit {
+                    heap.push(TopVisit {
+                        last_visit: entry.last_visit,
+                        idx,
+                        entry,
+                    });
+                } else if heap
+                    .peek()
+                    .is_some_and(|worst| entry.last_visit > worst.last_visit)
+                    && let Some(mut worst) = heap.peek_mut()
+                {
+                    *worst = TopVisit {
+                        last_visit: entry.last_visit,
+                        idx,
+                        entry,
+                    };
+                }
+            }
+            return heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|t| t.entry)
+                .collect();
+        }
+        let mut list: Vec<(Millis, usize, &HistoryEntry)> = self
+            .entries
+            .values()
+            .enumerate()
+            .map(|(i, e)| (e.last_visit, i, e))
+            .collect();
+        let cmp = |(va, ia, _): &(Millis, usize, &HistoryEntry),
+                   (vb, ib, _): &(Millis, usize, &HistoryEntry)| {
+            vb.cmp(va).then_with(|| ia.cmp(ib))
+        };
+        if limit < list.len() {
+            list.select_nth_unstable_by(limit, cmp);
+            list.truncate(limit);
+        }
+        list.sort_unstable_by(cmp);
+        list.into_iter().map(|(_, _, e)| e).collect()
     }
 
     pub fn top_sites(&self, limit: usize, now: Millis) -> Vec<&HistoryEntry> {
-        let mut list: Vec<&HistoryEntry> = self.entries.values().collect();
-        list.sort_by(|a, b| b.frecency(now).total_cmp(&a.frecency(now)));
-        list.truncate(limit);
-        list
+        if limit == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+        if limit <= TOP_K_HEAP_MAX {
+            let mut heap: BinaryHeap<TopFrecency<'_>> = BinaryHeap::with_capacity(limit);
+            for (idx, entry) in self.entries.values().enumerate() {
+                let score = entry.frecency(now);
+                if heap.len() < limit {
+                    heap.push(TopFrecency { score, idx, entry });
+                } else if heap
+                    .peek()
+                    .is_some_and(|worst| worst.score.total_cmp(&score).is_lt())
+                    && let Some(mut worst) = heap.peek_mut()
+                {
+                    *worst = TopFrecency { score, idx, entry };
+                }
+            }
+            return heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|t| t.entry)
+                .collect();
+        }
+        let mut list: Vec<(f64, usize, &HistoryEntry)> = self
+            .entries
+            .values()
+            .enumerate()
+            .map(|(i, e)| (e.frecency(now), i, e))
+            .collect();
+        let cmp = |(sa, ia, _): &(f64, usize, &HistoryEntry),
+                   (sb, ib, _): &(f64, usize, &HistoryEntry)| {
+            sb.total_cmp(sa).then_with(|| ia.cmp(ib))
+        };
+        if limit < list.len() {
+            list.select_nth_unstable_by(limit, cmp);
+            list.truncate(limit);
+        }
+        list.sort_unstable_by(cmp);
+        list.into_iter().map(|(_, _, e)| e).collect()
     }
 
     pub fn search(&self, text: &str, limit: usize) -> Vec<&HistoryEntry> {
@@ -1080,16 +1303,64 @@ impl History {
         if needle.is_empty() {
             return self.recent(limit);
         }
-        let mut found: Vec<&HistoryEntry> = self
+        if limit == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let needle_is_ascii = needle.is_ascii();
+        let matches = |e: &HistoryEntry| {
+            contains_ci(&e.url, &needle, needle_is_ascii)
+                || contains_ci(&e.title, &needle, needle_is_ascii)
+        };
+        if limit <= TOP_K_HEAP_MAX {
+            let mut heap: BinaryHeap<TopVisit<'_>> = BinaryHeap::with_capacity(limit);
+            for (idx, entry) in self.entries.values().enumerate() {
+                if heap.len() == limit
+                    && heap
+                        .peek()
+                        .is_some_and(|worst| entry.last_visit <= worst.last_visit)
+                {
+                    continue;
+                }
+                if !matches(entry) {
+                    continue;
+                }
+                if heap.len() < limit {
+                    heap.push(TopVisit {
+                        last_visit: entry.last_visit,
+                        idx,
+                        entry,
+                    });
+                } else if let Some(mut worst) = heap.peek_mut() {
+                    *worst = TopVisit {
+                        last_visit: entry.last_visit,
+                        idx,
+                        entry,
+                    };
+                }
+            }
+            return heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|t| t.entry)
+                .collect();
+        }
+        let mut found: Vec<(Millis, usize, &HistoryEntry)> = self
             .entries
             .values()
-            .filter(|e| {
-                e.url.to_lowercase().contains(&needle) || e.title.to_lowercase().contains(&needle)
-            })
+            .enumerate()
+            .filter(|(_, e)| matches(e))
+            .map(|(i, e)| (e.last_visit, i, e))
             .collect();
-        found.sort_by_key(|e| std::cmp::Reverse(e.last_visit));
-        found.truncate(limit);
-        found
+        let cmp = |(va, ia, _): &(Millis, usize, &HistoryEntry),
+                   (vb, ib, _): &(Millis, usize, &HistoryEntry)| {
+            vb.cmp(va).then_with(|| ia.cmp(ib))
+        };
+        if limit < found.len() {
+            found.select_nth_unstable_by(limit, cmp);
+            found.truncate(limit);
+        }
+        found.sort_unstable_by(cmp);
+        found.into_iter().map(|(_, _, e)| e).collect()
     }
 }
 

@@ -839,6 +839,57 @@ public final class SyncService {
     return .pinned
   }
 
+  public struct LoginSeal: Sendable, Equatable {
+    public let sealed: String
+    let engine: ObjectIdentifier
+    let connection: LoginsConnection
+  }
+
+  public func loginsOwner(ofProfile syncId: String) -> String? {
+    snapshot.profiles.first { $0.syncId == syncId }.map { $0.loginsOwner ?? $0.syncId }
+  }
+
+  public func sealLogin(_ password: String, origin: String, username: String) async -> LoginSeal? {
+    guard !isDemo, let engine, loginsConnection.id != nil else { return nil }
+    let connection = loginsConnection
+    guard let sealed = try? await engine.sealPassword(password, origin: origin, username: username),
+          self.engine === engine, loginsConnection == connection
+    else { return nil }
+    return LoginSeal(sealed: sealed, engine: ObjectIdentifier(engine), connection: connection)
+  }
+
+  nonisolated public static let loginPublishWait: Duration = .seconds(30)
+
+  public func saveLogin(_ seal: LoginSeal, owner: String, origin: String, username: String, profileSyncId: String,
+                        within deadline: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: SyncService.loginPublishWait) }) async -> Bool {
+    guard !isDemo, let engine, ObjectIdentifier(engine) == seal.engine, loginsConnection == seal.connection else { return false }
+    do {
+      try await engine.saveLogin(owner: owner, origin: origin, username: username, sealed: seal.sealed, profileSyncId: profileSyncId)
+    } catch {
+      return false
+    }
+    let cycle = Task { @MainActor [weak self] in await self?.nextCompletedCycle() }
+    guard await DeadlineRace.value(of: cycle, until: deadline) != nil, self.engine === engine, loginsConnection == seal.connection, loginsContent != nil else { return false }
+    return Self.viewHolds(snapshot, owner: owner, origin: origin, username: username, sealed: seal.sealed)
+  }
+
+  nonisolated public static func viewHolds(_ view: SyncSnapshot, owner: String, origin: String, username: String, sealed: String) -> Bool {
+    view.logins?.contains { entry in
+      entry.owner.utf8.elementsEqual(owner.utf8) && entry.logins.contains {
+        $0.origin.utf8.elementsEqual(origin.utf8) && $0.username.utf8.elementsEqual(username.utf8) && $0.sealed.utf8.elementsEqual(sealed.utf8)
+      }
+    } == true
+  }
+
+  private func nextCompletedCycle() async {
+    if running {
+      again = true
+      await withCheckedContinuation { idle.append($0) }
+    } else {
+      await runCycle()
+    }
+  }
+
   public static func registerBackgroundRefresh() {
     #if os(iOS)
     BGTaskScheduler.shared.register(forTaskWithIdentifier: backgroundTaskIdentifier, using: .main) { task in

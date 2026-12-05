@@ -37,6 +37,8 @@ On Android, missing on iPhone:
 | Feature | iPhone today |
 |---|---|
 | Sync through Google Drive (#6549) | iCloud Drive sync |
+| Add to Home Screen for the current page | not in the page's Share sheet yet (#5784, proposed in #5800) |
+| The page's own player kept by the mini player while embedded frames crowd its 8-frame and 16-token bounds (#6377) | the entry updated longest ago is dropped, main frame or not |
 | Site icons fetched only from the public web (#6321) | favicons, Space tiles and the Mac tabs widget follow redirects to any address |
 
 Waiting on the owner (the other phone may have no way to match):

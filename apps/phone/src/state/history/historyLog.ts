@@ -15,9 +15,11 @@ import {
   type VisitTransition,
 } from "../store/browserDatabase.ts";
 import { summarizeVisits, SUMMARY_LIMIT, SUMMARY_SCAN, type HistoryRow } from "./historySummary.ts";
+import { historyWindow, type HistoryWindow } from "./historyWindow.ts";
 
 export type HistoryLog = {
   revision(): number;
+  subscribe(onChange: (urls: readonly string[] | null) => void): () => void;
   record(url: string, title: string, transition: VisitTransition, profileSyncId: string | null, at: number): Visit | null;
   amend(visit: Visit, patch: { url?: string; title?: string }): Visit;
   summary(limit?: number, scan?: number): HistoryRow[];
@@ -28,37 +30,79 @@ export type HistoryLog = {
   forget(matches: (url: string) => boolean): number;
 };
 
-export function createHistoryLog(db: SqlDatabase): HistoryLog {
+export type HistoryLogLimits = {
+  summaryLimit?: number;
+  summaryScan?: number;
+  onReread?: () => void;
+};
+
+const storedText = (text: string) => {
+  const end = text.indexOf("\0");
+  return end < 0 ? text : text.slice(0, end);
+};
+
+export function createHistoryLog(db: SqlDatabase, limits: HistoryLogLimits = {}): HistoryLog {
+  const summaryLimit = limits.summaryLimit ?? SUMMARY_LIMIT;
+  const summaryScan = limits.summaryScan ?? SUMMARY_SCAN;
   let nextId = maxVisitId(db);
   let revision = 0;
-  let cached: { revision: number; limit: number; rows: HistoryRow[] } | null = null;
-  const bump = () => {
+  let window: HistoryWindow | null = null;
+  let windowDropped = false;
+  let cached: { revision: number; limit: number; scan: number; rows: HistoryRow[] } | null = null;
+  const listeners = new Set<(urls: readonly string[] | null) => void>();
+  const bump = (urls: readonly string[] | null) => {
     revision += 1;
+    for (const listener of listeners) listener(urls);
+  };
+  const applied = (urls: readonly string[] | null) => {
+    if (!urls && window) {
+      window = null;
+      windowDropped = true;
+    }
+    bump(urls);
+  };
+  const resetAfterDelete = () => applied(null);
+  const readWindow = () => {
+    const read = historyWindow(newestVisits(db, summaryScan), summaryLimit, summaryScan);
+    if (windowDropped) {
+      windowDropped = false;
+      try {
+        limits.onReread?.();
+      } catch {}
+    }
+    return read;
   };
   return {
     revision: () => revision,
+    subscribe(onChange) {
+      listeners.add(onChange);
+      return () => {
+        listeners.delete(onChange);
+      };
+    },
     record(url, title, transition, profileSyncId, at) {
       if (!isSyncableUrl(url)) return null;
       nextId += 1;
-      const visit: Visit = { id: nextId, url, title, visitedAt: at, profileSyncId, transition };
+      const visit: Visit = { id: nextId, url: storedText(url), title: storedText(title), visitedAt: at, profileSyncId, transition };
       insertVisit(db, visit);
-      bump();
+      applied(window?.record(visit) ?? null);
       return visit;
     },
     amend(visit, patch) {
       const amended: Visit = {
         ...visit,
-        url: patch.url && isSyncableUrl(patch.url) ? patch.url : visit.url,
-        title: patch.title ? patch.title : visit.title,
+        url: patch.url && isSyncableUrl(patch.url) ? storedText(patch.url) : visit.url,
+        title: patch.title ? storedText(patch.title) : visit.title,
       };
+      if (amended.url === visit.url && amended.title === visit.title) return visit;
       updateVisit(db, amended);
-      bump();
+      applied(amended.url === visit.url ? (window?.retitle(amended) ?? null) : null);
       return amended;
     },
-    summary(limit = SUMMARY_LIMIT, scan = SUMMARY_SCAN) {
-      if (cached && cached.revision === revision && cached.limit === limit) return cached.rows;
-      const rows = summarizeVisits(newestVisits(db, scan), limit);
-      cached = { revision, limit, rows };
+    summary(limit = summaryLimit, scan = summaryScan) {
+      if (cached && cached.revision === revision && cached.limit === limit && cached.scan === scan) return cached.rows;
+      const rows = limit === summaryLimit && scan === summaryScan ? (window ??= readWindow()).rows() : summarizeVisits(newestVisits(db, scan), limit);
+      cached = { revision, limit, scan, rows };
       return rows;
     },
     search(text, limit = 200) {
@@ -67,22 +111,22 @@ export function createHistoryLog(db: SqlDatabase): HistoryLog {
     },
     pruneBefore(cutoff) {
       deleteVisitsBefore(db, cutoff);
-      bump();
+      resetAfterDelete();
     },
     clear(since) {
       deleteVisitsSince(db, since);
-      bump();
+      resetAfterDelete();
     },
     removeVisits(urls, profileSyncId) {
       if (!urls.length) return;
       deleteVisitsFor(db, urls, profileSyncId);
-      bump();
+      resetAfterDelete();
     },
     forget(matches) {
       const urls = distinctVisitUrls(db).filter(matches);
       if (!urls.length) return 0;
       deleteVisitsEverywhere(db, urls);
-      bump();
+      resetAfterDelete();
       return urls.length;
     },
   };

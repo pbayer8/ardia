@@ -229,7 +229,22 @@ impl Tx<'_> {
             .cloned()
             .collect();
         let mut groups = (*self.s.groups).clone();
-        for g in &snapshot.groups {
+        let saved: HashMap<&GroupId, &TabGroup> =
+            snapshot.groups.iter().map(|g| (&g.id, g)).collect();
+        let saved_depth = |g: &TabGroup| {
+            let mut depth = 0;
+            let mut up = g.parent_id.as_ref();
+            while let Some(parent) = up.and_then(|p| saved.get(p))
+                && depth < saved.len()
+            {
+                depth += 1;
+                up = parent.parent_id.as_ref();
+            }
+            depth
+        };
+        let mut parents_first: Vec<&TabGroup> = snapshot.groups.iter().collect();
+        parents_first.sort_by_key(|g| saved_depth(g));
+        for g in parents_first {
             let members: Vec<TabId> = g
                 .tab_ids
                 .iter()

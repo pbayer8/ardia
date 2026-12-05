@@ -23,6 +23,9 @@ class LinuxHostedFrameView : public BrowserFrameView {
   gfx::Rect GetWindowBoundsForClientBounds(
       const gfx::Rect& client_bounds) const override;
   int NonClientHitTest(const gfx::Point& point) override;
+  gfx::Insets RestoredMirroredFrameBorderInsets() const override;
+  gfx::Insets GetInputInsets() const override;
+  SkRRect GetRestoredClipRegion() const override;
 };
 
 std::unique_ptr<BrowserFrameView> CreateLinuxHostedFrameView(

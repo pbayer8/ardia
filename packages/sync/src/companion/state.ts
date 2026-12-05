@@ -3,7 +3,7 @@ import { canonical } from "../canon.ts";
 import { restoreJournal } from "../scope.ts";
 import { dropBase, putBase, putRecord } from "../scopeKeys.ts";
 import { emptyScope, type LogFile, type ScopeState } from "../scopeState.ts";
-import type { Ack, BookmarkOp, PendingSend } from "./adapters.ts";
+import type { Ack, BookmarkOp, PendingLogin, PendingSend } from "./adapters.ts";
 
 export type Host = {
   chainStatus(): string;
@@ -23,6 +23,7 @@ export type CompanionState = {
   sends: PendingSend[];
   acks: Ack[];
   bookmarks: BookmarkOp[];
+  logins?: PendingLogin[];
   floors: Record<string, Record<string, number>>;
   pulled: Record<string, true>;
   visited?: Record<string, Record<string, number>>;
@@ -59,6 +60,7 @@ export function companionLoad(input: { device: string; folder?: string; state?: 
   state.sends ??= [];
   state.acks ??= [];
   state.bookmarks ??= [];
+  state.logins ??= [];
   state.floors ??= {};
   state.pulled ??= {};
   state.scopes ??= {};
@@ -166,7 +168,7 @@ function fingerprint(c: CompanionState): string {
       const s = c.scopes[name]!;
       return [name, s.seq, s.journal?.length ?? 0, s.outbox.length, Object.keys(s.files).length, s.pending, Object.keys(s.damaged).length, s.unapplied.length, s.joined, JSON.stringify(s.vv), JSON.stringify(s.extra), JSON.stringify(s.seen), JSON.stringify(s.skippedOversized)].join("|");
     });
-  return JSON.stringify([c.folder, c.clock, scopes, c.sends, c.acks, c.bookmarks, c.floors, c.pulled, c.visited, c.due, c.removals, c.ghosts, c.sent]);
+  return JSON.stringify([c.folder, c.clock, scopes, c.sends, c.acks, c.bookmarks, c.logins, c.floors, c.pulled, c.visited, c.due, c.removals, c.ghosts, c.sent]);
 }
 
 export function save(force = false): boolean {

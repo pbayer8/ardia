@@ -322,11 +322,7 @@ impl Tx<'_> {
         let home = tab.pinned_url.clone().filter(|_| reset && away);
         let seen = home.as_deref().and_then(|home| {
             self.s.history_of(&tab.profile_id).and_then(|h| {
-                h.get(home)
-                    .or_else(|| {
-                        h.entries()
-                            .find(|e| crate::tabs::same_page_key(&e.url, home))
-                    })
+                window_ops::history_entry_for_home(h, home)
                     .map(|e| (e.title.clone(), e.favicon.clone()))
             })
         });

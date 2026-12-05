@@ -258,6 +258,45 @@ fn the_signature_version_and_kind_refusals_come_from_the_core() {
 }
 
 #[test]
+fn the_stable_channel_refuses_a_signed_nightly_and_nightly_is_the_default() {
+    let release = Release::new();
+    release.sign(&release.manifest("0.2.48-nightly.3"), &RELEASE_SEED);
+    let key = release.path("key.pem");
+    let manifest = release.path("manifest");
+    let signature = release.path("signature");
+    let check = |channel: Option<&str>| {
+        let mut args = vec![
+            "manifest",
+            "--key",
+            &key,
+            "--manifest",
+            &manifest,
+            "--signature",
+            &signature,
+            "--version",
+            "0.2.48-nightly.3",
+            "--installed",
+            "0.2.47",
+            "--kind",
+            "deb",
+        ];
+        if let Some(channel) = channel {
+            args.extend(["--channel", channel]);
+        }
+        run(&args)
+    };
+    let ok = format!(
+        "ok Ardia-0.2.48-nightly.3-linux-x64.deb {} {}",
+        hex(&Sha256::digest(&release.package)),
+        release.package.len()
+    );
+    expect(check(None), &ok, 0, "default");
+    expect(check(Some("nightly")), &ok, 0, "nightly");
+    expect(check(Some("stable")), "failed manifest", 1, "stable");
+    expect(check(Some("beta")), "failed usage", 2, "unknown channel");
+}
+
+#[test]
 fn the_package_must_match_the_signed_size_and_digest() {
     let release = Release::new();
     let mut flipped = release.package.clone();

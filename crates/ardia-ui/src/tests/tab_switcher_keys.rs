@@ -1,4 +1,4 @@
-use gpui::{TestAppContext, VisualTestContext, point, px};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext, point, px};
 
 use crate::tests::support::Browser;
 
@@ -477,26 +477,62 @@ fn a_browser_shortcut_on_control_return_doesnt_beat_the_open_switcher(cx: &mut T
 }
 
 #[gpui::test]
-fn a_click_before_the_panel_shows_cancels_the_switch(cx: &mut TestAppContext) {
+fn a_click_on_the_page_before_the_panel_is_drawn_cancels_the_switch(cx: &mut TestAppContext) {
     let browser = browser_with_tabs(cx);
     let before = browser.active();
-    browser.keys(cx, "ctrl-tab");
+    browser.host.set_native_views(
+        before.clone(),
+        Some(ardia_engine::NativeViewHandle(
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
+        )),
+        None,
+    );
     browser.redraw(cx);
+    let attached = browser
+        .handle
+        .update(cx, |view, _, cx| {
+            view.natives.focus_handle(&before, cx).is_some()
+        })
+        .expect("the window is open");
     assert!(
-        browser.bounds(cx, "tab-switcher").is_none(),
-        "the panel waits before it shows"
+        attached,
+        "the page's native view is attached, so the press lands on it"
     );
     let page = browser.bounds(cx, "page").expect("the page");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_click(page.center(), gpui::Modifiers::none());
-    visual.run_until_parked();
+    let key = browser.window.as_str().to_owned();
+    cx.update_window(browser.handle.into(), |_, window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-tab").expect("a keystroke"), cx);
+        assert!(
+            crate::sidebar::tab_switcher::is_open(&key),
+            "⌃Tab opened the switcher"
+        );
+        std::thread::sleep(
+            crate::sidebar::tab_switcher::SHOW_AFTER + std::time::Duration::from_millis(20),
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                position: page.center(),
+                modifiers: gpui::Modifiers::control(),
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.simulate_modifiers_change(gpui::Modifiers::none());
     visual.run_until_parked();
     browser.redraw(cx);
+    assert!(
+        browser.bounds(cx, "tab-switcher").is_none(),
+        "the press cancelled the switcher"
+    );
     assert_eq!(
         browser.active(),
         before,
-        "a click before the panel shows cancels, so releasing ⌃ doesn't switch"
+        "a press on the page before the panel is drawn cancels, so releasing ⌃ doesn't switch"
     );
 }

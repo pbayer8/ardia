@@ -11,7 +11,7 @@ export type PreparedDeck = { tabId: string; order: readonly string[]; revision: 
 
 export type DeckPress = { control: DeckControl; turn: number; phone: number; deck: string; bounds: DeckBounds | null };
 
-export type DeckHitCommand = { seq: number; turn: number; phone: number; control: DeckControl | "card"; label: string; deck: string; tabId?: string; posedTurn?: number };
+export type DeckHitCommand = { seq: number; turn: number; phone: number; control: DeckControl | "card"; label: string; deck: string; tabId?: string; posedTurn?: number; tappedAt?: number };
 
 export type DeckCardLift = { turn: number; phone: number; deck: string };
 

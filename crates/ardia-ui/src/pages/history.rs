@@ -15,9 +15,9 @@ use gpui::{
 };
 
 use super::history_model::{
-    DAY_HEADER, HistoryItem, HistoryLayout, ROW_HEIGHT, RowMenuItem, RowSelection, all_rows,
-    entries_newest_first, history_row_menu, host_label, layout_history, moved_cursor, shown_rows,
-    time_label, toggled_cursor, toggled_row, without_rows,
+    DAY_HEADER, HistoryIndex, HistoryItem, HistoryLayout, ROW_HEIGHT, RowMenuItem, RowSelection,
+    all_rows, history_row_menu, host_label, moved_cursor, shown_rows, time_label, toggled_cursor,
+    toggled_row, without_rows,
 };
 use super::links::{OpenAllMode, OpenMode, open_links, open_mode_for, open_url};
 use super::shell::{PAGE_WIDTH, empty_state, page_frame_with, page_header};
@@ -202,10 +202,12 @@ pub struct HistoryUi {
     pub dialog_focus: FocusHandle,
     pub list_key: SharedString,
     pub scroll: ScrollHandle,
-    pub items: Rc<[VirtualItem]>,
-    pub signature: Option<(usize, String, usize)>,
+    pub items_revision: u64,
+    pub index: HistoryIndex,
+    pub last_query: Option<String>,
     pub layout: Rc<HistoryLayout>,
-    pub selection: RowSelection,
+    pub selection: Rc<RowSelection>,
+    pub cursor_row: Option<usize>,
     pub url_query: Option<String>,
     pub menu: Option<RowMenu>,
     pub clear: Option<ClearDialog>,
@@ -238,10 +240,12 @@ impl HistoryUi {
             dialog_focus: cx.focus_handle(),
             list_key,
             scroll,
-            items: Rc::from([]),
-            signature: None,
+            items_revision: 0,
+            index: HistoryIndex::default(),
+            last_query: None,
             layout: Rc::new(HistoryLayout::default()),
-            selection: RowSelection::default(),
+            selection: Rc::new(RowSelection::default()),
+            cursor_row: None,
             url_query: None,
             menu: None,
             clear: None,
@@ -293,14 +297,16 @@ impl HistoryUi {
         }));
     }
 
-    fn urls(&self) -> Vec<String> {
-        self.layout.urls()
+    fn set_selection(&mut self, next: RowSelection) {
+        self.cursor_row = next
+            .cursor
+            .as_deref()
+            .and_then(|cursor| self.layout.rows.iter().position(|row| row.url == cursor));
+        self.selection = Rc::new(next);
     }
 
     fn cursor_key(&self) -> Option<SharedString> {
-        let cursor = self.selection.cursor.as_deref()?;
-        let at = self.layout.rows.iter().position(|row| row.url == cursor)?;
-        Some(row_key(at))
+        self.cursor_row.map(row_key)
     }
 
     fn reveal_cursor(&self) {
@@ -350,7 +356,8 @@ impl Ctx {
             urls: urls.clone(),
         });
         self.ui.update(cx, |ui, cx| {
-            ui.selection = without_rows(&ui.selection, &urls);
+            let next = without_rows(&ui.selection, &urls);
+            ui.set_selection(next);
             cx.notify();
         });
     }
@@ -414,7 +421,7 @@ impl Ctx {
                         urls: selected,
                     });
                     me.ui.update(cx, |ui, cx| {
-                        ui.selection.selected.clear();
+                        Rc::make_mut(&mut ui.selection).selected.clear();
                         cx.notify();
                     });
                 });
@@ -425,8 +432,8 @@ impl Ctx {
 
     fn toggle(&self, url: &str, shift: bool, cx: &mut App) {
         self.ui.update(cx, |ui, cx| {
-            let urls = ui.urls();
-            ui.selection = toggled_row(&urls, &ui.selection, url, shift);
+            let next = toggled_row(&ui.layout.rows, &ui.selection, url, shift);
+            ui.set_selection(next);
             cx.notify();
         });
     }
@@ -489,14 +496,6 @@ impl HistoryPage {
     }
 }
 
-fn layout_key(history: Option<&Arc<History>>, query: &str) -> (usize, String, usize) {
-    (
-        history.map_or(0, |h| Arc::as_ptr(h) as usize),
-        query.to_owned(),
-        history.map_or(0, |h| h.len()),
-    )
-}
-
 pub(super) fn history_ui(
     p: &Palette,
     tab: &TabId,
@@ -548,23 +547,28 @@ impl RenderOnce for HistoryPage {
         } else {
             self.history.as_ref()
         };
-        let key = layout_key(history, &query);
-        if ui.read(cx).signature.as_ref() != Some(&key) {
-            let entries = entries_newest_first(history.map(Arc::as_ref));
-            let layout = Rc::new(layout_history(
-                &entries,
-                &query,
-                ardia_state::store::now_ms(),
-            ));
+        let stale = {
+            let state = ui.read(cx);
+            !state.index.matches(history)
+                || state.last_query.as_deref() != Some(query.as_str())
+        };
+        if stale {
+            let now = ardia_state::store::now_ms();
             ui.update(cx, |ui, _| {
-                let requeried = ui.signature.as_ref().is_some_and(|old| old.1 != key.1);
+                ui.index.sync(history);
+                let layout = Rc::new(ui.index.layout(&query, now));
+                let requeried = ui
+                    .last_query
+                    .as_deref()
+                    .is_some_and(|old| old != query.as_str());
                 if requeried {
                     ui.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 }
-                ui.items = virtual_items(&layout);
-                ui.selection = shown_rows(&layout.urls(), &ui.selection);
+                let next_selection = shown_rows(&layout.rows, &ui.selection);
                 ui.layout = layout;
-                ui.signature = Some(key);
+                ui.set_selection(next_selection);
+                ui.items_revision = ui.items_revision.wrapping_add(1);
+                ui.last_query = Some(query.clone());
             });
         }
         if self.active && take_clear_request(&self.window) {
@@ -619,7 +623,7 @@ impl RenderOnce for HistoryPage {
                     PushButton::new("history-cancel-selection", "Cancel", &p).on_click(
                         move |_, _, cx| {
                             clear.ui.update(cx, |ui, cx| {
-                                ui.selection.selected.clear();
+                                Rc::make_mut(&mut ui.selection).selected.clear();
                                 cx.notify();
                             })
                         },
@@ -668,12 +672,12 @@ impl RenderOnce for HistoryPage {
                 cx.stop_propagation();
                 window.focus(&focus, cx);
                 search_keys.ui.update(cx, |ui, cx| {
-                    let urls = ui.urls();
                     let reset = RowSelection {
                         cursor: None,
-                        ..ui.selection.clone()
+                        ..(*ui.selection).clone()
                     };
-                    ui.selection = moved_cursor(&urls, &reset, 1, false);
+                    let next = moved_cursor(&ui.layout.rows, &reset, 1, false);
+                    ui.set_selection(next);
                     ui.reveal_cursor();
                     cx.notify();
                 });
@@ -775,30 +779,29 @@ fn row_key(at: usize) -> SharedString {
     SharedString::from(format!("row:{at}"))
 }
 
-fn virtual_items(layout: &HistoryLayout) -> Rc<[VirtualItem]> {
-    layout
-        .items
-        .iter()
-        .map(|item| match item {
-            HistoryItem::Day(day) => {
-                VirtualItem::header(SharedString::from(format!("day:{day}")), DAY_HEADER)
-            }
-            HistoryItem::Row(at) => VirtualItem::new(row_key(*at), ROW_HEIGHT),
-        })
-        .collect()
+fn virtual_item(item: &HistoryItem) -> VirtualItem {
+    match item {
+        HistoryItem::Day(day) => {
+            VirtualItem::header(SharedString::from(format!("day:{day}")), DAY_HEADER)
+        }
+        HistoryItem::Row(at) => VirtualItem::new(row_key(*at), ROW_HEIGHT),
+    }
 }
 
 fn history_list(ctx: &Ctx, state: &HistoryUi) -> AnyElement {
     let layout = Rc::clone(&state.layout);
+    let item_layout = Rc::clone(&state.layout);
     let selection = RowView {
-        selection: state.selection.clone(),
+        selection: Rc::clone(&state.selection),
         hovered: state.hovered.clone(),
         resting: state.resting.clone(),
     };
     let keys = ctx.clone();
     let scrolled = ctx.ui.clone();
     let rows = virtual_list(state.list_key.clone(), &state.scroll)
-        .items(state.items.iter().cloned())
+        .items_with(state.items_revision, layout.items.len(), move |index| {
+            virtual_item(&item_layout.items[index])
+        })
         .small_list_rows(0)
         .overscan(ROW_HEIGHT)
         .keep(state.cursor_key())
@@ -829,29 +832,35 @@ fn list_key(ctx: &Ctx, event: &KeyDownEvent, _: &mut Window, cx: &mut App) {
         "down" | "up" => {
             let step = if key == "down" { 1 } else { -1 };
             ctx.ui.update(cx, |ui, cx| {
-                let urls = ui.urls();
-                ui.selection = moved_cursor(&urls, &ui.selection, step, modifiers.shift);
+                let next = moved_cursor(&ui.layout.rows, &ui.selection, step, modifiers.shift);
+                ui.set_selection(next);
                 ui.reveal_cursor();
                 cx.notify();
             });
         }
         "space" => ctx.ui.update(cx, |ui, cx| {
-            let urls = ui.urls();
-            ui.selection = toggled_cursor(&urls, &ui.selection);
+            let next = toggled_cursor(&ui.layout.rows, &ui.selection);
+            ui.set_selection(next);
             cx.notify();
         }),
-        "a" if modifiers.platform => ctx.ui.update(cx, |ui, cx| {
-            let urls = ui.urls();
-            ui.selection = all_rows(&urls, &ui.selection);
-            cx.notify();
-        }),
+        "a" if crate::keybindings::primary_modifier_on(
+            ardia_state::shortcuts::Platform::current(),
+            &modifiers,
+        ) =>
+        {
+            ctx.ui.update(cx, |ui, cx| {
+                let next = all_rows(&ui.layout.rows, &ui.selection);
+                ui.set_selection(next);
+                cx.notify();
+            })
+        }
         "backspace" | "delete" => ctx.delete_selected(true, cx),
         "escape" => {
             if ctx.ui.read(cx).selection.selected.is_empty() {
                 return;
             }
             ctx.ui.update(cx, |ui, cx| {
-                ui.selection.selected.clear();
+                Rc::make_mut(&mut ui.selection).selected.clear();
                 cx.notify();
             });
         }
@@ -887,7 +896,7 @@ fn day_header(label: &str, p: &Palette) -> AnyElement {
 }
 
 pub struct RowView {
-    pub selection: RowSelection,
+    pub selection: Rc<RowSelection>,
     pub hovered: Option<String>,
     pub resting: Option<String>,
 }

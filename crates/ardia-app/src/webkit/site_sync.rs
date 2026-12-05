@@ -2292,5 +2292,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "../../tests/chaos_support/site_data.rs"]
+#[path = "../../tests/integration/chaos_support/site_data.rs"]
 mod contract_matrix;

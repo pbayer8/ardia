@@ -26,6 +26,11 @@ impl ForkSpec {
                 "the executable fd must sit above the child's fd range",
             ));
         }
+        if self.cgroup_procs.is_some_and(|fd| fd < LOWEST_SOURCE_FD) {
+            return Err(sys::invalid(
+                "the cgroup.procs fd must sit above the child's fd range",
+            ));
+        }
         for (source, target) in &self.fds {
             if *source < LOWEST_SOURCE_FD || *target >= LOWEST_SOURCE_FD || *target < 0 {
                 return Err(sys::invalid("child fds map from 64 and up onto 0..63"));
@@ -260,5 +265,25 @@ mod tests {
         assert_eq!(holes(&[0, 1, 2, 3, 4, 5]), vec![]);
         assert_eq!(holes(&[0, 1, 2, 3, 6, 9]), vec![(4, 5), (7, 8)]);
         assert_eq!(holes(&[0, 1, 2, 13]), vec![(3, 12)]);
+    }
+
+    #[test]
+    fn a_cgroup_procs_fd_inside_the_child_range_is_refused() {
+        let spec = |cgroup_procs| ForkSpec {
+            exe: LOWEST_SOURCE_FD,
+            argv: Vec::new(),
+            envp: Vec::new(),
+            fds: vec![(LOWEST_SOURCE_FD + 1, SPAWN_ERROR_FD)],
+            cgroup_procs,
+            new_session: false,
+        };
+        assert!(spec(None).check().is_ok());
+        assert!(spec(Some(LOWEST_SOURCE_FD)).check().is_ok());
+        assert!(spec(Some(SPAWN_ERROR_FD)).check().is_err());
+        assert!(spec(Some(LOWEST_SOURCE_FD - 1)).check().is_err());
+        let low =
+            sys::openat(libc::AT_FDCWD, std::path::Path::new("/"), libc::O_RDONLY, 0).unwrap();
+        let lifted = lift(std::os::fd::AsRawFd::as_raw_fd(&low)).unwrap();
+        assert!(std::os::fd::AsRawFd::as_raw_fd(&lifted) >= LOWEST_SOURCE_FD);
     }
 }

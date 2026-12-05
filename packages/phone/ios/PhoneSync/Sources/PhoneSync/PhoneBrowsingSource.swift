@@ -89,6 +89,18 @@ public final class PhoneBrowsingSource: LocalBrowsingSource {
     }
   }
 
+  public enum TabProfile: Equatable, Sendable {
+    case unassigned
+    case profile(String)
+  }
+
+  public func tabProfile(_ id: String) throws -> TabProfile? {
+    try withRead {
+      guard !empty, let row = try rows("SELECT profileSyncId FROM tabs WHERE id = ? AND archivedAt IS NULL", [id]).first else { return nil }
+      return (row[0] as? String).map(TabProfile.profile) ?? .unassigned
+    }
+  }
+
   public func syncedVisits(since: Date) throws -> [LocalVisitRecord] {
     try withRead {
       guard !empty else { return [] }

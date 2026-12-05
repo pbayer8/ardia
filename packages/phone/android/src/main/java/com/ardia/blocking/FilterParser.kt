@@ -115,7 +115,6 @@ object FilterParser {
     private const val HOST_STOPS = "^/*|?:$"
 
     internal const val MAX_LINE_LENGTH = 16_384
-    private const val MAX_DIRECTIVE_INDENT = 256
     private const val MAX_PATTERN_LENGTH = 2_048
     private val defaultBudget = ListBudget()
 
@@ -126,7 +125,7 @@ object FilterParser {
         while (start <= length) {
             var end = text.indexOf('\n', start)
             if (end < 0) end = length
-            builder.line(text, start, end)
+            builder.line(text, start, if (end > start && text[end - 1] == '\r') end - 1 else end)
             start = end + 1
         }
         return builder.build()
@@ -180,9 +179,8 @@ object FilterParser {
 
         fun line(text: String, start: Int, end: Int) {
             var first = start
-            val indentLimit = minOf(end, start + MAX_DIRECTIVE_INDENT)
-            while (first < indentLimit && (text[first] == ' ' || text[first] == '\t')) first++
-            if (text.startsWith("!#", first) && blocks.directive(text.substring(first, minOf(end, first + MAX_LINE_LENGTH)).trim(), isWhole = end - first <= MAX_LINE_LENGTH)) return
+            while (first < end && text[first].isWhitespace()) first++
+            if (text.startsWith("!#", first) && blocks.directive(text.substring(first, minOf(end, first + MAX_LINE_LENGTH)).trim(), isWhole = end - start <= MAX_LINE_LENGTH)) return
             if (end - start > MAX_LINE_LENGTH) {
                 if (text.substring(start, minOf(end, start + 64)).trim().let { it.isNotEmpty() && !it.startsWith("!") }) skip(SkipReason.UNSUPPORTED_PATTERN)
                 return

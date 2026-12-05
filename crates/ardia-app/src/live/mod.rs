@@ -97,6 +97,7 @@ pub struct LiveHub {
     shared_resolves: Mutex<HashMap<ResolveKey, (u64, bool, bool, Resolved)>>,
     main: Mutex<Option<MainRunner>>,
     last_saved: Mutex<Option<Value>>,
+    revision: AtomicU64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +162,7 @@ impl LiveHub {
             shared_resolves: Mutex::new(HashMap::new()),
             main: Mutex::new(None),
             last_saved: Mutex::new(None),
+            revision: AtomicU64::new(1),
         })
     }
 
@@ -180,11 +182,16 @@ impl LiveHub {
         Arc::clone(&self.state.lock())
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub fn subscribe(&self, notify: Notify) {
         self.notify.lock().push(notify);
     }
 
     fn changed(&self, persist: bool) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
         if persist {
             self.schedule(now_ms() + SAVE_DELAY_MS, Timer::Save);
         }

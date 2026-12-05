@@ -124,6 +124,7 @@ fn group_panel_bodies_stay_bounded_to_the_most_recent_few(cx: &mut TestAppContex
             "bounded",
             TabId::new(format!("group-panel:bounded-{n}")),
             view,
+            None,
         );
         assert!(crate::sidebar::group_list::group_panel_count() <= cap);
     }
@@ -133,6 +134,7 @@ fn group_panel_bodies_stay_bounded_to_the_most_recent_few(cx: &mut TestAppContex
         "bounded",
         TabId::new("group-panel:bounded-19"),
         again,
+        None,
     );
     assert_eq!(crate::sidebar::group_list::group_panel_count(), cap);
 }
@@ -238,4 +240,36 @@ fn closing_a_window_drops_its_history_and_bookmarks_lists(cx: &mut TestAppContex
             "a closed window still holds {key}"
         );
     }
+}
+
+#[gpui::test]
+fn closing_a_window_with_its_app_menu_open_drops_the_menu_focus_return(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let (id, handle) = open_second(&browser, cx);
+    exercise(handle, cx);
+    let view = handle
+        .downcast::<crate::window::browser_window::BrowserWindowView>()
+        .expect("a browser window");
+    view.update(cx, |view, window, cx| {
+        view.handle(
+            crate::msg::Msg::Menu(Some((
+                crate::msg::MenuTarget::App,
+                point(px(40.0), px(40.0)),
+            ))),
+            window,
+            cx,
+        )
+    })
+    .expect("the window is open");
+    draw(handle, cx);
+    let gpui_window = handle.window_id();
+    assert!(
+        crate::popovers::context_menu::holds_focus_back(gpui_window),
+        "the open app menu remembers where focus goes back to"
+    );
+    browser.act(cx, Action::CloseWindow { window: id });
+    assert!(
+        !crate::popovers::context_menu::holds_focus_back(gpui_window),
+        "a closed window no longer holds its menu's focus handles"
+    );
 }

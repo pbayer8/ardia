@@ -58,6 +58,27 @@ class SyncKeys(entropy: ByteArray) {
         return Base64.getEncoder().encodeToString(byteArrayOf(PASSWORD_VERSION) + nonce + box)
     }
 
+    fun sealPasswordChars(password: CharArray, origin: String, username: String): String {
+        val encoded = Charsets.UTF_8.newEncoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+            .encode(java.nio.CharBuffer.wrap(password))
+        val bytes = ByteArray(encoded.remaining()).also { encoded.get(it) }
+        if (encoded.hasArray()) encoded.array().fill(0)
+        val plain = padded(bytes, PASSWORD_PADDING)
+        bytes.fill(0)
+        return try {
+            val aad = passwordAssociatedData(origin, username)
+            val synthetic = u32(aad.size) + aad + plain
+            val nonce = hmac(passwordNonceKey, synthetic).copyOf(NONCE_BYTES)
+            synthetic.fill(0)
+            val box = gcm(Cipher.ENCRYPT_MODE, passwordKey, nonce, aad).doFinal(plain)
+            Base64.getEncoder().encodeToString(byteArrayOf(PASSWORD_VERSION) + nonce + box)
+        } finally {
+            plain.fill(0)
+        }
+    }
+
     fun openPassword(sealed: String, origin: String, username: String): String {
         val chars = openPasswordChars(sealed, origin, username)
         return try {

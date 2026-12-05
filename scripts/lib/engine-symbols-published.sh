@@ -7,8 +7,10 @@
 # scripts/publish-engine.sh runs it after its upload and the Release workflow before it builds, so neither an engine
 # nor an app ships with crashes nobody can symbolicate.
 #
-#   scripts/lib/engine-symbols-published.sh <engine-<key:12>> <Chromium Framework.framework>
+#   scripts/lib/engine-symbols-published.sh [--cpu arm64|x64] <engine-<key:12>> <Chromium Framework.framework>
 #   scripts/lib/engine-symbols-published.sh -h | --help
+#
+# --cpu x64 checks the Intel engine's ArdiaCore-<key:12>-mac-x64-symbols.tar.xz and -mac-x64-uuids.txt instead.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd -P)"
@@ -17,14 +19,20 @@ die() { echo "error: $*" >&2; exit 1; }
 case "${1:-}" in
   -h | --help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
 esac
-[ $# -eq 2 ] || die "usage: scripts/lib/engine-symbols-published.sh <engine-<key:12>> <Chromium Framework.framework> (--help)"
+cpu=arm64
+if [ "${1:-}" = --cpu ]; then
+  cpu="${2:-}"
+  shift 2 || true
+fi
+case "$cpu" in arm64 | x64) ;; *) die "--cpu takes arm64 or x64" ;; esac
+[ $# -eq 2 ] || die "usage: scripts/lib/engine-symbols-published.sh [--cpu arm64|x64] <engine-<key:12>> <Chromium Framework.framework> (--help)"
 tag="$1" framework="$2"
 [[ "$tag" == engine-* ]] || die "$tag isn't an engine release tag (engine-<key:12>)"
 binary="$framework/Versions/Current/Chromium Framework"
 [ -f "$binary" ] || die "no Chromium Framework at $framework"
 
-symbols="$(engine_symbols_name "$tag")"
-uuids="$(engine_uuids_name "$tag")"
+symbols="$(engine_symbols_name "$tag" "$cpu")"
+uuids="$(engine_uuids_name "$tag" "$cpu")"
 listing="$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[] | [.name, .size] | @tsv')" \
   || die "couldn't read the release $tag: is gh signed in, and is it published?"
 asset_size() { awk -F '\t' -v n="$1" '$1 == n { print $2; exit }' <<<"$listing"; }

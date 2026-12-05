@@ -117,6 +117,47 @@ fn clicking_a_bar_bookmark_opens_it_in_the_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn clicking_a_bar_bookmark_on_a_top_app_opens_a_new_tab_and_keeps_the_tile(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    seed(&browser);
+    show_bar(&browser, cx);
+    let tile = browser.new_tab(cx, "https://tile.example/");
+    browser.act(
+        cx,
+        Action::PinTabs {
+            tabs: vec![tile.clone()],
+            pin: Some(ardia_state::model::TabPin::TILE),
+        },
+    );
+    assert_eq!(browser.active(), tile, "the Top App is the active tab");
+    let before = browser
+        .state()
+        .window(browser.window.as_str())
+        .unwrap()
+        .tab_ids
+        .len();
+    browser.click(cx, "bookmarks-bar-item:Alpha");
+    let state = browser.state();
+    assert_eq!(
+        state.tab(tile.as_str()).unwrap().url,
+        "https://tile.example/"
+    );
+    assert_eq!(
+        state.window(browser.window.as_str()).unwrap().tab_ids.len(),
+        before + 1
+    );
+    let opened = browser.active();
+    assert_ne!(opened, tile);
+    assert_eq!(
+        state.tab(opened.as_str()).unwrap().url,
+        "https://alpha.example/"
+    );
+    assert!(!state.in_pinned_container(opened.as_str()));
+}
+
+#[gpui::test]
 fn dragging_on_the_bar_reorders(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     seed(&browser);
@@ -141,6 +182,118 @@ fn dragging_on_the_bar_reorders(cx: &mut TestAppContext) {
     visual.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
     visual.run_until_parked();
     assert_eq!(bar_titles(&browser), ["Beta", "Work", "Alpha"]);
+}
+
+fn check_folder_menu_cover(cx: &mut TestAppContext, into_folder: bool) {
+    use crate::bookmarks_bar::{Panel, fit};
+
+    let browser = Browser::open(cx);
+    let work = seed(&browser);
+    let deeper = edits::add_folder(
+        browser.host.store(),
+        &profile(&browser),
+        &work,
+        None,
+        "Deeper",
+    )
+    .unwrap();
+    show_bar(&browser, cx);
+    browser.click(cx, "bookmarks-bar-item:Work");
+    let source = browser.bounds(cx, "bookmarks-bar-item:Alpha").unwrap();
+    let ui = cx.update(|cx| crate::bookmarks_bar::ui_for(&browser.window, cx));
+    let root = cx.update(|cx| ui.read(cx).panels[0].clone());
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(
+        source.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        source.center() + gpui::point(gpui::px(12.), gpui::px(0.)),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    cx.update(|cx| {
+        ui.update(cx, |ui, cx| {
+            ui.open_panel(root, true);
+            cx.notify();
+        })
+    });
+    browser.redraw(cx);
+    let target = browser.bounds(cx, "bookmark-folder-row:Deeper").unwrap();
+    let at = if into_folder {
+        target.center()
+    } else {
+        gpui::point(target.center().x, target.top() + gpui::px(2.))
+    };
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(at, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+    visual.run_until_parked();
+    browser
+        .handle
+        .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+        .unwrap();
+    browser.redraw(cx);
+    assert!(cx.update(|cx| cx.has_active_drag()));
+    let expected = if into_folder {
+        fit::Spot::Into(deeper.clone())
+    } else {
+        fit::Spot::Slot {
+            parent: work,
+            slot: 1,
+        }
+    };
+    assert_eq!(cx.update(|cx| ui.read(cx).spot.clone()), Some(expected));
+    cx.update(|cx| {
+        ui.update(cx, |ui, cx| {
+            ui.open_panel(
+                Panel {
+                    key: deeper.to_string(),
+                    parent: deeper.clone(),
+                    from: 0,
+                    anchor: fit::Rect {
+                        x: crate::scale::points(at.x) - 100.,
+                        y: crate::scale::points(at.y),
+                        w: 0.,
+                        h: 0.,
+                    },
+                    level: 1,
+                },
+                false,
+            );
+            cx.notify();
+        })
+    });
+    browser.redraw(cx);
+    browser
+        .handle
+        .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+        .unwrap();
+    browser.redraw(cx);
+    assert!(
+        browser
+            .bounds(cx, "bookmark-folder-menu:1")
+            .unwrap()
+            .contains(&at)
+    );
+    assert!(
+        cx.update(|cx| ui.read(cx).spot.is_none()),
+        "an overlay arriving without a move clears the covered folder menu's {into_folder:?} drop"
+    );
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn folder_menu_slot_clears_when_a_menu_covers_a_still_pointer(cx: &mut TestAppContext) {
+    check_folder_menu_cover(cx, false);
+}
+
+#[gpui::test]
+fn folder_menu_ring_clears_when_a_menu_covers_a_still_pointer(cx: &mut TestAppContext) {
+    check_folder_menu_cover(cx, true);
 }
 
 #[gpui::test]

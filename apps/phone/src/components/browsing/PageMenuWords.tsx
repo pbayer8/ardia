@@ -6,6 +6,8 @@ import { PERMISSION_NAMES, sortedPermissions, type PermissionKind } from "../../
 import { siteOrigin } from "../../lib/siteOrigin";
 import { actionWords, blockingWords } from "../../lib/sharedWords";
 import {
+  addCurrentToHomeScreen,
+  canAddPagesToHomeScreen,
   canPrintPages,
   canSummarizePages,
   summarizeCurrentPage,
@@ -86,6 +88,7 @@ export function PageMenuWords({ tabId, model, onTranslate, systemSheet = false, 
   const large = useAccessibilityText();
   const devices = useSendTargets(tabId);
   const offersSummary = usePageSummariesEnabled() && canSummarizePages();
+  const isPrivate = useTab(tabId)?.isPrivate ?? false;
   const offersPasswords = usePasswordFillOffered(tabId);
   const actions: Action[] = [
     { icon: "docPlaintext", label: "Reader", enabled: model.tiles, onPress: showReader },
@@ -100,9 +103,10 @@ export function PageMenuWords({ tabId, model, onTranslate, systemSheet = false, 
   const blocks = model.pageRows;
   const translates = model.pageRows;
   const prints = canPrintPages() && !shareOffersPrint();
+  const addsToHomeScreen = model.isWebPage && !isPrivate && canAddPagesToHomeScreen();
   const siteSettings = model.isWebPage;
   const defaultBrowser = model.pageRows && model.offersDefaultBrowser;
-  const lastGroup = defaultBrowser ? "defaultBrowser" : translates || prints || siteSettings ? "page" : "actions";
+  const lastGroup = defaultBrowser ? "defaultBrowser" : translates || prints || addsToHomeScreen || siteSettings ? "page" : "actions";
   const lastBottom = (group: typeof lastGroup) => (group === lastGroup ? edges?.bottom : undefined);
   return (
     <MenuScroll scrollRef={scrollRef} showing={showing} testID="pageMenuWords" style={styles.scroll} contentContainerStyle={[styles.column, large ? styles.largeBottom : null]} bounces={false} onContentSizeChange={onContentHeight ? (width, height) => (width > pageMenuCards.padding * 2 + 1 ? onContentHeight(height) : undefined) : undefined}>
@@ -127,6 +131,7 @@ export function PageMenuWords({ tabId, model, onTranslate, systemSheet = false, 
         {offersPasswords ? <Row icon="lockFill" title="Fill Password" enabled onPress={fillCurrentPassword} /> : null}
         {translates ? <Row icon="translate" title={model.translateTitle} enabled={model.translate} onPress={onTranslate} /> : null}
         {prints ? <Row icon="printer" title="Print" enabled={model.print} onPress={printCurrentPage} /> : null}
+        {addsToHomeScreen ? <Row icon="addToHomeScreen" title="Add to Home screen" enabled={model.addToHomeScreen} onPress={addCurrentToHomeScreen} /> : null}
         {siteSettings ? <Row icon="gearshape" title="Site Settings" enabled onPress={openSiteSettings} /> : null}
       </Group>
       {defaultBrowser ? (

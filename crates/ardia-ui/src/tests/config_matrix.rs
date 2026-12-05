@@ -15,6 +15,7 @@ mod plugin_surfaces;
 
 use super::motion_check::{self, Stage};
 use super::support::Browser;
+use super::support::MacGlass;
 use crate::UiHost as _;
 use crate::msg::Msg;
 use crate::sidebar::motion_clock;
@@ -433,7 +434,7 @@ pub fn build(config: &Config, active: Active, cx: &mut TestAppContext) -> Scene 
     let browser = Browser::open(cx);
     browser.host.set_menu_pick(Some(None));
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.set_composites_liquid_glass(true);
+    visual.composite_mac_glass(true);
     visual.set_composites_visual_effects(true);
     crate::look::note_liquid_glass_available(true);
     let tabs: Vec<TabId> = (0..config.tabs)

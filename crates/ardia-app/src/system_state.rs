@@ -38,6 +38,17 @@ pub struct SystemState {
     pub physical_memory: u64,
 }
 
+pub const LOW_POWER_TEST_KEY: &str = "lowPowerMode";
+
+pub fn low_power_forced(scratch: bool, test: Option<&str>) -> bool {
+    if !cfg!(target_os = "macos") || !scratch {
+        return false;
+    }
+    test.filter(|_| !crate::control_peer::signed_for_distribution())
+        .and_then(|text| crate::control_peer::test_value(text, LOW_POWER_TEST_KEY))
+        .is_some_and(|value| crate::control_peer::truthy(&value))
+}
+
 pub fn read() -> SystemState {
     #[cfg(target_os = "macos")]
     {
@@ -175,13 +186,17 @@ pub fn is_watching() -> bool {
         .is_some_and(|hub| hub.active.load(Ordering::Acquire))
 }
 
-pub fn current() -> SystemState {
-    if let Some(hub) = WATCH_HUB.get()
-        && hub.active.load(Ordering::Acquire)
-    {
-        return *hub.state.lock();
-    }
-    read()
+pub fn current_for(force_low_power: bool) -> SystemState {
+    current_for_hub(WATCH_HUB.get(), force_low_power)
+}
+
+fn current_for_hub(hub: Option<&WatchHub>, force_low_power: bool) -> SystemState {
+    let mut state = match hub {
+        Some(hub) if hub.active.load(Ordering::Acquire) => *hub.state.lock(),
+        _ => read(),
+    };
+    state.low_power_mode |= force_low_power;
+    state
 }
 
 #[cfg(target_os = "macos")]
@@ -481,6 +496,21 @@ mod tests {
         assert_eq!(MemoryPressure::from_level(-3), MemoryPressure::Normal);
     }
 
+    #[test]
+    fn only_a_scratch_mac_test_instance_can_fake_low_power_mode() {
+        let test_build =
+            cfg!(target_os = "macos") && !crate::control_peer::signed_for_distribution();
+        assert_eq!(low_power_forced(true, Some("lowPowerMode")), test_build);
+        assert_eq!(
+            low_power_forced(true, Some("appMenu, lowPowerMode=1")),
+            test_build
+        );
+        assert!(!low_power_forced(true, Some("lowPowerMode=0")));
+        assert!(!low_power_forced(true, Some("appMenu")));
+        assert!(!low_power_forced(true, None));
+        assert!(!low_power_forced(false, Some("lowPowerMode")));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn this_mac_reports_its_memory() {
@@ -511,13 +541,31 @@ mod tests {
         }));
         hub.refresh_with(|| initial);
         assert_eq!(hits.load(Ordering::Relaxed), 0);
-        hub.refresh_with(|| SystemState {
+        let on_battery = SystemState {
             on_battery: true,
+            battery_level: Some(0.8),
+            memory_pressure: MemoryPressure::Warning,
             ..initial
-        });
+        };
+        for snapshot in [initial, on_battery] {
+            hub.refresh_with(|| snapshot);
+            assert_eq!(
+                current_for_hub(Some(&hub), true),
+                SystemState {
+                    low_power_mode: true,
+                    ..snapshot
+                }
+            );
+            assert_eq!(current_for_hub(Some(&hub), false), snapshot);
+        }
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         hub.unsubscribe(id);
-        hub.refresh_with(|| initial);
+        let real_low_power = SystemState {
+            low_power_mode: true,
+            ..on_battery
+        };
+        hub.refresh_with(|| real_low_power);
+        assert_eq!(current_for_hub(Some(&hub), false), real_low_power);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 

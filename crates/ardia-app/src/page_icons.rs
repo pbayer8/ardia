@@ -1,10 +1,13 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 use ardia_engine::Services;
 use ardia_state::ProfileId;
+use ardia_theme::IconTheme;
 use base64::Engine as _;
 use gpui::Image;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::coordinator::{AppCoordinator, Bridge};
@@ -13,10 +16,146 @@ use crate::favicons;
 pub const PAGE_ICON_BATCH: usize = 100;
 pub const PAGE_ICON_SIZE: u32 = 32;
 pub const MAX_PAGE_ICONS: usize = 4096;
+pub const MAX_PAGE_ICON_JOBS: usize = 16;
+const WORKER_RETRY_BASE: Duration = Duration::from_secs(1);
+const WORKER_RETRY_MAX: Duration = Duration::from_secs(60);
+
+struct PageIconJob {
+    coordinator: Weak<AppCoordinator>,
+    profile: ProfileId,
+    answer: Value,
+}
+
+fn prepare_page_icons(
+    profile: &ProfileId,
+    answer: &Value,
+) -> Vec<(String, Option<favicons::IconEntry>)> {
+    page_icons_from(answer)
+        .into_iter()
+        .map(|(page, bytes)| (page_icon_key(profile, &page), favicons::prepare(&bytes)))
+        .collect()
+}
+
+type PageIconSender = mpsc::SyncSender<crate::counted::Counted<PageIconJob>>;
+
+struct WorkerRetry {
+    next_attempt: Option<Instant>,
+    backoff: Duration,
+}
+
+struct WorkerSlot {
+    sender: OnceLock<PageIconSender>,
+    retry: Mutex<WorkerRetry>,
+}
+
+impl WorkerSlot {
+    const fn new() -> Self {
+        Self {
+            sender: OnceLock::new(),
+            retry: Mutex::new(WorkerRetry {
+                next_attempt: None,
+                backoff: WORKER_RETRY_BASE,
+            }),
+        }
+    }
+
+    fn get_or_start<E: std::fmt::Display>(
+        &self,
+        now: Instant,
+        start: impl FnOnce() -> Result<PageIconSender, E>,
+    ) -> Option<&PageIconSender> {
+        if let Some(sender) = self.sender.get() {
+            return Some(sender);
+        }
+        let mut retry = self.retry.lock();
+        if let Some(sender) = self.sender.get() {
+            return Some(sender);
+        }
+        if retry.next_attempt.is_some_and(|at| now < at) {
+            return None;
+        }
+        match start() {
+            Ok(sender) => {
+                let _ = self.sender.set(sender);
+                retry.next_attempt = None;
+                retry.backoff = WORKER_RETRY_BASE;
+                self.sender.get()
+            }
+            Err(problem) => {
+                log::warn!("page icon decoder worker didn't start: {problem}");
+                retry.next_attempt = Some(now + retry.backoff);
+                retry.backoff = retry.backoff.saturating_mul(2).min(WORKER_RETRY_MAX);
+                None
+            }
+        }
+    }
+}
+
+fn spawn_page_icon_worker() -> std::io::Result<PageIconSender> {
+    let (sender, inbox) =
+        mpsc::sync_channel::<crate::counted::Counted<PageIconJob>>(MAX_PAGE_ICON_JOBS);
+    crate::counted::thread_under("ardia-page-icons", None, move || {
+        for job in inbox {
+            job.run(|job| {
+                if job.coordinator.strong_count() == 0 {
+                    return;
+                }
+                let prepared = prepare_page_icons(&job.profile, &job.answer);
+                if prepared.is_empty() {
+                    return;
+                }
+                if let Some(coordinator) = job.coordinator.upgrade() {
+                    coordinator.post(move |coordinator| {
+                        coordinator.apply_prepared_page_icons(prepared);
+                    });
+                }
+            });
+        }
+    })?;
+    Ok(sender)
+}
+
+fn page_icon_worker() -> Option<&'static PageIconSender> {
+    static WORKER: WorkerSlot = WorkerSlot::new();
+    WORKER.get_or_start(Instant::now(), spawn_page_icon_worker)
+}
+
+fn enqueue_page_icon_job(
+    worker: Option<&PageIconSender>,
+    coordinator: &AppCoordinator,
+    profile: &ProfileId,
+    asked: &[String],
+    answer: Value,
+) -> bool {
+    let job = crate::counted::Counted::new(PageIconJob {
+        coordinator: coordinator.weak(),
+        profile: profile.clone(),
+        answer,
+    });
+    let queued = match worker {
+        Some(sender) => match sender.try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                log::debug!(
+                    "page icon decoder queue full, deferring {} pages",
+                    asked.len()
+                );
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        },
+        None => false,
+    };
+    if !queued {
+        coordinator.forget_unanswered_page_icons(profile, asked);
+    }
+    queued
+}
 
 pub(crate) struct PageIcon {
     image: Arc<Image>,
     dark_contrast: Option<Arc<Image>>,
+    theme: IconTheme,
 }
 
 pub fn page_key(url: &str) -> &str {
@@ -62,10 +201,11 @@ fn forget_unanswered(
 }
 
 impl Bridge {
-    fn remember_page_icon(&mut self, key: String, entry: Option<favicons::IconEntry>) {
+    pub(crate) fn remember_page_icon(&mut self, key: String, entry: Option<favicons::IconEntry>) {
         let page_icon = entry.as_ref().map(|entry| PageIcon {
             image: Arc::clone(&entry.image),
             dark_contrast: entry.dark_contrast.clone(),
+            theme: entry.theme,
         });
         let inked = inked_page_icon_key(&key);
         if let Some(entry) = entry.filter(|entry| entry.template.is_some()) {
@@ -108,6 +248,15 @@ impl AppCoordinator {
         None
     }
 
+    pub(crate) fn page_icon_theme(&self, profile: &ProfileId, url: &str) -> Option<IconTheme> {
+        if profile.is_incognito() || url.is_empty() {
+            return None;
+        }
+        let key = page_icon_key(profile, url);
+        let bridge = self.bridge.lock();
+        bridge.page_icons.get(&key)?.as_ref().map(|icon| icon.theme)
+    }
+
     pub fn page_favicon_inker(
         &self,
         profile: &ProfileId,
@@ -135,6 +284,22 @@ impl AppCoordinator {
     }
 
     pub(crate) fn page_icons_profile_opened(&self) {
+        for window in self.store.snapshot().window_order.iter() {
+            self.touch(window.clone());
+        }
+        self.wake();
+    }
+
+    fn apply_prepared_page_icons(&self, prepared: Vec<(String, Option<favicons::IconEntry>)>) {
+        if prepared.is_empty() {
+            return;
+        }
+        {
+            let mut bridge = self.bridge.lock();
+            for (key, entry) in prepared {
+                bridge.remember_page_icon(key, entry);
+            }
+        }
         for window in self.store.snapshot().window_order.iter() {
             self.touch(window.clone());
         }
@@ -171,24 +336,17 @@ impl AppCoordinator {
                             return;
                         }
                     };
-                    let Some(me) = me.upgrade() else {
+                    if answer
+                        .get("pages")
+                        .and_then(Value::as_object)
+                        .is_none_or(serde_json::Map::is_empty)
+                    {
+                        return;
+                    }
+                    let Some(me_live) = me.upgrade() else {
                         return;
                     };
-                    let found = page_icons_from(&answer);
-                    if found.is_empty() {
-                        return;
-                    }
-                    {
-                        let mut bridge = me.bridge.lock();
-                        for (page, bytes) in found {
-                            let key = page_icon_key(&profile, &page);
-                            bridge.remember_page_icon(key, favicons::prepare(&bytes));
-                        }
-                    }
-                    for window in me.store.snapshot().window_order.iter() {
-                        me.touch(window.clone());
-                    }
-                    me.wake();
+                    enqueue_page_icon_job(page_icon_worker(), &me_live, &profile, &asked, answer);
                 });
             }
         }
@@ -338,6 +496,7 @@ mod tests {
             Some(PageIcon {
                 image,
                 dark_contrast: None,
+                theme: IconTheme::Default,
             }),
         );
         forget_unanswered(
@@ -347,5 +506,221 @@ mod tests {
         );
         assert!(!asked.contains_key(&page_icon_key(&profile, "https://a.example/")));
         assert!(asked.contains_key(&page_icon_key(&profile, "https://b.example/")));
+    }
+
+    #[test]
+    fn page_icons_decode_off_the_main_thread_without_holding_bridge_lock() {
+        use std::time::{Duration, Instant};
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_ui::mock::fresh_state(),
+            ardia_state::ids::IdGen::with_launch("page-icons-async"),
+        ));
+        let mock = Arc::new(ardia_engine::MockBrowserEngine::started());
+        let png = favicons::tests::png(32, 32, |x, _| {
+            if x < 16 {
+                [240, 40, 40, 255]
+            } else {
+                [40, 80, 240, 255]
+            }
+        });
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        mock.set_service_handler("ac_favicons_get", move |_, _| {
+            Ok(json!({
+                "pages": {
+                    "https://worker.example/": { "png": encoded }
+                }
+            }))
+        });
+        let coordinator = AppCoordinator::new(
+            store,
+            mock,
+            crate::coordinator::CoordinatorConfig::default(),
+        );
+        coordinator.start();
+        coordinator.pump();
+        let profile = coordinator.store().snapshot().profile_order[0].clone();
+        let page = "https://worker.example/";
+        assert!(coordinator.page_favicon(&profile, page).is_none());
+        coordinator.pump();
+        coordinator.poll_parked();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut loaded = None;
+        while Instant::now() < deadline {
+            coordinator.pump();
+            if let Some(image) = coordinator.page_favicon(&profile, page) {
+                loaded = Some(image);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let image = loaded.expect("worker thread must decode and deliver page icon");
+        assert_eq!(image.bytes, png);
+    }
+
+    #[test]
+    fn full_page_icon_queue_drops_overflow_and_clears_unanswered_placeholders() {
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_ui::mock::fresh_state(),
+            ardia_state::ids::IdGen::with_launch("page-icons-bounded"),
+        ));
+        let coordinator = AppCoordinator::new(
+            store,
+            Arc::new(ardia_engine::MockBrowserEngine::started()),
+            crate::coordinator::CoordinatorConfig::default(),
+        );
+        let profile = ProfileId::default_profile();
+        let kept_page = "https://kept.example/".to_owned();
+        let queued_page = "https://queued.example/".to_owned();
+        let overflow_page = "https://overflow.example/".to_owned();
+
+        let existing = page_icon_fixture([240, 40, 40, 255], [40, 80, 240, 255]);
+        let existing_image = Arc::clone(&existing.image);
+        {
+            let mut bridge = coordinator.bridge.lock();
+            bridge.remember_page_icon(page_icon_key(&profile, &kept_page), Some(existing));
+        }
+
+        assert!(coordinator.page_favicon(&profile, &queued_page).is_none());
+        assert!(coordinator.page_favicon(&profile, &overflow_page).is_none());
+        assert!(
+            coordinator
+                .bridge
+                .lock()
+                .page_icons
+                .contains_key(&page_icon_key(&profile, &overflow_page))
+        );
+
+        let (sender, _inbox) = mpsc::sync_channel(1);
+        assert!(enqueue_page_icon_job(
+            Some(&sender),
+            coordinator.as_ref(),
+            &profile,
+            std::slice::from_ref(&queued_page),
+            json!({ "pages": { "https://queued.example/": { "png": "" } } }),
+        ));
+        assert!(!enqueue_page_icon_job(
+            Some(&sender),
+            coordinator.as_ref(),
+            &profile,
+            &[overflow_page.clone(), kept_page.clone()],
+            json!({ "pages": { "https://overflow.example/": { "png": "" } } }),
+        ));
+
+        {
+            let bridge = coordinator.bridge.lock();
+            assert!(
+                bridge
+                    .page_icons
+                    .contains_key(&page_icon_key(&profile, &queued_page)),
+                "accepted batch must keep its placeholder while awaiting decoding"
+            );
+            assert!(
+                !bridge
+                    .page_icons
+                    .contains_key(&page_icon_key(&profile, &overflow_page)),
+                "rejected overflow batch must clear unanswered placeholders so they can retry"
+            );
+            let kept = bridge
+                .page_icons
+                .get(&page_icon_key(&profile, &kept_page))
+                .and_then(Option::as_ref)
+                .expect("already-decoded icon must not be cleared on overflow");
+            assert!(Arc::ptr_eq(&kept.image, &existing_image));
+        }
+
+        coordinator.bridge.lock().page_icon_queue.clear();
+        assert!(coordinator.page_favicon(&profile, &overflow_page).is_none());
+        assert_eq!(
+            coordinator
+                .bridge
+                .lock()
+                .page_icon_queue
+                .get(&profile)
+                .map(Vec::as_slice),
+            Some(std::slice::from_ref(&overflow_page)),
+            "cleared overflow page must be re-queued on the next lookup"
+        );
+    }
+
+    #[test]
+    fn worker_slot_recovers_after_start_failure_with_backoff() {
+        let slot = WorkerSlot::new();
+        let base = Instant::now();
+        let mut attempts = 0usize;
+        let mut kept_inbox = None;
+
+        assert!(
+            slot.get_or_start(base, || -> Result<PageIconSender, &'static str> {
+                attempts += 1;
+                Err("transient resource limit")
+            })
+            .is_none()
+        );
+        assert_eq!(attempts, 1);
+
+        assert!(
+            slot.get_or_start(
+                base + Duration::from_millis(500),
+                || -> Result<PageIconSender, &'static str> {
+                    attempts += 1;
+                    Err("must not retry during backoff")
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(attempts, 1);
+
+        assert!(
+            slot.get_or_start(
+                base + WORKER_RETRY_BASE,
+                || -> Result<PageIconSender, &'static str> {
+                    attempts += 1;
+                    Err("second transient failure")
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(attempts, 2);
+
+        assert!(
+            slot.get_or_start(
+                base + WORKER_RETRY_BASE + WORKER_RETRY_BASE,
+                || -> Result<PageIconSender, &'static str> {
+                    attempts += 1;
+                    Err("must wait for doubled backoff")
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(attempts, 2);
+
+        let recovered = slot
+            .get_or_start(
+                base + WORKER_RETRY_BASE * 3,
+                || -> Result<PageIconSender, &'static str> {
+                    attempts += 1;
+                    let (sender, inbox) = mpsc::sync_channel(1);
+                    kept_inbox = Some(inbox);
+                    Ok(sender)
+                },
+            )
+            .expect("worker must start once resources recover");
+        assert_eq!(attempts, 3);
+
+        let cached = slot
+            .get_or_start(
+                base + WORKER_RETRY_BASE * 3,
+                || -> Result<PageIconSender, &'static str> {
+                    attempts += 1;
+                    Err("must reuse initialized sender")
+                },
+            )
+            .expect("initialized sender must be retained");
+        assert_eq!(attempts, 3);
+        assert!(std::ptr::eq(recovered, cached));
+        drop(kept_inbox);
     }
 }

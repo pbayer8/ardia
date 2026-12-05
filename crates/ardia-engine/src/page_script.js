@@ -7,6 +7,10 @@
   const handlers = Object.create(null);
   const { stringify: toJSON, parse: fromJSON } = JSON;
   const apply = Reflect.apply;
+  const regExpExec = RegExp.prototype.exec;
+  const matchesPattern = function (text) {
+    return apply(regExpExec, this, [text]) !== null;
+  };
   const clock = window.performance;
   const eventTime = typeof Event === "function" &&
     Object.getOwnPropertyDescriptor(Event.prototype, "timeStamp")?.get;
@@ -1541,7 +1545,7 @@
     const hasAttribute = Element.prototype.hasAttribute;
     const getAttribute = Element.prototype.getAttribute;
     const getAttributeNS = Element.prototype.getAttributeNS;
-    const test = RegExp.prototype.test;
+    const test = matchesPattern;
     const includes = Array.prototype.includes;
     const sliceText = String.prototype.slice;
     const { hypot } = Math;
@@ -1556,7 +1560,10 @@
     const pageHost = location.hostname;
     const pageIsWeb = apply(test, /^https?:$/, [location.protocol]);
     const hostnameOf = getter(URL.prototype, "hostname");
-    const querySelector = Document.prototype.querySelector;
+    const urlHref = getter(URL.prototype, "href");
+    const querySelectorAll = Document.prototype.querySelectorAll;
+    const nodeListLength = typeof NodeList === "function" ? getter(NodeList.prototype, "length") : (list) => list.length;
+    const nodeListItem = typeof NodeList === "function" ? NodeList.prototype.item : function (i) { return this[i] ?? null; };
     const selectionOf = Document.prototype.getSelection;
     const collapsed = getter(Selection.prototype, "isCollapsed");
     const now = () => apply(dateNow, Date, []);
@@ -1565,7 +1572,7 @@
       if (name !== "a" && name !== "area") return null;
       if (namespace(el) === SVG) {
         const raw = apply(getAttribute, el, ["href"]) ?? apply(getAttributeNS, el, ["http://www.w3.org/1999/xlink", "href"]);
-        return raw === null ? "" : new URLCtor(raw, baseURI(el)).href;
+        return raw === null ? "" : urlHref(new URLCtor(raw, baseURI(el)));
       }
       if (!apply(hasAttribute, el, ["href"])) return "";
       return name === "a" ? anchorHref(el) : areaHref(el);
@@ -1615,11 +1622,20 @@
     const plainPress = (e) => !altKey(e) && !shiftKey(e) && !metaKey(e) && !ctrlKey(e);
     const siteKey = (e) => (peekOtherSites && isTop && pageIsWeb && plainPress(e) ? "site" : null);
     const withoutWww = (host) => (apply(test, /^www\./i, [host]) ? apply(sliceText, host, [4]) : host);
+    const plainAttribute = (el, name) => apply(getAttributeNS, el, [null, name]);
+    const baseTarget = () => {
+      const bases = apply(querySelectorAll, document, ["base"]);
+      const count = nodeListLength(bases);
+      for (let i = 0; i < count; i++) {
+        const base = apply(nodeListItem, bases, [i]);
+        const target = namespace(base) === XHTML ? plainAttribute(base, "target") : null;
+        if (target !== null) return target;
+      }
+      return "";
+    };
     const targetOf = (link) => {
-      const own = apply(getAttribute, link, ["target"]);
-      if (own !== null) return own;
-      const base = apply(querySelector, document, ["base[target]"]);
-      return base ? apply(getAttribute, base, ["target"]) || "" : "";
+      const own = plainAttribute(link, "target");
+      return own !== null ? own : baseTarget();
     };
     const replacesPage = (link) => apply(test, /^(_self|_top|_parent)?$/i, [targetOf(link)]);
     const otherSite = (url) => withoutWww(hostnameOf(new URLCtor(url))) !== withoutWww(pageHost);
@@ -1731,6 +1747,23 @@
         return false;
       }
     };
+    const matches = (pattern, text) => apply(regExpExec, pattern, [text]) !== null;
+    const appLink = (url) => !!url && matches(/^[a-z][a-z0-9+.-]*:/i, url) && !matches(/^(https?|javascript|about|data|blob|file|filesystem):/i, url);
+    const effectiveTarget = (link) => plainAttribute(link, "target") || baseTarget();
+    const keepsOpener = (link) => matches(/(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, plainAttribute(link, "rel") || "");
+    const opensBlankWithoutOpener = (link) => namespace(link) === XHTML && matches(/^_blank$/i, effectiveTarget(link)) && !keepsOpener(link);
+    const noteAppLinkTab = (e, hit) => {
+      if (!hit || inEditable(hit.path)) return;
+      const link = hit.link;
+      apply(scheduleTimeout, window, [
+        guard(() => {
+          const url = linkUrl(link);
+          if (defaultPrevented(e) || !appLink(url) || plainAttribute(link, "download") !== null || !opensBlankWithoutOpener(link)) return;
+          send("appLinkTab", { url });
+        }),
+        0,
+      ]);
+    };
     const noteNewTabLink = (e, link, click) => {
       if (replacesPage(link)) return;
       const cancelled = defaultPrevented(e);
@@ -1745,6 +1778,7 @@
         siteClick = null;
         if (!e.isTrusted || button(e) !== 0 || altKey(e) || shiftKey(e) || metaKey(e) || ctrlKey(e)) return;
         const hit = linkAt(e);
+        noteAppLinkTab(e, hit);
         if (!peekable(hit)) return;
         const path = apply(composedPath, e, []);
         const forSite = !!site && timeStamp(e) === site.stamp && apply(includes, path, [site.link]);
@@ -1813,7 +1847,7 @@
       const openedByUser = (args) => {
         const raw = addressOf(args);
         if (!raw || !activated()) return;
-        const url = new URLCtor(raw, baseURI(document)).href;
+        const url = urlHref(new URLCtor(raw, baseURI(document)));
         if (apply(test, /^https?:/i, [url])) noteOpening(url);
       };
       const windowsSeen = new WeakSet();
@@ -1858,7 +1892,7 @@
     const requestAccess = NavigatorType && NavigatorType.prototype.requestMediaKeySystemAccess;
     if (typeof requestAccess === "function") {
       const protectedSystem = /^com\.(widevine\.alpha|microsoft\.playready|apple\.fps)/;
-      const { test } = RegExp.prototype;
+      const test = matchesPattern;
       const then = Promise.prototype.then;
       const GRACE_MS = 5000;
       const KEYS_GRACE_MS = 2000;
@@ -2455,7 +2489,7 @@
     const [clientX, clientY, screenX, screenY] = ["clientX", "clientY", "screenX", "screenY"].map((n) => getter(MouseEvent.prototype, n));
     const width = getter(window, "innerWidth");
     const height = getter(window, "innerHeight");
-    const test = RegExp.prototype.test;
+    const test = matchesPattern;
     const { hypot } = Math;
     let linkDrag = null;
     document.addEventListener(

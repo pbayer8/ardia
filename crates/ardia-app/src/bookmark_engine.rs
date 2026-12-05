@@ -6,7 +6,7 @@ use ardia_state::bookmarks::{BookmarkNode, BookmarkTree, bookmark_uuid_for, is_b
 use ardia_state::ids::BookmarkId;
 use ardia_state::store::ReplaceBookmarksOutcome;
 use ardia_state::sync_engine::IndexMap;
-use ardia_state::{BrowserState, ProfileId};
+use ardia_state::{Action, BrowserState, ProfileId};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
@@ -1055,6 +1055,7 @@ impl BookmarkSync {
 }
 
 static READ: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+const LOOK_PROBES_PER_TURN: usize = 64;
 
 pub fn engine_read(engine: &str) -> bool {
     READ.lock()
@@ -3128,7 +3129,12 @@ impl AppCoordinator {
                             entry.verify_url_updates.extend(url_updates);
                             entry.need_read = true;
                         }
-                        entry.need_read |= !key_updates.is_empty();
+                        entry.need_read |= !key_updates.is_empty()
+                            || !self
+                                .store
+                                .snapshot()
+                                .orphaned_folder_looks(engine)
+                                .is_empty();
                         if !opt_arc_ptr_eq(&latest_tree, &Some(final_tree)) {
                             entry.need_push = true;
                         }
@@ -3227,6 +3233,7 @@ impl AppCoordinator {
         let Some((read, had_push, is_recovery, recovery_tree)) = take else {
             return;
         };
+        let consent = crate::counted::token();
         let guard = BusyGuard::new(self.weak(), engine.to_owned());
         let state_snapshot = self.store.snapshot();
         let Some(profile) = self.loaded_bookmark_profile(&state_snapshot, engine) else {
@@ -3302,6 +3309,7 @@ impl AppCoordinator {
                 let work_engine = engine.clone();
                 let work_current = current_tree.clone();
                 let now = ardia_state::store::now_ms();
+                let unchanged_shadow = shadow.clone();
                 #[cfg(test)]
                 let test_me = me.weak();
                 let prepared = run_off_main(&me, move || {
@@ -3362,6 +3370,19 @@ impl AppCoordinator {
                             }
                         }
                         mark_read(&engine);
+                        if opt_arc_ptr_eq(&latest_tree, &current_tree)
+                            && let Some(shadow) = unchanged_shadow.as_deref()
+                        {
+                            me.prune_orphaned_folder_looks(
+                                &engine,
+                                apply_core.as_ref(),
+                                &dir,
+                                shadow,
+                                &token,
+                                consent,
+                            )
+                            .await;
+                        }
                         guard.finish();
                     }
                     ReadWork::Apply {
@@ -3461,6 +3482,15 @@ impl AppCoordinator {
                         }
                         mark_read(&engine);
                         if to_send.is_empty() {
+                            me.prune_orphaned_folder_looks(
+                                &engine,
+                                apply_core.as_ref(),
+                                &dir,
+                                &fetched,
+                                &token,
+                                consent,
+                            )
+                            .await;
                             guard.finish();
                             return;
                         }
@@ -3512,6 +3542,7 @@ impl AppCoordinator {
             }
             if !Self::tree_needs_push(entry, &desired_tree) {
                 drop(bridge);
+                self.read_again_for_looks(&engine);
                 guard.finish();
                 return;
             }
@@ -3707,6 +3738,7 @@ impl AppCoordinator {
                         entry.need_push = true;
                     }
                 }
+                me.read_again_for_looks(&engine);
                 guard.finish();
                 return;
             }
@@ -3734,6 +3766,84 @@ impl AppCoordinator {
         });
     }
 
+    async fn prune_orphaned_folder_looks(
+        &self,
+        engine: &str,
+        apply_core: &dyn ardia_engine::BrowserEngine,
+        dir: &str,
+        chrome: &Flat,
+        token: &BookmarkWorkToken,
+        consent: crate::counted::Token,
+    ) {
+        let candidates = self.looks_missing_from(engine, chrome);
+        if candidates.is_empty() {
+            return;
+        }
+        let mut gone = Vec::new();
+        for (at, folder) in candidates.into_iter().enumerate() {
+            if at > 0 && at % LOOK_PROBES_PER_TURN == 0 {
+                next_turn().await;
+            }
+            let reply = Services::new(apply_core, dir)
+                .bookmarks()
+                .apply(json!([{ "op": "update", "id": folder.as_str() }]))
+                .await;
+            if reply.ok().is_some_and(|r| missing_in_chrome(&r)) {
+                gone.push(folder);
+            }
+        }
+        let reread = self
+            .bridge
+            .lock()
+            .bookmark_sync
+            .engines
+            .get(engine)
+            .is_none_or(|e| e.need_read);
+        if !reread && self.bookmark_token_valid(token) {
+            self.forget_folder_looks(engine, gone, consent);
+        }
+    }
+
+    fn looks_missing_from(&self, engine: &str, chrome: &Flat) -> Vec<BookmarkId> {
+        self.store
+            .snapshot()
+            .orphaned_folder_looks(engine)
+            .into_iter()
+            .filter(|folder| !chrome.nodes.contains_key(folder.as_str()))
+            .collect()
+    }
+
+    fn forget_folder_looks(
+        &self,
+        engine: &str,
+        folders: Vec<BookmarkId>,
+        consent: crate::counted::Token,
+    ) {
+        if folders.is_empty() {
+            return;
+        }
+        let gone = folders.len() as u64;
+        self.dispatch_quietly(Action::ForgetFolderLooks {
+            engine: engine.to_owned(),
+            folders,
+        });
+        ardia_telemetry::counts::add_for(consent.as_ref(), "folder_looks_pruned", gone);
+    }
+
+    fn read_again_for_looks(&self, engine: &str) {
+        if self
+            .store
+            .snapshot()
+            .orphaned_folder_looks(engine)
+            .is_empty()
+        {
+            return;
+        }
+        if let Some(entry) = self.bridge.lock().bookmark_sync.engines.get_mut(engine) {
+            entry.need_read = true;
+        }
+    }
+
     fn finish_bookmark_work(&self, engine: &str) {
         let again = {
             let mut bridge = self.bridge.lock();
@@ -3753,6 +3863,28 @@ impl AppCoordinator {
             });
         }
     }
+}
+
+fn missing_in_chrome(reply: &Value) -> bool {
+    let none_invalid = reply
+        .get("invalid")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    none_invalid
+        && reply.get("applied").and_then(Value::as_u64) == Some(0)
+        && reply.get("skipped").and_then(Value::as_u64) == Some(1)
+}
+
+fn next_turn() -> impl std::future::Future<Output = ()> {
+    let mut yielded = false;
+    futures::future::poll_fn(move |cx| {
+        if yielded {
+            return std::task::Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
 }
 
 #[cfg(test)]

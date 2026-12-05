@@ -130,10 +130,11 @@ public enum FilterListConverter {
     text.enumerateLines { raw, _ in
       let bytes = raw.utf8
       let line = bytes.first == 0x20 || bytes.first == 0x09 || bytes.last == 0x20 || bytes.last == 0x09 || bytes.last == 0x0D
+        || raw.unicodeScalars.first?.properties.isWhitespace == true
         ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
       let applies = conditions.last.map { $0.outer && $0.holds } ?? true
-      if line.hasPrefix("!#if ") {
-        conditions.append((outer: applies, holds: applies && Preparser.holds(line.dropFirst(5))))
+      if line.hasPrefix("!#if"), let condition = line.dropFirst(4).first, condition.isWhitespace {
+        conditions.append((outer: applies, holds: applies && Preparser.holds(line.dropFirst(4))))
         return
       }
       if line.hasPrefix("!#else"), let last = conditions.popLast() {

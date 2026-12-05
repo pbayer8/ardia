@@ -80,6 +80,16 @@ fn write_versioned_sized(
     version: u64,
     value: Value,
 ) -> Result<Option<usize>, PersistError> {
+    write_versioned_serializable(dir, name, field, version, &versioned(value, field, version))
+}
+
+fn write_versioned_serializable<T: Serialize>(
+    dir: &DataDir,
+    name: &str,
+    field: &str,
+    version: u64,
+    body: &T,
+) -> Result<Option<usize>, PersistError> {
     match read_versioned(dir, name, field, version) {
         DocRead::Newer => return Ok(None),
         DocRead::Unusable(_) => {
@@ -87,8 +97,7 @@ fn write_versioned_sized(
         }
         DocRead::Missing | DocRead::Usable { .. } => {}
     }
-    let bytes =
-        serde_json::to_vec(&versioned(value, field, version)).map_err(std::io::Error::other)?;
+    let bytes = serde_json::to_vec(body).map_err(std::io::Error::other)?;
     dir.write_atomic(name, &bytes)?;
     Ok(Some(bytes.len()))
 }
@@ -253,44 +262,96 @@ pub fn load_bookmarks(dir: &DataDir, now: Millis) -> IndexMap<String, BookmarkTr
         .collect()
 }
 
+struct BookmarkNodes<'a>(&'a BookmarkTree);
+
+impl Serialize for BookmarkNodes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for node in self.0.nodes() {
+            seq.serialize_element(node)?;
+        }
+        seq.end()
+    }
+}
+
+struct BookmarkTreesMap<'a>(&'a IndexMap<&'a str, &'a BookmarkTree>);
+
+impl Serialize for BookmarkTreesMap<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (profile, tree) in self.0 {
+            map.serialize_entry(profile, &BookmarkNodes(tree))?;
+        }
+        map.end()
+    }
+}
+
+struct BookmarksDocument<'a> {
+    trees: &'a IndexMap<&'a str, &'a BookmarkTree>,
+    pending: &'a IndexMap<&'a str, Vec<&'a str>>,
+    pending_keys: &'a IndexMap<&'a str, Vec<&'a str>>,
+    version: u64,
+}
+
+impl Serialize for BookmarksDocument<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len =
+            2 + usize::from(!self.pending.is_empty()) + usize::from(!self.pending_keys.is_empty());
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("trees", &BookmarkTreesMap(self.trees))?;
+        if !self.pending.is_empty() {
+            map.serialize_entry("pending", self.pending)?;
+        }
+        if !self.pending_keys.is_empty() {
+            map.serialize_entry("pendingKeys", self.pending_keys)?;
+        }
+        map.serialize_entry("version", &self.version)?;
+        map.end()
+    }
+}
+
 pub fn save_bookmarks<'a>(
     dir: &DataDir,
     trees: impl IntoIterator<Item = (&'a String, &'a BookmarkTree)>,
 ) -> Result<bool, PersistError> {
-    let mut tree_fields: Fields = Fields::new();
-    let mut pending_fields: Fields = Fields::new();
-    let mut key_fields: Fields = Fields::new();
+    let mut tree_fields: IndexMap<&'a str, &'a BookmarkTree> = IndexMap::new();
+    let mut pending_fields: IndexMap<&'a str, Vec<&'a str>> = IndexMap::new();
+    let mut key_fields: IndexMap<&'a str, Vec<&'a str>> = IndexMap::new();
     for (k, t) in trees {
-        tree_fields.insert(k.clone(), t.to_value());
+        let key = k.as_str();
+        tree_fields.insert(key, t);
         if !t.pending_engine().is_empty() {
-            let mut ids: Vec<&str> = t.pending_engine().iter().map(|id| id.as_str()).collect();
+            let mut ids: Vec<&'a str> = t.pending_engine().iter().map(|id| id.as_str()).collect();
             ids.sort_unstable();
-            pending_fields.insert(k.clone(), serde_json::json!(ids));
+            pending_fields.insert(key, ids);
         }
         if !t.pending_engine_keys().is_empty() {
-            let mut ids: Vec<_> = t
+            let mut ids: Vec<&'a str> = t
                 .pending_engine_keys()
                 .iter()
                 .map(|id| id.as_str())
                 .collect();
             ids.sort_unstable();
-            key_fields.insert(k.clone(), serde_json::json!(ids));
+            key_fields.insert(key, ids);
         }
     }
-    let mut body = serde_json::json!({ "trees": tree_fields });
-    if !pending_fields.is_empty() {
-        body["pending"] = Value::Object(pending_fields);
-    }
-    if !key_fields.is_empty() {
-        body["pendingKeys"] = Value::Object(key_fields);
-    }
-    write_versioned(
+    let body = BookmarksDocument {
+        trees: &tree_fields,
+        pending: &pending_fields,
+        pending_keys: &key_fields,
+        version: BOOKMARKS_CACHE_VERSION,
+    };
+    write_versioned_serializable(
         dir,
         BOOKMARKS_CACHE,
         "version",
         BOOKMARKS_CACHE_VERSION,
-        body,
+        &body,
     )
+    .map(|written| written.is_some())
 }
 
 pub fn load_sync(dir: &DataDir) -> SyncDoc {

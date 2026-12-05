@@ -1,6 +1,6 @@
 use ardia_crypto::Crypto;
 
-use crate::{UpdateError, Version};
+use crate::{Channel, UpdateError, Version};
 
 pub const LINUX_MANIFEST_HEADER: &str = "ardia-linux-update 1";
 pub const MAX_MANIFEST_BYTES: usize = 4096;
@@ -194,12 +194,16 @@ pub fn verify_linux_update<C: Crypto>(
     version: &str,
     installed: &str,
     kind: PackageKind,
+    channel: Channel,
 ) -> Result<Package, UpdateError> {
     let wanted = Version::parse(version)?;
     let current = Version::parse(installed)?;
     let parsed = verify_linux_manifest::<C>(public_key, manifest, signature)?;
     if parsed.version != version {
         return Err(UpdateError::Manifest);
+    }
+    if channel == Channel::Stable && wanted.channel() == Channel::Nightly {
+        return Err(UpdateError::Channel);
     }
     if wanted <= current {
         return Err(UpdateError::NotNewer);

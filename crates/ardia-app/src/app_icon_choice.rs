@@ -310,6 +310,9 @@ fn changes_the_bundle() -> bool {
 
 pub fn restore() {
     REGISTERS_WITH_LAUNCH_SERVICES.store(changes_the_bundle(), Ordering::Relaxed);
+    if !platform::claim_dock_tile() {
+        ardia_telemetry::counts::count("dock_tile_claim_misses");
+    }
     platform::note_launch();
     platform::watch_icon_style();
     invalidate_current_cache();
@@ -325,6 +328,13 @@ pub fn restyle() {
 
 pub fn on_bundle() -> Option<&'static str> {
     platform::on_bundle(shown())
+}
+
+pub fn reclaim_dock_tile() {
+    if platform::clear_engine_dock_tile_view() {
+        ardia_telemetry::counts::count("dock_tile_reclaims");
+        platform::show(shown(), false);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -429,6 +439,51 @@ mod platform {
         }
         let name = NSString::from_str("AppIcon");
         unsafe { msg_send![&*bundle, imageForResource: &*name] }
+    }
+
+    pub fn claim_dock_tile() -> bool {
+        if objc2::MainThreadMarker::new().is_none() {
+            return false;
+        }
+        let Some(engine_dock_icon) = objc2::runtime::AnyClass::get(c"DockIcon") else {
+            return false;
+        };
+        if engine_dock_icon
+            .class_method(sel!(sharedDockIcon))
+            .is_none()
+        {
+            return false;
+        }
+        let _: Option<Retained<AnyObject>> = unsafe { msg_send![engine_dock_icon, sharedDockIcon] };
+        clear_engine_dock_tile_view();
+        true
+    }
+
+    pub fn clear_engine_dock_tile_view() -> bool {
+        if objc2::MainThreadMarker::new().is_none() {
+            return false;
+        }
+        let Some(app) = app() else {
+            return false;
+        };
+        let tile: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, dockTile] };
+        let Some(tile) = tile else {
+            return false;
+        };
+        let view: Option<Retained<AnyObject>> = unsafe { msg_send![&*tile, contentView] };
+        let Some(view) = view else {
+            return false;
+        };
+        let Some(engine_view) = objc2::runtime::AnyClass::get(c"DockTileView") else {
+            return false;
+        };
+        let is_engine_view: Bool = unsafe { msg_send![&*view, isKindOfClass: engine_view] };
+        if !is_engine_view.as_bool() {
+            return false;
+        }
+        let _: () = unsafe { msg_send![&*tile, setContentView: std::ptr::null::<AnyObject>()] };
+        let _: () = unsafe { msg_send![&*tile, display] };
+        true
     }
 
     fn set_app_icon(image: Option<&AnyObject>) {
@@ -795,7 +850,7 @@ mod platform {
         chosen || launched_custom || applied_custom
     }
 
-    pub fn apply(id: &str, chosen: bool) {
+    pub fn show(id: &str, chosen: bool) {
         if id == "default" {
             let launched_custom = LAUNCHED_WITH_CUSTOM_ICON.load(Ordering::Relaxed);
             let applied_custom = APPLIED_CUSTOM_ICON.load(Ordering::Relaxed);
@@ -809,6 +864,10 @@ mod platform {
             set_app_icon(image.as_deref());
             APPLIED_CUSTOM_ICON.store(image.is_some(), Ordering::Relaxed);
         }
+    }
+
+    pub fn apply(id: &str, chosen: bool) {
+        show(id, chosen);
         if !super::changes_the_bundle() {
             return;
         }
@@ -928,6 +987,16 @@ mod platform {
     pub fn on_bundle(_shown: &str) -> Option<&'static str> {
         None
     }
+
+    pub fn claim_dock_tile() -> bool {
+        true
+    }
+
+    pub fn clear_engine_dock_tile_view() -> bool {
+        false
+    }
+
+    pub fn show(_id: &str, _chosen: bool) {}
 
     pub fn bundle_icon_png() -> Option<Vec<u8>> {
         None

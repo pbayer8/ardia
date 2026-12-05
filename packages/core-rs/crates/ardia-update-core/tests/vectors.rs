@@ -874,6 +874,7 @@ fn generate() -> Value {
                 case.version,
                 case.installed,
                 case.kind,
+                Channel::Nightly,
             );
             assert_eq!(
                 result.as_ref().map(|_| ()).map_err(|error| *error),
@@ -922,6 +923,7 @@ fn generate() -> Value {
                 case.published_under,
                 case.cpu,
                 case.current_build,
+                Channel::Nightly,
             );
             assert_eq!(
                 result.as_ref().map(|_| ()).map_err(|error| *error),
@@ -966,6 +968,77 @@ fn generate() -> Value {
         "versions": version_section(),
         "offers": offer_section(),
     })
+}
+
+#[test]
+fn the_stable_channel_refuses_every_signed_nightly_and_changes_nothing_else() {
+    let mut refused = 0;
+    for case in cases() {
+        let (public_key, signature) = sign(&case);
+        let verify = |channel| {
+            verify_linux_update::<Backend>(
+                &public_key,
+                &case.manifest,
+                &signature,
+                case.version,
+                case.installed,
+                case.kind,
+                channel,
+            )
+            .map(|_| ())
+        };
+        let nightly = verify(Channel::Nightly);
+        let stable = verify(Channel::Stable);
+        let refused_as_nightly =
+            nightly.is_ok() && Version::parse(case.version).is_ok_and(|version| version.channel() == Channel::Nightly);
+        if refused_as_nightly {
+            assert_eq!(stable, Err(UpdateError::Channel), "{}", case.name);
+            refused += 1;
+        } else if stable != nightly {
+            assert_eq!(stable, Err(UpdateError::Channel), "{}", case.name);
+            assert_eq!(nightly, Err(UpdateError::NotNewer), "{}", case.name);
+        }
+    }
+    assert!(refused > 0);
+    refused = 0;
+    for case in windows_cases() {
+        let (public_key, signature) = sign_bytes(&case.manifest, &case.signing);
+        let verify = |channel| {
+            verify_windows_update::<Backend>(
+                &public_key,
+                &case.manifest,
+                &signature,
+                case.published_under,
+                case.cpu,
+                case.current_build,
+                channel,
+            )
+            .map(|update| update.version.contains("nightly"))
+        };
+        match (verify(Channel::Nightly), verify(Channel::Stable)) {
+            (Ok(true), stable) => {
+                assert_eq!(stable, Err(UpdateError::Channel), "{}", case.name);
+                refused += 1;
+            }
+            (nightly, Err(UpdateError::Channel)) => {
+                assert_eq!(nightly, Err(UpdateError::NotNewer), "{}", case.name)
+            }
+            (nightly, stable) => assert_eq!(nightly, stable, "{}", case.name),
+        }
+    }
+    assert!(refused > 0);
+    let stable_manifest = windows_full("0.2.48", 60).into_bytes();
+    let (public_key, signature) = sign_bytes(&stable_manifest, &Signing::Release);
+    let stable = verify_windows_update::<Backend>(
+        &public_key,
+        &stable_manifest,
+        &signature,
+        WINDOWS_PUBLISHED_UNDER,
+        WindowsCpu::X64,
+        59,
+        Channel::Stable,
+    );
+    assert_eq!(stable.map(|update| update.build), Ok(60));
 }
 
 #[test]

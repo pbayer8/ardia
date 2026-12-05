@@ -813,6 +813,14 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         }
         let handle = {
             let mut state = self.shared.state.lock();
+            for tab in state
+                .tabs
+                .values_mut()
+                .filter(|tab| tab.window == Some(window))
+            {
+                tab.app_places = false;
+                tab.invalidate_slot_shown();
+            }
             match state.windows.get_mut(&window) {
                 Some(entry) if entry.attached => {
                     entry.attached = false;

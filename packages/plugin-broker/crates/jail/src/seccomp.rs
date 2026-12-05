@@ -19,6 +19,8 @@ const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 const AUDIT_ARCH: u32 = 0xc000_003e;
 
+pub const MAX_INSTRUCTIONS: usize = 4096;
+
 const SET_MODE_FILTER: libc::c_ulong = 1;
 const FILTER_FLAG_TSYNC: libc::c_ulong = 1;
 
@@ -215,10 +217,8 @@ impl Assembler {
             };
             program.push(instruction);
         }
-        if program.len() > 4096 {
-            return Err(sys::invalid(
-                "the seccomp program is over 4096 instructions",
-            ));
+        if program.len() > MAX_INSTRUCTIONS {
+            return Err(too_long());
         }
         Ok(program)
     }
@@ -290,6 +290,10 @@ pub fn compile(filter: &Filter) -> io::Result<Vec<libc::sock_filter>> {
     asm.assemble()
 }
 
+fn too_long() -> io::Error {
+    sys::invalid("the seccomp program is over 4096 instructions")
+}
+
 pub fn to_bytes(program: &[libc::sock_filter]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(program.len() * 8);
     for instruction in program {
@@ -307,6 +311,9 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Vec<libc::sock_filter>> {
             "a seccomp program isn't a whole number of instructions",
         ));
     }
+    if bytes.len() / 8 > MAX_INSTRUCTIONS {
+        return Err(too_long());
+    }
     Ok(bytes
         .as_chunks::<8>()
         .0
@@ -321,9 +328,13 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Vec<libc::sock_filter>> {
 }
 
 pub fn install(program: &[libc::sock_filter], every_thread: bool) -> io::Result<()> {
+    if program.len() > MAX_INSTRUCTIONS {
+        return Err(too_long());
+    }
+    let len = libc::c_ushort::try_from(program.len()).map_err(|_| too_long())?;
     sys::set_no_new_privs()?;
     let header = libc::sock_fprog {
-        len: program.len() as libc::c_ushort,
+        len,
         filter: program.as_ptr() as *mut _,
     };
     let flags = if every_thread { FILTER_FLAG_TSYNC } else { 0 };
@@ -1005,6 +1016,26 @@ mod tests {
         assert_eq!(program.len(), back.len());
         for (a, b) in program.iter().zip(back.iter()) {
             assert_eq!((a.code, a.jt, a.jf, a.k), (b.code, b.jt, b.jf, b.k));
+        }
+    }
+
+    #[test]
+    fn programs_over_the_instruction_limit_never_reach_the_kernel() {
+        let allow = libc::sock_filter {
+            code: RETURN,
+            jt: 0,
+            jf: 0,
+            k: RET_ALLOW,
+        };
+        let longest = vec![allow; MAX_INSTRUCTIONS];
+        assert_eq!(
+            from_bytes(&to_bytes(&longest)).unwrap().len(),
+            MAX_INSTRUCTIONS
+        );
+        for count in [MAX_INSTRUCTIONS + 1, 65_537] {
+            let program = vec![allow; count];
+            assert!(from_bytes(&to_bytes(&program)).is_err(), "{count}");
+            assert!(install(&program, false).is_err(), "{count}");
         }
     }
 }

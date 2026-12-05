@@ -61,6 +61,100 @@ setuid_ready() {
   ! findmnt -n -o OPTIONS --target "$helper" 2>/dev/null | tr , '\n' | grep -qx nosuid
 }
 
+resolved_folder() {
+  local resolved
+  resolved=$(readlink -m -- "$1" 2>/dev/null && printf x) || return 1
+  [[ "$resolved" == *$'\n'x ]] || return 1
+  resolved=${resolved%x}
+  printf '%s' "${resolved%$'\n'}"
+}
+
+same_folder() {
+  local first second
+  [[ "$1" -ef "$2" ]] && return 0
+  first=$(resolved_folder "$1" && printf x) && second=$(resolved_folder "$2" && printf x) || return 1
+  first=${first%x}
+  second=${second%x}
+  [[ -n "$first" && "$first" == "$second" ]]
+}
+
+ascii_trimmed() {
+  local value=$1 space=$' \t\n\v\f\r'
+  while [[ -n "$value" && "$space" == *"${value:0:1}"* ]]; do value=${value:1}; done
+  while [[ -n "$value" && "$space" == *"${value: -1}"* ]]; do value=${value:0:${#value}-1}; done
+  printf '%s' "$value"
+}
+
+gpui_skips_launch() {
+  local name
+  [[ "$1" == -?* ]] || return 1
+  name=${1#-}
+  name=${name#-}
+  case "$name" in
+    headless | headless=* | type | type=*) return 0 ;;
+  esac
+  return 1
+}
+
+earlier_linux_profile() {
+  local config_home=${XDG_CONFIG_HOME:-} app_data_home=${XDG_DATA_HOME:-} named="" wanted="" shell="" argument raw
+  [[ "$config_home" == /* ]] || { [[ -n "${HOME:-}" ]] || return 1; config_home="$HOME/.config"; }
+  [[ -n "$app_data_home" ]] || app_data_home="${HOME:-}/.local/share"
+  for raw in "$@"; do
+    argument=$(ascii_trimmed "$raw")
+    [[ "$argument" == -- ]] && break
+    [[ "$argument" == --user-data-dir || "$argument" == --user-data-dir=* || "$argument" == -user-data-dir || "$argument" == -user-data-dir=* ]] && return 1
+    gpui_skips_launch "$argument" && return 1
+    if [[ "$argument" == --ardia-shell=* ]]; then
+      shell=${argument#--ardia-shell=}
+    elif [[ "$argument" == -ardia-shell=* ]]; then
+      shell=${argument#-ardia-shell=}
+    elif [[ "$argument" == --ardia-shell || "$argument" == -ardia-shell ]]; then
+      shell=""
+    fi
+  done
+  [[ "$shell" == webui ]] && return 1
+  for raw in "$@"; do
+    if [[ -n "$wanted" ]]; then
+      wanted=""
+      if [[ -n "$raw" && "$raw" != --* ]]; then
+        named=$raw
+        continue
+      fi
+    fi
+    [[ "$raw" == -- ]] && break
+    if [[ "$raw" == --data-dir=?* ]]; then
+      named=${raw#--data-dir=}
+    elif [[ "$raw" == --data-dir ]]; then
+      wanted=1
+    fi
+  done
+  if [[ -z "$named" ]]; then
+    for raw in "$@"; do
+      argument=$(ascii_trimmed "$raw")
+      [[ "$argument" == -- ]] && break
+      if [[ "$argument" == --data-dir=* ]]; then
+        named=${argument#--data-dir=}
+      elif [[ "$argument" == -data-dir=* ]]; then
+        named=${argument#-data-dir=}
+      elif [[ "$argument" == --data-dir || "$argument" == -data-dir ]]; then
+        named=""
+      fi
+    done
+  fi
+  if [[ -n "$named" ]]; then
+    same_folder "$named" "$app_data_home/ardia-gpui" || return 1
+  elif [[ -n "${ARDIA_DATA_DIR:-}" ]]; then
+    return 1
+  fi
+  [[ -f "$config_home/ardia/Local State" && ! -L "$config_home/ardia/Local State" ]] || return 1
+  printf '%s' "$config_home/ardia"
+}
+
+if [[ -f "$here/libardia_app.so" ]] && earlier=$(earlier_linux_profile "$@"); then
+  set -- "--user-data-dir=$earlier" "$@"
+fi
+
 if [[ -z "${BREAKPAD_DUMP_LOCATION:-}" ]]; then
   for argument in "$@"; do
     [[ "$argument" == -- ]] && break

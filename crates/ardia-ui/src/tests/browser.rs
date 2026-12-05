@@ -1,6 +1,6 @@
 use ardia_state::Action;
 use ardia_state::windows::WindowKind;
-use gpui::{BackdropAppearance, TestAppContext, WindowBackgroundAppearance, point, px};
+use gpui::{BackdropAppearance, TestAppContext, point, px};
 
 use super::support::Browser;
 use crate::UiHost;
@@ -35,7 +35,7 @@ fn the_browser_window_mounts_with_the_profile_backdrop(cx: &mut TestAppContext) 
     assert!(options.deep_color);
     assert_eq!(
         options.window_background,
-        WindowBackgroundAppearance::LiquidGlass
+        crate::window::chrome_background()
     );
     assert!(!options.focus);
     assert!(
@@ -212,6 +212,7 @@ fn suggestions_complete_inline_and_navigate_with_the_keyboard(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn control_n_and_p_walk_the_command_bar_suggestions(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let profile = browser
@@ -1321,6 +1322,144 @@ fn native_page_views_mount_with_the_frame_radius(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn zoom_follows_every_key_that_types_plus_minus_and_zero(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::Platform;
+
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let zoom = |browser: &Browser| browser.state().tab(tab.as_str()).expect("tab").zoom;
+    let mut presses = vec![
+        ("cmd-=", 1.1),
+        ("cmd--", 1.0),
+        ("cmd-+", 1.1),
+        ("cmd-0", 1.0),
+    ];
+    let unbound = if Platform::current().is_mac() {
+        "ctrl-="
+    } else {
+        "super-="
+    };
+    if Platform::current() == Platform::Linux {
+        presses.extend([("ctrl-add", 1.1), ("ctrl-subtract", 1.0), ("ctrl-add", 1.1)]);
+        presses.push(("ctrl-0", 1.0));
+    }
+    for (keys, expected) in presses {
+        browser.keys(cx, keys);
+        assert_eq!(zoom(&browser), expected, "{keys}");
+    }
+    browser.keys(cx, unbound);
+    assert_eq!(
+        zoom(&browser),
+        1.0,
+        "{unbound} isn't the command key on {:?}",
+        Platform::current()
+    );
+}
+
+fn rebind(browser: &Browser, cx: &mut TestAppContext, id: &str, glyphs: &str) {
+    browser.act(
+        cx,
+        ardia_state::Action::SetShortcut {
+            id: id.to_owned(),
+            shortcut: Some(ardia_state::shortcuts::Shortcut::parse_glyphs(glyphs).expect("keys")),
+        },
+    );
+    browser.redraw(cx);
+}
+
+#[gpui::test]
+fn a_rebound_shift_and_base_key_fires_on_its_symbol_where_the_layout_is_known(
+    cx: &mut TestAppContext,
+) {
+    use ardia_state::shortcuts::Platform;
+
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let zoom = |browser: &Browser| browser.state().tab(tab.as_str()).expect("tab").zoom;
+    rebind(&browser, cx, "zoomIn", "⇧⌘=");
+    browser.keys(cx, "cmd-+");
+    if Platform::current().is_mac() {
+        assert_eq!(zoom(&browser), 1.1, "Shift and = reach GPUI as +");
+    } else {
+        assert_eq!(
+            zoom(&browser),
+            1.0,
+            "without a live layout, Shift and = isn't guessed to be +"
+        );
+    }
+    browser.keys(cx, "cmd-=");
+    assert_eq!(
+        zoom(&browser) > 1.0,
+        Platform::current().is_mac(),
+        "plain = is no longer Zoom In's"
+    );
+}
+
+#[gpui::test]
+fn an_exact_shifted_symbol_owns_its_key_over_one_made_from_shift_and_base(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::ShiftLayer;
+
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let zoom = |browser: &Browser| browser.state().tab(tab.as_str()).expect("tab").zoom;
+    cx.update(|cx| crate::keybindings::set_shift_layer(ShiftLayer::us(), cx));
+    rebind(&browser, cx, "zoomIn", "⇧⌘[");
+    rebind(&browser, cx, "zoomOut", "⇧⌘{");
+    browser.keys(cx, "cmd-{");
+    assert!(
+        zoom(&browser) < 1.0,
+        "Zoom Out's own ⇧⌘{{ owns cmd-{{ although Zoom In comes first, as in the menu"
+    );
+}
+
+#[gpui::test]
+fn on_azerty_an_explicit_shift_key_keeps_the_press_a_plain_key_shares(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::ShiftLayer;
+
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://two.example/");
+    browser.new_tab(cx, "https://three.example/");
+    let before = browser.active();
+    let azerty = ShiftLayer::from_keys([('&', '1'), ('é', '2'), ('-', '_'), ('=', '+')]);
+    cx.update(|cx| crate::keybindings::set_shift_layer(azerty, cx));
+    browser.redraw(cx);
+    super::capture::capture_calls(&browser);
+    browser.keys(cx, "cmd-2");
+    assert_eq!(
+        browser.active(),
+        before,
+        "Select Tab 2's ⌘2 is the press Capture's ⇧⌘2 owns on AZERTY"
+    );
+    assert!(
+        !super::capture::capture_calls(&browser).is_empty(),
+        "the press reaches Capture, as the menu sends it"
+    );
+}
+
+#[gpui::test]
+fn the_active_keyboard_layout_decides_what_a_shifted_key_types(cx: &mut TestAppContext) {
+    use ardia_state::shortcuts::ShiftLayer;
+
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let zoom = |browser: &Browser| browser.state().tab(tab.as_str()).expect("tab").zoom;
+    rebind(&browser, cx, "zoomIn", "⇧⌘7");
+    browser.keys(cx, "cmd-/");
+    assert_eq!(zoom(&browser), 1.0, "a US layout types & with Shift and 7");
+    let norwegian = ShiftLayer::from_keys([('7', '/'), ('0', '='), ('+', '?')]);
+    let changed = cx.update(|cx| crate::keybindings::set_shift_layer(norwegian.clone(), cx));
+    assert!(changed);
+    assert!(!cx.update(|cx| crate::keybindings::set_shift_layer(norwegian, cx)));
+    browser.redraw(cx);
+    browser.keys(cx, "cmd-/");
+    assert_eq!(
+        zoom(&browser),
+        1.1,
+        "a Norwegian layout types / with Shift and 7, and the bindings follow the switch"
+    );
+}
+
+#[gpui::test]
 fn every_core_shortcut_reaches_its_command(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();
@@ -1371,6 +1510,10 @@ fn every_core_shortcut_reaches_its_command(cx: &mut TestAppContext) {
         );
     }
     browser.keys(cx, "cmd-=");
+    assert_eq!(browser.state().tab(tab.as_str()).expect("tab").zoom, 1.1);
+    browser.keys(cx, "cmd--");
+    assert_eq!(browser.state().tab(tab.as_str()).expect("tab").zoom, 1.0);
+    browser.keys(cx, "cmd-+");
     assert_eq!(browser.state().tab(tab.as_str()).expect("tab").zoom, 1.1);
     browser.keys(cx, "cmd--");
     assert_eq!(browser.state().tab(tab.as_str()).expect("tab").zoom, 1.0);

@@ -112,7 +112,11 @@ impl AppCoordinator {
         self.note_download_for_hooks(&download);
     }
 
-    fn resolve_webkit_download_folder(&self, engine_profile: &str, answer: downloads::Answer) {
+    pub(crate) fn resolve_webkit_download_folder(
+        &self,
+        engine_profile: &str,
+        answer: downloads::Answer,
+    ) {
         let (Some(engine), Some(dir)) = (
             self.engine(),
             self.service_dir_for_engine_profile(engine_profile),

@@ -24,9 +24,16 @@ class ScriptletReviewTest {
 
     @Test
     fun anIndentedDirectiveLongerThanTheLineCapStillOpensItsBlock() {
-        val list = FilterParser.parse(" !#if env_firefox" + " ".repeat(16_384) + "\n$rule\n!#endif\nafter.example##+js(trusted-ra, a.b, 0, x)", "ublock-filters")
-        assertTrue(list.scriptlets.bodies("example.com").isEmpty())
-        assertEquals(1, list.scriptlets.bodies("after.example").size)
+        for (indent in listOf(" ", " ".repeat(257))) {
+            val list = FilterParser.parse("$indent!#if env_firefox" + " ".repeat(16_384) + "\n$rule\n!#endif\nafter.example##+js(trusted-ra, a.b, 0, x)", "ublock-filters")
+            assertTrue(list.scriptlets.bodies("example.com").isEmpty())
+            assertEquals(1, list.scriptlets.bodies("after.example").size)
+        }
+        val indentedPastTheCap = FilterParser.parse(" ".repeat(16_384) + "!#if env_chromium\n$rule\n!#endif", "ublock-filters")
+        assertTrue(indentedPastTheCap.scriptlets.bodies("example.com").isEmpty())
+        val atTheCap = " !#if env_chromium".padEnd(16_384) + "\r\n!#else\r\n$rule\r\n!#endif"
+        assertTrue(FilterParser.parse(atTheCap, "ublock-filters").scriptlets.bodies("example.com").isEmpty())
+        assertTrue(FilterParser.parse(atTheCap.reader().buffered(), "ublock-filters").scriptlets.bodies("example.com").isEmpty())
     }
 
     @Test
@@ -121,7 +128,7 @@ class ScriptletReviewTest {
             val file = File(directory.file, "ublock-filters.bin")
             CompiledListFile.write(file, FilterParser.parse(rule, "ublock-filters"), 1, 2)
             val bytes = file.readBytes()
-            for (earlier in listOf(5, 6)) {
+            for (earlier in listOf(5, 6, 7, 8)) {
                 val payload = bytes.copyOf(bytes.size - 8)
                 java.nio.ByteBuffer.wrap(payload).putInt(4, earlier)
                 val crc = java.util.zip.CRC32().apply { update(payload) }.value

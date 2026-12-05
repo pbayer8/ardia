@@ -473,8 +473,14 @@ impl FolderState {
         }
     }
 
-    fn step(mut self, open: bool) -> Self {
+    fn step(mut self, open: bool, still: bool) -> Self {
         let to = if open { 1.0 } else { 0.0 };
+        if still {
+            self.progress = to;
+            self.wants_open = Some(open);
+            self.motion = None;
+            return self;
+        }
         match self.wants_open {
             None => {
                 self.progress = to;
@@ -557,14 +563,15 @@ impl Element for FolderArt {
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         let open = self.open;
         let Some(id) = id else {
             return if open { 1.0 } else { 0.0 };
         };
+        let still = cx.reduce_motion();
         let state = window.with_element_state(id, |state: Option<FolderState>, _| {
-            let next = state.unwrap_or_default().step(open);
+            let next = state.unwrap_or_default().step(open, still);
             (next, next)
         });
         if state.motion.is_some() {
@@ -690,10 +697,10 @@ mod tests {
 
     #[test]
     fn a_folder_state_snaps_first_then_moves() {
-        let first = FolderState::default().step(true);
+        let first = FolderState::default().step(true, false);
         assert!(first.motion.is_none());
         assert_eq!(first.now(), 1.0);
-        let closing = first.step(false);
+        let closing = first.step(false, false);
         assert!(closing.motion.is_some());
         assert_eq!(closing.progress, 0.0);
     }

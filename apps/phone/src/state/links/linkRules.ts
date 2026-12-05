@@ -70,9 +70,9 @@ export function linkAction(link: IncomingLink, state: LinkState): LinkAction {
   }
 }
 
-export type Cover = "tray" | "voice" | "sheet" | "settings" | "pageMenu" | "reader" | "find";
+export type Cover = "tray" | "voice" | "sheet" | "settings" | "library" | "pageMenu" | "reader" | "find";
 
-export const ALL_COVERS: readonly Cover[] = ["tray", "voice", "sheet", "settings", "pageMenu", "reader", "find"];
+export const ALL_COVERS: readonly Cover[] = ["tray", "voice", "sheet", "settings", "library", "pageMenu", "reader", "find"];
 
 export function coversToClose(action: LinkAction): readonly Cover[] {
   switch (action.kind) {

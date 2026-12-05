@@ -1,8 +1,8 @@
 import { AppState, PlatformColor } from "react-native";
-import { Form, Section, Text, Toggle } from "@expo/ui/swift-ui";
+import { Button, Form, Section, Text, Toggle } from "@expo/ui/swift-ui";
 import { navigationBarTitleDisplayMode, navigationTitle, tint } from "@expo/ui/swift-ui/modifiers";
-import { passwordsCopy, passwordsReadyLine } from "../../lib/passwords";
-import { refreshPasswords, setPasswordsFill, usePasswords } from "../../state/settings/passwords";
+import { neverSavedLine, passwordsCopy, passwordsReadyLine } from "../../lib/passwords";
+import { clearNeverSavedSites, refreshPasswords, setPasswordsFill, setPasswordsOfferToSave, usePasswords } from "../../state/settings/passwords";
 import { contentMargins, modifierList, neverBounces, settingsChrome, settingsLayout, settingsSwitchStyle } from "../ui";
 import { ExpoRowText } from "./ExpoRowLabel";
 import { useWhenOpened } from "./settingsOpened";
@@ -25,6 +25,14 @@ export function ExpoPasswordsPage() {
           <Toggle isOn={state.providerEnabled} onIsOnChange={(on) => void setPasswordsFill(on)} modifiers={modifierList(settingsSwitchStyle())}>
             <ExpoRowText title={COPY.autofill} description={passwordsReadyLine(state)} />
           </Toggle>
+        </Section>
+      ) : null}
+      {state?.supported && state.providerEnabled ? (
+        <Section footer={<Text>{[COPY.offerToSaveFooter, neverSavedLine(state.neverSaved)].filter(Boolean).join(" ")}</Text>}>
+          <Toggle isOn={state.offersToSave === true} onIsOnChange={(on) => void setPasswordsOfferToSave(on)} modifiers={modifierList(settingsSwitchStyle())}>
+            <ExpoRowText title={COPY.offerToSave} />
+          </Toggle>
+          {state.neverSaved ? <Button label={COPY.clearNeverSaved} onPress={() => void clearNeverSavedSites()} /> : null}
         </Section>
       ) : null}
     </Form>

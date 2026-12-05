@@ -111,6 +111,7 @@ impl Render for ToolbarStripView {
         let place = ToolbarPlace {
             position: self.position,
             button: 28.0,
+            button_radius: 7.0,
             pill: p.toolbar_hover,
             ink: p.icon,
         };

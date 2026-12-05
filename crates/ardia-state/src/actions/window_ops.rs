@@ -1,5 +1,51 @@
 use super::*;
 
+fn is_webui_candidate(url: &str) -> bool {
+    let prefix = |p: &str| {
+        url.len() >= p.len()
+            && url.is_char_boundary(p.len())
+            && url[..p.len()].eq_ignore_ascii_case(p)
+    };
+    prefix("ardia:") || prefix("chrome:") || prefix("about:") || prefix("view-source:")
+}
+
+pub(crate) fn history_entry_for_home<'a>(
+    history: &'a crate::history::History,
+    home: &str,
+) -> Option<&'a crate::history::HistoryEntry> {
+    if let Some(entry) = history.get(home) {
+        return Some(entry);
+    }
+    let stripped = home.split_once('#').map_or(home, |(page, _)| page);
+    if stripped != home
+        && let Some(entry) = history.get(stripped)
+    {
+        return Some(entry);
+    }
+    if is_webui_candidate(stripped) {
+        let app = crate::omnibox::url::to_app_url(stripped);
+        if app != stripped
+            && let Some(entry) = history.get(&app)
+        {
+            return Some(entry);
+        }
+        let engine = crate::omnibox::url::to_engine_url(&app);
+        if engine != app
+            && engine != stripped
+            && let Some(entry) = history.get(&engine)
+        {
+            return Some(entry);
+        }
+        return history
+            .entries()
+            .find(|e| crate::tabs::same_page_key(&e.url, home));
+    }
+    let home_key = stripped.strip_suffix('/').unwrap_or(stripped);
+    history
+        .entries()
+        .find(|e| e.url.starts_with(home_key) && crate::tabs::same_page_key(&e.url, home))
+}
+
 pub(crate) fn parked_tab_snapshot(
     settings: &crate::settings::Settings,
     history: Option<&crate::history::History>,
@@ -12,12 +58,7 @@ pub(crate) fn parked_tab_snapshot(
         pin_homes::away_from_home(tab) && pin_homes::reopens_at_pinned_url(settings, tab)
     });
     if let Some(home) = home {
-        let seen = history.and_then(|h| {
-            h.get(home).or_else(|| {
-                h.entries()
-                    .find(|e| crate::tabs::same_page_key(&e.url, home))
-            })
-        });
+        let seen = history.and_then(|h| history_entry_for_home(h, home));
         snapshot.url = home.to_owned();
         if let Some(seen) = seen {
             snapshot.title = seen.title.clone();
@@ -90,12 +131,42 @@ impl Tx<'_> {
         w: &BrowserWindow,
         keeps_last: bool,
     ) -> Option<ClosedWindow> {
+        let group_index = groups::group_index_arc(&self.s.groups);
+        let shares = crate::tab_share::shares_tabs(self.s) && w.kind == WindowKind::Main;
+        let other_shared: HashSet<(&ProfileId, &str)> = if shares {
+            self.s
+                .tabs
+                .values()
+                .filter(|x| {
+                    x.window_id != w.id
+                        && self
+                            .s
+                            .windows
+                            .get(&x.window_id)
+                            .is_some_and(|other| other.kind == WindowKind::Main)
+                })
+                .map(|x| (&x.profile_id, x.pin_key()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let regular: Vec<Arc<Tab>> = w
             .tab_ids
             .iter()
             .filter_map(|t| self.s.tabs.get(t))
-            .filter(|t| !t.history_transient() && !self.s.in_pinned_container(t.id.as_str()))
-            .filter(|t| !crate::tab_share::shared_elsewhere(self.s, t))
+            .filter(|t| !t.history_transient() && !t.is_pinned() && !group_index.pinned.contains(&t.id))
+            .filter(|t| {
+                if t.window_id != w.id {
+                    !crate::tab_share::shared_elsewhere(self.s, t)
+                } else {
+                    !(shares
+                        && !other_shared.is_empty()
+                        && !t.url.is_empty()
+                        && t.live_item.is_none()
+                        && !t.live.peek
+                        && other_shared.contains(&(&t.profile_id, t.pin_key())))
+                }
+            })
             .cloned()
             .collect();
         let keeps = keeps_last
@@ -109,7 +180,12 @@ impl Tx<'_> {
             return None;
         }
         let active: HashSet<&TabId> = w.active_tab_ids.values().collect();
-        let index_of = |id: &TabId| regular.iter().position(|t| t.id == *id);
+        let regular_index: HashMap<&TabId, usize> = regular
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (&t.id, i))
+            .collect();
+        let index_of = |id: &TabId| regular_index.get(id).copied();
         let groups = self
             .s
             .groups
@@ -230,9 +306,14 @@ impl Tx<'_> {
         }
         let mut all: Vec<TabId> = w.tab_ids.clone();
         all.extend(w.chrome.peek.as_ref().map(|p| p.tab_id.clone()));
-        let tabs = Arc::make_mut(&mut self.s.tabs);
-        for id in &all {
-            tabs.shift_remove(id);
+        if all.len() > 8 {
+            let gone: HashSet<&TabId> = all.iter().collect();
+            Arc::make_mut(&mut self.s.tabs).retain(|id, _| !gone.contains(id));
+        } else {
+            let tabs = Arc::make_mut(&mut self.s.tabs);
+            for id in &all {
+                tabs.shift_remove(id);
+            }
         }
         for id in &all {
             self.note_tab(id, Topics::TABS, false);
@@ -1057,6 +1138,12 @@ impl Tx<'_> {
         }
         if &w.profile_id != profile {
             self.leave_profile_chrome(window, profile);
+        }
+        if !w.kind.has_tabs() {
+            if let Some(w) = self.window_mut(window) {
+                w.profile_id = profile.clone();
+            }
+            return Ok(());
         }
         if w.kind == WindowKind::Main {
             let adopted = self.adopt_parked_pins(window, profile);

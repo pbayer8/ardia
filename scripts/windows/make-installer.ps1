@@ -2,7 +2,8 @@ param(
   [Parameter(Mandatory = $true)][string]$Source,
   [Parameter(Mandatory = $true)][string]$Out,
   [Parameter(Mandatory = $true)][ValidateSet("x64", "arm64")][string]$Cpu,
-  [string]$Version = ""
+  [string]$Version = "",
+  [switch]$FastCompression
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,7 +59,10 @@ try {
   $manifest = Join-Path $scratch $GpuiLayout.Manifest
   Write-GpuiManifest $sourceRoot $manifest
   Write-Host "make-installer: GPUI ships $(@(Get-Content -LiteralPath $manifest | Where-Object { $_ }).Count) files of its own, listed in $($GpuiLayout.Manifest)"
-  & $iscc "/Q" "/DSource=$sourceRoot" "/DOut=$outRoot" "/DCpu=$Cpu" "/DAllowed=$($allowed[$Cpu])" "/DVersion=$Version" "/DIcon=$icon" "/DRetiredList=$retired" "/DKeptList=$kept" "/DShellManifest=$manifest" $script
+  $isccArgs = @("/Q", "/DSource=$sourceRoot", "/DOut=$outRoot", "/DCpu=$Cpu", "/DAllowed=$($allowed[$Cpu])", "/DVersion=$Version", "/DIcon=$icon", "/DRetiredList=$retired", "/DKeptList=$kept", "/DShellManifest=$manifest")
+  if ($FastCompression) { $isccArgs += "/DCompressionLevel=lzma2/fast" }
+  $isccArgs += $script
+  & $iscc @isccArgs
   if ($LASTEXITCODE -ne 0) { throw "ISCC exited with $LASTEXITCODE" }
   $setup = Join-Path $outRoot "Ardia-Setup-$Cpu.exe"
   if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "ISCC wrote no $setup" }

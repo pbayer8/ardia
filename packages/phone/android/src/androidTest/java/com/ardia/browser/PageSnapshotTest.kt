@@ -47,10 +47,10 @@ class PageSnapshotTest {
                 FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, activity.container.height / 2),
             )
         }
-        val picture = snapshot()
-        assertNotNull(picture)
-        assertShowsTheTop(picture!!)
-        assertEquals(CaptureRoute.ViewDraw, onMain { (page as WebViewPage).lastCaptureRoute })
+        val capture = harness.onMainSuspending { page.snapshot(300) }
+        assertNotNull(capture)
+        assertShowsTheTop(capture!!.bitmap)
+        assertEquals(CaptureRoute.ViewDraw, capture.route)
     }
 
     @Test
@@ -80,7 +80,7 @@ class PageSnapshotTest {
         }
     }
 
-    private fun snapshot(): Bitmap? = harness.onMainSuspending { page.snapshot(300) }
+    private fun snapshot(): Bitmap? = harness.onMainSuspending { page.snapshot(300) }?.bitmap
 
     private fun showsTheTop(picture: Bitmap): Boolean =
         isGreen(picture.getPixel(picture.width / 2, picture.height / 25)) && isRed(picture.getPixel(picture.width / 2, picture.height * 3 / 5))

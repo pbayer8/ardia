@@ -131,6 +131,8 @@ mod macos {
         own_window_presents_native_view_motion_with_the_transaction();
         own_window_shows_fading_materials_at_their_own_alpha();
         own_window_fades_a_material_and_its_content_as_one_layer();
+        an_unfocused_dark_window_hides_what_is_behind_it();
+        a_bare_system_region_follows_its_window_into_dark_without_a_redraw();
         a_frame_without_the_fade_hides_its_layer_while_a_later_fade_waits();
         own_window_keeps_material_changes_for_the_frame_that_presents_them();
         a_parked_window_awaits_no_presentation();
@@ -3623,6 +3625,191 @@ mod macos {
         );
 
         let _ = (under_shot.height, rest_shot.width);
+        drop(window);
+        run_main_queue(0.2);
+    }
+
+    fn composite_effect_view(
+        content_view: *mut AnyObject,
+        width: usize,
+        height: usize,
+    ) -> Composite {
+        let effects: Vec<*mut AnyObject> = subviews(content_view)
+            .into_iter()
+            .filter(|view| class_name(*view) == "GPUIVisualEffectView")
+            .collect();
+        assert_eq!(effects.len(), 1, "one effect view");
+        unsafe {
+            let layer: *mut AnyObject = msg_send![effects[0], layer];
+            let copy = mirror_layer_tree(layer);
+            let _: () = msg_send![copy, setAnchorPoint: Point { x: 0.5, y: 0.5 }];
+            let _: () = msg_send![
+                copy,
+                setPosition: Point {
+                    x: width as f64 / 2.,
+                    y: height as f64 / 2.,
+                }
+            ];
+            composite_layer_tree(copy, width, height)
+        }
+    }
+
+    fn set_window_appearance(ns_window: *mut AnyObject, name: &CStr) {
+        unsafe {
+            let appearance: *mut AnyObject =
+                msg_send![class!(NSAppearance), appearanceNamed: &*ns_string(name)];
+            assert!(!appearance.is_null(), "{name:?} is an appearance");
+            let _: () = msg_send![ns_window, setAppearance: appearance];
+        }
+    }
+
+    fn a_bare_system_region_follows_its_window_into_dark_without_a_redraw() {
+        const WIDTH: usize = 200;
+        const HEIGHT: usize = 300;
+        let platform = MacPlatform::new_attached();
+        let handle = WindowHandle::<Blank>::new(WindowId::from(94)).into();
+        let window = platform
+            .open_window(handle, window_params(None))
+            .expect("a GPUI window of its own");
+        let ns_window = gpui_ns_window(&*window);
+        let is_key: Bool = unsafe { msg_send![ns_window, isKeyWindow] };
+        assert!(!is_key.as_bool(), "the test process never activates");
+        let content_view: *mut AnyObject = unsafe { msg_send![ns_window, contentView] };
+        let scale = window.scale_factor();
+        set_window_appearance(ns_window, c"NSAppearanceNameAqua");
+        let bare = VisualEffectRegion {
+            state: VisualEffectState::FollowsWindowActiveState,
+            appearance: BackdropAppearance::System,
+            layers: None,
+            corner_radii: gpui::Corners::all(ScaledPixels(0.)),
+            ..material_region(
+                scaled(
+                    100. * scale,
+                    100. * scale,
+                    WIDTH as f32 * scale,
+                    HEIGHT as f32 * scale,
+                ),
+                1.,
+            )
+        };
+        let mut scene = Scene::default();
+        scene.insert_visual_effect(bare);
+        scene.finish();
+        assert!(window.draw(&scene));
+        let settle = || {
+            run_main_queue(0.15);
+            unsafe {
+                let _: () = msg_send![ns_window, displayIfNeeded];
+            }
+            run_main_queue(0.05);
+            composite_effect_view(content_view, WIDTH, HEIGHT).at(WIDTH / 2, HEIGHT / 2)
+        };
+        let light = settle();
+        assert!(
+            light[3] >= 0.999 && light[0] > 0.5,
+            "a light window shows the opaque light material: {light:?}"
+        );
+        set_window_appearance(ns_window, c"NSAppearanceNameDarkAqua");
+        let dark = settle();
+        assert!(
+            dark[3] >= 0.999,
+            "turning dark without a redraw covers what is behind the region: {dark:?}"
+        );
+        assert!(dark[0] < 0.5, "and shows the dark material: {dark:?}");
+        set_window_appearance(ns_window, c"NSAppearanceNameAqua");
+        let light_again = settle();
+        assert!(
+            light_again[3] >= 0.999 && light_again[0] > 0.5,
+            "back in light, no dark backing is left over: {light_again:?}"
+        );
+        drop(window);
+        run_main_queue(0.2);
+    }
+
+    fn an_unfocused_dark_window_hides_what_is_behind_it() {
+        let platform = MacPlatform::new_attached();
+        let handle = WindowHandle::<Blank>::new(WindowId::from(93)).into();
+        let window = platform
+            .open_window(handle, window_params(None))
+            .expect("a GPUI window of its own");
+        let ns_window = gpui_ns_window(&*window);
+        let is_key: Bool = unsafe { msg_send![ns_window, isKeyWindow] };
+        assert!(!is_key.as_bool(), "the test process never activates");
+        let content_view: *mut AnyObject = unsafe { msg_send![ns_window, contentView] };
+        let frame_view: *mut AnyObject = unsafe { msg_send![content_view, superview] };
+        let root: *mut AnyObject = unsafe { msg_send![frame_view, layer] };
+        let scale = window.scale_factor();
+        window.set_background_appearance(WindowBackgroundAppearance::LiquidGlass);
+        let dark = BackdropLayerSpec::default();
+        assert_eq!(dark.appearance, BackdropAppearance::Dark);
+        window.set_backdrop_layer(Some(dark));
+        const FLOATING_WIDTH: usize = 200;
+        const FLOATING_HEIGHT: usize = 400;
+        const FLOATING_RADIUS: f32 = 24.;
+        let floating = VisualEffectRegion {
+            state: VisualEffectState::FollowsWindowActiveState,
+            corner_radii: gpui::Corners::all(ScaledPixels(FLOATING_RADIUS * scale)),
+            ..material_region(
+                scaled(
+                    500. * scale,
+                    100. * scale,
+                    FLOATING_WIDTH as f32 * scale,
+                    FLOATING_HEIGHT as f32 * scale,
+                ),
+                1.,
+            )
+        };
+        let draw = || {
+            let mut scene = Scene::default();
+            scene.insert_visual_effect(floating.clone());
+            scene.finish();
+            assert!(window.draw(&scene));
+            run_main_queue(0.15);
+            unsafe {
+                let _: () = msg_send![ns_window, displayIfNeeded];
+            }
+        };
+        let floating_alone =
+            || composite_effect_view(content_view, FLOATING_WIDTH, FLOATING_HEIGHT);
+        let sidebar_alpha =
+            || composite_layer_tree(mirror_layer_tree(root), 800, 600).at(150, 300)[3];
+        let floating_center = (FLOATING_WIDTH / 2, FLOATING_HEIGHT / 2);
+        let floating_corner = (1, 1);
+        let check = |covers: bool, look: &str| {
+            draw();
+            let sidebar = sidebar_alpha();
+            let shot = floating_alone();
+            let center = shot.at(floating_center.0, floating_center.1)[3];
+            let corner = shot.at(floating_corner.0, floating_corner.1)[3];
+            if covers {
+                assert!(
+                    sidebar >= 0.999,
+                    "{look}: the sidebar covers what is behind it without a blur: alpha {sidebar}"
+                );
+                assert!(
+                    center >= 0.999,
+                    "{look}: the floating sidebar on its own covers what is behind it: alpha {center}"
+                );
+            } else {
+                assert!(
+                    sidebar < 0.99,
+                    "{look}: the sidebar is left to the live blur: alpha {sidebar}"
+                );
+                assert!(
+                    center < 0.99,
+                    "{look}: the floating sidebar is left to the live blur: alpha {center}"
+                );
+            }
+            assert!(
+                corner <= 0.01,
+                "{look}: the floating sidebar's rounded corner stays clear: alpha {corner}"
+            );
+        };
+        check(true, "unfocused");
+        window.set_keeps_key_appearance(true);
+        check(false, "keeping the key look");
+        window.set_keeps_key_appearance(false);
+        check(true, "unfocused again");
         drop(window);
         run_main_queue(0.2);
     }

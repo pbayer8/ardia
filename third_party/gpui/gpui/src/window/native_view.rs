@@ -94,6 +94,7 @@ pub(crate) struct NativeViewState {
     focus_handle: FocusHandle,
     background: Cell<Hsla>,
     scales_by_layer: Cell<bool>,
+    round_visible_clip: Cell<bool>,
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
@@ -137,6 +138,7 @@ impl NativeView {
             focus_handle: cx.focus_handle(),
             background: Cell::new(Hsla::transparent_black()),
             scales_by_layer: Cell::new(false),
+            round_visible_clip: Cell::new(false),
             shown_hitbox: Cell::new(None),
             corner_radii: Cell::new(Corners::default()),
             hole_radii: Cell::new(Corners::default()),
@@ -177,6 +179,11 @@ impl NativeView {
     #[allow(missing_docs)]
     pub fn set_scales_by_layer(&self, on: bool) {
         self.0.scales_by_layer.set(on);
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_round_visible_clip(&self, on: bool) {
+        self.0.round_visible_clip.set(on);
     }
 
     /// Makes key bindings for `A` apply before the view sees the key.
@@ -330,17 +337,23 @@ impl Element for NativeViewElement {
                     (bounds, bounds.size, 1., unscaled)
                 }
             };
+        let round_visible_clip =
+            self.0.0.round_visible_clip.get() && scale == 1. && axis_scale == unscaled;
         let content_mask = ContentMask {
-            bounds: window.cover_bounds(hitbox.content_mask.bounds),
+            bounds: if round_visible_clip {
+                window.snap_bounds(hitbox.content_mask.bounds)
+            } else {
+                window.cover_bounds(hitbox.content_mask.bounds)
+            },
         };
         let opacity = window.element_opacity();
         let hole_scale = window.scale_factor() * scale * axis_scale.x.min(axis_scale.y);
-        let hole_corner_radii = self
-            .0
-            .0
-            .hole_radii
-            .get()
-            .map(|radius| ScaledPixels((radius.0 * hole_scale).max(0.)));
+        let radii = if round_visible_clip {
+            self.0.0.corner_radii.get()
+        } else {
+            self.0.0.hole_radii.get()
+        };
+        let hole_corner_radii = radii.map(|radius| ScaledPixels((radius.0 * hole_scale).max(0.)));
         window.next_frame.scene.insert_primitive(PaintNativeView {
             order: 0,
             id,
@@ -359,6 +372,7 @@ impl Element for NativeViewElement {
             },
             hole_corner_radii,
             exterior_hole: false,
+            round_visible_clip,
         });
     }
 }
@@ -484,7 +498,18 @@ impl Window {
                 .as_ref()
                 .map(|state| state.corner_radii.get())
                 .unwrap_or_default();
-            let contains = if native_view.is_transformed() {
+            let contains = if native_view.round_visible_clip {
+                rounded_bounds_contain(
+                    to_logical(
+                        native_view
+                            .bounds
+                            .intersect(&native_view.content_mask.bounds),
+                        self.scale_factor(),
+                    ),
+                    radii,
+                    position,
+                )
+            } else if native_view.is_transformed() {
                 let (frame, position) = untransformed(native_view, self.scale_factor(), position);
                 rounded_bounds_contain(frame, radii, position)
             } else {

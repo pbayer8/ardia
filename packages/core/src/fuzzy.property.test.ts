@@ -55,3 +55,43 @@ test("an actions list edited in place is read again", () => {
   actions.length = 1;
   same("close tab");
 });
+
+test("a keywords array edited in place is read again", () => {
+  const keywords = ["shut"];
+  const actions: ActionCandidate[] = [
+    { id: "reload", title: "Reload", keywords },
+    { id: "close", title: "Close Tab" },
+  ];
+  const same = (query: string) => assert.deepStrictEqual(matchActions(query, actions), reference.matchActions(query, actions), query);
+  same("shut");
+  keywords[0] = "quit";
+  same("quit");
+  same("shut");
+  keywords.push("refresh page");
+  same("refresh");
+  keywords.splice(0, 1, "close window");
+  same("close");
+  same("quit");
+  keywords.length = 0;
+  same("refresh");
+  same("reload");
+  assert.deepStrictEqual(matchActions("refresh", actions), []);
+});
+
+test("unusual limits slice exactly as the reference does", () => {
+  const actions: ActionCandidate[] = ["Tab", "New Tab", "Close Tab", "Tab Search", "Pin Tab", "Move Tab to Top", "Duplicate Tab", "Tabs Overview"].map((title, i) => ({ id: `t${i}`, title, ...(i % 3 ? {} : { keywords: ["tab strip"] }) }));
+  const limits = [0, -0, -1, -3, -100, 0.5, 1.5, 2.7, -0.5, -1.5, Infinity, -Infinity, NaN, 1, 3, 100];
+  for (const query of ["tab", "ta", "close tab", "tb", "zzz"]) {
+    for (const limit of limits) {
+      const want = reference.matchActions(query, actions, limit);
+      assert.deepStrictEqual(matchActions(query, actions, limit), want, `query ${query} limit ${limit}`);
+      assert.deepStrictEqual(matchActions(query, actions, limit), want, `query ${query} limit ${limit} warm`);
+    }
+    assert.deepStrictEqual(matchActions(query, actions), reference.matchActions(query, actions), `query ${query} default limit`);
+  }
+  assert.equal(matchActions("tab", actions, 0).length, 0);
+  assert.equal(matchActions("tab", actions, NaN).length, 0);
+  assert.equal(matchActions("tab", actions, 2.7).length, 2);
+  assert.equal(matchActions("tab", actions, Infinity).length, actions.length);
+  assert.equal(matchActions("tab", actions, -1).length, actions.length - 1);
+});

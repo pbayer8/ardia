@@ -1,0 +1,155 @@
+name: Rust build environment
+description: Restores Cargo cache, sets up Rust toolchain, optional Linux dev packages with lld, macOS Metal toolchain, cargo-nextest, and cached source timestamps.
+inputs:
+  cache_prefix:
+    required: true
+  lock_hash:
+    required: true
+  cache_path:
+    default: |
+      ~/.cargo/registry/index
+      ~/.cargo/registry/cache
+      ~/.cargo/git/db
+      target
+  components:
+    default: ""
+  target:
+    default: ""
+  toolchain:
+    default: ""
+  nextest:
+    default: "false"
+  linux_packages:
+    default: "false"
+  use_lld:
+    default: "false"
+  metal:
+    default: "false"
+  restore_times:
+    default: "true"
+  times_file:
+    default: "target/gpui-source-times.json"
+outputs:
+  cache_hit:
+    value: ${{ steps.cache.outputs.cache-hit }}
+  matched_key:
+    value: ${{ steps.cache.outputs.cache-matched-key }}
+  xcode_build:
+    value: ${{ steps.xcode.outputs.build }}
+  key_prefix:
+    value: ${{ steps.key.outputs.prefix }}
+runs:
+  using: composite
+  steps:
+    - id: xcode
+      if: runner.os == 'macOS'
+      shell: bash
+      run: scripts/ci/xcode-cache-build.sh
+    - id: key
+      shell: bash
+      env:
+        PREFIX: ${{ inputs.cache_prefix }}
+        XCODE: ${{ steps.xcode.outputs.build }}
+        LOCK: ${{ inputs.lock_hash }}
+      run: |
+        if [ -n "$XCODE" ]; then
+          echo "prefix=${PREFIX}-${XCODE}-${LOCK}" >> "$GITHUB_OUTPUT"
+        else
+          echo "prefix=${PREFIX}-${LOCK}" >> "$GITHUB_OUTPUT"
+        fi
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ inputs.cache_path }}
+        key: ${{ steps.key.outputs.prefix }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('main-{0}', github.sha) }}
+        restore-keys: |
+          ${{ steps.key.outputs.prefix }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-
+          ${{ steps.key.outputs.prefix }}-main-
+    - id: packages
+      if: runner.os == 'Linux' && inputs.linux_packages == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/gpui-apt/*.deb
+        key: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
+        restore-keys: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-main
+    - name: System packages
+      if: runner.os == 'Linux' && inputs.linux_packages == 'true'
+      shell: bash
+      run: scripts/ci/gpui-linux-dev-packages.sh "$RUNNER_TEMP/gpui-apt"
+    - if: ${{ runner.os == 'Linux' && inputs.linux_packages == 'true' && steps.packages.outputs.cache-hit != 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/gpui-apt/*.deb
+        key: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-main
+    - name: Rust toolchain
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGET: ${{ inputs.target }}
+        USE_LLD: ${{ inputs.use_lld }}
+      run: |
+        set -euo pipefail
+        if ! command -v rustup >/dev/null && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+        fi
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.cargo/bin:$PATH"
+        if [ -n "$TOOLCHAIN" ]; then
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup override set "$TOOLCHAIN"
+        else
+          rustup toolchain install --profile minimal
+        fi
+        if [ -n "$COMPONENTS" ]; then
+          read -r -a comp_list <<<"$COMPONENTS"
+          rustup component add "${comp_list[@]}"
+        fi
+        if [ -n "$TARGET" ]; then
+          rustup target add "$TARGET"
+        fi
+        if [ "$RUNNER_OS" = Linux ] && [ "$USE_LLD" = true ] && command -v ld.lld >/dev/null; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+        fi
+        if [ "$RUNNER_OS" = Windows ] && [ "$USE_LLD" = true ]; then
+          if ! command -v lld-link >/dev/null && [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
+            echo "C:\Program Files\LLVM\bin" >> "$GITHUB_PATH"
+            export PATH="/c/Program Files/LLVM/bin:$PATH"
+          fi
+          if command -v lld-link >/dev/null; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+          fi
+        fi
+        rustc --version
+    - name: Exclude workspace from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        foreach ($dir in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".cargo"))) {
+          if ($dir) {
+            try { Add-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue } catch {}
+          }
+        }
+    - name: Metal toolchain
+      if: runner.os == 'macOS' && inputs.metal == 'true'
+      shell: bash
+      run: scripts/ci/metal-toolchain.sh
+    - if: inputs.nextest == 'true'
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: cargo-nextest@0.9.114
+    - if: inputs.restore_times == 'true' && runner.os == 'Windows'
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      with:
+        python-version: "3.12"
+    - name: Reuse Cargo artifacts for unchanged sources
+      if: inputs.restore_times == 'true'
+      shell: bash
+      env:
+        TIMES_FILE: ${{ inputs.times_file }}
+      run: |
+        python_cmd=python3
+        if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
+        "$python_cmd" -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" "$TIMES_FILE"

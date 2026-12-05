@@ -1792,7 +1792,7 @@ function labelSpoofReason(label        , tld        )                     {
     for (const { script, lookalikes, tlds } of WHOLE_SCRIPT_CONFUSABLES) {
       const letters = chars.filter((c) => script.test(c));
       if (!letters.length || !letters.every((c) => lookalikes.test(c))) continue;
-      const tldUsesScript = Array.from(unicodeTld).every((c) => script.test(c));
+      const tldUsesScript = unicodeTld.length > 0 && Array.from(unicodeTld).every((c) => script.test(c));
       if (!tlds.includes(tld) && !tldUsesScript) return "wholeScriptConfusable";
     }
     return null;
@@ -1863,12 +1863,18 @@ function similarTopDomain(host        )                {
 
 const cache = new Map                ();
 
+const tldOf = (labels          ) =>
+  [labels.length - 1, labels.length - 2]
+    .filter((at) => at > 0)
+    .map((at) => labels[at])
+    .find((label) => !!label) ?? "";
+
 function displayHost(host        )         {
   if (!/(^|\.)xn--/i.test(host)) return host;
   const cached = cache.get(host);
   if (cached !== undefined) return cached;
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || labels[labels.length - 2] || "";
+  const tld = tldOf(labels);
   let changed = false;
   const shown = labels.map((label) => {
     const unicode = decodeLabel(label);
@@ -1885,7 +1891,7 @@ function displayHost(host        )         {
 
 function hostSpoofReason(host        )                     {
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || "";
+  const tld = tldOf(labels);
   for (const label of labels) {
     if (!/^xn--/.test(label)) continue;
     const unicode = decodeLabel(label);
@@ -2039,42 +2045,96 @@ __define("packages/core/src/fuzzy.ts", function (exports, __require) {
 
 const words = (text        ) => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 
-function isSubsequence(needle        , haystack        )          {
-  let from = 0;
-  for (let i = 0; i < needle.length; i++) {
-    const at = haystack.indexOf(needle[i] , from);
-    if (at < 0) return false;
-    from = at + 1;
+const isAlnum = (c        ) => (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+
+function wordStarts(t        , out          )         {
+  let n = 0;
+  let prev = false;
+  for (let p = 0; p < t.length; p++) {
+    const on = isAlnum(t.charCodeAt(p));
+    if (on && !prev) out[n++] = p;
+    prev = on;
   }
-  return true;
+  return n;
+}
+
+function isSubsequenceOfAlnum(token        , t        )          {
+  let k = 0;
+  for (let p = 0; p < t.length && k < token.length; p++) {
+    const c = t.charCodeAt(p);
+    if (c === token.charCodeAt(k) && isAlnum(c)) k++;
+  }
+  return k === token.length;
+}
+
+                                                     
+
+function makePlan(q        )       {
+  return { q, tokens: words(q) };
+}
+
+let memoRaw                    ;
+let memoPlan                  ;
+
+function planFor(query        )       {
+  if (query !== memoRaw || !memoPlan) {
+    memoRaw = query;
+    memoPlan = makePlan(query.trim().toLowerCase());
+  }
+  return memoPlan;
+}
+
+let scratch           = [];
+
+function scoreLowered(plan      , t        , starts                   , wc        )         {
+  if (t === plan.q) return 1000;
+  let score = t.startsWith(plan.q) ? 200 : 0;
+  const tokens = plan.tokens;
+  for (let k = 0; k < tokens.length; k++) {
+    const token = tokens[k] ;
+    let i = 0;
+    while (i < wc && !t.startsWith(token, starts[i] )) i++;
+    if (i < wc) {
+      score += 60 + token.length * 4 - i * 2;
+    } else if (token.length >= 3 && t.includes(token)) {
+      score += 25 + token.length;
+    } else if (token.length >= 2 && isSubsequenceOfAlnum(token, t)) {
+      score += 8;
+    } else {
+      return 0;
+    }
+  }
+  return score - wc;
 }
 
 function fuzzyScore(query        , text        )         {
-  const q = query.trim().toLowerCase();
+  const plan = planFor(query);
+  if (!plan.q) return 0;
   const t = text.toLowerCase();
-  if (!q) return 0;
-  if (t === q) return 1000;
-  const tw = words(t);
-  let score = t.startsWith(q) ? 200 : 0;
-  for (const token of words(q)) {
-    const i = tw.findIndex((w) => w.startsWith(token));
-    if (i >= 0) score += 60 + token.length * 4 - i * 2;
-    else if (token.length >= 3 && t.includes(token)) score += 25 + token.length;
-    else if (token.length >= 2 && isSubsequence(token, t.replace(/[^a-z0-9]/g, ""))) score += 8;
-    else return 0;
-  }
-  return score - tw.length;
+  if (t === plan.q) return 1000;
+  const wc = wordStarts(t, scratch);
+  return scoreLowered(plan, t, scratch, wc);
 }
 
-                                                               
+                                                            
 
 function nameOf(text        )       {
   const lower = text.toLowerCase();
-  return { lower, words: words(lower) };
+  const starts           = [];
+  const wc = wordStarts(lower, starts);
+  return { lower, starts, wc };
 }
 
-                                                                                                                   
+                                                                                                                                          
 const prepared = new WeakMap                                        ();
+
+function sameKeywords(p          , keywords                               )          {
+  if (p.keywords !== keywords) return false;
+  if (!keywords) return true;
+  if (keywords.length !== p.kw.length) return false;
+  for (let k = 0; k < keywords.length; k++) if (keywords[k] !== p.kw[k]) return false;
+  return true;
+}
 
 function preparedNames(actions                            )             {
   let list = prepared.get(actions);
@@ -2082,36 +2142,29 @@ function preparedNames(actions                            )             {
   for (let a = 0; a < actions.length; a++) {
     const action = actions[a] ;
     let p = list[a];
-    if (!p || p.action !== action || p.title !== action.title || p.keywords !== action.keywords) {
-      p = list[a] = { action, title: action.title, keywords: action.keywords, names: [action.title, ...(action.keywords ?? [])].map(nameOf) };
+    if (!p || p.action !== action || p.title !== action.title || !sameKeywords(p, action.keywords)) {
+      const kw = action.keywords ?? [];
+      p = list[a] = {
+        action,
+        title: action.title,
+        keywords: action.keywords,
+        kw: [...kw],
+        names: [action.title, ...kw].map(nameOf),
+      };
     }
   }
   list.length = actions.length;
   return list;
 }
 
-function scoreName(q        , tokens                   , n      )         {
-  const t = n.lower;
-  if (t === q) return 1000;
-  const tw = n.words;
-  let score = t.startsWith(q) ? 200 : 0;
-  for (const token of tokens) {
-    let i = 0;
-    while (i < tw.length && !tw[i] .startsWith(token)) i++;
-    if (i < tw.length) score += 60 + token.length * 4 - i * 2;
-    else if (token.length >= 3 && t.includes(token)) score += 25 + token.length;
-    else if (token.length >= 2 && isSubsequence(token, (n.plain ??= t.replace(/[^a-z0-9]/g, "")))) score += 8;
-    else return 0;
-  }
-  return score - tw.length;
-}
-
 function matchActions                           (query        , actions              , limit = 3)                   {
   const q = query.trim().toLowerCase().replace(/\s+/g, " ");
   if (q.length < 2) return [];
-  const tokens = words(q);
+  const plan = makePlan(q);
   const names = preparedNames(actions);
-  const hits                   = [];
+  const cap = Math.trunc(limit);
+  const top                   = [];
+  const all                   = [];
   for (let a = 0; a < actions.length; a++) {
     const list = names[a] .names;
     let score = -Infinity;
@@ -2119,12 +2172,23 @@ function matchActions                           (query        , actions         
     for (let i = 0; i < list.length; i++) {
       const n = list[i] ;
       if (n.lower === q) exact = true;
-      const s = scoreName(q, tokens, n) - (i > 0 ? 5 : 0);
+      const s = scoreLowered(plan, n.lower, n.starts, n.wc) - (i > 0 ? 5 : 0);
       if (s > score) score = s;
     }
-    if (score > 0) hits.push({ action: actions[a] , score, exact });
+    if (score <= 0) continue;
+    const hit                 = { action: actions[a] , score, exact };
+    if (!(cap >= 1)) {
+      all.push(hit);
+      continue;
+    }
+    let at = top.length;
+    while (at > 0 && top[at - 1] .score < score) at--;
+    if (at >= cap) continue;
+    top.splice(at, 0, hit);
+    if (top.length > cap) top.length = cap;
   }
-  return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+  if (!(cap >= 1)) return all.sort((x, y) => y.score - x.score).slice(0, limit);
+  return top;
 }
 
 });
@@ -2842,32 +2906,89 @@ function onSecretEscape(listener                                                
 
 const secretsDropped = () => dropped;
 
-function withoutSecrets   (value   , where              , seen = new WeakSet        ())    {
+const isPlain = (value        ) => {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+const scrubbable = (value        ) => Array.isArray(value) || isPlain(value) || value instanceof Map || value instanceof Set || value instanceof Error;
+
+function holdsSecret(value         , seen                 )          {
+  if (isSecret(value)) return true;
+  if (!value || typeof value !== "object" || seen.has(value) || !scrubbable(value)) return false;
+  seen.add(value);
+  if (value instanceof Map) {
+    for (const [key, item] of value) if (holdsSecret(key, seen) || holdsSecret(item, seen)) return true;
+    return false;
+  }
+  if (value instanceof Set || Array.isArray(value)) {
+    for (const item of value) if (holdsSecret(item, seen)) return true;
+    return false;
+  }
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field || !("value" in field || field.enumerable)) continue;
+    if (holdsSecret("value" in field ? field.value : Reflect.get(value, key), seen)) return true;
+  }
+  return false;
+}
+
+function scrub(value         , where              , copies                          )          {
   if (isSecret(value)) {
     noteSecretEscape(where, value);
-    return undefined     ;
+    return undefined;
   }
-  if (!value || typeof value !== "object" || seen.has(value)) return value;
-  seen.add(value);
+  if (!value || typeof value !== "object" || !scrubbable(value)) return value;
+  if (copies.has(value)) return copies.get(value);
+  if (value instanceof Map) {
+    const out = new Map();
+    copies.set(value, out);
+    for (const [key, item] of value) {
+      const keptKey = scrub(key, where, copies);
+      const kept = scrub(item, where, copies);
+      if (!isSecret(key) && !isSecret(item)) out.set(keptKey, kept);
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set();
+    copies.set(value, out);
+    for (const item of value) {
+      const kept = scrub(item, where, copies);
+      if (!isSecret(item)) out.add(kept);
+    }
+    return out;
+  }
   if (Array.isArray(value)) {
-    let changed = false;
-    const out = value.map((item) => {
-      const kept = withoutSecrets(item, where, seen);
-      if (kept !== item) changed = true;
-      return kept;
-    });
-    return (changed ? out : value)     ;
+    const out            = [];
+    copies.set(value, out);
+    for (const item of value) out.push(scrub(item, where, copies));
+    return out;
   }
-  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return value;
-  let out                                 = null;
-  for (const [key, item] of Object.entries(value)) {
-    const kept = withoutSecrets(item, where, seen);
-    if (kept === item) continue;
-    out ??= { ...(value                           ) };
-    if (kept === undefined) delete out[key];
-    else out[key] = kept;
+  const out = Object.create(Object.getPrototypeOf(value))                                ;
+  copies.set(value, out);
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field) continue;
+    const data = "value" in field;
+    if (!data && !field.enumerable) {
+      Object.defineProperty(out, key, field);
+      continue;
+    }
+    const item = data ? field.value : Reflect.get(value, key);
+    if (isSecret(item)) {
+      noteSecretEscape(where, item);
+      continue;
+    }
+    const kept = scrub(item, where, copies);
+    Object.defineProperty(out, key, data ? { ...field, value: kept } : { value: kept, writable: true, enumerable: true, configurable: true });
   }
-  return (out ?? value)     ;
+  return out;
+}
+
+function withoutSecrets   (value   , where              )    {
+  if (!holdsSecret(value, new WeakSet())) return value;
+  return scrub(value, where, new WeakMap())     ;
 }
 
                                                
@@ -4073,11 +4194,10 @@ const MAX_CONTEXT_WORDS = 5;
 const normalize = (s        ) => s.replace(/\s+/g, " ").trim();
 const wordsOf = (s        ) => normalize(s).split(" ").filter(Boolean);
 
-function occurrences(haystack        , needle        )         {
-  if (!needle) return 0;
-  let count = 0;
-  for (let i = haystack.indexOf(needle); i !== -1; i = haystack.indexOf(needle, i + 1)) count++;
-  return count;
+function hasMultipleMatches(haystack        , needle        )          {
+  if (!needle) return false;
+  const firstMatch = haystack.indexOf(needle);
+  return firstMatch !== -1 && haystack.includes(needle, firstMatch + 1);
 }
 
 const WORD_END = /[\p{L}\p{N}_]+$/u;
@@ -4099,19 +4219,19 @@ function chooseTextFragment(context                  )                      {
   const blocks = selected.split(/\s*\n\s*/).map(normalize).filter(Boolean);
   if (!blocks.length) return null;
   const page = normalize(pageText).toLowerCase();
-  const count = (text        ) => occurrences(page, text.toLowerCase());
+  const isRepeated = (text        ) => hasMultipleMatches(page, text.toLowerCase());
   const all = blocks.flatMap(wordsOf);
   const beforeWords = wordsOf(before);
   const afterWords = wordsOf(after);
 
   if (blocks.length === 1 && all.length <= MAX_EXACT_WORDS) {
     const start = all.join(" ");
-    if (count(start) <= 1) return { start };
+    if (!isRepeated(start)) return { start };
     for (let n = 1; ; n++) {
       const prefix = beforeWords.slice(-n).join(" ");
       const suffix = afterWords.slice(0, n).join(" ");
       const exhausted = n >= MAX_CONTEXT_WORDS || n >= Math.max(beforeWords.length, afterWords.length);
-      if (exhausted || count([prefix, start, suffix].filter(Boolean).join(" ")) <= 1)
+      if (exhausted || !isRepeated([prefix, start, suffix].filter(Boolean).join(" ")))
         return { ...(prefix && { prefix }), start, ...(suffix && { suffix }) };
     }
   }
@@ -4119,10 +4239,10 @@ function chooseTextFragment(context                  )                      {
   const last = wordsOf(blocks[blocks.length - 1] );
   const most = blocks.length === 1 ? Math.floor(all.length / 2) : Math.min(first.length, last.length);
   let n = Math.min(RANGE_WORDS, most);
-  while (n < most && count(first.slice(0, n).join(" ")) > 1) n++;
+  while (n < most && isRepeated(first.slice(0, n).join(" "))) n++;
   const start = first.slice(0, n).join(" ");
   const end = last.slice(-n).join(" ");
-  if (count(start) <= 1 || !beforeWords.length) return { start, end };
+  if (!isRepeated(start) || !beforeWords.length) return { start, end };
   return { prefix: beforeWords.slice(-RANGE_WORDS).join(" "), start, end };
 }
 

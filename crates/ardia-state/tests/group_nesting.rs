@@ -328,3 +328,30 @@ fn a_group_never_nests_past_the_limit() {
     );
     check_invariants(&w.state);
 }
+
+#[test]
+fn a_restored_group_lists_its_members_in_the_windows_tab_order() {
+    let mut w = World::new();
+    let win = w.open();
+    let a = w.open_tab(&win, "a.test");
+    let b = w.open_tab(&win, "b.test");
+    let id = group(&mut w, &[&a, &b], "Pair");
+    let mut doc = w.state.to_session_value();
+    let saved = doc["groups"]
+        .as_array_mut()
+        .expect("saved groups")
+        .iter_mut()
+        .find(|g| g["id"] == serde_json::json!(id.as_str()))
+        .expect("the group");
+    saved["tabIds"] = serde_json::json!([b.as_str(), a.as_str()]);
+    let serde_json::Value::Object(doc) = doc else {
+        panic!("session is not an object");
+    };
+    let (data, _) = ardia_state::persistence::session::session_from_doc(
+        doc,
+        ardia_state::persistence::session::LoadOptions::default(),
+    );
+    let state = ardia_state::BrowserState::from_session(data, common::T0);
+    assert_eq!(state.groups[&id].tab_ids, vec![a, b]);
+    check_invariants(&state);
+}

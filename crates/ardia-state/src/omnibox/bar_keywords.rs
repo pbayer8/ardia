@@ -5,6 +5,15 @@ pub const BAR_KEYWORDS: &[(&str, &[&str])] = &[
         &["screenshot", "capture area", "screen grab", "snip"],
     ),
     (
+        "captureVisiblePage",
+        &[
+            "screenshot",
+            "copy screenshot",
+            "screenshot visible page",
+            "screen grab",
+        ],
+    ),
+    (
         "captureFullPage",
         &[
             "full page screenshot",

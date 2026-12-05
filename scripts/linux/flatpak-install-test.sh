@@ -229,17 +229,38 @@ pull() {
   return 1
 }
 
-status=0
-for image in "${images[@]}"; do
+run_image() {
+  local image="$1"
   echo "== $image"
   if ! pull "$image"; then
     echo "FAIL $image: could not pull it"
-    status=1
-    continue
+    return 1
   fi
   if ! "$engine" run --rm --privileged -e CHECK="$check" -v "$bundle:/pkg/ardia.flatpak:ro" "$image" bash -c "$setup"; then
     echo "FAIL $image"
-    status=1
+    return 1
   fi
+}
+
+if [ "${#images[@]}" -le 1 ]; then
+  run_image "${images[0]}"
+  exit $?
+fi
+
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+pids=()
+idx=0
+for image in "${images[@]}"; do
+  run_image "$image" >"$logs/$idx.log" 2>&1 &
+  pids+=($!)
+  idx=$((idx + 1))
+done
+status=0
+idx=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || status=1
+  cat "$logs/$idx.log"
+  idx=$((idx + 1))
 done
 exit $status

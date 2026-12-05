@@ -473,7 +473,16 @@ impl BrowserWindowView {
             let arc =
                 self.state.effective_layout(self.window_id.as_str()) == EffectiveLayout::ArcSidebar;
             let (duration, curve) = peek_transition(wanted, arc);
+            if !reduce {
+                window.hold_interactive_motion();
+            }
             if wanted {
+                if !reduce && cx.power_mode() == gpui::PowerMode::LowPower {
+                    ardia_telemetry::counts::count("sidebar_peeks_low_power");
+                }
+                if !reduce && !window.is_window_active() {
+                    ardia_telemetry::counts::count("sidebar_peeks_inactive_window");
+                }
                 self.sidebar_edge.empty.opened();
                 crate::window::hover_hold::note_peek_arrived(self.window_id.as_str(), now);
                 note_sidebar_peek(

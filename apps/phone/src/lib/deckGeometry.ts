@@ -326,7 +326,74 @@ export const lerp = (from: number, to: number, t: number) => {
   return from + (to - from) * t;
 };
 
-export const DECK_HEADER = { titleHidden: 52, titleShown: 84, iconFade: 12, inset: 8, edge: 16, maxFontScale: 1.35, trailingFade: 14, wholeHidden: 60, wholeShown: 80 } as const;
+export const DECK_HEADER = {
+  titleHidden: 52,
+  titleShown: 84,
+  iconFade: 12,
+  inset: 8,
+  edge: 16,
+  maxFontScale: 1.35,
+  trailingFade: 14,
+  wholeHidden: 60,
+  wholeShown: 80,
+  closeSize: 22,
+  closeHit: 44,
+  closeGap: 6,
+  closeShownFrom: 112,
+} as const;
+
+export function deckCloseReveal(available: number): number {
+  "worklet";
+  return Math.min(Math.max((available - DECK_HEADER.closeShownFrom) / DECK_HEADER.iconFade + 1, 0), 1);
+}
+
+export function deckCloseReserve(available: number): number {
+  "worklet";
+  return (DECK_HEADER.closeSize + DECK_HEADER.closeGap) * deckCloseReveal(available);
+}
+
+export function deckCloseCenter(g: DeckGeometry, relative: number, isLast: boolean, headerGap: number, headerHeight: number): { x: number; y: number; available: number } {
+  "worklet";
+  const scale = deckPileScale(g, relative);
+  const visible = deckVisibleWidth(g, relative, isLast);
+  const cardLeft = deckLeading(g, relative) + (g.cardWidth * (1 - scale)) / 2;
+  const place = g.stack === "arc" ? deckArcHeaderPlacement(cardLeft, visible) : deckHeaderPlacement(cardLeft, visible);
+  const headerTop = g.cardCenterY - (g.cardHeight * scale) / 2 - headerGap - headerHeight;
+  return {
+    x: place.left + place.available - DECK_HEADER.closeSize / 2,
+    y: headerTop + headerHeight / 2,
+    available: place.available,
+  };
+}
+
+export function deckCloseHit(g: DeckGeometry, relative: number, isLast: boolean, headerGap: number, headerHeight: number, x: number, y: number): boolean {
+  "worklet";
+  const close = deckCloseCenter(g, relative, isLast, headerGap, headerHeight);
+  const half = DECK_HEADER.closeHit / 2;
+  return deckCloseReveal(close.available) > 0 && Math.abs(x - close.x) <= half && Math.abs(y - close.y) <= half;
+}
+
+export function deckCloseAt(
+  g: DeckGeometry,
+  count: number,
+  ids: readonly string[],
+  from: DeckSlots,
+  shift: number,
+  gap: number,
+  scroll: number,
+  headerGap: number,
+  headerHeight: number,
+  x: number,
+  y: number,
+): number {
+  "worklet";
+  for (let index = count - 1; index >= 0; index--) {
+    const id = ids[index];
+    const relative = (id !== undefined ? deckSlot(id, index, from, shift, gap) : index) - scroll;
+    if (deckCloseHit(g, relative, index === count - 1, headerGap, headerHeight, x, y)) return index;
+  }
+  return -1;
+}
 
 export function deckHeaderReveal(available: number): number {
   "worklet";

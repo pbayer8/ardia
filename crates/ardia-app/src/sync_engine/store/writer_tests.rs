@@ -2155,3 +2155,178 @@ fn a_snapshot_the_store_would_refuse_to_load_is_never_written() {
         SMALL_CAP
     );
 }
+
+fn sized_scope(tag: &str, payload_bytes: usize) -> ScopeState {
+    let mut state = ScopeState::default();
+    let key = format!("pin:{tag}");
+    let value = "x".repeat(payload_bytes);
+    state.records.insert(key, record(&value));
+    state
+}
+
+#[test]
+fn bytes_limit_scales_with_snapshot_size_after_compaction_and_reopen() {
+    use super::writer::{BYTES_LIMIT, FRAMES_LIMIT, MAX_COMPACT_BYTES_LIMIT};
+    let at = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn Durable> = Arc::new(RealFs);
+    let mut store = SyncStore::open(at.path(), fs.clone()).unwrap();
+    store
+        .install(Generation {
+            setup: Some("su-1".into()),
+            device: Some("DEV1".into()),
+            doc: on_doc(),
+            scopes: Scopes::new(),
+            sgens: BTreeMap::new(),
+            clock: None,
+            effects: Vec::new(),
+            carry_effects: false,
+            keys: Some(keys()),
+        })
+        .unwrap();
+    let now = ardia_state::store::now_ms();
+    assert_eq!(store.bytes_limit(), BYTES_LIMIT);
+    assert!(!store.compaction_due(now));
+    let big = sized_scope("a", 1_800_000);
+    commit_scope(&mut store, "a", &big).unwrap();
+    assert!(store.compaction_due(now));
+    let base = store.head().id;
+    let compacted = store.compact(base).unwrap();
+    let snapshot_bytes = head_generation_bytes(at.path(), compacted.generation);
+    let scaled = store.bytes_limit();
+    assert_eq!(scaled, snapshot_bytes);
+    assert!(
+        scaled > BYTES_LIMIT,
+        "expected > {BYTES_LIMIT}, got {scaled}"
+    );
+    assert!(
+        scaled < MAX_COMPACT_BYTES_LIMIT,
+        "expected < {MAX_COMPACT_BYTES_LIMIT}, got {scaled}"
+    );
+    assert!(!store.compaction_due(now));
+    drop(store);
+    let mut reopened = SyncStore::open(at.path(), fs).unwrap();
+    reopened.unlock(keys()).unwrap();
+    let now = ardia_state::store::now_ms();
+    assert_eq!(reopened.bytes_limit(), scaled);
+    assert!(!reopened.compaction_due(now));
+    commit_scope(&mut reopened, "b", &sized_scope("b1", 900_000)).unwrap();
+    let first_frame_bytes = head_generation_bytes(at.path(), compacted.generation) - snapshot_bytes;
+    assert!(
+        first_frame_bytes > BYTES_LIMIT && first_frame_bytes < scaled,
+        "expected frame bytes between {BYTES_LIMIT} and {scaled}, got {first_frame_bytes}"
+    );
+    assert!(
+        !reopened.compaction_due(now),
+        "large snapshot must not trigger compaction at {first_frame_bytes} bytes when scaled limit is {scaled}"
+    );
+    commit_scope(&mut reopened, "b", &sized_scope("b2", 1_000_000)).unwrap();
+    let total_frame_bytes = head_generation_bytes(at.path(), compacted.generation) - snapshot_bytes;
+    assert!(
+        total_frame_bytes >= scaled,
+        "expected frame bytes >= {scaled}, got {total_frame_bytes}"
+    );
+    assert!(reopened.head().id.n < FRAMES_LIMIT);
+    assert!(
+        reopened.compaction_due(now),
+        "expected compaction_due once frame bytes {total_frame_bytes} reached scaled limit {scaled}"
+    );
+}
+
+#[test]
+fn compaction_due_caps_byte_threshold_at_max_compact_bytes_limit() {
+    use super::writer::{BYTES_LIMIT, FRAMES_LIMIT, MAX_COMPACT_BYTES_LIMIT};
+    let at = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn Durable> = Arc::new(RealFs);
+    let mut store = SyncStore::open(at.path(), fs.clone()).unwrap();
+    let mut scopes = Scopes::new();
+    scopes.insert("a".into(), sized_scope("a", 7_500_000));
+    let mut sgens = BTreeMap::new();
+    sgens.insert("a".into(), "sg-a".into());
+    let installed = store
+        .install(Generation {
+            setup: Some("su-1".into()),
+            device: Some("DEV1".into()),
+            doc: on_doc(),
+            scopes,
+            sgens,
+            clock: None,
+            effects: Vec::new(),
+            carry_effects: false,
+            keys: Some(keys()),
+        })
+        .unwrap();
+    let snapshot_bytes = head_generation_bytes(at.path(), installed.generation);
+    assert!(
+        snapshot_bytes > MAX_COMPACT_BYTES_LIMIT,
+        "expected snapshot > {MAX_COMPACT_BYTES_LIMIT}, got {snapshot_bytes}"
+    );
+    assert_eq!(store.bytes_limit(), MAX_COMPACT_BYTES_LIMIT);
+    drop(store);
+    let mut reopened = SyncStore::open(at.path(), fs).unwrap();
+    reopened.unlock(keys()).unwrap();
+    let now = ardia_state::store::now_ms();
+    assert_eq!(reopened.bytes_limit(), MAX_COMPACT_BYTES_LIMIT);
+    assert!(!reopened.compaction_due(now));
+    commit_scope(&mut reopened, "b", &sized_scope("b1", 5_000_000)).unwrap();
+    let first_frame_bytes = head_generation_bytes(at.path(), installed.generation) - snapshot_bytes;
+    assert!(
+        first_frame_bytes > BYTES_LIMIT && first_frame_bytes < MAX_COMPACT_BYTES_LIMIT,
+        "expected frame bytes between {BYTES_LIMIT} and {MAX_COMPACT_BYTES_LIMIT}, got {first_frame_bytes}"
+    );
+    assert!(
+        !reopened.compaction_due(now),
+        "capped snapshot must not trigger compaction at {first_frame_bytes} bytes before {MAX_COMPACT_BYTES_LIMIT}"
+    );
+    commit_scope(&mut reopened, "b", &sized_scope("b2", 1_200_000)).unwrap();
+    let total_frame_bytes = head_generation_bytes(at.path(), installed.generation) - snapshot_bytes;
+    assert!(
+        total_frame_bytes >= MAX_COMPACT_BYTES_LIMIT && total_frame_bytes < snapshot_bytes,
+        "expected frame bytes in [{MAX_COMPACT_BYTES_LIMIT}, {snapshot_bytes}), got {total_frame_bytes}"
+    );
+    assert!(reopened.head().id.n < FRAMES_LIMIT);
+    assert!(
+        reopened.compaction_due(now),
+        "expected compaction_due once frame bytes {total_frame_bytes} hit cap {MAX_COMPACT_BYTES_LIMIT}"
+    );
+}
+
+#[test]
+fn compact_reuses_head_arcs_and_preserves_state_across_reopen() {
+    let at = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn Durable> = Arc::new(RealFs);
+    let mut store = SyncStore::open(at.path(), fs.clone()).unwrap();
+    store
+        .install(Generation {
+            setup: Some("su-1".into()),
+            device: Some("DEV1".into()),
+            doc: on_doc(),
+            scopes: Scopes::new(),
+            sgens: BTreeMap::new(),
+            clock: None,
+            effects: Vec::new(),
+            carry_effects: false,
+            keys: Some(keys()),
+        })
+        .unwrap();
+    let scope = bulky_scope("a", 50);
+    commit_scope(&mut store, "a", &scope).unwrap();
+    let before_doc = Arc::clone(&store.head().doc);
+    let before_scopes = Arc::clone(&store.head().scopes);
+    let before_sgens = Arc::clone(&store.head().sgens);
+    let before_clock = store.head().clock.clone();
+    let base = store.head().id;
+    let compacted = store.compact(base).unwrap();
+    assert_eq!(compacted.generation, base.generation + 1);
+    assert_eq!(compacted.n, 0);
+    assert!(Arc::ptr_eq(&before_doc, &store.head().doc));
+    assert!(Arc::ptr_eq(&before_scopes, &store.head().scopes));
+    assert!(Arc::ptr_eq(&before_sgens, &store.head().sgens));
+    assert_eq!(store.head().clock, before_clock);
+    drop(store);
+    let mut reopened = SyncStore::open(at.path(), fs).unwrap();
+    reopened.unlock(keys()).unwrap();
+    assert_eq!(*reopened.head().doc, *before_doc);
+    assert_eq!(*reopened.head().scopes, *before_scopes);
+    assert_eq!(*reopened.head().sgens, *before_sgens);
+    assert_eq!(reopened.head().clock, before_clock);
+}

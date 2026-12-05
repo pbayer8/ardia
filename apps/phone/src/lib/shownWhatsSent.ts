@@ -8,7 +8,7 @@ const COLOR_WITHOUT_SYNC = "With each launch, whether your color is one of Ardia
 
 const IPHONE_ONLY_FIELDS = ["perf_backdrop", "page_blanks_recovered", "browse_for_me_opened", "page_summaries_pinched", "talk_to_me_answers_read", "page_covers_capped", "glass_captures_over_budget", "glass_lens_bridged", "glass_lens_withheld", "glass_doze_misses", "launch_looks_stale", "full_page_pdf_provided", "page_swipes_overlapped"];
 
-const ANDROID_ONLY_FIELDS = ["app_update_checks", "material_inks_fixed", "page_summaries_chatgpt", "start_logo_taps", "gemini_nano_not_offered", "glass_plates_pulled", "scroll_capture_started"];
+const ANDROID_ONLY_FIELDS = ["app_update_checks", "material_inks_fixed", "page_summaries_chatgpt", "start_logo_taps", "gemini_nano_not_offered", "glass_plates_pulled", "scroll_capture_started", "standby_icons_uncached", "pages_added_to_home_screen"];
 
 const SYNC_ONLY_FIELDS = ["passwords_mirrored_bucket", "autofill_fills_suggestion"];
 

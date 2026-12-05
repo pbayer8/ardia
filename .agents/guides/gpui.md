@@ -7,6 +7,7 @@ Hard-won rules and pitfalls for the Rust/GPUI desktop app in `crates/` and `thir
 - **One-minute check**: `scripts/check-fast.sh`
 - **Pre-push check**: `scripts/gpui-checks.sh --touched fmt lint clippy test` (runs through `scripts/agent/run` to take a cargo slot or offload to CI when local slots are busy).
 - **Non-macOS `cfg` paths**: the macOS push guard never compiles `cfg(not(target_os = "macos"))`, `linux`, or `windows` code. Whenever a push touches non-macOS `cfg` paths, also run `scripts/agent/run --ci --runner ubuntu --timeout 3400 -- scripts/gpui-checks.sh --crates <crate> clippy test` (or `scripts/gpui-cross-check.sh linux|windows [check|clippy]`). Unsupported platform code belongs behind an explicit `cfg` seam, never a silent no-op.
+- **Ubuntu app tests need Secret Service**: the generic Agent check runner does not install or start a keyring service. Before `ardia-app` tests, run `scripts/ci/gpui-linux-dev-packages.sh <package-cache>`, then start an unlocked `gnome-keyring-daemon --components=secrets` inside `dbus-run-session`, following `.github/workflows/gpui.yml`. Clippy needs no running service.
 - **Metal Toolchain**: a fresh Mac fails GPUI builds with `cannot execute tool 'metal' due to missing Metal Toolchain`. Fix once per machine: `xcodebuild -downloadComponent MetalToolchain`.
 - **Two apps on one profile**: running legacy React Native Ardia and GPUI Ardia simultaneously on the same profile is unsupported; keep ownership-first boot and bounded drain/`_exit`.
 

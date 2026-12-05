@@ -3,7 +3,7 @@ use std::path::Path;
 
 use ardia_crypto::{BoringSsl, Crypto};
 use ardia_update_core::{
-    installer_in_windows_manifest, package_in_linux_manifest, verify_linux_update, verify_windows_update, Package,
+    installer_in_windows_manifest, package_in_linux_manifest, verify_linux_update, verify_windows_update, Channel, Package,
     PackageKind, UpdateError, WindowsCpu, WindowsUpdate,
 };
 use serde_json::Value;
@@ -60,6 +60,7 @@ fn every_manifest_vector_gives_its_outcome_through_boringssl() {
                 version,
                 case["installed"].as_str().unwrap(),
                 kind,
+                Channel::Nightly,
             ),
             &case["outcome"],
             name,
@@ -100,7 +101,7 @@ fn every_windows_manifest_vector_gives_its_outcome_through_boringssl() {
             .is_ok_and(|signature| BoringSsl::ed25519_verify(&key, manifest, &signature));
         assert_eq!(verified, case["signatureValid"].as_bool().unwrap(), "{name}");
         same_windows(
-            verify_windows_update::<BoringSsl>(&key, manifest, &signature, published_under, cpu, current_build),
+            verify_windows_update::<BoringSsl>(&key, manifest, &signature, published_under, cpu, current_build, Channel::Nightly),
             &case["outcome"],
             name,
         );

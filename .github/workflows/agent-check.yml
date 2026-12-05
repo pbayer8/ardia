@@ -22,7 +22,7 @@ on:
         type: string
         default: ""
       runner:
-        description: macos (Blacksmith M4, 12 vCPU) or ubuntu (8 vCPU)
+        description: ubuntu (8 vCPU) or macos (Blacksmith M4, 12 vCPU)
         required: false
         type: choice
         options: [macos, ubuntu]
@@ -71,21 +71,37 @@ jobs:
         if: inputs.runner != 'ubuntu'
         run: .agent-check-tools/scripts/ci/xcode-cache-build.sh
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        if: inputs.runner != 'ubuntu'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: gpui-crates-${{ steps.xcode.outputs.build }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: gpui-crates-${{ steps.xcode.outputs.build }}-
+          key: ${{ inputs.runner == 'ubuntu' && format('gpui-linux-v2-{0}-main-', hashFiles('rust-toolchain.toml', 'Cargo.lock')) || format('gpui-macos-v2-{0}-{1}-main-', steps.xcode.outputs.build, hashFiles('rust-toolchain.toml', 'Cargo.lock')) }}
+          restore-keys: |
+            ${{ inputs.runner == 'ubuntu' && format('gpui-linux-v2-{0}-main-', hashFiles('rust-toolchain.toml', 'Cargo.lock')) || format('gpui-macos-v2-{0}-{1}-main-', steps.xcode.outputs.build, hashFiles('rust-toolchain.toml', 'Cargo.lock')) }}
+            ${{ inputs.runner == 'ubuntu' && 'gpui-linux-v2-' || format('gpui-crates-{0}-', steps.xcode.outputs.build) }}
+      - id: packages
+        if: inputs.runner == 'ubuntu'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/gpui-apt/*.deb
+          key: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('.agent-check-tools/scripts/ci/gpui-linux-dev-packages.sh') }}-main
+      - name: Linux dev packages
+        if: inputs.runner == 'ubuntu'
+        run: .agent-check-tools/scripts/ci/gpui-linux-dev-packages.sh "$RUNNER_TEMP/gpui-apt"
       - name: Toolchain
         run: |
           command -v rustup >/dev/null || { curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
           rustup toolchain install
           rustup component add clippy rustfmt
           if [ "$(uname -s)" = Darwin ]; then .agent-check-tools/scripts/ci/metal-toolchain.sh; fi
+          if [ "$(uname -s)" = Linux ] && command -v ld.lld >/dev/null; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+      - name: Reuse Cargo artifacts for unchanged sources
+        run: python3 -I .agent-check-tools/scripts/ci/gpui-cache-times.py restore "$AGENT_SHA" target/gpui-source-times.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24

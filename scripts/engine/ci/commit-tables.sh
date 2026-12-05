@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Puts the rows main's engine jobs published into the prebuilt tables through one pull request: appends each row that
-# isn't there yet (row-mac-arm64 to prebuilt-engines.tsv, row-linux-x64 to prebuilt-engines-linux.tsv), and rewrites
+# isn't there yet (row-mac-arm64 to prebuilt-engines.tsv, row-mac-x64 to prebuilt-engines-mac-x64.tsv, row-linux-x64
+# to prebuilt-engines-linux.tsv, row-linux-arm64 to prebuilt-engines-linux-arm64.tsv), and rewrites
 # scripts/windows/engine/prebuilt.json once a key's windows-engine-<key:12> release holds finished x64 and arm64 engines
 # (windows_pin.py; a row-win-x64 or row-win-arm64 alone only names the release), on the branch engine-tables/<run>,
 # opens an issue for it and a pull request that closes it. Where the organization doesn't let Actions open pull requests,
@@ -49,7 +50,9 @@ for attempt in $(seq 1 "$retries"); do
     [ -z "$built" ] || row=$(printf '%s\t%s' "$row" "$built")
     case "$platform" in
       mac-arm64) table=packages/ardiacore/prebuilt-engines.tsv ;;
+      mac-x64) table=packages/ardiacore/prebuilt-engines-mac-x64.tsv ;;
       linux-x64) table=packages/ardiacore/prebuilt-engines-linux.tsv ;;
+      linux-arm64) table=packages/ardiacore/prebuilt-engines-linux-arm64.tsv ;;
       win-x64 | win-arm64)
         [ "$pinned_windows" != "$key" ] || continue
         [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["key"])' "$repo/scripts/windows/engine/prebuilt.json")" != "$key" ] || continue

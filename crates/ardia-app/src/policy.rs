@@ -135,12 +135,12 @@ impl HostPolicy for AppPolicy {
 
     fn context_menu_items(
         &self,
-        _tab: EngineTabId,
+        tab: EngineTabId,
         target: &ardia_engine::ContextMenuTarget,
     ) -> Vec<ardia_engine::ContextMenuItem> {
         self.coordinator
             .upgrade()
-            .map(|coordinator| coordinator.context_menu_items_for(target))
+            .map(|coordinator| coordinator.context_menu_items_for(tab, target))
             .unwrap_or_default()
     }
 
@@ -438,7 +438,7 @@ impl AppCoordinator {
             | "forceReload" | "stop" | "copyUrl" | "copyUrlAsMarkdown" | "share" | "toggleMute"
             | "findInPage" | "zoomIn" | "zoomOut" | "zoomReset" | "devTools" | "toggleDevTools"
             | "viewSource" | "print" | "savePage" => tab.is_some(),
-            "capture" | "captureFullPage" => tab.is_some_and(|t| {
+            "capture" | "captureVisiblePage" | "captureFullPage" => tab.is_some_and(|t| {
                 crate::capture::captures_page(&t.url) && self.engine_tab(&t.id).is_some()
             }),
             "back" => tab.is_some_and(|t| t.live.can_go_back),

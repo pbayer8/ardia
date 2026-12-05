@@ -53,19 +53,28 @@ class PageSnapshots(
 
     private val pending = HashMap<String, MutableList<Pending>>()
     private val landedGeneration = HashMap<String, Long>()
-    private val lastGeneration = HashMap<String, Long>()
+    private class Publication(val capture: Long, val generation: Long)
+
+    private val lastPublication = HashMap<String, Publication>()
+    private var captureOrder = 0L
+
+    @Synchronized
+    fun beginCapture(): Long = ++captureOrder
     private val closed = java.util.Collections.newSetFromMap(java.util.WeakHashMap<Any, Boolean>())
     private var sweptPartials = false
 
     private fun generationOf(file: File, stem: String): Long? = file.name.removePrefix("$stem-").substringBefore('-').toLongOrNull()
 
-    private fun nextGeneration(pageId: String, folder: File, stem: String): Long = synchronized(this) {
+    private fun nextGeneration(pageId: String, folder: File, stem: String, capture: Long): Long? = synchronized(this) {
+        val previous = lastPublication[pageId]
+        if (previous != null && previous.capture > capture) return null
         val onDisk = older(folder, stem, keep = null).mapNotNull { generationOf(it, stem) }.maxOrNull() ?: 0L
-        val next = maxOf(clock(), onDisk + 1, (lastGeneration[pageId] ?: 0L) + 1)
-        lastGeneration[pageId] = next
+        val next = maxOf(clock(), onDisk + 1, (previous?.generation ?: 0L) + 1)
+        lastPublication[pageId] = Publication(capture, next)
         next
     }
 
+    @Synchronized
     private fun sweepPartials() {
         if (sweptPartials) return
         sweptPartials = true
@@ -80,41 +89,52 @@ class PageSnapshots(
         isPrivate: Boolean,
         quality: Int,
         hold: (String, Bitmap) -> Held?,
+        capture: Long = beginCapture(),
+        keepUniformColours: Boolean = false,
         landed: (String, Long) -> Unit,
     ): Map<String, Any?>? {
         val folder = if (isPrivate) private else saved
         val stem = fileStem(pageId)
-        val prepared = withContext(Dispatchers.IO) {
-            sweepPartials()
-            if (!folder.isDirectory && !folder.mkdirs()) return@withContext null
-            val previous = older(folder, stem, keep = null).maxByOrNull { generationOf(it, stem) ?: 0L }
-            if (previous != null && looksBlank(bitmap)) return@withContext previous to true
-            null to false
+        val prepared = try {
+            withContext(Dispatchers.IO) {
+                sweepPartials()
+                if (!folder.isDirectory && !folder.mkdirs()) return@withContext null
+                val previous = older(folder, stem, keep = null).firstOrNull()
+                if (previous != null && (if (keepUniformColours) PageCapture.isEmptyFrame(bitmap) else looksBlank(bitmap))) return@withContext null
+                nextGeneration(pageId, folder, stem, capture)
+            }
+        } catch (failure: Throwable) {
+            bitmap.recycle()
+            decoded?.recycle()
+            throw failure
         }
         if (prepared == null) {
             bitmap.recycle()
             decoded?.recycle()
             return null
         }
-        val (previous, blank) = prepared
-        if (blank && previous != null) {
-            bitmap.recycle()
-            decoded?.recycle()
-            return describe(previous) + ("kept" to true) + ("durable" to true)
-        }
-        val generation = nextGeneration(pageId, folder, stem)
+        val generation = prepared
         val width = bitmap.width
         val height = bitmap.height
         val target = File(folder, "$stem-$generation-${width}x$height.jpg")
         val uri = "file://${target.absolutePath}"
-        val held = decoded?.let { hold(uri, it) }
-        if (held == null) decoded?.recycle()
-        val entry = Pending(generation, lifetime, target, uri, held, kotlinx.coroutines.CompletableDeferred())
-        synchronized(this) { pending.getOrPut(pageId) { ArrayList() } += entry }
+        val entry = synchronized(this) {
+            if (lifetime in closed) return@synchronized null
+            val held = decoded?.let { hold(uri, it) }
+            Pending(generation, lifetime, target, uri, held, kotlinx.coroutines.CompletableDeferred()).also {
+                pending.getOrPut(pageId) { ArrayList() } += it
+            }
+        }
+        if (entry == null) {
+            bitmap.recycle()
+            decoded?.recycle()
+            return null
+        }
+        if (entry.held == null) decoded?.recycle()
         launchWrite { finish(pageId, stem, folder, entry, writeFile(target, bitmap, quality), landed) }
         val result = mapOf("path" to target.absolutePath, "uri" to uri, "width" to width, "height" to height, "bytes" to 0.0, "generation" to generation.toDouble())
-        if (held != null) return result + ("durable" to false)
-        if (!entry.done.await()) return previous?.let { describe(it) + ("kept" to true) + ("durable" to true) }
+        if (entry.held != null) return result + ("durable" to false)
+        if (!entry.done.await()) return null
         return result + ("bytes" to target.length().toDouble()) + ("durable" to true)
     }
 

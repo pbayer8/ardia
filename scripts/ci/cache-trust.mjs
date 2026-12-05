@@ -13,7 +13,10 @@
 // For each step an untrusted event reaches:
 // - pull_request runs save under their own ref, so actions/cache may save there, but actions/cache/save needs a key
 //   that names the pull request (github.event.pull_request.number, directly or through env, step over job over
-//   workflow), and a Blacksmith sticky disk mounts with commit: false.
+//   workflow; a composite action's step sees its own env over the env of the step that uses it; a name another
+//   scope also sets in different case is unknown, since Windows runners merge env case-insensitively; after a step
+//   whose run names GITHUB_ENV or github.env, in any case, or that uses a local action, only a step's own env is
+//   known; remote actions are trusted not to rewrite it), and a Blacksmith sticky disk mounts with commit: false.
 // - Any other untrusted event (pull_request_target, workflow_run, issue_comment…) runs in the base branch's scope, so
 //   it uses no cache or sticky disk at all and checks out no pull request code.
 // - No untrusted run gets a cache credential (a secret named like CACHE, SCCACHE or STICKY) in its step, job or
@@ -31,6 +34,7 @@ const CACHE_SECRET = /secrets\.[A-Za-z0-9_]*(CACHE|SCCACHE|STICKY)[A-Za-z0-9_]*/
 const PR_NUMBER = /github\.event\.pull_request\.number/;
 const PR_CODE_REF = /pull_request\.head|github\.head_ref|workflow_run\.head_(sha|branch)|refs\/pull\//;
 const UNKNOWN = null;
+const RUNTIME_ENV = "env a step before this one may have written to GITHUB_ENV";
 
 function tokenize(source) {
   const tokens = [];
@@ -214,11 +218,28 @@ function load(path, text, problems) {
 
 const envText = (env) => (env === undefined ? "" : typeof env === "object" && env !== null ? JSON.stringify(env) : String(env));
 const resolveEnv = (name, scopes) => {
+  const folded = name.toLowerCase();
+  const objects = scopes.filter((scope) => scope && typeof scope === "object");
+  if (objects.some((scope) => Object.keys(scope).some((other) => other !== name && other.toLowerCase() === folded))) return null;
   for (const scope of scopes) {
     if (scope && typeof scope === "object" && Object.hasOwn(scope, name)) return String(scope[name]);
     if (scope !== undefined && scope !== null && typeof scope !== "object") return null;
   }
   return undefined;
+};
+
+const flattenEnv = (scopes) => {
+  const vars = new Map();
+  let opaque = null;
+  for (const scope of scopes) {
+    if (scope !== undefined && scope !== null && typeof scope !== "object") {
+      opaque = String(scope);
+      break;
+    }
+    if (scope) for (const [name, value] of Object.entries(scope)) if (!vars.has(name)) vars.set(name, value);
+  }
+  const sorted = Object.fromEntries([...vars].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  return opaque === null ? [sorted] : [sorted, opaque];
 };
 
 function prKeyed(key, scopes) {
@@ -256,6 +277,7 @@ function checkSteps(where, steps, events, scopes, problems, calls) {
     if (steps !== undefined) problems.push(`${where}: steps that aren't a list can't be checked`);
     return;
   }
+  let envWritten = false;
   steps.forEach((step, index) => {
     const stepWhere = `${where}, step ${describe(step, index)}`;
     if (!step || typeof step !== "object") {
@@ -266,8 +288,9 @@ function checkSteps(where, steps, events, scopes, problems, calls) {
     if (!reach.size) return;
     const uses = usesOf(step);
     if (step.uses !== undefined && typeof step.uses !== "string") problems.push(`${stepWhere}: a uses that isn't a string can't be checked`);
-    if (uses.startsWith("./")) calls.push({ action: localPath(uses), events: reach, where: stepWhere });
-    const stepScopes = [step.env, ...scopes];
+    const stepScopes = envWritten ? [step.env, RUNTIME_ENV] : [step.env, ...scopes];
+    if (uses.startsWith("./") || /GITHUB_ENV|github\.env\b/i.test(String(step.run ?? ""))) envWritten = true;
+    if (uses.startsWith("./")) calls.push({ action: localPath(uses), events: reach, where: stepWhere, scopes: flattenEnv(stepScopes) });
     if (CACHE_SECRET.test(envText(step.env)) || CACHE_SECRET.test(envText(step.with)) || CACHE_SECRET.test(String(step.run ?? ""))) {
       problems.push(`${stepWhere}: ${list(reach)} runs get a cache credential`);
     }
@@ -358,7 +381,7 @@ export function checkTexts({ workflows = {}, actions = {} }) {
   }
   for (let pending = calls; pending.length; ) {
     const next = [];
-    for (const { action, events, where } of pending) {
+    for (const { action, events, where, scopes } of pending) {
       const doc = loadAction(action);
       if (!doc) {
         problems.push(`${where}: ${list(events)} runs use a local action that can't be found and checked here`);
@@ -368,11 +391,11 @@ export function checkTexts({ workflows = {}, actions = {} }) {
         problems.push(`${where}: ${list(events)} runs use a local action that isn't composite, so its cache use can't be checked`);
         continue;
       }
-      actionReach[action] ??= new Set();
-      const added = [...events].filter((event) => !actionReach[action].has(event));
+      const reached = (actionReach[`${action}\0${JSON.stringify(scopes)}`] ??= new Set());
+      const added = [...events].filter((event) => !reached.has(event));
       if (!added.length) continue;
-      added.forEach((event) => actionReach[action].add(event));
-      checkSteps(`${action}/action.yml`, doc.runs.steps, new Set(added), [], problems, next);
+      added.forEach((event) => reached.add(event));
+      checkSteps(`${action}/action.yml`, doc.runs.steps, new Set(added), scopes, problems, next);
     }
     pending = next;
   }

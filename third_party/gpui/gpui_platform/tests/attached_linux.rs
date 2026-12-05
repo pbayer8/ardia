@@ -387,6 +387,21 @@ mod linux_host {
         let page = create_page(&engine);
         page_follows_the_scene_and_takes_routed_input(&host, &platform, &engine, page);
         page_survives_its_window(&host, &platform, &engine, page);
+        if window_manager_runs(&engine) {
+            assert!(
+                !required,
+                "the placement checks need an X server without a window manager (run it under xvfb-run)"
+            );
+            eprintln!(
+                "attached_linux: placement checks skipped, a window manager places windows here"
+            );
+        } else {
+            a_window_moved_and_resized_at_once_reports_where_it_is(&host, &platform, &engine);
+            a_framed_window_reports_its_place_on_the_screen(&host, &platform, &engine);
+            a_pointer_move_between_two_window_moves_lands_where_the_pointer_was(
+                &host, &platform, &engine,
+            );
+        }
         quit_asks_the_host(&host, &platform);
 
         drop(platform);
@@ -863,6 +878,328 @@ mod linux_host {
             "the page leaves with its window"
         );
         drop(attachment);
+    }
+
+    fn window_manager_runs(engine: &RustConnection) -> bool {
+        let root = engine.setup().roots[0].root;
+        let check = engine
+            .intern_atom(true, b"_NET_SUPPORTING_WM_CHECK")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let supporting = |window: xproto::Window| -> Option<xproto::Window> {
+            engine
+                .get_property(false, window, check, xproto::AtomEnum::WINDOW, 0, 1)
+                .ok()?
+                .reply()
+                .ok()?
+                .value32()?
+                .next()
+        };
+        check != x11rb::NONE
+            && supporting(root).is_some_and(|manager| supporting(manager) == Some(manager))
+    }
+
+    fn device_bounds(window: &dyn PlatformWindow) -> [i32; 4] {
+        let bounds = window.bounds();
+        device(
+            [
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            ],
+            window.scale_factor(),
+        )
+    }
+
+    fn place(engine: &RustConnection, window: xproto::Window, [x, y, width, height]: [i32; 4]) {
+        engine
+            .configure_window(
+                window,
+                &xproto::ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(width as u32)
+                    .height(height as u32),
+            )
+            .unwrap();
+        engine.sync().unwrap();
+    }
+
+    fn a_window_moved_and_resized_at_once_reports_where_it_is(
+        host: &PollLoop,
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+    ) {
+        let (window, xid) = open_window(platform, 3);
+        host.pump_until(|| is_viewable(engine, xid), "the GPUI window to map");
+        let tiled = [240, 160, 640, 480];
+        assert_ne!(
+            device_bounds(window.as_ref())[2..],
+            tiled[2..],
+            "the window opens at another size, so its new size shows the placement arrived"
+        );
+        place(engine, xid, tiled);
+        host.pump_until(
+            || device_bounds(window.as_ref())[2..] == tiled[2..],
+            "the tiled size to reach the window",
+        );
+        assert_eq!(
+            device_bounds(window.as_ref()),
+            tiled,
+            "a window moved and resized in one step, as a tiling window manager places it, reports its new place"
+        );
+        drop(window);
+        host.pump_for(Duration::from_millis(20));
+    }
+
+    fn a_pointer_move_between_two_window_moves_lands_where_the_pointer_was(
+        host: &PollLoop,
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+    ) {
+        let (window, xid) = open_window(platform, 5);
+        host.pump_until(|| is_viewable(engine, xid), "the GPUI window to map");
+        let start = [100, 100, 400, 300];
+        place(engine, xid, start);
+        host.pump_until(
+            || device_bounds(window.as_ref()) == start,
+            "the window to settle where it was placed",
+        );
+        let window: Rc<dyn PlatformWindow> = Rc::from(window);
+        let pointer_on_screen = Rc::new(RefCell::new(Vec::new()));
+        let pressed_on_screen = Rc::new(RefCell::new(Vec::new()));
+        let released_on_screen = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let window = Rc::downgrade(&window);
+            let pointer_on_screen = pointer_on_screen.clone();
+            let pressed_on_screen = pressed_on_screen.clone();
+            let released_on_screen = released_on_screen.clone();
+            move |input| {
+                let (seen, position) = match &input {
+                    PlatformInput::MouseMove(event) => (&pointer_on_screen, event.position),
+                    PlatformInput::MouseDown(event) => (&pressed_on_screen, event.position),
+                    PlatformInput::MouseUp(event) => (&released_on_screen, event.position),
+                    _ => return DispatchEventResult::default(),
+                };
+                if let Some(window) = window.upgrade() {
+                    let origin = window.bounds().origin;
+                    let scale = window.scale_factor();
+                    seen.borrow_mut().push([
+                        ((f32::from(origin.x) + f32::from(position.x)) * scale).round() as i32,
+                        ((f32::from(origin.y) + f32::from(position.y)) * scale).round() as i32,
+                    ]);
+                }
+                DispatchEventResult::default()
+            }
+        }));
+        let screen_root = engine.setup().roots[0].root;
+        engine
+            .xtest_fake_input(
+                xproto::MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                screen_root,
+                5,
+                5,
+                0,
+            )
+            .unwrap();
+        engine.sync().unwrap();
+        host.pump_for(Duration::from_millis(20));
+        pointer_on_screen.borrow_mut().clear();
+        engine
+            .configure_window(xid, &xproto::ConfigureWindowAux::new().x(200))
+            .unwrap();
+        engine.sync().unwrap();
+        engine
+            .xtest_fake_input(
+                xproto::MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                screen_root,
+                317,
+                213,
+                0,
+            )
+            .unwrap();
+        engine.sync().unwrap();
+        engine
+            .configure_window(xid, &xproto::ConfigureWindowAux::new().x(420))
+            .unwrap();
+        engine.sync().unwrap();
+        host.pump_until(
+            || !pointer_on_screen.borrow().is_empty(),
+            "the queued pointer move to reach the window",
+        );
+        assert_eq!(
+            pointer_on_screen.borrow()[0],
+            [317, 213],
+            "a pointer move queued between two window moves lands where the pointer was on the screen"
+        );
+        host.pump_until(
+            || device_bounds(window.as_ref()) == [420, 100, 400, 300],
+            "the second move to reach the window",
+        );
+        engine
+            .configure_window(xid, &xproto::ConfigureWindowAux::new().x(150))
+            .unwrap();
+        engine.sync().unwrap();
+        engine
+            .xtest_fake_input(
+                xproto::BUTTON_PRESS_EVENT,
+                1,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        engine.sync().unwrap();
+        engine
+            .configure_window(xid, &xproto::ConfigureWindowAux::new().x(380))
+            .unwrap();
+        engine.sync().unwrap();
+        host.pump_until(
+            || !pressed_on_screen.borrow().is_empty(),
+            "the queued press to reach the window",
+        );
+        assert_eq!(
+            pressed_on_screen.borrow()[0],
+            [317, 213],
+            "a press queued between two window moves lands where the pointer was on the screen"
+        );
+        engine
+            .configure_window(xid, &xproto::ConfigureWindowAux::new().x(120))
+            .unwrap();
+        engine.sync().unwrap();
+        engine
+            .xtest_fake_input(
+                xproto::BUTTON_RELEASE_EVENT,
+                1,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        engine.sync().unwrap();
+        engine
+            .configure_window(xid, &xproto::ConfigureWindowAux::new().x(400))
+            .unwrap();
+        engine.sync().unwrap();
+        host.pump_until(
+            || !released_on_screen.borrow().is_empty(),
+            "the queued release to reach the window",
+        );
+        assert_eq!(
+            released_on_screen.borrow()[0],
+            [317, 213],
+            "a release queued between two window moves lands where the pointer was on the screen"
+        );
+        drop(window);
+        host.pump_for(Duration::from_millis(20));
+    }
+
+    fn a_framed_window_reports_its_place_on_the_screen(
+        host: &PollLoop,
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+    ) {
+        let (window, xid) = open_window(platform, 4);
+        host.pump_until(|| is_viewable(engine, xid), "the GPUI window to map");
+        let screen = &engine.setup().roots[0];
+        let frame = engine.generate_id().unwrap();
+        engine
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                frame,
+                screen.root,
+                300,
+                200,
+                700,
+                520,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new(),
+            )
+            .unwrap();
+        engine.map_window(frame).unwrap();
+        engine.reparent_window(xid, frame, 6, 28).unwrap();
+        engine.sync().unwrap();
+        let framed = [6, 28, 680, 480];
+        assert_ne!(
+            device_bounds(window.as_ref())[2..],
+            framed[2..],
+            "the window opens at another size, so its new size shows the placement arrived"
+        );
+        place(engine, xid, framed);
+        host.pump_until(
+            || device_bounds(window.as_ref())[2..] == framed[2..],
+            "the framed size to reach the window",
+        );
+        assert_eq!(
+            device_bounds(window.as_ref()),
+            [306, 228, 680, 480],
+            "a window inside a window manager's frame reports where it is on the screen, not inside the frame"
+        );
+        engine
+            .configure_window(frame, &xproto::ConfigureWindowAux::new().x(420).y(260))
+            .unwrap();
+        let regrown = [6, 28, 700, 500];
+        place(engine, xid, regrown);
+        host.pump_until(
+            || device_bounds(window.as_ref())[2..] == regrown[2..],
+            "the regrown size to reach the window",
+        );
+        assert_eq!(
+            device_bounds(window.as_ref()),
+            [426, 288, 700, 500],
+            "a framed window resized after its frame moved reports the frame's new place"
+        );
+        engine
+            .configure_window(frame, &xproto::ConfigureWindowAux::new().x(520).y(300))
+            .unwrap();
+        let moved_by_the_frame = xproto::ConfigureNotifyEvent {
+            response_type: xproto::CONFIGURE_NOTIFY_EVENT,
+            sequence: 0,
+            event: xid,
+            window: xid,
+            above_sibling: x11rb::NONE,
+            x: 526,
+            y: 328,
+            width: 700,
+            height: 500,
+            border_width: 0,
+            override_redirect: false,
+        };
+        engine
+            .send_event(
+                false,
+                xid,
+                xproto::EventMask::STRUCTURE_NOTIFY,
+                moved_by_the_frame,
+            )
+            .unwrap();
+        engine.sync().unwrap();
+        host.pump_until(
+            || device_bounds(window.as_ref())[..2] == [526, 328],
+            "the frame's move to reach the window",
+        );
+        assert_eq!(
+            device_bounds(window.as_ref()),
+            [526, 328, 700, 500],
+            "a framed window moved with its frame reports the frame's new place"
+        );
+        drop(window);
+        engine.destroy_window(frame).unwrap();
+        engine.sync().unwrap();
+        host.pump_for(Duration::from_millis(20));
     }
 
     fn quit_asks_the_host(host: &PollLoop, platform: &Rc<dyn Platform>) {

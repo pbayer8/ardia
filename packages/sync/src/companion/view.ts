@@ -1,5 +1,5 @@
 import { visible } from "../scope.ts";
-import type { ScopeState } from "../scopeState.ts";
+import { has, own as ownOf, type ScopeState } from "../scopeState.ts";
 import { fromLegacy } from "./legacy.ts";
 import { folderChildren } from "../folders.ts";
 import { lastVisitOf, type BookmarkValue, type DeviceTabs, type DeviceValue, type HistoryValue } from "./adapters.ts";
@@ -97,8 +97,8 @@ function deviceTabs(scope: ScopeState | undefined, me: string, devices: Map<stri
 function sendTargets(scope: ScopeState | undefined, me: string, devices: Map<string, ViewDevice>): string[] {
   if (!scope) return [];
   return [...devices.values()]
-    .filter((d) => d.id !== me && d.canReceiveTabs && d.id in scope.seen)
-    .sort((a, z) => scope.seen[z.id]! - scope.seen[a.id]! || (a.id < z.id ? -1 : 1))
+    .filter((d) => d.id !== me && d.canReceiveTabs && has(scope.seen, d.id))
+    .sort((a, z) => ownOf(scope.seen, z.id)! - ownOf(scope.seen, a.id)! || (a.id < z.id ? -1 : 1))
     .map((d) => d.id);
 }
 

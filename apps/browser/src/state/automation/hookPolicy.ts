@@ -19,7 +19,10 @@ const STRIPPING_TEMPLATES = new Set(["{origin}{path}", "{origin}{path}{hash}"]);
 
 const DOWNLOADS_FOLDER = "~/Downloads";
 
-export const isInsideDownloads = (folder: string) => folder === DOWNLOADS_FOLDER || folder.startsWith(`${DOWNLOADS_FOLDER}/`);
+export const isInsideDownloads = (folder: string) =>
+  !/[\\\0]/.test(folder) &&
+  !folder.split("/").some((part) => part === "." || part === "..") &&
+  (folder === DOWNLOADS_FOLDER || folder.startsWith(`${DOWNLOADS_FOLDER}/`));
 
 export function approvalFor(hook: HookSpec): ApprovalRule | null {
   const rule = (kind: ApprovalRule["kind"], summary: string): ApprovalRule => ({ key: `${kind}:${hook.revision}`, kind, name: hook.name, summary });

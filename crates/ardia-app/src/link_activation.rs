@@ -208,7 +208,7 @@ mod mac {
     use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::sync::{Arc, Weak as ArcWeak};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use block2::RcBlock;
     use objc2::rc::{Retained, Weak};
@@ -218,6 +218,9 @@ mod mac {
 
     use super::*;
     use crate::coordinator::AppCoordinator;
+    use crate::counted::main_queue::{later_on_main, soon_on_main};
+    use crate::counted::token;
+    use crate::main_thread::mac::{app, app_active, on_main_thread};
 
     const ON_SCREEN_ONLY: u32 = 1 << 0;
     const EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
@@ -239,18 +242,6 @@ mod mac {
             valid: *mut u8,
         ) -> u8;
         fn getpid() -> i32;
-    }
-
-    fn main_async(work: impl FnOnce() + 'static) {
-        crate::counted::main_queue::soon_on_main(crate::counted::token(), work);
-    }
-
-    fn main_after(seconds: f64, work: impl FnOnce() + 'static) {
-        crate::counted::main_queue::later_on_main(
-            crate::counted::token(),
-            std::time::Duration::from_secs_f64(seconds),
-            work,
-        );
     }
 
     struct Placement {
@@ -286,19 +277,6 @@ mod mac {
 
     fn with<T>(body: impl FnOnce(&mut Order) -> T) -> T {
         ORDER.with(|order| body(&mut order.borrow_mut()))
-    }
-
-    fn app() -> *mut AnyObject {
-        unsafe { msg_send![class!(NSApplication), sharedApplication] }
-    }
-
-    fn app_active() -> bool {
-        let app = app();
-        !app.is_null() && unsafe { msg_send![app, isActive] }
-    }
-
-    fn on_main_thread() -> bool {
-        objc2::MainThreadMarker::new().is_some()
     }
 
     fn coordinator() -> Option<Arc<AppCoordinator>> {
@@ -401,7 +379,7 @@ mod mac {
         };
         let window = Weak::from_retained(&window);
         let scheduled_in = with(|order| order.activation);
-        main_async(move || {
+        soon_on_main(token(), move || {
             let Some(window) = window.load() else {
                 return;
             };
@@ -456,17 +434,21 @@ mod mac {
             order.awaiting_open = Some(order.activation);
             order.activation
         });
-        main_after(PAIRING_SECONDS, move || {
-            let opened_here = with(|order| {
-                order.activation != scheduled_in || order.opened_in == Some(scheduled_in)
-            });
-            if opened_here || !app_active() {
-                return;
-            }
-            let placed: Vec<Retained<AnyObject>> =
-                placed.iter().filter_map(|(w, _)| w.load()).collect();
-            raise_front_window(&placed, true);
-        });
+        later_on_main(
+            token(),
+            Duration::from_secs_f64(PAIRING_SECONDS),
+            move || {
+                let opened_here = with(|order| {
+                    order.activation != scheduled_in || order.opened_in == Some(scheduled_in)
+                });
+                if opened_here || !app_active() {
+                    return;
+                }
+                let placed: Vec<Retained<AnyObject>> =
+                    placed.iter().filter_map(|(w, _)| w.load()).collect();
+                raise_front_window(&placed, true);
+            },
+        );
     }
 
     fn little_link_expected(order: &Order) -> bool {
@@ -644,11 +626,15 @@ mod mac {
             msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: HOLD_EVENTS, handler: &*block]
         };
         with(|order| order.hold_monitor = monitor);
-        main_after(HOLD_LIMIT_SECONDS, move || {
-            if with(|order| order.hold_generation == generation) {
-                release(true, true);
-            }
-        });
+        later_on_main(
+            token(),
+            Duration::from_secs_f64(HOLD_LIMIT_SECONDS),
+            move || {
+                if with(|order| order.hold_generation == generation) {
+                    release(true, true);
+                }
+            },
+        );
     }
 
     fn release(raising: bool, picking_key: bool) {
@@ -708,7 +694,7 @@ mod mac {
         let placements = snapshot();
         let (generation, scheduled_in) = with(|order| (order.raised_generation, order.activation));
         restore(&placements, None);
-        main_async(move || {
+        soon_on_main(token(), move || {
             let (current, raised) = with(|order| (order.activation, order.raised_generation));
             if current != scheduled_in {
                 return;
@@ -735,7 +721,7 @@ mod mac {
             return hide_before_raise();
         }
         show_hidden();
-        main_async(move || {
+        soon_on_main(token(), move || {
             if with(|order| order.activation) == scheduled_in {
                 raise::allow();
             }
@@ -765,11 +751,15 @@ mod mac {
             order.hidden.extend(hidden);
             order.activation
         });
-        main_after(HIDDEN_LIMIT_SECONDS, move || {
-            if with(|order| order.activation) == scheduled_in {
-                show_hidden();
-            }
-        });
+        later_on_main(
+            token(),
+            Duration::from_secs_f64(HIDDEN_LIMIT_SECONDS),
+            move || {
+                if with(|order| order.activation) == scheduled_in {
+                    show_hidden();
+                }
+            },
+        );
     }
 
     fn show_hidden() {
@@ -811,7 +801,7 @@ mod mac {
         let placements = snapshot();
         restore(&placements, Some(&opened));
         let opened = Weak::from_retained(&opened);
-        main_async(move || {
+        soon_on_main(token(), move || {
             if with(|order| order.activation) != scheduled_in || !app_active() {
                 return;
             }

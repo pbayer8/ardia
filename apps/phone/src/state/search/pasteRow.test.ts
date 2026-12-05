@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { TrayRow } from "./omnibox.ts";
-import { PASTE_ROW_KEY, pasteTap, withPasteRow } from "./pasteRow.ts";
+import { canCompleteCurrentTabPaste, PASTE_ROW_KEY, pasteTap, withPasteRow } from "./pasteRow.ts";
 
 const recent: TrayRow = { key: "q:otters", kind: "query", title: "otters", url: "https://duckduckgo.com/?q=otters", query: "otters" };
 
@@ -29,4 +29,18 @@ test("a tap goes to what was pasted, counted as a link or text by where it goes,
 
 test("a tap that reads nothing, as when the paste prompt is refused, goes nowhere", () => {
   for (const pasted of [null, undefined, "", "  \n"]) assert.deepEqual(pasteTap(pasted, opensAddress), { go: null, count: "paste_and_go_unread" });
+});
+
+test("a pending private paste is cancelled when its tab closes or incognito ends, and allowed while that tab remains", () => {
+  const privateTab = { id: "p1", isPrivate: true };
+  const regularTab = { id: "r1", isPrivate: false };
+  assert.equal(canCompleteCurrentTabPaste(privateTab, privateTab, true, true), true);
+  assert.equal(canCompleteCurrentTabPaste(privateTab, null, true, false), false);
+  assert.equal(canCompleteCurrentTabPaste(privateTab, null, true, true), false);
+  assert.equal(canCompleteCurrentTabPaste(privateTab, privateTab, true, false), false);
+  assert.equal(canCompleteCurrentTabPaste(null, null, true, false), false);
+  assert.equal(canCompleteCurrentTabPaste(null, null, true, true), true);
+  assert.equal(canCompleteCurrentTabPaste(regularTab, regularTab, false, false), true);
+  assert.equal(canCompleteCurrentTabPaste(regularTab, null, false, false), false);
+  assert.equal(canCompleteCurrentTabPaste(null, null, false, false), true);
 });

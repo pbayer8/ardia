@@ -1,6 +1,6 @@
 import { canonical } from "./canon.ts";
 import { visible } from "./scopeKeys.ts";
-import type { ApplyBatch, ScopeOptions, ScopeState } from "./scopeState.ts";
+import { own, putOwn, type ApplyBatch, type ScopeOptions, type ScopeState } from "./scopeState.ts";
 
 export const ABSENT = "null";
 const NATIVE_SAVE_MS = 30_000;
@@ -43,10 +43,10 @@ function noteBatch(state: ScopeState, prefix: string, keys: Iterable<string>, no
   let noted = false;
   for (const key of keys) {
     if (!key.startsWith(prefix)) continue;
-    const from = state.base[key];
+    const from = own(state.base, key);
     const to = view.has(key) ? canonical(view.get(key)) : ABSENT;
     if ((from ?? ABSENT) === to && !awaitsRecovery(state, key)) continue;
-    k[key] = [from ?? null, to === ABSENT ? null : to];
+    putOwn(k, key, [from ?? null, to === ABSENT ? null : to]);
     noted = true;
   }
   if (!noted) return null;

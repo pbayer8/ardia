@@ -58,7 +58,7 @@ pub fn hides_until_painted(peek: bool, old_page_held: bool) -> bool {
 }
 
 pub fn web_view_visible(url: &str, new_tab_shown: bool) -> bool {
-    !new_tab_shown && !url.is_empty() && !url.to_ascii_lowercase().starts_with("ardia://newtab")
+    !new_tab_shown && !ardia_state::tabs::is_new_tab_url(url)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +315,9 @@ mod tests {
         assert!(!web_view_visible("https://example.com/", true));
         assert!(!web_view_visible("", false));
         assert!(!web_view_visible("ARDIA://newtab", false));
+        assert!(!web_view_visible("chrome://newtab/", false));
+        assert!(!web_view_visible("CHROME-NATIVE://newtab", false));
+        assert!(web_view_visible("chrome://newtab-page/", false));
     }
 
     #[test]

@@ -40,6 +40,9 @@ thread_local! {
     static COLLECTING: Cell<usize> = const { Cell::new(0) };
     static ACTIVE: RefCell<HashMap<EntityId, Instant>> = RefCell::new(HashMap::new());
     static LIVE_PANES: RefCell<HashMap<EntityId, bool>> = RefCell::new(HashMap::new());
+    static PART_STACK: RefCell<Vec<EntityId>> = const { RefCell::new(Vec::new()) };
+    static HOLED_PARTS: RefCell<std::collections::HashSet<EntityId>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 pub fn note_live(pane: EntityId, live: bool) {
@@ -136,9 +139,38 @@ fn in_inline_part<R>(f: impl FnOnce() -> R) -> R {
 
 fn in_part<R>(part: EntityId, f: impl FnOnce() -> R) -> R {
     let previous = DRAWING_PART.with(|cell| cell.replace(Some(part)));
+    PART_STACK.with_borrow_mut(|stack| stack.push(part));
     let result = f();
+    PART_STACK.with_borrow_mut(|stack| stack.pop());
     DRAWING_PART.with(|cell| cell.set(previous));
     result
+}
+
+pub fn enclosing_parts() -> Vec<EntityId> {
+    PART_STACK.with_borrow(Clone::clone)
+}
+
+pub fn note_hole_in(parts: &[EntityId]) {
+    HOLED_PARTS.with_borrow_mut(|holed| holed.extend(parts.iter().copied()));
+}
+
+pub(crate) fn reuse_size(
+    part: EntityId,
+    size: Option<gpui::Size<gpui::Pixels>>,
+    reshaped: bool,
+    live: bool,
+    was_live: bool,
+) -> Option<gpui::Size<gpui::Pixels>> {
+    let holed = take_holed_part(part);
+    size.filter(|_| reuses_cache(reshaped, live, was_live, holed))
+}
+
+pub(crate) fn reuses_cache(reshaped: bool, live: bool, was_live: bool, holed: bool) -> bool {
+    !reshaped && !live && !was_live && !holed
+}
+
+fn take_holed_part(part: EntityId) -> bool {
+    HOLED_PARTS.with_borrow_mut(|holed| holed.remove(&part))
 }
 
 pub fn paint_under_moving_clip<R>(paint: impl FnOnce() -> R) -> R {
@@ -152,6 +184,15 @@ pub fn drawing_part() -> Option<EntityId> {
     DRAWING_PART.with(Cell::get)
 }
 
+#[cfg(test)]
+pub(crate) fn collecting_reuse_hooks(collect: impl FnOnce()) -> Vec<ReuseHook> {
+    let mark = HOOKS.with(|hooks| hooks.borrow().len());
+    COLLECTING.with(|depth| depth.set(depth.get() + 1));
+    collect();
+    COLLECTING.with(|depth| depth.set(depth.get() - 1));
+    HOOKS.with(|hooks| hooks.borrow_mut().drain(mark..).collect())
+}
+
 pub fn on_reuse(hook: impl FnOnce() -> ReuseHook) {
     if COLLECTING.with(Cell::get) > 0 {
         let hook = hook();
@@ -163,6 +204,38 @@ pub(crate) fn sidebar_part(
     c: &Chrome,
     key: impl Into<SharedString>,
     deps: u64,
+    live: bool,
+    build: impl Fn(&Chrome) -> AnyElement + 'static,
+) -> AnyElement {
+    part_keyed_by(c, key, deps, false, live, build)
+}
+
+pub(crate) fn tab_keyed_part(
+    c: &Chrome,
+    key: impl Into<SharedString>,
+    tab_deps: u64,
+    live: bool,
+    build: impl Fn(&Chrome) -> AnyElement + 'static,
+) -> AnyElement {
+    part_keyed_by(c, key, tab_deps, true, live, build)
+}
+
+pub(crate) fn tab_deps<'a>(
+    tabs: impl IntoIterator<Item = &'a std::sync::Arc<ardia_state::tabs::Tab>>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for tab in tabs {
+        std::sync::Arc::as_ptr(tab).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn part_keyed_by(
+    c: &Chrome,
+    key: impl Into<SharedString>,
+    deps: u64,
+    tab_keyed: bool,
     live: bool,
     build: impl Fn(&Chrome) -> AnyElement + 'static,
 ) -> AnyElement {
@@ -188,6 +261,7 @@ pub(crate) fn sidebar_part(
         props,
         stamp,
         deps,
+        tab_keyed,
         live,
         inline,
         build: Some(Box::new(build)),
@@ -267,6 +341,7 @@ struct PartElement {
     props: Rc<ChromeProps>,
     stamp: u64,
     deps: u64,
+    tab_keyed: bool,
     live: bool,
     inline: bool,
     build: Option<Build>,
@@ -349,20 +424,24 @@ impl Element for PartElement {
             });
             return (layout, ());
         }
-        let (pane, deps, live) = (self.pane, self.deps, self.live);
+        let (pane, deps, live, tab_keyed) = (self.pane, self.deps, self.live, self.tab_keyed);
         let build = self.build.take();
+        let part_id = entity.entity_id();
         let (cached_size, renders) = entity.update(cx, |part, _| {
-            let reshaped = part
-                .props
-                .as_ref()
-                .is_none_or(|old| !Rc::ptr_eq(old, &props))
-                || part.deps != deps;
+            let reshaped = part.props.as_ref().is_none_or(|old| {
+                !Rc::ptr_eq(old, &props)
+                    && !if tab_keyed {
+                        old.same_for_tab_keyed_parts(&props)
+                    } else {
+                        old.same_for_parts(&props)
+                    }
+            }) || part.deps != deps;
             part.pane = Some(pane);
             part.props = Some(props);
             part.deps = deps;
             part.build = build;
             let was_live = std::mem::replace(&mut part.live, live);
-            let cached_size = part.size.filter(|_| !reshaped && !live && !was_live);
+            let cached_size = reuse_size(part_id, part.size, reshaped, live, was_live);
             (cached_size, part.renders)
         });
         let mut element = match cached_size {
@@ -459,5 +538,28 @@ impl Element for PartElement {
                 window.on_next_frame(move |_, cx| cx.notify(part));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hole_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_hole_marks_every_part_it_was_built_in_so_none_of_them_is_cached(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let outer = cx.new(|_| ()).entity_id();
+        let inner = cx.new(|_| ()).entity_id();
+        let built_in = in_part(outer, || in_part(inner, enclosing_parts));
+        assert_eq!(built_in, vec![outer, inner]);
+        assert!(enclosing_parts().is_empty());
+        note_hole_in(&built_in);
+        assert!(take_holed_part(outer), "the outer part is drawn fresh");
+        assert!(take_holed_part(inner), "and so is the inner one");
+        assert!(
+            !take_holed_part(inner),
+            "until a later frame draws the hole again"
+        );
     }
 }

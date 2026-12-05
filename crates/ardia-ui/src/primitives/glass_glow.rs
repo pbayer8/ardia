@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
@@ -9,6 +8,7 @@ use gpui::{
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
 
+use crate::primitives::favicon::BoundedLru;
 use crate::scale::px;
 
 pub const GLOW_MAX_SIDE: u32 = 64;
@@ -25,7 +25,7 @@ pub const RIM_TOP_LIGHT: f32 = 1.0;
 pub const RIM_BOTTOM_LIGHT: f32 = 0.55;
 pub const LIFT_SHADOW_DARK: f32 = 0.5;
 pub const LIFT_SHADOW_LIGHT: f32 = 0.2;
-const CACHE_LIMIT: usize = 128;
+pub const CACHE_LIMIT: usize = 512;
 
 pub fn glow(rgb: [f64; 3]) -> ([f64; 3], f64) {
     let top = rgb[0].max(rgb[1]).max(rgb[2]);
@@ -85,9 +85,9 @@ pub fn glow_pixels(source: &RgbaImage) -> RgbaImage {
     out
 }
 
-fn cache() -> &'static Mutex<HashMap<u64, Option<Arc<RenderImage>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Option<Arc<RenderImage>>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn cache() -> &'static Mutex<BoundedLru<u64, Option<Arc<RenderImage>>>> {
+    static CACHE: OnceLock<Mutex<BoundedLru<u64, Option<Arc<RenderImage>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLru::new(CACHE_LIMIT)))
 }
 
 pub fn glow_image(blurred: &Image) -> Option<Arc<RenderImage>> {
@@ -104,11 +104,7 @@ pub fn glow_image(blurred: &Image) -> Option<Arc<RenderImage>> {
         .ok()
         .map(|decoded| glow_pixels(&decoded.to_rgba8()))
         .map(|pixels| Arc::new(RenderImage::new([Frame::new(pixels)])));
-    let mut cache = cache().lock();
-    if cache.len() >= CACHE_LIMIT {
-        cache.clear();
-    }
-    cache.insert(blurred.id, made.clone());
+    cache().lock().insert(blurred.id, made.clone());
     made
 }
 
@@ -164,6 +160,7 @@ pub fn glass_glow(
                     .absolute()
                     .inset_0()
                     .rounded(corner)
+                    .continuous_corners()
                     .overflow_hidden()
                     .opacity(hue_opacity)
                     .map(|layer| match hue {
@@ -180,11 +177,14 @@ pub fn glass_glow(
                     }),
             )
         })
-        .child(div().absolute().inset_0().rounded(corner).bg(vertical(
-            white(sheen_top),
-            white(0.),
-            SHEEN_END,
-        )))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(corner)
+                .continuous_corners()
+                .bg(vertical(white(sheen_top), white(0.), SHEEN_END)),
+        )
         .child(gradient_rim(corner, stroke, rim))
 }
 
@@ -283,5 +283,45 @@ mod tests {
         let out = glow_pixels(&source);
         assert_eq!((out.width(), out.height()), (64, 64));
         assert_eq!(out.get_pixel(10, 10).0, [89, 89, 255, 255]);
+    }
+
+    #[test]
+    fn glow_image_cache_holds_working_set_without_cliff_eviction() {
+        let make = |i: usize| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([
+                    ((i * 3) % 251) as u8,
+                    ((i * 7) % 251) as u8,
+                    ((i * 11) % 251) as u8,
+                    255,
+                ]),
+            )
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+            Image::from_bytes(ImageFormat::Png, out.into_inner())
+        };
+        let working_set: Vec<Image> = (0..200).map(make).collect();
+        let first: Vec<Arc<RenderImage>> = working_set
+            .iter()
+            .map(|img| glow_image(img).expect("glow"))
+            .collect();
+        for _ in 0..3 {
+            for (i, img) in working_set.iter().enumerate() {
+                let hit = glow_image(img).expect("cached glow");
+                assert!(Arc::ptr_eq(&hit, &first[i]), "glow {i} stayed cached");
+            }
+        }
+        for cold in 200..(200 + CACHE_LIMIT) {
+            let _ = glow_image(&make(cold));
+            if cold % 64 == 0 {
+                for (i, img) in working_set.iter().take(32).enumerate() {
+                    let hit = glow_image(img).expect("hot glow survived");
+                    assert!(Arc::ptr_eq(&hit, &first[i]), "hot glow {i} survived");
+                }
+            }
+        }
     }
 }

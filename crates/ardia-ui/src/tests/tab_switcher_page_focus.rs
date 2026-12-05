@@ -82,3 +82,52 @@ fn cancelling_the_switcher_gives_the_page_its_keyboard_back(cx: &mut TestAppCont
         "the page that had the keyboard gets it back"
     );
 }
+
+#[gpui::test]
+fn a_page_that_gets_its_view_during_the_switcher_takes_the_keyboard_after_it(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://other.test/");
+    let tab = browser.new_tab(cx, "https://focus.test/page");
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    assert!(
+        browser
+            .handle
+            .read_with(cx, |view, _| view.waits_for_page_focus())
+            .expect("the window is open"),
+        "the page has no view yet, so focus waits for it"
+    );
+    browser.keys(cx, "ctrl-tab");
+    browser.host.set_native_views(
+        tab.clone(),
+        Some(ardia_engine::NativeViewHandle(
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
+        )),
+        None,
+    );
+    std::thread::sleep(PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50));
+    frames(&browser, cx, retry_frames());
+    let attached = browser
+        .handle
+        .update(cx, |view, _, cx| {
+            view.natives.focus_handle(&tab, cx).is_some()
+        })
+        .expect("the window is open");
+    assert!(
+        attached,
+        "the page's view attached while the switcher was open"
+    );
+    assert!(
+        !page_holds_focus(&browser, cx, &tab),
+        "the switcher holds the keyboard while it's open"
+    );
+    browser.keys(cx, "ctrl-escape");
+    frames(&browser, cx, retry_frames());
+    assert_eq!(browser.active(), tab, "no switch");
+    assert!(
+        page_holds_focus(&browser, cx, &tab),
+        "the page whose view arrived while the switcher waited gets the keyboard"
+    );
+}

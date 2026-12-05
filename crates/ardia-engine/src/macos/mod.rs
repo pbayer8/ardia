@@ -103,56 +103,9 @@ unsafe extern "C" fn host_event(_: *mut c_void, json: *const c_char) {
     })
 }
 
-fn key_event(question: &Value) -> Option<KeyEvent> {
-    question
-        .get("event")
-        .and_then(|event| serde_json::from_value(event.clone()).ok())
-}
-
 fn answer_question(shared: &MacShared, question: &Value) -> Option<bool> {
     let policy = shared.policy.read().clone();
-    let window = question
-        .get("window")
-        .and_then(Value::as_u64)
-        .and_then(EngineWindowId::from_raw);
-    let tab = question
-        .get("tab")
-        .and_then(Value::as_u64)
-        .and_then(EngineTabId::from_raw);
-    let payload = question.get("payload").cloned().unwrap_or(Value::Null);
-    Some(match question.get("question")?.as_str()? {
-        "listening" => shared.bus.has_subscribers(),
-        "reservedKey" => {
-            let modifiers = Modifiers(
-                question
-                    .get("modifiers")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32,
-            );
-            ["key", "unshiftedKey"]
-                .iter()
-                .filter_map(|field| question.get(*field).and_then(Value::as_str))
-                .any(|key| {
-                    !key.is_empty() && policy.is_reserved_key(&KeyChord::new(key, modifiers))
-                })
-        }
-        "reservedKeyEvent" => policy.is_reserved_key(&key_event(question)?.chord()),
-        "windowShouldClose" => policy.window_should_close(window?),
-        "preHandleKey" => policy.pre_handle_key(window?, &key_event(question)?),
-        "handleKey" => policy.handle_key(window?, &key_event(question)?),
-        "extensionActionPopup" => {
-            shared.bus.has_subscribers() && policy.takes_extension_popup(tab, &payload)
-        }
-        "extensionActionShortcut" => {
-            shared.bus.has_subscribers() && policy.takes_extension_shortcut(tab, &payload)
-        }
-        "holdsTerminate" => policy.holds_terminate(),
-        "validateMenuItem" => policy.menu_item_enabled(
-            question.get("command")?.as_str()?,
-            question.get("arg").and_then(Value::as_str),
-        ),
-        _ => return None,
-    })
+    crate::policy::decide(&*policy, &|| shared.bus.has_subscribers(), question)
 }
 
 unsafe extern "C" fn host_decide(_: *mut c_void, json: *const c_char) -> i32 {
@@ -184,41 +137,7 @@ unsafe extern "C" fn host_new_window(_: *mut c_void, profile: u64, kind: *const 
 
 fn answer_json(shared: &MacShared, question: &Value) -> Option<Value> {
     let policy = shared.policy.read().clone();
-    if question.get("question")?.as_str()? == "armedFilePanel" {
-        let window = question
-            .get("window")
-            .and_then(Value::as_u64)
-            .and_then(EngineWindowId::from_raw)?;
-        let ask = crate::policy::FilePanelAsk::from_question(question);
-        return Some(policy.armed_file_panel(window, &ask).to_answer());
-    }
-    let tab = question
-        .get("tab")
-        .and_then(Value::as_u64)
-        .and_then(EngineTabId::from_raw)?;
-    match question.get("question")?.as_str()? {
-        "armedFileChooser" => {
-            let ask = crate::policy::FileChooserAsk::from_question(question)?;
-            Some(policy.armed_file_chooser(tab, &ask).to_answer())
-        }
-        "contextMenuItems" => {
-            let value = question
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let target = match question.get("on").and_then(Value::as_str)? {
-                "selection" => ContextMenuTarget::Selection(value),
-                "page" => ContextMenuTarget::Page(value),
-                _ => return None,
-            };
-            serde_json::to_value(policy.context_menu_items(tab, &target)).ok()
-        }
-        "runContextMenu" => {
-            policy.run_context_menu(tab, question.get("menu").unwrap_or(&Value::Null))
-        }
-        _ => None,
-    }
+    crate::policy::answer_json(&*policy, question)
 }
 
 unsafe extern "C" fn host_answer(_: *mut c_void, json: *const c_char) -> *mut c_char {

@@ -281,19 +281,6 @@ pub mod mac {
         true
     }
 
-    pub fn app_active() -> bool {
-        let Some(class) = AnyClass::get(c"NSApplication") else {
-            return true;
-        };
-        unsafe {
-            let app: *mut AnyObject = msg_send![class, sharedApplication];
-            if app.is_null() {
-                return true;
-            }
-            msg_send![app, isActive]
-        }
-    }
-
     pub fn create(page: &Path, night: bool, creeper: bool) -> Option<Meadow> {
         unsafe {
             let config_class = AnyClass::get(c"WKWebViewConfiguration")?;

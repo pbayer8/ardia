@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { AppState, Platform } from "react-native";
-import { passwordsCopy, passwordsLeftCopy, passwordsReadyLine } from "../../lib/passwords";
+import { neverSavedLine, passwordsCopy, passwordsLeftCopy, passwordsReadyLine } from "../../lib/passwords";
 import { popSettings } from "../../state/settings/nav";
-import { refreshPasswords, removePasswordsFromPhone, setPasswordsFill, usePasswords } from "../../state/settings/passwords";
+import { clearNeverSavedSites, refreshPasswords, removePasswordsFromPhone, setPasswordsFill, setPasswordsOfferToSave, usePasswords } from "../../state/settings/passwords";
 import { ButtonRow, Group, SettingsPage, ToggleRow } from "./SettingsKit";
 
 export function PasswordsPage() {
@@ -28,6 +28,12 @@ export function PasswordsPage() {
       {state?.supported ? (
         <Group footer={state.providerEnabled ? copy.footerOn : copy.footerOff}>
           <ToggleRow title={copy.autofill} value={state.providerEnabled} detail={passwordsReadyLine(state, platform)} onChange={(on) => void setPasswordsFill(on)} />
+        </Group>
+      ) : null}
+      {state?.supported && state.providerEnabled ? (
+        <Group footer={[copy.offerToSaveFooter, neverSavedLine(state.neverSaved)].filter(Boolean).join(" ")}>
+          <ToggleRow title={copy.offerToSave} value={state.offersToSave === true} onChange={(on) => void setPasswordsOfferToSave(on)} />
+          {state.neverSaved ? <ButtonRow title={copy.clearNeverSaved} onPress={() => void clearNeverSavedSites()} /> : null}
         </Group>
       ) : null}
       {platform === "android" && state?.leftOnPhone ? (

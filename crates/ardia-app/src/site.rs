@@ -743,13 +743,42 @@ impl AppCoordinator {
         Some((Some(engine_tab), info.committed_document_count, info.url))
     }
 
+    fn external_request_url(&self, tab: &TabId, id: &str) -> Option<String> {
+        self.bridge
+            .lock()
+            .prompts
+            .entries(tab)
+            .iter()
+            .find_map(|entry| match entry {
+                PromptEntry::ExternalApp {
+                    request_id,
+                    request,
+                    ..
+                } if request_id == id => Some(
+                    request
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                _ => None,
+            })
+    }
+
     pub(crate) fn site_answer_for(&self, tab: TabId, answer: SiteAnswer) {
         match answer {
             SiteAnswer::ExternalApp { id, open, remember } => {
                 let owns = self.bridge.lock().prompts.request(&id)
-                    == Some((tab, RequestKind::ExternalApp));
+                    == Some((tab.clone(), RequestKind::ExternalApp));
                 if owns {
+                    let closes = !open
+                        && self
+                            .external_request_url(&tab, &id)
+                            .is_some_and(|url| self.app_link_tab_closes_on_cancel(&tab, &url));
                     self.resolve_external(&id, open, remember);
+                    if closes {
+                        self.close_app_link_tab(tab);
+                    }
                 }
             }
             SiteAnswer::Verification { .. } => {}
@@ -946,6 +975,65 @@ mod tests {
         assert_eq!(field("external_app_prompts"), 1);
         assert_eq!(field("external_app_requests_without_app"), 2);
         drop(started);
+    }
+
+    #[test]
+    fn binding_a_tab_replays_only_app_links_from_its_current_document() {
+        use ardia_engine::mock::MockCall;
+        use ardia_engine::{BrowserEngine, GlobalCommand};
+        for navigates in [false, true] {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let world = crate::tab_lifecycle::tests::World::new(1);
+            let tab = world.hidden[0].clone();
+            let page = world.engine_tab(&tab);
+            let window = world.app.window_of(&tab).expect("window");
+            world.app.unbind_tab(&tab);
+            world.app.apply_counted_events(vec![crate::counted::Counted::new(
+                EngineEvent::ExternalAppRequest {
+                    tab: page,
+                    request: json!({ "id": "before-listing", "app": "Music", "title": "Open Music?" }),
+                },
+            )]);
+            assert!(
+                world
+                    .app
+                    .bridge
+                    .lock()
+                    .prompts
+                    .holds(&ardia_engine::PromptKey::ExternalApp(
+                        "before-listing".into()
+                    ))
+            );
+            if navigates {
+                world
+                    .engine
+                    .load_url(page, "https://next.example", true)
+                    .expect("navigated");
+            }
+            world.app.bind_tab(&tab, page, &window);
+            assert_eq!(
+                world
+                    .app
+                    .site_page_for(&tab)
+                    .and_then(|page| page.external_app)
+                    .map(|ask| ask.id),
+                (!navigates).then(|| "before-listing".to_owned())
+            );
+            assert_eq!(
+                world
+                    .engine
+                    .calls()
+                    .iter()
+                    .filter(|call| **call
+                        == MockCall::Global(GlobalCommand::ResolveExternalApp {
+                            request_id: "before-listing".into(),
+                            open: false,
+                            remember: false,
+                        }))
+                    .count(),
+                usize::from(navigates)
+            );
+        }
     }
 
     #[test]

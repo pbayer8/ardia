@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 
 #import "ArdiaCore.h"
+#import "answers.h"
 #import "bridge.h"
 #import "pip/ACPiPHost.h"
 #import "capture/ACCapture.h"
@@ -718,10 +719,9 @@ id Answer(NSDictionary *question) {
   if (!json) return nil;
   char *reply = gHost.answer(gHost.context, json.UTF8String);
   if (!reply) return nil;
-  NSData *data = [NSData dataWithBytes:reply length:strlen(reply)];
+  id parsed = ardia_answers::ParseAnswer(reply);
   if (gHost.release_answer) gHost.release_answer(gHost.context, reply);
-  id parsed = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nil];
-  return parsed == NSNull.null ? nil : parsed;
+  return parsed;
 }
 
 void Complete(uint64_t request, int32_t status, NSDictionary *payload, NSData *bytes) {
@@ -1368,20 +1368,6 @@ NSColor *ColorFrom(id value) {
   return [NSColor colorWithSRGBRed:OptNum(color, @"r", 0) green:OptNum(color, @"g", 0) blue:OptNum(color, @"b", 0) alpha:OptNum(color, @"a", 1)];
 }
 
-NSArray<NSDictionary<NSString *, NSString *> *> *MenuItems(id answer) {
-  NSMutableArray *items = [NSMutableArray array];
-  if (![answer isKindOfClass:NSArray.class]) return items;
-  for (id item in (NSArray *)answer) {
-    if (![item isKindOfClass:NSDictionary.class]) continue;
-    NSString *ident = OptStr(item, @"id");
-    NSString *title = OptStr(item, @"title");
-    if (!ident.length || !title.length) continue;
-    NSString *replaces = OptStr(item, @"replaces");
-    [items addObject:replaces.length ? @{@"id" : ident, @"title" : title, @"replaces" : replaces} : @{@"id" : ident, @"title" : title}];
-  }
-  return items;
-}
-
 void ApplyPageScript() {
   ArdiaCoreEngine *engine = SharedEngine();
   if (!engine) return;
@@ -1768,11 +1754,11 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 }
 
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)tab:(ArdiaCoreTab *)tab contextMenuItemsForSelection:(NSString *)text {
-  return MenuItems(Answer(@{@"question" : @"contextMenuItems", @"tab" : @(TabIdent(tab)), @"on" : @"selection", @"value" : text ?: @""}));
+  return ardia_answers::MenuItems(Answer(@{@"question" : @"contextMenuItems", @"tab" : @(TabIdent(tab)), @"on" : @"selection", @"value" : text ?: @""}));
 }
 
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)tab:(ArdiaCoreTab *)tab contextMenuItemsForPage:(NSString *)url {
-  return MenuItems(Answer(@{@"question" : @"contextMenuItems", @"tab" : @(TabIdent(tab)), @"on" : @"page", @"value" : url ?: @""}));
+  return ardia_answers::MenuItems(Answer(@{@"question" : @"contextMenuItems", @"tab" : @(TabIdent(tab)), @"on" : @"page", @"value" : url ?: @""}));
 }
 
 - (void)tab:(ArdiaCoreTab *)tab
@@ -1802,8 +1788,7 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 }
 
 - (NSDictionary<NSString *, id> *)tab:(ArdiaCoreTab *)tab runContextMenu:(NSDictionary<NSString *, id> *)menu {
-  id answer = Answer(@{@"question" : @"runContextMenu", @"tab" : @(TabIdent(tab)), @"menu" : menu ?: @{}});
-  return [answer isKindOfClass:NSDictionary.class] ? answer : nil;
+  return ardia_answers::ContextMenuRun(Answer(@{@"question" : @"runContextMenu", @"tab" : @(TabIdent(tab)), @"menu" : menu ?: @{}}));
 }
 
 static uint64_t OwnerWindowIdent(ArdiaCoreTab *tab) {
@@ -1821,11 +1806,8 @@ static uint64_t OwnerWindowIdent(ArdiaCoreTab *tab) {
   question[@"tab"] = @(TabIdent(tab));
   const uint64_t window = OwnerWindowIdent(tab);
   if (window) question[@"window"] = @(window);
-  id answer = Answer(question);
-  if (![answer isKindOfClass:NSDictionary.class] || ![answer[@"handled"] isEqual:@YES]) return nil;
-  NSMutableArray<NSString *> *picks = [NSMutableArray array];
-  for (id path in [answer[@"paths"] isKindOfClass:NSArray.class] ? answer[@"paths"] : @[])
-    if ([path isKindOfClass:NSString.class] && [path length]) [picks addObject:path];
+  NSArray<NSString *> *picks = ardia_answers::ChosenPaths(Answer(question));
+  if (!picks) return nil;
   NSLog(@"[ardia-engine] file chooser answered for the ardia command: %@",
         picks.count ? [NSString stringWithFormat:@"chose %lu", (unsigned long)picks.count] : @"cancelled");
   return picks;
@@ -2655,6 +2637,16 @@ NSDictionary<NSString *, WindowOp> *WindowOps() {
   return ops;
 }
 
+static NSString *CommittedURL(ArdiaCoreTab *tab) {
+  for (NSDictionary *entry in tab.navigationEntries) {
+    if ([entry[@"committed"] boolValue]) {
+      NSString *url = entry[@"url"];
+      return [url isKindOfClass:NSString.class] ? url : @"";
+    }
+  }
+  return @"";
+}
+
 NSDictionary *TabInfo(ArdiaCoreTab *tab) {
   const NSSize preferred = tab.preferredSize;
   return @{
@@ -2676,6 +2668,7 @@ NSDictionary *TabInfo(ArdiaCoreTab *tab) {
     @"temporary" : @(tab.temporary),
     @"faviconUrl" : tab.faviconURL ?: NSNull.null,
     @"themeColor" : tab.themeColor ?: NSNull.null,
+    @"committedUrl" : CommittedURL(tab),
     @"committedOrigin" : tab.committedOrigin ?: NSNull.null,
     @"documentOrigin" : tab.documentOrigin ?: NSNull.null,
     @"committedHttpStatus" : @(tab.committedHTTPStatus),
@@ -3373,9 +3366,12 @@ extern "C" ArdiaBridgeStatus ardia_bridge_page_view(void *view, uint32_t query, 
         *out_answer = renderView && [pageView takesSwipes:renderView];
         break;
       }
-      case 3:
-        *out_answer = [pageView isEditingText:target];
+      case 3: {
+        NSView *renderView = RenderViewIn(pageView, target);
+        if (!renderView) return ARDIA_BRIDGE_UNSUPPORTED;
+        *out_answer = [pageView isEditingText:renderView];
         break;
+      }
       default:
         return ARDIA_BRIDGE_BAD_ARGUMENT;
     }
@@ -3479,7 +3475,7 @@ bool Answered(NSSavePanel *panel, NSWindow *parent, NSModalResponse *response) {
   const uint64_t window = ParentIdent(parent);
   if (!window || !FromChromium()) return false;
   if ([panel isKindOfClass:NSOpenPanel.class]) return false;
-  id answer = Answer(@{
+  NSArray<NSString *> *paths = ardia_answers::ChosenPaths(Answer(@{
     @"question" : @"armedFilePanel",
     @"window" : @(window),
     @"save" : @YES,
@@ -3488,11 +3484,10 @@ bool Answered(NSSavePanel *panel, NSWindow *parent, NSModalResponse *response) {
     @"message" : @(panel.message.length > 0),
     @"accessory" : @(panel.accessoryView != nil),
     @"name" : panel.nameFieldStringValue ?: @"",
-  });
-  if (![answer isKindOfClass:NSDictionary.class] || ![answer[@"handled"] isEqual:@YES]) return false;
+  }));
+  if (!paths) return false;
   NSMutableArray<NSURL *> *picks = [NSMutableArray array];
-  for (id path in [answer[@"paths"] isKindOfClass:NSArray.class] ? answer[@"paths"] : @[])
-    if ([path isKindOfClass:NSString.class] && [path length]) [picks addObject:[NSURL fileURLWithPath:path isDirectory:NO]];
+  for (NSString *path in paths) [picks addObject:[NSURL fileURLWithPath:path isDirectory:NO]];
   NSLog(@"[ardia-engine] save panel answered for the ardia command: %@",
         picks.count ? [NSString stringWithFormat:@"chose %lu", (unsigned long)picks.count] : @"cancelled");
   if (picks.count) ReturnPicks(panel, picks);
@@ -3529,6 +3524,7 @@ NSWindowLevel (*gLevel)(id, SEL) = nullptr;
 void (*gSetLevel)(id, SEL, NSWindowLevel) = nullptr;
 const void *const kAskedLevelKey = &kAskedLevelKey;
 bool gSettingLevel = false;
+bool gHideAsked = false;
 
 bool Owns(Class cls, SEL selector) {
   unsigned int count = 0;
@@ -3654,6 +3650,33 @@ void InstallActivation() {
   Replace(app, @selector(unhide:), ^(NSApplication *self_, id) {
     [self_ unhideWithoutActivation];
   });
+  {
+    SEL selector = @selector(hide:);
+    __block IMP original = nullptr;
+    original = Replace(app, selector, ^(NSApplication *self_, id sender) {
+      gHideAsked = true;
+      ((void (*)(id, SEL, id))original)(self_, selector, sender);
+      if (!self_.isHidden) gHideAsked = false;
+    });
+  }
+  [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidUnhideNotification
+                                                  object:nil
+                                                   queue:nil
+                                              usingBlock:^(NSNotification *note) {
+                                                if (!NSApp || note.object != NSApp) return;
+                                                gHideAsked = false;
+                                              }];
+  [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidHideNotification
+                                                  object:nil
+                                                   queue:nil
+                                              usingBlock:^(NSNotification *note) {
+                                                if (!NSApp || note.object != NSApp || gHideAsked) return;
+                                                dispatch_async(dispatch_get_main_queue(), ^{
+                                                  if (gHideAsked || !NSApp.isHidden) return;
+                                                  NSLog(@"[ardia-engine] background: macOS hid the app, unhid it without activating");
+                                                  [NSApp unhideWithoutActivation];
+                                                });
+                                              }];
   {
     SEL selector = @selector(activateWithOptions:);
     __block IMP original = nullptr;
@@ -4070,17 +4093,68 @@ id EscapeButton(NSAlert *alert) {
 
 NSDictionary *AlertAnswer(NSAlert *alert, NSModalResponse response, NSTextField *field) {
   const NSInteger index = response - NSAlertFirstButtonReturn;
+  const bool chosen = index >= 0 && index < (NSInteger)alert.buttons.count;
   return @{
-    @"button" : index >= 0 && index < (NSInteger)alert.buttons.count ? @(index) : NSNull.null,
-    @"suppressed" : @(alert.showsSuppressionButton && alert.suppressionButton.state == NSControlStateValueOn),
+    @"button" : chosen ? @(index) : NSNull.null,
+    @"suppressed" : @(chosen && alert.showsSuppressionButton && alert.suppressionButton.state == NSControlStateValueOn),
     @"text" : field ? field.stringValue : NSNull.null,
     @"shown" : @YES,
+    @"dismissed" : @(response == NSModalResponseAbort),
   };
 }
 
 NSMutableDictionary<NSNumber *, NSAlert *> *ShownAlerts() {
   static NSMutableDictionary<NSNumber *, NSAlert *> *alerts = [NSMutableDictionary new];
   return alerts;
+}
+
+NSMutableDictionary<NSString *, NSNumber *> *AlertTags() {
+  static NSMutableDictionary<NSString *, NSNumber *> *tags = [NSMutableDictionary new];
+  return tags;
+}
+
+bool AlertStillShown(NSNumber *key, NSAlert *alert) {
+  return ShownAlerts()[key] == alert;
+}
+
+void ForgetAlert(NSNumber *key, NSString *tag, NSAlert *alert) {
+  if (AlertStillShown(key, alert)) [ShownAlerts() removeObjectForKey:key];
+  if (tag && [AlertTags()[tag] isEqual:key]) [AlertTags() removeObjectForKey:tag];
+}
+
+void CloseAlertOnceOnTop(NSAlert *alert) {
+  NSWindow *shown = alert.window;
+  if (NSWindow *parent = shown.sheetParent) {
+    [parent endSheet:shown returnCode:NSModalResponseAbort];
+    return;
+  }
+  if (!shown.isVisible) return;
+  if (NSApp.modalWindow == shown) {
+    [NSApp stopModalWithCode:NSModalResponseAbort];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                       timestamp:0
+                                    windowNumber:0
+                                         context:nil
+                                         subtype:0
+                                           data1:0
+                                           data2:0]
+             atStart:YES];
+    return;
+  }
+  CFRunLoopTimerRef retry = CFRunLoopTimerCreateWithHandler(
+      kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.2, 0, 0, 0, ^(CFRunLoopTimerRef) { CloseAlertOnceOnTop(alert); });
+  CFRunLoopAddTimer(CFRunLoopGetMain(), retry, kCFRunLoopCommonModes);
+  CFRelease(retry);
+}
+
+bool TakeAwayAlert(NSNumber *key) {
+  NSAlert *alert = ShownAlerts()[key];
+  if (!alert) return false;
+  [ShownAlerts() removeObjectForKey:key];
+  CloseAlertOnceOnTop(alert);
+  return true;
 }
 
 NSWindow *SheetParent(void *window) {
@@ -4103,35 +4177,70 @@ extern "C" ArdiaBridgeStatus ardia_bridge_alert(const char *json, void *window, 
     }
     if (field) alert.window.initialFirstResponder = field;
     NSNumber *key = @(request);
-    if (NSWindow *parent = SheetParent(window)) {
-      ShownAlerts()[key] = alert;
-      [alert beginSheetModalForWindow:parent completionHandler:^(NSModalResponse response) {
-        [ShownAlerts() removeObjectForKey:key];
-        [done finish:AlertAnswer(alert, response, field)];
-      }];
+    NSString *tag = OptStr(spec, @"tag");
+    if (NSNumber *replaced = tag ? AlertTags()[tag] : nil) TakeAwayAlert(replaced);
+    ShownAlerts()[key] = alert;
+    if (tag) AlertTags()[tag] = key;
+    NSWindow *parent = SheetParent(window);
+    if (parent && !(tag && parent.attachedSheet)) {
+      @try {
+        [alert beginSheetModalForWindow:parent
+                      completionHandler:^(NSModalResponse response) {
+                        const NSModalResponse answered = AlertStillShown(key, alert) ? response : NSModalResponseAbort;
+                        ForgetAlert(key, tag, alert);
+                        [done finish:AlertAnswer(alert, answered, field)];
+                      }];
+      } @catch (NSException *exception) {
+        ForgetAlert(key, tag, alert);
+        @throw;
+      }
       return ARDIA_BRIDGE_OK;
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-      ShownAlerts()[key] = alert;
-      const NSModalResponse response = [alert runModal];
-      [ShownAlerts() removeObjectForKey:key];
-      [done finish:AlertAnswer(alert, response, field)];
-    });
+    void (^run)(void) = ^{
+      if (!AlertStillShown(key, alert)) {
+        ForgetAlert(key, tag, alert);
+        NSMutableDictionary *unshown = [AlertAnswer(alert, NSModalResponseAbort, field) mutableCopy];
+        unshown[@"shown"] = @NO;
+        [done finish:unshown];
+        return;
+      }
+      @try {
+        const NSModalResponse response = [alert runModal];
+        const NSModalResponse answered = AlertStillShown(key, alert) ? response : NSModalResponseAbort;
+        ForgetAlert(key, tag, alert);
+        [done finish:AlertAnswer(alert, answered, field)];
+      } @catch (NSException *exception) {
+        ForgetAlert(key, tag, alert);
+        NSLog(@"[ardia-engine] %@: %@", exception.name, exception.reason);
+        [done fail:exception.reason ?: exception.name];
+      }
+    };
+    if (tag) {
+      CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, run);
+      CFRunLoopWakeUp(CFRunLoopGetMain());
+    } else {
+      dispatch_async(dispatch_get_main_queue(), run);
+    }
     return ARDIA_BRIDGE_OK;
   });
 }
 
 extern "C" ArdiaBridgeStatus ardia_bridge_alert_take_away(uint64_t request) {
-  if (!NSThread.isMainThread) return ARDIA_BRIDGE_WRONG_THREAD;
-  NSAlert *alert = ShownAlerts()[@(request)];
-  if (!alert) return ARDIA_BRIDGE_BAD_ARGUMENT;
-  if (NSWindow *parent = alert.window.sheetParent) {
-    [parent endSheet:alert.window returnCode:NSModalResponseCancel];
+  return Guarded([&]() -> ArdiaBridgeStatus {
+    return TakeAwayAlert(@(request)) ? ARDIA_BRIDGE_OK : ARDIA_BRIDGE_BAD_ARGUMENT;
+  });
+}
+
+extern "C" ArdiaBridgeStatus ardia_bridge_alert_dismiss(const char *tag) {
+  return Guarded([&]() -> ArdiaBridgeStatus {
+    if (!tag) Bad(@"dismissing an alert needs its tag");
+    NSString *name = @(tag);
+    NSNumber *key = AlertTags()[name];
+    if (!key) return ARDIA_BRIDGE_OK;
+    [AlertTags() removeObjectForKey:name];
+    TakeAwayAlert(key);
     return ARDIA_BRIDGE_OK;
-  }
-  if (NSApp.modalWindow != alert.window) return ARDIA_BRIDGE_BAD_ARGUMENT;
-  [NSApp stopModalWithCode:NSModalResponseCancel];
-  return ARDIA_BRIDGE_OK;
+  });
 }
 
 extern "C" ArdiaBridgeStatus ardia_bridge_alert_describe(const char *json, char **out_json) {

@@ -715,6 +715,31 @@ impl MockBrowserEngine {
         Ok(())
     }
 
+    pub fn set_page_look(
+        &self,
+        tab: EngineTabId,
+        favicon_url: Option<&str>,
+        theme_color: Option<&str>,
+    ) -> EngineResult<()> {
+        let mut state = self.state.lock();
+        let entry = state.tab(tab)?;
+        entry.info.favicon_url = favicon_url.map(str::to_owned);
+        entry.info.theme_color = theme_color.map(str::to_owned);
+        Ok(())
+    }
+
+    pub fn set_progress(&self, tab: EngineTabId, progress: f64) -> EngineResult<()> {
+        let mut state = self.state.lock();
+        state.tab(tab)?.info.progress = progress;
+        Ok(())
+    }
+
+    pub fn set_committed_page(&self, tab: EngineTabId, url: &str) -> EngineResult<()> {
+        let mut state = self.state.lock();
+        state.tab(tab)?.info.committed_url = url.to_owned();
+        Ok(())
+    }
+
     pub fn refuse_popup_windows(&self, refuse: bool) {
         self.state.lock().refuses_popup_windows = refuse;
     }

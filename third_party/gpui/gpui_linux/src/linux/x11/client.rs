@@ -469,11 +469,7 @@ impl X11Connection {
         };
         let compose_state = get_xkb_compose_state(&xkb_context);
         let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-        let layout_name = xkb_state
-            .get_keymap()
-            .layout_get_name(layout_idx)
-            .to_string();
-        let keyboard_layout = LinuxKeyboardLayout::new(layout_name.into());
+        let keyboard_layout = LinuxKeyboardLayout::from_keymap(&xkb_state.get_keymap(), layout_idx);
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
@@ -1141,30 +1137,40 @@ impl X11Client {
             }
             Event::XkbStateNotify(event) => {
                 let mut state = self.0.borrow_mut();
-                let old_layout = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-                let new_layout = u32::from(event.group);
-                state.xkb.update_mask(
+                let last = (
+                    state.last_modifiers_changed_event,
+                    state.last_capslock_changed_event,
+                );
+                let focused_window_id = state.keyboard_focused_window;
+                let mask: [u32; 6] = [
                     event.base_mods.into(),
                     event.latched_mods.into(),
                     event.locked_mods.into(),
                     event.base_group as u32,
                     event.latched_group as u32,
                     event.locked_group.into(),
+                ];
+                let change = apply_xkb_state(
+                    &mut state.xkb,
+                    mask,
+                    u32::from(event.group),
+                    last,
+                    focused_window_id.is_some(),
                 );
-                let modifiers = modifiers_from_xkb(&state.xkb);
-                let capslock = capslock_from_xkb(&state.xkb);
-                if state.last_modifiers_changed_event == modifiers
-                    && state.last_capslock_changed_event == capslock
-                {
-                    drop(state);
-                } else {
-                    let focused_window_id = state.keyboard_focused_window?;
+                if let Some((modifiers, capslock)) = change.modifiers {
                     state.modifiers = modifiers;
                     state.last_modifiers_changed_event = modifiers;
                     state.capslock = capslock;
                     state.last_capslock_changed_event = capslock;
-                    drop(state);
+                }
+                drop(state);
 
+                if change.layout_changed {
+                    self.handle_keyboard_layout_change();
+                }
+                if let (Some((modifiers, capslock)), Some(focused_window_id)) =
+                    (change.modifiers, focused_window_id)
+                {
                     let focused_window = self.get_window(focused_window_id)?;
                     focused_window.handle_input(PlatformInput::ModifiersChanged(
                         ModifiersChangedEvent {
@@ -1172,10 +1178,6 @@ impl X11Client {
                             capslock,
                         },
                     ));
-                }
-
-                if new_layout != old_layout {
-                    self.handle_keyboard_layout_change();
                 }
             }
             Event::KeyPress(event) => {
@@ -1266,6 +1268,7 @@ impl X11Client {
             }
             Event::XinputButtonPress(event) => {
                 let window = self.get_window(event.event)?;
+                window.note_origin_at_pointer_event(window_origin_at(&event));
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
@@ -1349,6 +1352,7 @@ impl X11Client {
             }
             Event::XinputButtonRelease(event) => {
                 let window = self.get_window(event.event)?;
+                window.note_origin_at_pointer_event(window_origin_at(&event));
                 let mut state = self.0.borrow_mut();
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -1411,6 +1415,7 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
+                window.note_origin_at_pointer_event(window_origin_at(&event));
 
                 if event.valuator_mask[0] & 3 != 0 {
                     window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
@@ -1654,9 +1659,11 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         let layout_idx = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
         let keymap = state.xkb.get_keymap();
-        let layout_name = keymap.layout_get_name(layout_idx);
-        if layout_name != state.keyboard_layout.name() {
-            state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
+        let refreshed = LinuxKeyboardLayout::from_keymap(&keymap, layout_idx);
+        if refreshed.name() != state.keyboard_layout.name()
+            || refreshed.shifted_symbols() != state.keyboard_layout.shifted_symbols()
+        {
+            state.keyboard_layout = refreshed;
             let callback = state
                 .common
                 .borrow_mut()
@@ -2663,6 +2670,13 @@ fn get_axis_scroll_delta_and_update_state(
     }
 }
 
+fn window_origin_at(event: &xinput::ButtonPressEvent) -> Point<i32> {
+    Point::new(
+        (event.root_x >> 16) - (event.event_x >> 16),
+        (event.root_y >> 16) - (event.event_y >> 16),
+    )
+}
+
 fn make_scroll_wheel_event(
     position: Point<Pixels>,
     scroll_delta: Point<f32>,
@@ -2990,9 +3004,71 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+struct XkbStateChange {
+    layout_changed: bool,
+    modifiers: Option<(Modifiers, Capslock)>,
+}
+
+fn apply_xkb_state(
+    xkb: &mut xkbc::State,
+    mask: [u32; 6],
+    group: u32,
+    last: (Modifiers, Capslock),
+    focused: bool,
+) -> XkbStateChange {
+    let old_layout = xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
+    let [
+        base_mods,
+        latched_mods,
+        locked_mods,
+        base_group,
+        latched_group,
+        locked_group,
+    ] = mask;
+    xkb.update_mask(
+        base_mods,
+        latched_mods,
+        locked_mods,
+        base_group,
+        latched_group,
+        locked_group,
+    );
+    let modifiers = modifiers_from_xkb(xkb);
+    let capslock = capslock_from_xkb(xkb);
+    XkbStateChange {
+        layout_changed: group != old_layout,
+        modifiers: (focused && last != (modifiers, capslock)).then_some((modifiers, capslock)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unfocused_state_change_still_switches_the_layout() {
+        let keymap = test_keymap("us,de");
+        let mut xkb = xkbc::State::new(&keymap);
+        let shift = 1 << keymap.mod_get_index(xkbc::MOD_NAME_SHIFT);
+        let unchanged = (Modifiers::default(), Capslock::default());
+        let change = apply_xkb_state(&mut xkb, [shift, 0, 0, 0, 0, 1], 1, unchanged, false);
+        assert!(
+            change.layout_changed,
+            "the group moved to German while Shift went down and no window had focus"
+        );
+        assert!(change.modifiers.is_none(), "no window takes the modifiers");
+        assert_eq!(xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE), 1);
+        let released = apply_xkb_state(&mut xkb, [0, 0, 0, 0, 0, 1], 1, unchanged, false);
+        assert!(!released.layout_changed, "the group was already German");
+        let focused = apply_xkb_state(&mut xkb, [shift, 0, 0, 0, 0, 0], 0, unchanged, true);
+        assert!(focused.layout_changed);
+        assert!(
+            focused
+                .modifiers
+                .is_some_and(|(modifiers, _)| modifiers.shift),
+            "a focused window gets Shift"
+        );
+    }
 
     #[test]
     fn scroll_carries_the_server_event_time() {

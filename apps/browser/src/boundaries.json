@@ -10,6 +10,7 @@
   "socket": "a same-user process on the control socket while Settings > Advanced > Let programs control Ardia is on",
   "native": "the browser's own native layer, relaying OS input",
   "import": "a file or browser profile the user chose to import",
+  "earlier-linux-app": "the earlier Linux web UI app's documents in ~/.config/ardia/Default/Ardia, read once when the GPUI app first starts on that profile",
   "update": "a release manifest, its signature and the package the browser downloaded for the self-updater, trusted only once the release key's signature verifies",
   "extension": "a Chrome extension the user installed, through its manifest read from its install folder",
   "release-list": "GitHub's public API, read unauthenticated by the Android app: the repo's android-v release tags and each release's details, which anyone on the network path or a GitHub outage could make malformed",
@@ -348,7 +349,7 @@
    "guard": "media state only"
   },
   {
-   "id": "gpui-capture-block-lookup",
+   "id": "gpui-capture:block-lookup",
    "source": "page",
    "guard": "crates/ardia-app/src/capture/lookup.rs: the block lookup runs in a DevTools isolated world, so the page's scripts can't rewrite what it reads; parse_blocks keeps at most 12 boxes of four finite numbers under 100,000 points with a positive size, and a best index only among the boxes it kept; anything else answers no blocks",
    "detected": false,
@@ -372,9 +373,33 @@
     "crates/ardia-engine/src/policy.rs#pub fn from_question",
     "crates/ardia-app/src/file_arms/mod.rs#pub fn answer_chooser",
     "crates/ardia-app/src/control_ops/files.rs#pub fn answer_armed_webkit_panel",
-    "crates/ardia-app/tests/control_areas.rs#files_arm_upload_answers_only_the_armed_tabs_own_document",
-    "crates/ardia-app/tests/control_areas.rs#files_arm_upload_ends_when_its_tab_leaves_the_armed_document",
-    "crates/ardia-app/tests/control_areas.rs#a_webkit_upload_arm_answers_only_its_own_tabs_file_chooser"
+    "crates/ardia-app/tests/integration/control_areas.rs#files_arm_upload_answers_only_the_armed_tabs_own_document",
+    "crates/ardia-app/tests/integration/control_areas.rs#files_arm_upload_ends_when_its_tab_leaves_the_armed_document",
+    "crates/ardia-app/tests/integration/control_areas.rs#a_webkit_upload_arm_answers_only_its_own_tabs_file_chooser"
+   ]
+  },
+  {
+   "id": "gpui-webkit-menu:saveVideoFrame",
+   "source": "page",
+   "guard": "Save Video Frame As… takes the video's address from WebKit's hit test and the frame from a canvas script in Ardia's isolated world: the suggested name keeps only the address's last path segment, percent-decoded, with separators, colons and control characters replaced, leading dots trimmed and its length capped, falling back to Video Frame; only a data:image/png;base64 answer is decoded and written, and only to the file the user picks in the save sheet",
+   "detected": false,
+   "checks": [
+    "crates/ardia-app/src/context_menu_share.rs#pub fn file_stem",
+    "crates/ardia-app/src/webkit/context_menu.rs#pub fn frame_file_name",
+    "crates/ardia-app/src/webkit/context_menu.rs#pub fn png_of_data_url",
+    "crates/ardia-app/src/context_menu_share.rs#fn shared_images_get_a_safe_name_and_only_the_newest_stay",
+    "crates/ardia-app/src/webkit/context_menu.rs#fn the_shared_hostile_inputs_give_a_plain_png_name_and_decode_only_png_data_urls"
+   ]
+  },
+  {
+   "id": "gpui-page-message:appLinkTab",
+   "source": "frame",
+   "guard": "crates/ardia-engine/src/page_script.js (noteAppLinkTab) sends it only after a trusted plain left click the page didn't cancel, outside editable content, on an HTML link whose address, target and rel (the un-namespaced attributes Chromium reads), read after the page's handlers ran, are another app's address and _blank (its own, else the first HTML <base target>, as Chromium reads it; an SVG-namespace base is ignored) without rel=opener. The app keeps a note only when is_app_address takes the whole string (at most 8192 bytes, printable ASCII only, a scheme that isn't a page's), for 2 s, and marks a link tab only when it is the one foreground link tab opened within 0.5 s of a note from its own opener; at most 256 marks are kept. Cancel closes a marked tab only when the request's address is the note escaped as Chrome escapes an external handler's address, the tab isn't pinned, and Chrome still has it on its initial entry, not loading, with no history, at a blank address or the link's. The tabs a page could get marked are ones its own script opened, which it can close itself. Open: notes from any frame",
+   "detected": false,
+   "checks": [
+    "crates/ardia-engine/src/page_script.js#noteAppLinkTab",
+    "crates/ardia-app/src/app_link_tabs.rs#is_app_address",
+    "crates/ardia-app/src/app_link_tabs.rs#closes_on_cancel"
    ]
   },
   {
@@ -437,15 +462,6 @@
    "count": 1,
    "checks": [
     "apps/browser/src/components/extensions/ActionPopup.tsx"
-   ]
-  },
-  {
-   "id": "evaluate-result:state/app/scripting.ts",
-   "source": "main-world",
-   "guard": "AppleScript execute, behind a default-off setting; the result goes back to the script that asked",
-   "count": 1,
-   "checks": [
-    "apps/browser/src/state/app/scripting.ts"
    ]
   },
   {
@@ -548,15 +564,6 @@
    ]
   },
   {
-   "id": "evaluate-result:state/tabs/profileMoveCheck.ts",
-   "source": "main-world",
-   "guard": "Dev self-check against the local test server only",
-   "count": 1,
-   "checks": [
-    "apps/browser/src/state/tabs/profileMoveCheck.ts"
-   ]
-  },
-  {
    "id": "evaluate-result:state/telemetry/barLoadFocus.ts",
    "source": "main-world",
    "guard": "A boolean for a telemetry timing",
@@ -571,8 +578,7 @@
    "guard": "The window's report of a page full-screen transition it started: fullScreenTransitionOf passes only a boolean entering, a finite non-negative waitedMs and a string consent epoch and drops anything else as null; notePageFullScreenTransition counts only a way in whose epoch is the current sharing period, so a transition begun with sharing off or in an earlier period is never counted",
    "checks": [
     "packages/ardiacore/src/pageEvents.ts#fullScreenTransitionOf",
-    "apps/browser/src/state/telemetry/windowPlacementCounts.ts#notePageFullScreenTransition",
-    "apps/browser/src/hostileInputs.test.mjs"
+    "apps/browser/src/state/telemetry/windowPlacementCounts.ts#notePageFullScreenTransition"
    ],
    "detected": false
   },
@@ -1443,7 +1449,7 @@
   {
    "id": "control-socket:devtools-endpoint",
    "source": "socket",
-   "guard": "control.devtoolsEndpoint hands the engine's DevTools port, token and generation only to a connection the control socket admitted (peer UID, then on macOS the bundled ardia, Team-signed code or a doorbell approval; same-user test instances as for every method). Native checks again on the socket queue, before and after reading, that the connection is still open and its approval live (ControlSocket.admits), drops any reply to a connection whose approval ran out (ControlSocket.reply), and checks the approval again before the writer starts each line (ControlConnection mayWrite), so a line queued behind a slow reader never starts after the approval ends. The token is read from the engine's dedicated ac_cli_devtools_endpoint call when the engine has it (callForSecretReply, bytes wiped), never from the shared ac_cli_control status, else from ArdiaControl.json opened O_NOFOLLOW, required a regular file of the user's with no group or other bits and no access list letting others in (PrivateFolder.privateFile), at most 64 KiB, whose port, generation and pid match the running server (DevtoolsEndpoint.read); it must be 16 to 256 base64url characters. Refused while control is off, at arrival and again after the read; turning control off cuts native off synchronously (ControlSocket.cutOff, one lock shared by the writer, replies, admission and the token read) before the asynchronous stop; where the socket has no doorbell (Linux, Windows) the method is unlisted and answers unknown_method. In JS it is a Secret of kind devtoolsToken from the moment it arrives (platform/automation.ts) and is revealed only on that one reply line (socketDevtools.devtoolsEndpointLine). Legacy desktop tests are archived with their app source. The GPUI app asks the engine (ac_cli_devtools_endpoint) for a token bound to the connection's approval: the server's own token only for Ardia's own code and same-user test instances, a token per saved approval (with its 30-minute deadline) for a doorbell-approved program, and a token per connection for Allow Once and for GPUI Windows named pipes; a granted connection never falls back to ArdiaControl.json. The Windows pipe verifies engine revocation support before requesting a grant and revokes grants when the pipe closes or program control turns off. Removing the approval or closing an Allow Once connection revokes the token in the engine (ac_cli_token_revoke), which refuses it and closes its open DevTools connections; a deadline that passes does the same in the engine (TokenGrants). Tests in crates/ardia-app/tests/control_doorbell.rs and engine/chromium/src/chrome/browser/ardia/tests/test_token_grants.py.",
+   "guard": "control.devtoolsEndpoint hands the engine's DevTools port, token and generation only to a connection the control socket admitted (peer UID, then on macOS the bundled ardia, Team-signed code or a doorbell approval; same-user test instances as for every method). Native checks again on the socket queue, before and after reading, that the connection is still open and its approval live (ControlSocket.admits), drops any reply to a connection whose approval ran out (ControlSocket.reply), and checks the approval again before the writer starts each line (ControlConnection mayWrite), so a line queued behind a slow reader never starts after the approval ends. The token is read from the engine's dedicated ac_cli_devtools_endpoint call when the engine has it (callForSecretReply, bytes wiped), never from the shared ac_cli_control status, else from ArdiaControl.json opened O_NOFOLLOW, required a regular file of the user's with no group or other bits and no access list letting others in (PrivateFolder.privateFile), at most 64 KiB, whose port, generation and pid match the running server (DevtoolsEndpoint.read); it must be 16 to 256 base64url characters. Refused while control is off, at arrival and again after the read; turning control off cuts native off synchronously (ControlSocket.cutOff, one lock shared by the writer, replies, admission and the token read) before the asynchronous stop; where the socket has no doorbell (Linux, Windows) the method is unlisted and answers unknown_method. In JS it is a Secret of kind devtoolsToken from the moment it arrives (platform/automation.ts) and is revealed only on that one reply line (socketDevtools.devtoolsEndpointLine). Legacy desktop tests are archived with their app source. The GPUI app asks the engine (ac_cli_devtools_endpoint) for a token bound to the connection's approval: the server's own token only for Ardia's own code and same-user test instances, a token per saved approval (with its 30-minute deadline) for a doorbell-approved program, and a token per connection for Allow Once and for GPUI Windows named pipes; a granted connection never falls back to ArdiaControl.json. The Windows pipe verifies engine revocation support before requesting a grant and revokes grants when the pipe closes or program control turns off. Removing the approval or closing an Allow Once connection revokes the token in the engine (ac_cli_token_revoke), which refuses it and closes its open DevTools connections; a deadline that passes does the same in the engine (TokenGrants). Tests in crates/ardia-app/tests/integration/control_doorbell.rs and engine/chromium/src/chrome/browser/ardia/tests/test_token_grants.py.",
    "checks": [
     "apps/browser/src/state/automation/socketDevtools.ts#devtoolsEndpointMethod",
     "apps/browser/src/platform/automation.ts#controlDevtoolsEndpoint",
@@ -1489,6 +1495,24 @@
    ],
    "detected": false
   },
+ {
+  "id": "earlier-linux-app:documents",
+  "source": "earlier-linux-app",
+  "guard": "webui_import.rs carries the earlier Linux app's documents into the GPUI data folder once. prepare_profile opens the data folder once with O_NOFOLLOW (DataFolder::open), opens the earlier profile the same way, takes both real paths from the open descriptors and refuses an overlap before the instance lock is claimed or any journal replayed; the lock is opened with openat on the pinned descriptor, and recovery and the import work only through the pinned descriptors. Every folder below is opened with openat and O_DIRECTORY|O_NOFOLLOW and every file with O_NOFOLLOW, so a link in Default or Ardia, or a linked document, is never followed. Only an explicit allowlist of document names is read (importable): never ardia.lock, the marker, the journal, Backups or gpui-adopted.json. Each file is capped at 64 MB and the import at 512 MB and 512 files. linux-session.json is parsed as JSON, a versionless one is stamped version 9, and its bytes, read through the staging descriptor, must pass the GPUI loader's own primary-session check (usable_session) before anything in the data folder moves. A journal is written atomically before the first rename and replayed before the store opens: a crash or failure is rolled back exactly or, once the marker is in place, finished; a marker that isn't yet synced, or a journal that can't be cleared, stops the start rather than open the store. A journal whose staging or backup names aren't derived from its own stamp, whose targets aren't unique allowlisted names including the session and at most 512, whose set-aside files aren't a unique subset of them, or that lacks a SHA-256 for every target stops the start (journal_problem); rollback removes a file only when its content matches the digest the import recorded, and never restores a set-aside file over one it didn't put there; rollback does every lookup first and stops with the journal kept on any error but a missing file, and syncs the folders before removing it; every move into, out of or back to a live name is an exclusive rename (RENAME_NOREPLACE, RENAME_EXCL on macOS) with no link-and-unlink fallback (the import first checks the exclusive rename inside a fresh private probe folder and stops before creating anything when it is missing), files are hashed and dropped only inside a private 0700 folder made for that call (.holding- for what rollback takes out of the profile, .checking- for staged files, which only ever go back to staging), replay reads only the holding folders, stops with the journal kept when a held file can't be read, and rewrites the journal to list a file as kept before putting it back so a second crash leaves it and its set-aside original alone, a failed import removes only staged files that are still the ones it created (device, inode and the SHA-256 of what it wrote, so a reused inode with other content is kept), recovery opens the staging folder once and hands that descriptor to rollback and commit, a folder (holding, checking, staging, the set-aside folder or a Backups folder the import made) is removed only after an exclusive move into a fresh private folder and an identity check there, a folder with anything in it is never moved and a failed set-aside restore keeps the backup folders at their journaled names, Backups counts as the import's only when its own mkdir made it (journaled with its device and inode before anything is set aside, and removed only if still that folder), a copy stops at the 64 MiB cap without writing past it, a held file over the cap goes back as not the imported copy, rollback removes a live file only when it is the staged file itself (device and inode recorded in the journal) with the recorded SHA-256, the set-aside folder counts only once its own mkdir made it and its identity is journaled, emptiness counts raw (non-UTF-8) entries, a folder mid-removal sits in a .retiring- folder under its own name and the journal records that removal first, replay finishes only the recorded one (keeping the journal if the folder can't go back) and never scans other .retiring- folders, the journal write that ends a removal also drops the removed set-aside folder's or Backups' identity, a new removal never starts while one is recorded or after an earlier rollback step failed, new folders are synced with their parents before the journal names them, the set-aside folder is journaled only once it is the empty folder its own mkdir made and owned by this user and rollback keeps the journal if it is gone or replaced, the journal's phase keeps replay before the first install from taking any live file out and in-process rollback takes out only targets this run installed, a committed import finishes without opening Backups even with a recorded removal to settle, rollback opens Backups only when the journal records the set-aside folder or a Backups it made, a marker that exists but can't be read or parsed stops the start with everything kept, the staging folder's identity is journaled and replay opens the staging name only when an lstat shows a folder with that identity (checked again with fstat), leaving a file, link, unreadable or different folder untouched, and a staging folder rollback makes again is journaled as pending first and adopted on the next start only if still empty and owned by this user, a versionless session that stamping would push over the cap is refused before it is written, every byte a copy writes is hashed as it lands, staged files are only ever removed from a private checking folder and, when one can't be made or a staged file whose inode matches can't be read, clearing stops and a written journal stays, the earlier app's telemetry choice, queue and daily state are never carried over a choice the new app already has, the data folder must not overlap the earlier profile by path prefix, nor by device and inode: the data folder and its parents must not match the profile root, Default or Default/Ardia, and those and their parents must not match the data folder, and staging folders no journal owns are never swept. ardia-launch reads --data-dir from the raw arguments, as the engine's DataDirSwitchValue does, stopping at a raw --, falls back to Chromium's last trimmed --data-dir or -data-dir value (a bare or empty one clearing it), and reads the switches that make it pass nothing from the arguments trimmed as Chromium trims them. Owner writes at launch, the telemetry client's consent, queue and daily files, release-notes saves, rollback and retirement through the new tab page's settings store (bound to the pinned folder before first use), and onboarding saves keep the profile's folder for identity and do their reads and writes through the pinned data folder descriptor. ardia-launch never takes a switch as --data-dir's folder, compares folders with readlink -m output kept whole (trailing newlines included), and passes the earlier profile only to launches the engine hosts the GPUI app in, never to --headless, --type, --dump-dom, --print-to-pdf, --screenshot or --ardia-shell=webui.",
+  "checks": [
+   "crates/ardia-app/src/webui_import.rs#fn importable",
+   "crates/ardia-app/src/webui_import.rs#fn import_with",
+   "crates/ardia-state/src/persistence/session.rs#fn usable_session",
+   "crates/ardia-app/src/webui_import.rs#fn roll_back",
+   "crates/ardia-app/src/webui_import.rs#fn recover",
+   "crates/ardia-app/src/webui_import.rs#impl DataFolder",
+   "crates/ardia-app/src/webui_import.rs#fn journal_problem",
+   "crates/ardia-app/src/webui_import/tests.rs#fn a_crash_at_any_step_is_undone_or_finished_from_the_journal_before_the_next_start_opens_the_store",
+   "crates/ardia-app/src/webui_import/tests.rs#fn a_data_folder_that_resolves_into_the_earlier_profile_is_refused_before_anything_changes",
+   "scripts/linux/ardia-launch#gpui_skips_launch"
+  ],
+  "detected": false
+ },
   {
    "id": "import:bookmarks",
    "source": "import",
@@ -1574,7 +1598,6 @@
     "scripts/windows/engine/tests/webui_update_policy_test.cc#TestStateMachine",
     "scripts/windows/engine/src/ardia/win/webui/webui_update_policy.h#ScratchDataDirectory",
     "scripts/windows/engine/tests/webui_update_policy_test.cc#RunHostileCorpus",
-    "apps/browser/src/hostileInputs.test.mjs#windows webui native update policy keeps every hostile input and call argument away",
     "scripts/windows/engine/src/ardia/win/webui/webui_update_policy.h#HeldInstallerLetsItRun"
    ],
    "detected": false
@@ -1587,8 +1610,7 @@
     "scripts/windows/engine/src/ardia/win/webui/webui_update_policy.h#BeginDownload",
     "scripts/windows/engine/src/ardia/win/webui/webui_update_policy.h#CheckUpdateCall",
     "scripts/windows/engine/src/ardia/win/webui/webui_updates.cc#policy::CheckUpdateCall",
-    "scripts/windows/engine/tests/webui_update_policy_test.cc#CheckHostileCall",
-    "apps/browser/src/hostileInputs.test.mjs#windows webui native update policy keeps every hostile input and call argument away"
+    "scripts/windows/engine/tests/webui_update_policy_test.cc#CheckHostileCall"
    ],
    "detected": false
   },
@@ -1611,15 +1633,6 @@
    ],
    "findings": [
     "C7"
-   ],
-   "detected": false
-  },
-  {
-   "id": "webkit-event:copyAddress",
-   "source": "page",
-   "guard": "WebKit's page menu sends the link, image or media address the page holds as an app-wide event with a native request number; only a non-empty string with an integer request is passed on, after cleanUrlReport strips tracking parameters, and native writes it only for its latest request while the pasteboard is unchanged since that menu action",
-   "checks": [
-    "apps/browser/src/state/site/pageLinkCopy.ts#copyLinkFromPageMenu"
    ],
    "detected": false
   },
@@ -1673,8 +1686,7 @@
     "engine/ardiacore-linux/src/ardia/linux/ac_linux_page_evaluation.cc#LinuxPageEvaluationScript",
     "engine/ardiacore-linux/src/ardia/linux/ac_linux_page_evaluation.cc#LinuxPageEvaluationResult",
     "scripts/windows/engine/src/ardia/win/webui/webui_host_tabs.cc#ISOLATED_WORLD_ID_CHROME_INTERNAL",
-    "scripts/windows/engine/tests/webui_page_evaluation_test.cc#RunHostileCorpus",
-    "apps/browser/src/hostileInputs.test.mjs#windows webui tab.command evaluate"
+    "scripts/windows/engine/tests/webui_page_evaluation_test.cc#RunHostileCorpus"
    ],
    "detected": false
   },
@@ -1791,8 +1803,7 @@
     "packages/core-rs/crates/ardia-shell-migration/tests/chromium.rs",
     "packages/core-rs/crates/ardia-shell-migration/tests/units.rs",
     "packages/core-rs/crates/ardia-shell-migration/tests/hostile.rs",
-    "apps/browser/src/state/telemetry/shellMigration.ts",
-    "apps/browser/src/state/telemetry/shellMigration.test.mjs"
+    "apps/browser/src/state/telemetry/shellMigration.ts"
    ],
    "detected": false
   },
@@ -1811,7 +1822,6 @@
     "engine/chromium/src/chrome/browser/ardia/ac_cli_devtools_sessions.cc#kInspectionMethods",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_ops.cc#CliRemoteDebuggingAllowed",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_ops.cc#ValidCliOwner",
-    "apps/browser/src/state/automation/socketEngineCli.test.mjs#HOSTILE_VALUES",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_cdp.cc#MayAttachToRenderFrameHost",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_cdp.cc#kMaxQueuedEvents",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_ops.cc#CliTabRefusal"
@@ -1829,7 +1839,6 @@
     "engine/chromium/src/chrome/browser/ardia/ac_cli_settle.cc#read_ms",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_screenshot.cc#ScreenshotOptionsFromArgs",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_ops.cc#CancelCliOps",
-    "apps/browser/src/state/automation/socketEngineCli.test.mjs#HOSTILE_VALUES",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_ops.cc#CliTabRefusal",
     "engine/chromium/src/chrome/browser/ardia/ac_cli_ops.cc#CancelAllCliOps"
    ],
@@ -1919,8 +1928,7 @@
     "scripts/windows/engine/src/ardia/win/webui/webui_extensions.cc#ExtensionActionStates",
     "engine/ardiacore-linux/src/ardia/linux/ac_linux_extensions.cc#SurfaceBook::Owns",
     "scripts/windows/engine/tests/webui_extension_policy_test.cc#TestViewIdsSurviveRegistryChanges",
-    "scripts/windows/engine/tests/webui_extension_policy_test.cc#RunHostileCorpus",
-    "apps/browser/src/hostileInputs.test.mjs#windows webui extension bridge keeps every hostile input away"
+    "scripts/windows/engine/tests/webui_extension_policy_test.cc#RunHostileCorpus"
    ],
    "detected": false
   },
@@ -1996,8 +2004,7 @@
     "engine/chromium/src/chrome/browser/ardia/ac_extension_sites.cc#SiteProblem",
     "engine/chromium/src/chrome/browser/ardia/ac_extension_sites.cc#RuntimeSitePattern",
     "engine/chromium/src/chrome/browser/ardia/ac_extension_sites.cc#ChangeSite",
-    "apps/browser/src/state/extensions/sitePatterns.ts#extensionSitePattern",
-    "apps/browser/src/hostileInputs.test.mjs#extensionSitePattern"
+    "apps/browser/src/state/extensions/sitePatterns.ts#extensionSitePattern"
    ],
    "detected": false
   },
@@ -2114,6 +2121,21 @@
     "packages/phone/android/src/test/java/com/ardia/phone/PageScrollCaptureTest.kt#aNavigationDuringThePaintWaitIsNeverPublished",
     "packages/phone/android/src/test/java/com/ardia/phone/PageScrollCaptureTest.kt#aFrameDroppedOrLostTwiceAnswersEmptyAndEndsTheSession",
     "apps/phone/src/lib/pageScrollScripts.test.ts#fixed and sticky elements inside open shadow roots"
+   ],
+   "detected": false
+  },
+  {
+   "id": "phone-page:homeScreenShortcut",
+   "source": "page",
+   "guard": "Android's page menu Add to Home screen hands the launcher a pinned shortcut built from the shown document's title and favicon. PageShortcuts reads only document.title from the page, at the moment of the request: the page's main world can rewrite it, so it is taken only as a label, copied in the page only as a primitive string, at most 512 code units by index (no prototype method the page could replace), and refused natively above 4,096 characters of answer or when the answer isn't a JSON string (PageShortcuts.titleFrom); a read that fails or takes over 2 s leaves the label to the host. The host comes from the WebView's own URL, read before the title and checked again after it together with the WebView itself; the request is refused when either differs after the read. The address the shortcut opens is always the app's own cleaned tab address: PageShortcuts.destination takes it only as printable ASCII, http(s), with a host, and only when that host is the WebView's. PageShortcuts.label turns every control, format, separator, surrogate, private-use and unassigned code point of the title into one space and caps it at 80 code points, falling back to the host. The shortcut carries ardia://open?url= with the shortcut source, which PhoneSystemLinks reads back as an open of exactly that address; PageShortcutsTest runs the shared hostile list through the title, the path, the host and the scheme and checks the built ShortcutInfoCompat's labels and what PhoneSystemLinks.link makes of its intent. Private pages and launchers without pin support are refused. The favicon is the WebView's own bitmap, or bytes fetched from the page's icon address under HttpFaviconFetcher's 1 MiB cap with 2 s connect and read timeouts and a 2 s wait, decoded by FaviconPixels.decode; a blank or undecodable icon falls back to the app icon",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/phone/PageShortcuts.kt#fun label",
+    "packages/phone/android/src/main/java/com/ardia/phone/PageShortcuts.kt#fun destination",
+    "packages/phone/android/src/main/java/com/ardia/phone/PageShortcuts.kt#page.isPrivate || !ShortcutManagerCompat.isRequestPinShortcutSupported(context)",
+    "packages/phone/android/src/test/java/com/ardia/phone/PageShortcutsTest.kt#everySharedHostileStringReachesTheLauncherCleanOrNotAtAll",
+    "packages/phone/android/src/test/java/com/ardia/phone/PageShortcutsTest.kt#aShortcutOpensOnlyAWebAddressOnTheDocumentsOwnHost",
+    "packages/phone/android/src/main/java/com/ardia/phone/PageShortcuts.kt#fun titleFrom",
+    "packages/phone/android/src/main/java/com/ardia/appmodel/SystemLink.kt#\"open\" -> parsed.getQueryParameter(\"url\")?.takeIf(BrowserUrl::isWeb)"
    ],
    "detected": false
   },
@@ -2630,10 +2652,10 @@
     "crates/ardia-app/src/ipc.rs#pub(crate) fn control_admits",
     "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
     "crates/ardia-app/src/ipc.rs#fn alias_url",
-    "crates/ardia-app/tests/coordinator.rs#the_socket_aliases_take_only_what_tabs_navigate_takes",
+    "crates/ardia-app/tests/integration/coordinator.rs#the_socket_aliases_take_only_what_tabs_navigate_takes",
     "crates/ardia-app/src/control_ops/tab_engine.rs#pub fn checked_input",
     "crates/ardia-app/src/control_ops/redact.rs#pub fn redact_text",
-    "crates/ardia-app/tests/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
+    "crates/ardia-app/tests/integration/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
    ],
    "count": 27
   },
@@ -2659,7 +2681,7 @@
     "crates/ardia-app/src/control_ops/schema.rs#hostile_inputs_never_panic_the_schema_check",
     "crates/ardia-app/src/control_ops/targets.rs#pub fn tab_of",
     "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
-    "crates/ardia-app/tests/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
+    "crates/ardia-app/tests/integration/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
    ],
    "count": 12
   },
@@ -2684,7 +2706,7 @@
     "crates/ardia-app/src/control_ops/table.rs#pub fn checked",
     "crates/ardia-app/src/control_ops/schema.rs#hostile_inputs_never_panic_the_schema_check",
     "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
-    "crates/ardia-app/tests/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
+    "crates/ardia-app/tests/integration/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
    ],
    "count": 3
   },
@@ -2789,7 +2811,7 @@
     "crates/ardia-app/src/control_ops/table.rs#pub fn checked",
     "crates/ardia-app/src/control_ops/schema.rs#hostile_inputs_never_panic_the_schema_check",
     "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
-    "crates/ardia-app/tests/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
+    "crates/ardia-app/tests/integration/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
    ],
    "count": 4
   },
@@ -2922,7 +2944,7 @@
     "crates/ardia-app/src/control_ops/schema.rs#hostile_inputs_never_panic_the_schema_check",
     "crates/ardia-app/src/control_ops/targets.rs#pub fn tab_of",
     "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
-    "crates/ardia-app/tests/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
+    "crates/ardia-app/tests/integration/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
    ],
    "count": 3
   },
@@ -2937,7 +2959,7 @@
     "crates/ardia-app/src/control_ops/schema.rs#hostile_inputs_never_panic_the_schema_check",
     "crates/ardia-app/src/control_ops/targets.rs#pub fn tab_of",
     "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
-    "crates/ardia-app/tests/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
+    "crates/ardia-app/tests/integration/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
    ],
    "count": 2
   },
@@ -2954,7 +2976,7 @@
     "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
     "crates/ardia-app/src/control_ops/devtools.rs#fn checked_method",
     "crates/ardia-app/src/control_ops/devtools_inspect.rs#pub const INSPECTION_METHODS",
-    "crates/ardia-app/tests/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
+    "crates/ardia-app/tests/integration/socket_methods.rs#hostile_params_never_reach_a_handler_unchecked"
    ],
    "count": 14
   },
@@ -3065,8 +3087,7 @@
     "apps/browser/src/state/omnibox/typedRedirectsStore.ts#readTypedRedirects",
     "apps/browser/src/state/omnibox/typedRedirectsStore.ts#recordTypedRedirectVisit",
     "apps/browser/src/state/omnibox/typedRedirectsStore.ts#updateTypedRedirectLanding",
-    "apps/browser/src/state/omnibox/typedRedirects.ts#noteTypedRedirectFavicon",
-    "apps/browser/src/hostileInputs.test.mjs"
+    "apps/browser/src/state/omnibox/typedRedirects.ts#noteTypedRedirectFavicon"
    ],
    "detected": false
   },
@@ -3126,6 +3147,32 @@
   ],
   "detected": false
  },
+ {
+  "id": "phone-passwords:loginReport",
+  "source": "page",
+  "guard": "Save Password on iPhone. The capture script runs only in the main frame inside the fill's dedicated ArdiaPasswordFields WKContentWorld, and its report handler (ardiaLoginReport) is registered for that world only, so the page's own scripts can neither see nor call it; native drops any message whose frameInfo is not the main frame, whose world is not that one or whose sender is not https. The world posts nothing until native arms that document: on each commit, finish and tab show, PageLoginSaves arms a fresh random token per tab and committed document only when the tab is not private (WebTab and PageView), the document is not synthetic, filling is on with a live sync session, Offer to Save is on and the canonical origin is not on the never list; otherwise it disarms the world and drops any pending submission. arm() also requires location.origin and globalThis.origin to equal that origin. The armed world listens only to trusted submit events, Enter in a password field and clicks on a submit control that has a form, in the capture phase; it reads controls by form owner (the pristine HTMLFormElement.elements getter, or document inputs with no form owner), requires exactly one visible password input (connected, not disabled, with client rects, computed visibility not hidden or collapse) that is not a one-time-code field, takes the last visible text, email or tel input before it as the username, reads values with the HTMLInputElement value getter captured at document start, drops ill-formed strings, passwords over 4,096 UTF-8 bytes and usernames over 512 JSON-escaped bytes or holding a control, format, separator, private-use or unassigned character (other than U+200D), as LoginRecords.usernameFits does, and repeats nothing within 2 s. Native checks the armed token, the tab's current committed document, the sender's WKSecurityOrigin against the origin recorded at that commit (RequestedOrigin.canonical, the fill's storage rule; never the message), eligibility and that the tab is shown before SubmissionReport.parse decodes anything; parse accepts only {kind:\"submit\",armed,field,username,password} or {kind:\"gone\",armed,field} with 32-hex tokens, reads the raw UTF-16 units so lone surrogates are refused, and enforces the same byte limits and the companion's username rule. Submissions are charged at most 5 per 10 s per tab and document (a new document resets it; gone reports never charge and count only for the pending submission's field); a refused or replaced submission wipes the tab's older one. The tab's own profile comes from the phone's tabs table by page id (the selected profile only for an unassigned tab; no row, no save), and its logins owner from the sync view. The pending LoginSubmission's bytes are zeroed when decided, replaced, after 60 s, on tab close, on disarm and when protected data goes away. The prompt appears on the tab's next committed document within 60 s or a gone report on the same document, only while that tab is shown, unparked and the scene active, and is dismissed on provisional navigation start, commit, tab change, parking, backgrounding or a session change; eligibility is checked again when the person answers. Native seals with the sync keys (SyncService.sealLogin, bound to that engine and logins connection) and wipes the plain copy before deciding against that owner's exact-origin rows in the encrypted mirror, comparing UTF-8 bytes; Save runs only if the same PhoneLoginSession, engine and connection are still current, and passes only the Base64 seal, origin, username, the tab's profile and the logins owner it decided against to companionSaveLogin, which refuses a changed owner; success is counted only when the next completed cycle's view (within 30 s) holds exactly that seal for that owner, origin and username. Nothing plain reaches React Native, telemetry or the page. The shared hostile list runs through the parser in SaveOfferTests.",
+  "checks": [
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Web/PagePasswordFields.swift#install",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Web/PagePasswordFields.swift#arm",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Web/PagePasswordFields.swift#PageLoginReports",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginSubmission.swift#parse",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/SaveOffer.swift#watchedOrigin",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/SaveOffer.swift#decide",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/RequestedOrigin.swift#canonical",
+   "packages/phone/ios/PageLoginSaves.swift#rearm",
+   "packages/phone/ios/PageLoginSaves.swift#heard",
+   "packages/phone/ios/PageLoginSaves.swift#hold",
+   "packages/phone/ios/PageLoginSaves.swift#offer",
+   "packages/phone/ios/PageLoginSaves.swift#presentable",
+   "packages/phone/ios/PhoneSyncHost.swift#profileSavingLogins",
+   "packages/phone/ios/PhoneSync/Sources/PhoneSync/PhoneBrowsingSource.swift#tabProfile",
+   "packages/phone/ios/PhoneLogins.swift#seal",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaSync/SyncService.swift#saveLogin",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaSync/SyncEngine.swift#saveLogin",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaPasswordsTests/SaveOfferTests.swift#parsesOnlyWellFormedArmedReportsAndDropsEverySharedHostileInput"
+  ],
+  "detected": false
+ },
   {
    "id": "android-logins:synced-record",
    "source": "sync",
@@ -3157,6 +3204,25 @@
    "detected": false
   },
   {
+   "id": "android-logins:save-submission",
+   "source": "frame",
+   "guard": "A login the user submits on an Android tab is reported only from the fill script's isolated JavaScript world (the ardia-logins world and its ardiaLogins bridge), so the page's own scripts can't post to the bridge or replace the value or form-elements getters the world captured at start. The world posts no credentials until native arms its script instance: it asks with loginSaveHello:{\"t\":<32 lowercase hex>} (LoginSubmits.hello) once the document has a password field or on a trusted focus in a login scope, and native answers loginSaveArm on the bridge only when the tab is not private, the message is from the main frame whose origin equals the tab's committed origin, and the fill switch, Offer to Save Passwords and a live sync engine are on and the origin is not on the local never list. The token names the script instance native armed, not the current committed document; native re-checks the main frame, the committed origin and eligibility on every submission, and when eligibility ends it posts loginSaveDisarm to every armed page and wipes its pending submission. An armed world reads values only on trusted submit, Enter-in-a-password-field and form submit-control clicks, only when the form owner's elements (or, for a formless field, the document's inputs with no form owner) hold exactly one usable password field (connected, enabled, with client rects, computed visibility not hidden or collapse), skips one-time-code fields for the username, and reports each submission once within 2 s. Native drops private tabs and any report whose isMainFrame is false, takes the origin from the tab's committed URL (PageOrigin.ofUrl) and requires the frame's origin to equal it, and checks eligibility, the armed token and the per-document budget (5 per 10 s, reset on a new token; a rejected submission also wipes the older one) before the password is read. A submission is read only as loginSubmit:{\"t\":<32 lowercase hex>,\"s\":<32 lowercase hex>,\"u\":<JSON string>,\"p\":<JSON string>} in that key order (LoginSubmits.parse): raw control characters, unknown escapes, non-ASCII hex digits in \\u escapes, extra keys and trailing text are refused, the password must be 1 to 4,096 UTF-8 bytes, and the username must pass the iPhone mirror's rule (LoginSubmits.usernameFits: at most 512 JSON-escaped bytes, no control, format other than U+200D, line or paragraph separator, surrogate, private-use or unassigned character); the field-gone notice is only loginSubmitGone:{\"t\",\"s\"}, is never charged to the budget, and acts only on the pending submission with the same token and id. Native keeps only the latest submission per tab, in a CharArray zeroed when it is decided, replaced, after 60 s, on disarm and when the tab's WebView is torn down. It decides only on a confirmed commit of a new main-frame document (the navigation listener's completed, committed, non-error navigation, or onPageCommitVisible without a listener) or on the field-gone notice; start and redirect only dismiss a shown prompt. The plain password never reaches React Native or the companion script: off the main thread native reads the tab's own row (no row or a failed read gives no prompt; only an empty profile falls back to the selected one), takes that profile's data owner, seals the password with the sync password key (SyncKeys.sealPasswordChars), and compares that deterministic seal only with the mirrored index rows for that exact origin and owner (LoginStore.seals). The offer is bound to the sync engine and login connection that made it: a prompt is dismissed when either changes and Save runs only if both are unchanged; then only the seal, origin, username, profile and owner go to companionSaveLogin, which refuses non-canonical origins, oversized usernames, non-Base64 seals and an owner that is no longer the profile's. A save counts only when, after the next cycle (waited for at most 30 s off the main thread), the synced view holds exactly that seal for that owner, origin and username. The prompt shows only while the tab is shown and the app is in front, and is dropped on a new navigation, a tab switch or backgrounding. The shared hostile list runs through the parser in LoginSavesTest, both as JSON.stringify output from Node (each value must come back exactly or not at all) and spliced into every field",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginSaves.kt#parse",
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginSaves.kt#gone",
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginSaves.kt#hello",
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginSaves.kt#usernameFits",
+    "packages/phone/android/src/main/java/com/ardia/logins/PageLoginSaves.kt#recheck",
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginStore.kt#seals",
+    "packages/phone/android/src/main/java/com/ardia/logins/PageLoginSaves.kt#heard",
+    "packages/phone/android/src/main/java/com/ardia/logins/PageLoginSaves.kt#decide",
+    "packages/phone/android/src/main/java/com/ardia/logins/PageLoginScript.kt#install",
+    "packages/phone/android/src/test/java/com/ardia/logins/LoginSavesTest.kt#hostileSubmissionsParseExactlyOrNotAtAll",
+    "packages/phone/android/src/test/java/com/ardia/logins/LoginSavesTest.kt#privateTabsSwitchedOffAndNeverSitesAreNotWatched"
+   ],
+   "detected": false
+  },
+  {
    "id": "rust-webkit-open-panel:ardia-app/src/webkit/file_panel.rs",
    "source": "page",
    "guard": "A WebKit page's file chooser: only the tab in front whose live page owns the delegate is answered, one panel at a time; the page's accept list is read through respondsToSelector, taken only if it is an NSArray, and only its NSString items, which accepted() trims, lowercases and maps to UTType; an automation arm answers only the eligible non-Peek, non-private tab it was staged for, and never a folder chooser",
@@ -3170,7 +3236,7 @@
   {
    "id": "phone-blocking:scriptlets",
    "source": "filter-list",
-   "guard": "Filter-list scriptlet rules (##+js and #@#+js) become script the phones run in every frame at document start, so only a fixed subset is taken: ScriptletTable.parse (Swift and Kotlin, the same cases on both) keeps a rule only with at least one valid dotted host, quoted arguments that close, a name in ScriptletTable.supported (trusted-replace-argument and its alias), a run rule only from a list whose id starts with ublock- (never added lists or My filters, which may only add exceptions), and only argument shapes the runtime carries out exactly (runs: a non-empty chain, a whole-number position, no repl:, add:, json: or object value, extra arguments only as condition pairs); Android also honours !#if blocks for these rules and their document exceptions as uBlock on Chromium (Preparser: expression length and nesting capped, blocks deeper than 64 kept off with their ends still matched, a directive found after up to 256 characters of indent before the line-length cap). The page never receives rule text as code: the table is serialized as data (BlockingScripts.jsString on Android, JSONEncoder on iPhone) and handed as the one argument of the shared ardia-scriptlets.js, which looks names up in its own map and never evaluates a value. Android's compiled cache is checked again on read: it must name the list it is read for, a list whose id is not ublock- may bring no scriptlets, and ScriptletTable.restore wants indices in range, no duplicate bodies and every run body passing runs; the parser and the reader count the rule budget the same way. Trusted sites, an off switch or a list's category turned off give a page no scriptlets. Each shared hostile value is parsed on its own in four positions (condition, chain, host, exception) in ScriptletReviewTest and is either refused or reaches the shared script in Node as data, checked at the sink with a positive control on every page; iPhone's hostile argument test runs the same script in a WKWebView",
+   "guard": "Filter-list scriptlet rules (##+js and #@#+js) become script the phones run in every frame at document start, so only a fixed subset is taken: ScriptletTable.parse (Swift and Kotlin, the same cases on both) keeps a rule only with at least one valid dotted host, quoted arguments that close, a name in ScriptletTable.supported (trusted-replace-argument and its alias), a run rule only from a list whose id starts with ublock- (never added lists or My filters, which may only add exceptions), and only argument shapes the runtime carries out exactly (runs: a non-empty chain, a whole-number position, no repl:, add:, json: or object value, extra arguments only as condition pairs); Android also honours !#if blocks for these rules and their document exceptions as uBlock on Chromium (Preparser: expression length and nesting capped, blocks deeper than 64 kept off with their ends still matched, a directive found after up to 256 characters of indent before the line-length cap). The page never receives rule text as code: the table is serialized as data (BlockingScripts.jsString on Android, JSONEncoder on iPhone) and handed as the one argument of the shared ardia-scriptlets.js, which looks names up in its own map and never evaluates a value; a condition regular expression that repeats a group whose length can vary (a quantifier, a ranged brace, a choice or a backreference inside it), uses the v flag, or does not compile with its flags, installs no hook (#5787); the check is conservative and an accepted condition still runs unbounded. Android's compiled cache is checked again on read: it must name the list it is read for, a list whose id is not ublock- may bring no scriptlets, and ScriptletTable.restore wants indices in range, no duplicate bodies and every run body passing runs; the parser and the reader count the rule budget the same way. Trusted sites, an off switch or a list's category turned off give a page no scriptlets. Each shared hostile value is parsed on its own in four positions (condition, chain, host, exception) in ScriptletReviewTest and is either refused or reaches the shared script in Node as data, checked at the sink with a positive control on every page; iPhone's hostile argument test runs the same script in a WKWebView",
    "checks": [
     "packages/phone/android/src/main/java/com/ardia/blocking/ScriptletTable.kt#fun parse",
     "packages/phone/android/src/main/java/com/ardia/blocking/ScriptletTable.kt#fun runs",
@@ -3411,16 +3477,6 @@
    "detected": false
   },
   {
-   "id": "desktop-folder:windows-legacy-adoption",
-   "source": "plugin",
-   "guard": "Windows legacy CLI adoption opens the known root relative to a held owner-checked Folder, takes a non-blocking exclusive LockFileEx on .lock, checks active process leases with GetProcessTimes, swaps the current pointer atomically, and removes only unleased version folders without following reparse points.",
-   "checks": [
-    "crates/ardia-app/src/plugins/legacy_install.rs#pub fn lock",
-    "crates/ardia-app/src/plugins/legacy_install.rs#pub fn adopt_locked"
-   ],
-   "detected": false
-  },
-  {
    "id": "desktop-folder:relative-files",
    "source": "plugin",
    "guard": "Linux opens descendants beneath a held folder with openat2 and refuses symbolic links and mount crossings. Windows opens plain names relative to a held handle, refuses named streams and every reparse point that can redirect (links, junctions and any tag other than a cloud-file placeholder), reopens a cloud-file placeholder through its own validated handle so reading it hydrates the same file, and applies the same size limits as the other platforms.",
@@ -3449,6 +3505,20 @@
    "checks": [
     "crates/ardia-app/src/extensions.rs#pub fn stage_dropped_crx",
     "crates/ardia-app/src/extensions.rs#fn reclaim_one"
+   ],
+   "detected": false
+  },
+  {
+   "id": "gpui-live:google-sign-in-listener",
+   "source": "other-app",
+   "guard": "GPUI's Google Drive sign-in holds 127.0.0.1:53682 only while one sign-in waits (a process-wide lock hands the port from a cancelled sign-in to the next). Each connection is answered on its own thread, at most 8 at once and the rest on the listener's thread, with 2 seconds and 8 KiB for the whole request head. Only a CRLF-ended request line of GET with HTTP/1.0 or HTTP/1.1 and the path exactly /ardia-oauth counts as Google's reply, and every such reply gets 204 No Content whatever its state, so no page commits and its URL never becomes the tab's page, session or history (a WebKit tab doesn't publish that provisional address either); anything else gets 404. The code goes to the token exchange only when state appears once and equals the 32-hex value this sign-in sent and code appears once and isn't empty, and the exchange, the Keychain write and the account update each stop if the sign-in was cancelled meanwhile. The shared hostile list runs through the request guard in place of the state, a second state or code, the path, the HTTP version, the method and the whole target",
+   "checks": [
+    "crates/ardia-app/src/live/oauth.rs#fn read_request_head",
+    "crates/ardia-app/src/live/oauth.rs#fn request_target",
+    "crates/ardia-app/src/live/oauth.rs#fn google_code_of",
+    "crates/ardia-app/src/live/oauth.rs#hostile_requests_never_reach_the_token_exchange",
+    "crates/ardia-app/src/live/tests.rs#the_google_sign_in_takes_its_code_from_the_loopback_listener_not_the_tab",
+    "crates/ardia-app/src/live/oauth.rs#pub fn is_google_callback_address"
    ],
    "detected": false
   }

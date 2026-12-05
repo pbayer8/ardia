@@ -18,10 +18,17 @@ pub const PICTURE_QUALITY: u8 = 70;
 pub const PICTURE_MAX_WIDTH: u32 = 480;
 const CAPTURE_DEADLINE: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PictureFit {
+    Shrink,
+    Cap,
+}
+
 pub struct DecodeJob {
     pub tab: TabId,
     pub capture: u64,
     pub bytes: Arc<[u8]>,
+    pub fit: PictureFit,
 }
 
 struct Shown {
@@ -33,6 +40,7 @@ struct Shown {
 struct Kept {
     capture: u64,
     bytes: Option<Arc<[u8]>>,
+    fit: PictureFit,
     decoding: Option<u64>,
     shown: Option<Shown>,
 }
@@ -59,6 +67,10 @@ impl TabPictures {
     }
 
     pub fn keep_bytes(&mut self, tab: TabId, bytes: Vec<u8>) -> u64 {
+        self.keep_fitted_bytes(tab, bytes, PictureFit::Shrink)
+    }
+
+    pub fn keep_fitted_bytes(&mut self, tab: TabId, bytes: Vec<u8>, fit: PictureFit) -> u64 {
         self.taken += 1;
         let capture = self.taken;
         let bytes: Arc<[u8]> = bytes.into();
@@ -66,6 +78,7 @@ impl TabPictures {
             Some(kept) => {
                 kept.capture = capture;
                 kept.bytes = Some(bytes);
+                kept.fit = fit;
             }
             None => {
                 self.pictures.insert(
@@ -73,6 +86,7 @@ impl TabPictures {
                     Kept {
                         capture,
                         bytes: Some(bytes),
+                        fit,
                         decoding: None,
                         shown: None,
                     },
@@ -113,6 +127,7 @@ impl TabPictures {
                     tab: tab.clone(),
                     capture: kept.capture,
                     bytes: Arc::clone(bytes),
+                    fit: kept.fit,
                 })
             }
             _ => None,
@@ -280,8 +295,23 @@ pub fn picture_bytes(reply: &Value) -> Option<Vec<u8>> {
         .filter(|bytes| !bytes.is_empty())
 }
 
+pub fn capped(image: image::RgbaImage) -> image::RgbaImage {
+    let (width, height) = (image.width(), image.height());
+    if width <= PICTURE_MAX_WIDTH {
+        return image;
+    }
+    let scale = f64::from(PICTURE_MAX_WIDTH) / f64::from(width);
+    let to_height = ((f64::from(height) * scale).round() as u32).max(1);
+    image::imageops::resize(
+        &image,
+        PICTURE_MAX_WIDTH,
+        to_height,
+        image::imageops::FilterType::Triangle,
+    )
+}
+
 #[cfg(target_os = "macos")]
-fn decode_thumbnail_bgra(bytes: &[u8]) -> Option<image::RgbaImage> {
+fn decode_thumbnail_bgra(bytes: &[u8], fit: PictureFit) -> Option<image::RgbaImage> {
     use std::ffi::c_void;
     use std::ptr;
 
@@ -396,7 +426,11 @@ fn decode_thumbnail_bgra(bytes: &[u8]) -> Option<image::RgbaImage> {
             CFRelease(source);
             return None;
         }
-        let scale = PICTURE_SCALE.min(f64::from(PICTURE_MAX_WIDTH) / src_w.max(1.0));
+        let max_scale = match fit {
+            PictureFit::Shrink => PICTURE_SCALE,
+            PictureFit::Cap => 1.0,
+        };
+        let scale = max_scale.min(f64::from(PICTURE_MAX_WIDTH) / src_w.max(1.0));
         let target_w = ((src_w * scale).round() as u32).max(1);
         let target_h = ((src_h * scale).round() as u32).max(1);
         let max_side = target_w.max(target_h) as i32;
@@ -474,19 +508,30 @@ fn decode_thumbnail_bgra(bytes: &[u8]) -> Option<image::RgbaImage> {
     }
 }
 
-pub fn picture_from_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+pub fn picture_fitted(bytes: &[u8], fit: PictureFit) -> Option<Arc<RenderImage>> {
     #[cfg(target_os = "macos")]
-    if let Some(bgra) = decode_thumbnail_bgra(bytes) {
+    if let Some(bgra) = decode_thumbnail_bgra(bytes, fit) {
         return Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])));
     }
     let image = image::load_from_memory(bytes).ok()?.to_rgba8();
     if image.width() == 0 || image.height() == 0 {
         return None;
     }
-    let image = shrunk(image);
+    let image = match fit {
+        PictureFit::Shrink => shrunk(image),
+        PictureFit::Cap => capped(image),
+    };
     Some(Arc::new(RenderImage::new([image::Frame::new(
         ardia_ui::content::drag_card::bgra_from_rgba(image),
     )])))
+}
+
+pub fn picture_from_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    picture_fitted(bytes, PictureFit::Shrink)
+}
+
+pub fn picture_from_webkit(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    picture_fitted(bytes, PictureFit::Cap)
 }
 
 pub fn picture_from_reply(reply: &Value) -> Option<Arc<RenderImage>> {
@@ -517,6 +562,24 @@ impl AppCoordinator {
         if !may_picture(&state, tab) {
             return;
         }
+        if crate::webkit::page::has(tab) {
+            let ask = self.bridge.lock().tab_pictures.ask(tab);
+            let me = self.weak();
+            let taken = tab.clone();
+            crate::webkit::page::picture(
+                tab,
+                PICTURE_SCALE,
+                Box::new(move |bytes| {
+                    let Some(bytes) = bytes else {
+                        return;
+                    };
+                    if let Some(me) = me.upgrade() {
+                        me.switcher_picture_bytes_taken(taken, ask, bytes, PictureFit::Cap);
+                    }
+                }),
+            );
+            return;
+        }
         let Some((engine, engine_tab)) = self.engine().zip(self.engine_tab(tab)) else {
             return;
         };
@@ -528,12 +591,12 @@ impl AppCoordinator {
                 return;
             };
             if let Some(me) = me.upgrade() {
-                me.switcher_picture_bytes_taken(tab, ask, bytes);
+                me.switcher_picture_bytes_taken(tab, ask, bytes, PictureFit::Shrink);
             }
         });
     }
 
-    fn switcher_picture_bytes_taken(&self, tab: TabId, ask: u64, bytes: Vec<u8>) {
+    fn switcher_picture_bytes_taken(&self, tab: TabId, ask: u64, bytes: Vec<u8>, fit: PictureFit) {
         let state = self.store.snapshot();
         {
             let mut bridge = self.bridge.lock();
@@ -541,7 +604,7 @@ impl AppCoordinator {
             if !may_picture(&state, &tab) || !bridge.tab_pictures.is_latest_ask(&tab, ask) {
                 return;
             }
-            bridge.tab_pictures.keep_bytes(tab, bytes);
+            bridge.tab_pictures.keep_fitted_bytes(tab, bytes, fit);
         }
         self.signal.emit(HostTopics::PICTURES);
     }
@@ -559,12 +622,13 @@ impl AppCoordinator {
             tab,
             capture,
             bytes,
+            fit,
         } = job;
         let me = self.weak();
         let decoding = tab.clone();
         let started =
             crate::counted::thread_under("ardia-tab-picture", crate::counted::token(), move || {
-                let image = picture_from_bytes(&bytes);
+                let image = picture_fitted(&bytes, fit);
                 if let Some(me) = me.upgrade() {
                     me.post(move |me| me.switcher_picture_decoded(&tab, capture, image));
                 }
@@ -838,6 +902,10 @@ mod tests {
         assert_eq!((retina.width(), retina.height()), (PICTURE_MAX_WIDTH, 300));
         let tiny = shrunk(image::RgbaImage::new(3, 2));
         assert_eq!((tiny.width(), tiny.height()), (1, 1));
+        let webkit = capped(image::RgbaImage::new(680, 425));
+        assert_eq!((webkit.width(), webkit.height()), (PICTURE_MAX_WIDTH, 300));
+        let small = capped(image::RgbaImage::new(400, 250));
+        assert_eq!((small.width(), small.height()), (400, 250));
     }
 
     #[test]
@@ -859,5 +927,47 @@ mod tests {
         assert_eq!(shown.size(0).width.0, 1);
         assert!(picture_from_reply(&json!({"data": ""})).is_none());
         assert!(picture_from_reply(&json!({})).is_none());
+    }
+
+    #[test]
+    fn webkit_pictures_are_capped_without_double_shrinking() {
+        let mut small_jpeg = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            400,
+            250,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .to_rgb8()
+        .write_to(
+            &mut std::io::Cursor::new(&mut small_jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("jpeg");
+        let mut pictures = TabPictures::default();
+        let tab = TabId::new("webkit");
+        pictures.keep_fitted_bytes(tab.clone(), small_jpeg, PictureFit::Cap);
+        let (_, job) = pictures.wanted(&tab);
+        let job = job.expect("webkit decode job");
+        assert_eq!(job.fit, PictureFit::Cap);
+        let shown = picture_fitted(&job.bytes, job.fit).expect("webkit picture");
+        assert_eq!((shown.size(0).width.0, shown.size(0).height.0), (400, 250));
+
+        let mut wide_jpeg = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            680,
+            425,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .to_rgb8()
+        .write_to(
+            &mut std::io::Cursor::new(&mut wide_jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("jpeg");
+        let capped_shown = picture_from_webkit(&wide_jpeg).expect("capped webkit picture");
+        assert_eq!(
+            (capped_shown.size(0).width.0, capped_shown.size(0).height.0),
+            (PICTURE_MAX_WIDTH as i32, 300)
+        );
     }
 }

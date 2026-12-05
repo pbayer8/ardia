@@ -790,18 +790,7 @@ pub(crate) fn pins_may_differ(s: &BrowserState, prev: &BrowserState) -> bool {
         return false;
     }
     let members = groups::pinned_group_members(&s.groups);
-    let changed = s
-        .tabs
-        .iter()
-        .filter(|(id, t)| prev.tabs.get(*id).is_none_or(|b| !Arc::ptr_eq(t, b)))
-        .map(|(id, _)| id.clone())
-        .chain(
-            prev.tabs
-                .keys()
-                .filter(|id| !s.tabs.contains_key(*id))
-                .cloned(),
-        );
-    for id in changed {
+    for id in crate::state::changed_tab_ids(&s.tabs, &prev.tabs) {
         match (s.tabs.get(&id), prev.tabs.get(&id)) {
             (Some(a), Some(b)) => {
                 if a.pin != b.pin

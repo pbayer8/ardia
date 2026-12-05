@@ -372,6 +372,7 @@ fn tile_frame(id: gpui::ElementId, width: f32) -> gpui::Stateful<gpui::Div> {
         .w(px(width))
         .h(px(sidebar::pinned_tile_height()))
         .rounded(px(sidebar::PINNED_TILE_RADIUS))
+        .continuous_corners()
 }
 
 pub(crate) fn tile_face(
@@ -473,6 +474,7 @@ pub(crate) fn tile_face(
                     .absolute()
                     .inset_0()
                     .rounded(px(radius))
+                    .continuous_corners()
                     .shadow(glow)
                     .map(|this| match drawn {
                         Some(image) => this.child(
@@ -494,6 +496,7 @@ pub(crate) fn tile_face(
                                 .absolute()
                                 .inset(px(0.5))
                                 .rounded(px(radius - 0.5))
+                                .continuous_corners()
                                 .border(px(width))
                                 .border_color(color),
                         )
@@ -524,13 +527,12 @@ fn tile(
     let active = c.is_active(&tab.id);
     let selected = !active && c.is_selected(&tab.id);
     let bare = row_look::closed_top_app(c.state, tab);
-    let theme = if active && !quiet {
-        icon_theme(c, tab)
-    } else {
-        IconTheme::Default
-    };
+    let theme = icon_theme(c, tab);
     let selection = (active && !quiet).then(|| selected_face(theme, c.look, style.mode));
     let favicon = c.favicon(tab);
+    if !active && !quiet && style.mode == SelectedTopApp::Ring && matches!(theme, IconTheme::Blur { .. }) {
+        c.host.warm_pinned_backdrop(&favicon, c.p.dark);
+    }
     let backdrop = selected_backdrop(
         c.host.as_ref(),
         &favicon,
@@ -1015,6 +1017,7 @@ fn folder_drop_ring(c: &Chrome, head: &TabId, shown: f32) -> AnyElement {
         .right(px(-FOLDER_RING_OUTSET))
         .bottom(px(-FOLDER_RING_OUTSET))
         .rounded(px(sidebar::PINNED_TILE_RADIUS + FOLDER_RING_OUTSET))
+        .continuous_corners()
         .border(px(FOLDER_RING_WIDTH))
         .border_color(tokens.drop_mark)
         .bg(tokens.folder_drop_fill)
@@ -1146,7 +1149,7 @@ pub fn pinned_grid(
     let target = GridTarget {
         window: c.window.id.as_str().to_owned(),
         emit: c.emit.clone(),
-        sidebar: c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w)),
+        sidebar: c.layout.shown_sidebar().map(|r| (r.x, r.w)),
         cells: cells.len(),
         home,
         inner: inner_width,

@@ -2,11 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::programs::LEASES;
-
-pub const KNOWN_ROOTS: [&str; 3] = [
+pub const KNOWN_ROOTS: [&str; 2] = [
     "Library/Application Support/Ardia/CLI",
-    "AppData/Local/Ardia/CLI",
     ".local/share/ardia/cli",
 ];
 pub const LOCK: &str = ".lock";
@@ -131,18 +128,15 @@ pub fn legacy_root_for(
 ) -> Option<(PathBuf, String)> {
     match os {
         "macos" => Some((home?.to_path_buf(), KNOWN_ROOTS[0].to_owned())),
-        "windows" => Some((home?.to_path_buf(), KNOWN_ROOTS[1].to_owned())),
+        "windows" => None,
         _ => match xdg_data_home.filter(|path| path.is_absolute()) {
             Some(data_home) => Some((data_home.to_path_buf(), "ardia/cli".to_owned())),
-            None => Some((home?.to_path_buf(), KNOWN_ROOTS[2].to_owned())),
+            None => Some((home?.to_path_buf(), KNOWN_ROOTS[1].to_owned())),
         },
     }
 }
 
-fn rand_tag() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
-}
-
+#[cfg_attr(not(unix), allow(dead_code))]
 enum LockState {
     Acquired(os::Lock),
     Busy(Option<os::Lock>),
@@ -171,12 +165,7 @@ pub fn installed(entry: &LegacyInstall) -> bool {
 }
 
 fn same_pointer(target: &str, managed: &Path) -> bool {
-    if cfg!(windows) {
-        super::process::normalize_path(target)
-            == super::process::normalize_path(&managed.to_string_lossy())
-    } else {
-        Path::new(target) == managed
-    }
+    Path::new(target) == managed
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
@@ -273,11 +262,16 @@ mod os {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::{LEASES, LOCK, LegacyInstall, LockState, is_component, rand_tag};
+    use super::{LOCK, LegacyInstall, LockState, is_component};
+    use crate::plugins::programs::LEASES;
 
     pub(super) type Root = OwnedFd;
     pub(super) type Lock = OwnedFd;
     const SHARED_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn rand_tag() -> String {
+        uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
+    }
 
     fn c_name(name: &str) -> Option<CString> {
         CString::new(name).ok()
@@ -559,284 +553,8 @@ mod os {
     }
 }
 
-#[cfg(windows)]
-mod os {
-    use std::fs::File;
-    use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
-    use std::time::SystemTime;
-
-    use windows_sys::Win32::Foundation as win;
-    use windows_sys::Win32::Storage::FileSystem as fs;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-    use windows_sys::Win32::System::Threading as proc;
-
-    use super::{LEASES, LOCK, LegacyInstall, LockState, is_component, rand_tag};
-    use crate::plugins::beneath::Folder;
-
-    const MAX_POINTER_BYTES: usize = 4096;
-    const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-
-    pub(super) type Root = Folder;
-
-    pub(super) struct Lock {
-        file: File,
-        locked: bool,
-    }
-
-    impl Drop for Lock {
-        fn drop(&mut self) {
-            if self.locked {
-                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-                unsafe {
-                    fs::UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut ov);
-                }
-            }
-        }
-    }
-
-    pub(super) fn open_root(entry: &LegacyInstall) -> Option<Root> {
-        if !entry.base.is_absolute() {
-            return None;
-        }
-        if entry.relative.is_empty() {
-            return Folder::open(&entry.base).ok();
-        }
-        let mut folder = Folder::open_chosen(&entry.base).ok()?;
-        for part in entry.relative.split('/') {
-            if !is_component(part) {
-                return None;
-            }
-            folder = folder.owned_folder_at(part).ok()?;
-        }
-        Some(folder)
-    }
-
-    pub(super) fn lock_exclusive(root: &Root) -> LockState {
-        let Ok(file) = root.open_owned_lock(LOCK) else {
-            return LockState::Failed(None);
-        };
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        let ok = unsafe {
-            fs::LockFileEx(
-                file.as_raw_handle(),
-                fs::LOCKFILE_EXCLUSIVE_LOCK | fs::LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut ov,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { win::GetLastError() };
-            let lock = Some(Lock {
-                file,
-                locked: false,
-            });
-            return if err == win::ERROR_LOCK_VIOLATION {
-                LockState::Busy(lock)
-            } else {
-                LockState::Failed(lock)
-            };
-        }
-        LockState::Acquired(Lock { file, locked: true })
-    }
-
-    pub(super) fn read_pointer(root: &Root, name: &str) -> Option<String> {
-        if let Ok(Some(bytes)) = root.read_bounded(name, MAX_POINTER_BYTES) {
-            let text = String::from_utf8(bytes).ok()?;
-            let trimmed = text.trim();
-            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
-        let root_path = root.path().ok()?;
-        let target = std::fs::read_link(root_path.join(name)).ok()?;
-        let root_text = long_path_text(&root_path);
-        let version = beside_its_root(&target)
-            .and_then(|long| version_beneath(&long, &root_text))
-            .or_else(|| {
-                version_beneath(
-                    &crate::plugins::process::strip_verbatim_str(&target.to_string_lossy()),
-                    &root_text,
-                )
-            });
-        Some(version.unwrap_or_else(|| {
-            crate::plugins::process::strip_verbatim_str(&target.to_string_lossy())
-        }))
-    }
-
-    fn long_path_text(path: &Path) -> String {
-        let long = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        crate::plugins::process::strip_verbatim_str(&long.to_string_lossy())
-    }
-
-    fn beside_its_root(target: &Path) -> Option<String> {
-        let parent = std::fs::canonicalize(target.parent()?).ok()?;
-        let long = parent.join(target.file_name()?);
-        Some(crate::plugins::process::strip_verbatim_str(
-            &long.to_string_lossy(),
-        ))
-    }
-
-    pub(super) fn version_beneath(target: &str, root: &str) -> Option<String> {
-        let target = Path::new(target);
-        if !target.is_absolute() {
-            return None;
-        }
-        let parent = crate::plugins::process::normalize_path(&target.parent()?.to_string_lossy());
-        if parent != crate::plugins::process::normalize_path(root) {
-            return None;
-        }
-        let version = target.file_name()?.to_str()?;
-        super::is_legacy_version(version).then(|| version.to_owned())
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        pub(super) static REFUSE_FINAL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    fn final_rename_refused() -> bool {
-        #[cfg(test)]
-        return REFUSE_FINAL_RENAME.with(std::cell::Cell::get);
-        #[cfg(not(test))]
-        return false;
-    }
-
-    pub(super) fn swap_pointer(root: &Root, name: &str, target: &Path) -> bool {
-        let target_text = crate::plugins::process::strip_verbatim_str(&target.to_string_lossy());
-        let staged = format!(".pointer-{}", rand_tag());
-        if root.replace(&staged, target_text.as_bytes()).is_err() {
-            root.remove(&staged);
-            return false;
-        }
-        let backup = format!(".pointer-previous-{}", rand_tag());
-        let moved_aside = match root.rename_link(name, &backup) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => {
-                root.remove(&staged);
-                return false;
-            }
-        };
-        if !final_rename_refused() && root.rename(&staged, name).is_ok() {
-            if moved_aside && !matches!(root.remove_reparse_point(&backup), Ok(true)) {
-                root.remove(&backup);
-            }
-            return true;
-        }
-        root.remove(&staged);
-        if moved_aside {
-            let _ = root.rename_link(&backup, name);
-        }
-        false
-    }
-
-    pub(super) fn has_owned_launcher(root: &Root, version: &str, program: &str) -> bool {
-        let Ok(folder) = root.owned_folder_at(version) else {
-            return false;
-        };
-        let Ok(bin) = folder.owned_folder_at("bin") else {
-            return false;
-        };
-        bin.regular_size(program).ok().flatten().is_some()
-            || bin
-                .regular_size(&format!("{program}.exe"))
-                .ok()
-                .flatten()
-                .is_some()
-    }
-
-    pub(super) fn list_entries(root: &Root) -> Vec<String> {
-        root.names().unwrap_or_default()
-    }
-
-    pub(super) fn process_started(pid: u32) -> Option<u64> {
-        let handle = unsafe {
-            proc::OpenProcess(
-                proc::PROCESS_QUERY_LIMITED_INFORMATION | proc::PROCESS_SYNCHRONIZE,
-                0,
-                pid,
-            )
-        };
-        if handle.is_null() {
-            return None;
-        }
-        if unsafe { proc::WaitForSingleObject(handle, 0) } != win::WAIT_TIMEOUT {
-            unsafe { win::CloseHandle(handle) };
-            return None;
-        }
-        let mut creation = win::FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = creation;
-        let mut kernel = creation;
-        let mut user = creation;
-        let ok = unsafe {
-            proc::GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
-        };
-        unsafe { win::CloseHandle(handle) };
-        if ok == 0 {
-            return None;
-        }
-        let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
-        let secs = ticks / 10_000_000;
-        secs.checked_sub(WINDOWS_EPOCH_DIFF_SECS)
-    }
-
-    pub(super) fn is_leased(root: &Root, version: &str) -> bool {
-        let Ok(folder) = root.owned_folder_at(version) else {
-            return false;
-        };
-        let Ok(leases) = folder.owned_folder_at(LEASES) else {
-            return false;
-        };
-        let mut live = false;
-        for name in leases.names().unwrap_or_default() {
-            let Some(pid) = name.parse::<u32>().ok().filter(|p| *p > 0) else {
-                continue;
-            };
-            let Ok(Some(modified)) = leases.regular_modified(&name) else {
-                continue;
-            };
-            let written = modified
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            if process_started(pid).is_some_and(|started| started <= written) {
-                live = true;
-            } else {
-                leases.remove(&name);
-            }
-        }
-        live
-    }
-
-    fn remove_tree_in(parent: &Folder, name: &str) {
-        if let Ok(folder) = parent.owned_folder_at(name) {
-            for entry in folder.names().unwrap_or_default() {
-                match folder.metadata_at(&entry) {
-                    Ok(Some(meta)) if meta.is_dir() => remove_tree_in(&folder, &entry),
-                    Ok(Some(_)) => folder.remove(&entry),
-                    _ => {}
-                }
-            }
-        }
-        let _ = parent.remove_folder(name);
-    }
-
-    pub(super) fn trash_version(root: &Root, name: &str) {
-        if root.owned_folder_at(name).is_err() {
-            return;
-        }
-        let trash = format!(".trash-{}-{}", std::process::id(), rand_tag());
-        if root.rename(name, &trash).is_err() {
-            return;
-        }
-        remove_tree_in(root, &trash);
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
+#[allow(dead_code)]
 mod os {
     use std::path::Path;
 
@@ -871,260 +589,6 @@ mod os {
 
 #[cfg(all(test, unix))]
 mod tests;
-
-#[cfg(all(test, windows))]
-mod windows_tests {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-
-    use super::*;
-
-    fn junction_home(root: &Path) -> (PathBuf, LegacyInstall) {
-        let home = root.join("cli-home");
-        let bin = home.join("0.6.0").join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("ardia.exe"), b"old").unwrap();
-        let linked = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("mklink")
-            .arg("/J")
-            .arg(home.join("current"))
-            .arg(home.join("0.6.0"))
-            .status()
-            .unwrap();
-        assert!(linked.success());
-        let entry = resolve(
-            "cli",
-            &LegacySpec {
-                program: "ardia".into(),
-                root: KNOWN_ROOTS[1].into(),
-                current: "current".into(),
-            },
-            None,
-            true,
-            home.to_str(),
-        )
-        .unwrap();
-        (home, entry)
-    }
-
-    #[test]
-    fn a_junction_written_with_a_short_name_reads_as_its_version() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (home, _) = junction_home(tmp.path());
-        let long = std::fs::canonicalize(&home).unwrap();
-        let mut short = vec![0u16; 1024];
-        let wide: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
-        let written = unsafe {
-            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
-                wide.as_ptr(),
-                short.as_mut_ptr(),
-                short.len() as u32,
-            )
-        } as usize;
-        assert!(written > 0 && written < short.len());
-        let short_home = PathBuf::from(std::ffi::OsString::from_wide(&short[..written]));
-        std::fs::remove_dir(home.join("current")).unwrap();
-        let linked = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("mklink")
-            .arg("/J")
-            .arg(home.join("current"))
-            .arg(short_home.join("0.6.0"))
-            .status()
-            .unwrap();
-        assert!(linked.success());
-        let root = crate::plugins::beneath::Folder::open(&home).unwrap();
-        assert_eq!(os::read_pointer(&root, "current").as_deref(), Some("0.6.0"));
-    }
-
-    #[test]
-    fn a_junction_to_a_version_beside_it_reads_as_that_version() {
-        assert_eq!(
-            os::version_beneath(r"C:\cli\0.6.0", r"C:\cli"),
-            Some("0.6.0".to_owned())
-        );
-        assert_eq!(os::version_beneath(r"C:\elsewhere\0.6.0", r"C:\cli"), None);
-        assert_eq!(os::version_beneath(r"C:\cli\nested\0.6.0", r"C:\cli"), None);
-        assert_eq!(
-            os::version_beneath(r"C:\cli\not-a-version", r"C:\cli"),
-            None
-        );
-        assert_eq!(os::version_beneath("0.6.0", r"C:\cli"), None);
-    }
-
-    #[test]
-    fn an_install_whose_current_is_a_junction_is_adopted() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (home, entry) = junction_home(tmp.path());
-        let managed = tmp.path().join("Programs").join("cli").join("current");
-        assert!(installed(&entry));
-        let held = lock(&entry, &managed);
-        assert_eq!(held.outcome, Adoption::Adopted);
-        assert_eq!(adopt_locked(&held, &entry, &managed), Adoption::Adopted);
-        drop(held);
-        let root = crate::plugins::beneath::Folder::open(&home).unwrap();
-        let pointer = os::read_pointer(&root, "current").unwrap();
-        assert_eq!(
-            crate::plugins::process::normalize_path(&pointer),
-            crate::plugins::process::normalize_path(&managed.to_string_lossy())
-        );
-        assert!(
-            root.names()
-                .unwrap_or_default()
-                .iter()
-                .all(|name| !name.starts_with(".pointer-"))
-        );
-    }
-
-    #[test]
-    fn a_swap_that_fails_after_staging_puts_the_old_junction_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (home, _) = junction_home(tmp.path());
-        let root = crate::plugins::beneath::Folder::open(&home).unwrap();
-        assert_eq!(os::read_pointer(&root, "current").as_deref(), Some("0.6.0"));
-        os::REFUSE_FINAL_RENAME.with(|refuse| refuse.set(true));
-        let swapped = os::swap_pointer(&root, "current", &tmp.path().join("Programs").join("cli"));
-        os::REFUSE_FINAL_RENAME.with(|refuse| refuse.set(false));
-        assert!(!swapped);
-        assert_eq!(os::read_pointer(&root, "current").as_deref(), Some("0.6.0"));
-        assert!(std::fs::read_link(home.join("current")).is_ok());
-        assert!(home.join("0.6.0").join("bin").join("ardia.exe").is_file());
-        assert!(
-            root.names()
-                .unwrap_or_default()
-                .iter()
-                .all(|name| !name.starts_with(".pointer-"))
-        );
-    }
-
-    #[test]
-    fn a_running_process_counts_as_started_and_an_exited_one_does_not() {
-        assert!(os::process_started(std::process::id()).is_some());
-        let mut child = std::process::Command::new("cmd")
-            .args(["/c", "exit", "0"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        assert_eq!(os::process_started(pid), None);
-        drop(child);
-    }
-
-    #[test]
-    fn a_pointer_swap_that_cannot_write_leaves_the_old_current_in_place() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("cli-home");
-        std::fs::create_dir_all(home.join("0.6.0").join("bin")).unwrap();
-        let linked = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("mklink")
-            .arg("/J")
-            .arg(home.join("current"))
-            .arg(home.join("0.6.0"))
-            .status()
-            .unwrap();
-        assert!(linked.success());
-        let root = crate::plugins::beneath::Folder::open(&home).unwrap();
-        let before = os::read_pointer(&root, "current").unwrap();
-        let denied = std::process::Command::new("icacls")
-            .arg(&home)
-            .args(["/deny", "*S-1-1-0:(WD)"])
-            .status()
-            .unwrap();
-        assert!(denied.success());
-        let swapped = os::swap_pointer(&root, "current", &tmp.path().join("Programs").join("cli"));
-        let after = os::read_pointer(&root, "current");
-        let leftovers: Vec<String> = root
-            .names()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|name| name.starts_with(".pointer-"))
-            .collect();
-        let _ = std::process::Command::new("icacls")
-            .arg(&home)
-            .args(["/remove:d", "*S-1-1-0"])
-            .status();
-        assert!(!swapped);
-        assert_eq!(after.as_deref(), Some(before.as_str()));
-        assert!(leftovers.is_empty(), "{leftovers:?}");
-    }
-
-    fn old_win_home(root: &Path, versions: &[&str], current: Option<&str>) -> LegacyInstall {
-        let home = root.join("cli-home");
-        for version in versions {
-            let bin = home.join(version).join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            std::fs::write(bin.join("ardia.exe"), b"old").unwrap();
-        }
-        std::fs::create_dir_all(&home).unwrap();
-        if let Some(current) = current {
-            std::fs::write(home.join("current"), current).unwrap();
-        }
-        resolve(
-            "cli",
-            &LegacySpec {
-                program: "ardia".into(),
-                root: KNOWN_ROOTS[1].into(),
-                current: "current".into(),
-            },
-            None,
-            true,
-            home.to_str(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn windows_legacy_install_adopts_respects_locks_and_keeps_leased_versions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entry = old_win_home(tmp.path(), &["0.5.0", "0.6.0"], Some("0.6.0"));
-        let leases = entry.folder().join("0.5.0").join(LEASES);
-        std::fs::create_dir_all(&leases).unwrap();
-        std::fs::write(leases.join(std::process::id().to_string()), b"").unwrap();
-        let managed = tmp.path().join("Programs").join("cli").join("current");
-        assert!(installed(&entry));
-        let first = lock(&entry, &managed);
-        assert_eq!(first.outcome, Adoption::Adopted);
-        assert!(first.held());
-        let busy = lock(&entry, &managed);
-        assert_eq!(busy.outcome, Adoption::Busy);
-        assert!(!busy.held());
-        assert_eq!(adopt_locked(&first, &entry, &managed), Adoption::Adopted);
-        drop(first);
-        assert!(entry.folder().join("0.5.0").exists());
-        assert!(!entry.folder().join("0.6.0").exists());
-        assert!(!installed(&entry));
-        let again = lock(&entry, &managed);
-        assert_eq!(again.outcome, Adoption::Already);
-    }
-
-    #[test]
-    fn windows_legacy_install_adopts_relative_root_and_symlink_pointer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cli_root = tmp.path().join("AppData/Local/Ardia/CLI");
-        let bin = cli_root.join("0.6.0/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("ardia.exe"), b"old").unwrap();
-        if std::os::windows::fs::symlink_dir("0.6.0", cli_root.join("current")).is_err() {
-            std::fs::write(cli_root.join("current"), "0.6.0").unwrap();
-        }
-        let entry = LegacyInstall {
-            owner: "cli".into(),
-            base: tmp.path().to_path_buf(),
-            relative: "AppData/Local/Ardia/CLI".into(),
-            current: "current".into(),
-            program: "ardia".into(),
-        };
-        let managed = tmp.path().join("Programs/cli/current");
-        let held = lock(&entry, &managed);
-        assert_eq!(held.outcome, Adoption::Adopted);
-        assert_eq!(adopt_locked(&held, &entry, &managed), Adoption::Adopted);
-        drop(held);
-        let verbatim_managed = PathBuf::from(format!(r"\\?\{}", managed.display()));
-        let again = lock(&entry, &verbatim_managed);
-        assert_eq!(again.outcome, Adoption::Already);
-    }
-}
 
 #[cfg(test)]
 mod portable_tests {

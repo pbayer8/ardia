@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# A Mac runner's engine tree between CI runs (the Mac engine, or with --platform win-arm64 the Windows arm64 engine,
-# whose V8 snapshot an arm64 host builds natively), carried as Actions artifacts (macOS runners have no sticky disks, and their Actions
-# cache is GitHub's own 10 GB one; artifact_store.py moves the parts). The tree is packed into part directories under
+# A Mac runner's engine tree between CI runs (the Mac engine, with --platform mac-x64 the Intel Mac engine, or with
+# --platform win-arm64 the Windows arm64 engine, whose V8 snapshot an arm64 host builds natively), carried as Actions
+# artifacts (macOS runners have no sticky disks, and their Actions cache is GitHub's own 10 GB one; artifact_store.py
+# moves the parts). The tree is packed into part directories under
 # <parts>, one artifact each, named by its key, as zstd'd pax tars that keep nanosecond mtimes and modes:
 #   base-1 … base-6  the tree as the seed's first job left it, out/ aside, split into 3 GiB pieces
 #   overlay          every entry whose type, mode, size, mtime or link target differs from the base's listing
@@ -12,7 +13,8 @@
 # restores the newest one, so a reader sees a whole saved set or the one before it.
 #
 #   mac_tree.sh prefix --generation <g>                         print prefix=engine-mac-<g>-<xcode build>-<sdk>
-#                                                               (engine-win-arm64-… with --platform win-arm64)
+#                                                               (engine-mac-x64-… or engine-win-arm64-… with
+#                                                               --platform mac-x64 or win-arm64)
 #   mac_tree.sh keys --parts <dir>                              print each part's cache key from index.json
 #   mac_tree.sh unpack --root <dir> --parts <dir>               check every part, rebuild the tree, fix siso's mtimes;
 #                                                               with TRIPWIRE_KEY set (main and the seed), first refuse
@@ -43,6 +45,7 @@ done
 here=$(cd "$(dirname "$0")" && pwd)
 case "$platform" in
   mac-arm64) out_rel=chromium_git/chromium/src/out/Release_GN_arm64 stem=engine-mac ;;
+  mac-x64) out_rel=chromium_git/chromium/src/out/Release_GN_x64 stem=engine-mac-x64 ;;
   win-arm64) out_rel=chromium_git/chromium/src/out/Release_GN_win_arm64 stem=engine-win-arm64 ;;
   *) echo "mac_tree: unknown platform $platform" >&2; exit 64 ;;
 esac

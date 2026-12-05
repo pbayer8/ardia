@@ -4,14 +4,16 @@ mod harness;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use ardia_state::actions::GroupPatch;
 use ardia_state::model::TabPin;
+use ardia_state::settings::SettingsPatch;
 use ardia_state::settings::TabHold;
-use ardia_state::{Action, BrowserState, GroupId, TabId, WindowId};
+use ardia_state::{Action, BrowserState, GroupId, ProfileId, SplitId, TabId, WindowId};
 use serde_json::{Value, json};
 
 use crate::msg::{Emit, Msg};
 use crate::sidebar::drag::{
-    DragKind, DragState, DropContext, DropSpot, SplitHalf, page_of, split_row_key,
+    DragKind, DragState, DropContext, DropSpot, PaneDrag, SplitHalf, page_of, split_row_key,
 };
 use crate::sidebar::model::{Entry, sections};
 use crate::window::browser_window::{DroppedTab, drop_tab_actions};
@@ -749,4 +751,219 @@ fn a_row_dropped_after_a_pinned_row_above_a_pinned_group_becomes_a_pinned_row() 
     let proj = drop_once(1, "t3", "after:t1");
     assert_eq!(order_of(&proj), "t1 t3 t2 t0 t4 t5 t6 t7");
     assert_eq!(proj["groups"]["g0"]["tabs"], json!(["t2"]));
+}
+
+fn window_order(state: &BrowserState, window: &WindowId) -> Vec<TabId> {
+    state
+        .window(window.as_str())
+        .expect("window")
+        .tab_ids
+        .clone()
+}
+
+#[test]
+fn a_folder_dropped_in_another_profiles_rows_moves_its_tabs_to_that_profile() {
+    let mut replay = scene_replay(
+        r#"[
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n1.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n2.test/"},
+        {"op":"pin","t":"t1","as":"tile"},
+        {"op":"pin","t":"t2","as":"tile"},
+        {"op":"createProfile","name":"Work"},
+        {"op":"switchProfile","w":"w0","p":"p1"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n3.test/"},
+        {"op":"switchProfile","w":"w0","p":"p0"}
+    ]"#,
+    );
+    let window = window_of(&replay);
+    let id = |label: &str| TabId::from(replay.id_of('t', label).expect("tab").as_str());
+    let (t1, t2, t3) = (id("t1"), id("t2"), id("t3"));
+    let work = ProfileId::from(replay.id_of('p', "p1").expect("profile").as_str());
+    let now = replay.now() + 1000;
+    for action in [
+        Action::AddToTileFolder {
+            tabs: vec![t2.clone()],
+            onto: t1.clone(),
+            before: None,
+        },
+        Action::SwitchProfile {
+            window: window.clone(),
+            profile: work.clone(),
+        },
+    ] {
+        replay.store().dispatch_at(action, now).expect("setup");
+    }
+    replay.settle();
+    let state = replay.store().snapshot();
+    let folder = state
+        .tab(t1.as_str())
+        .and_then(|t| t.pin.as_ref())
+        .and_then(TabPin::folder)
+        .map(|f| f.id.clone())
+        .expect("a folder");
+    let ctx = context(&state, &window, TabHold::Split);
+    assert!(ctx.current && ctx.order.contains(&t3) && !ctx.pins.contains_key(&t1));
+    let mut drag = DragState::default();
+    drag.dragging = Some(t1.clone());
+    drag.kind = Some(DragKind::Tile);
+    drag.lifted = true;
+    drag.folder = Some((folder, Rc::new(vec![t1.clone(), t2.clone()])));
+    drag.spot = Some(DropSpot::BeforeRow(t3.clone()));
+    let messages = ctx.messages(&t1, &drag);
+    let refused = apply(&mut replay, &window, messages);
+    assert!(refused.is_empty(), "{refused:?}");
+    let after = replay.store().snapshot();
+    for tab in [&t1, &t2] {
+        assert_eq!(after.tab(tab.as_str()).expect("tab").profile_id, work);
+    }
+    let order: Vec<TabId> = window_order(&after, &window)
+        .into_iter()
+        .filter(|t| [&t1, &t2, &t3].contains(&t))
+        .collect();
+    assert_eq!(order, vec![t1, t2, t3]);
+}
+
+#[test]
+fn a_row_dropped_above_a_collapsed_group_whose_first_tab_is_hidden_lands_above_the_group() {
+    let mut replay = scene_replay(
+        r#"[
+        {"op":"newTab","w":"w0","bg":true,"opener":null},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n2.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n3.test/"},
+        {"op":"group","ts":["t1","t2"],"pinned":false}
+    ]"#,
+    );
+    let window = window_of(&replay);
+    let id = |label: &str| TabId::from(replay.id_of('t', label).expect("tab").as_str());
+    let (t1, t2, t3) = (id("t1"), id("t2"), id("t3"));
+    let group = GroupId::new(replay.id_of('g', "g0").expect("group").as_str());
+    let now = replay.now() + 1000;
+    for action in [
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("newTabOpens", "commandBar"),
+            from_sync: false,
+        },
+        Action::UpdateGroup {
+            group: group.clone(),
+            patch: GroupPatch {
+                collapsed: Some(true),
+                ..GroupPatch::default()
+            },
+        },
+    ] {
+        replay.store().dispatch_at(action, now).expect("setup");
+    }
+    replay.settle();
+    let state = replay.store().snapshot();
+    let ctx = context(&state, &window, TabHold::Split);
+    assert!(!ctx.order.contains(&t1) && ctx.order.contains(&t2));
+    let header = crate::sidebar::drag_motion::group_row_key(&group);
+    let target = Target {
+        abstract_: Value::Null,
+        spot: Some(DropSpot::BeforeRow(header)),
+        hold: TabHold::Split,
+    };
+    let (tab, drag) = drag_state(&ctx, &state, &Source::Row(t3.clone()), &target);
+    let messages = ctx.messages(&tab, &drag);
+    apply(&mut replay, &window, messages);
+    let after = replay.store().snapshot();
+    let order: Vec<TabId> = window_order(&after, &window)
+        .into_iter()
+        .filter(|t| [&t1, &t2, &t3].contains(&t))
+        .collect();
+    assert_eq!(order, vec![t3, t1.clone(), t2.clone()]);
+    assert_eq!(
+        after.groups.get(&group).expect("group").tab_ids,
+        vec![t1, t2]
+    );
+}
+
+#[test]
+fn drops_above_a_group_led_by_a_reversed_split_land_above_the_whole_group() {
+    let ops = r#"[
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n1.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n2.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n3.test/"},
+        {"op":"group","ts":["t1","t2"],"pinned":false},
+        {"op":"split","ts":["t1","t2"]}
+    ]"#;
+    let drop = |collapse: bool, dragged: &str| {
+        let mut replay = scene_replay(ops);
+        let window = window_of(&replay);
+        let id = |label: &str| TabId::from(replay.id_of('t', label).expect("tab").as_str());
+        let (t1, t2, t3) = (id("t1"), id("t2"), id("t3"));
+        let tab = id(dragged);
+        let group = GroupId::new(replay.id_of('g', "g0").expect("group").as_str());
+        let split = SplitId::new(replay.id_of('s', "s0").expect("split").as_str());
+        let now = replay.now() + 1000;
+        replay
+            .store()
+            .dispatch_at(
+                Action::ReverseSplit {
+                    split: split.clone(),
+                },
+                now,
+            )
+            .expect("reverse");
+        if collapse {
+            let patch = GroupPatch {
+                collapsed: Some(true),
+                ..GroupPatch::default()
+            };
+            replay
+                .store()
+                .dispatch_at(
+                    Action::UpdateGroup {
+                        group: group.clone(),
+                        patch,
+                    },
+                    now,
+                )
+                .expect("collapse");
+        }
+        replay.settle();
+        let state = replay.store().snapshot();
+        let ctx = context(&state, &window, TabHold::Split);
+        let header = crate::sidebar::drag_motion::group_row_key(&group);
+        let mut drag = DragState::default();
+        drag.dragging = Some(tab.clone());
+        drag.kind = Some(DragKind::Row);
+        drag.lifted = true;
+        drag.order = ctx.order.clone();
+        drag.spot = Some(DropSpot::BeforeRow(header));
+        if tab != t3 {
+            let shown: Vec<TabId> = ctx
+                .order
+                .iter()
+                .filter(|t| **t == t1 || **t == t2)
+                .cloned()
+                .collect();
+            assert_eq!(shown, vec![t2.clone(), t1.clone()]);
+            drag.pane = Some(PaneDrag {
+                split: split_row_key(split.as_str()),
+                panes: Rc::new(shown),
+                from: 1,
+                lead: 0.0,
+                content: 200.0,
+            });
+        }
+        let messages = ctx.messages(&tab, &drag);
+        apply(&mut replay, &window, messages);
+        let after = replay.store().snapshot();
+        let order: Vec<TabId> = window_order(&after, &window)
+            .into_iter()
+            .filter(|t| [&t1, &t2, &t3].contains(&t))
+            .collect();
+        (
+            order,
+            after.group_of(tab.as_str()).map(|g| g.id.clone()),
+            [t1, t2, t3],
+        )
+    };
+    let (order, joined, [t1, t2, t3]) = drop(true, "t3");
+    assert_eq!(order, vec![t3, t1, t2]);
+    assert_eq!(joined, None);
+    let (order, joined, [t1, t2, t3]) = drop(false, "t1");
+    assert_eq!(order, vec![t1, t2, t3]);
+    assert_eq!(joined, None);
 }

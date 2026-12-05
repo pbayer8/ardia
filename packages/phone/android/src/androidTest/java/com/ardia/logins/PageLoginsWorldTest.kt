@@ -165,7 +165,7 @@ class PageLoginsWorldTest {
             installed = PageLoginScript.install(web, { true }, { data, origin, isMainFrame, reply ->
                 heard.put(Heard(data, origin, isMainFrame, reply))
                 logins.heard(data, origin, isMainFrame, reply, web)
-            }, { started -> logins.navigationEvent(started) })
+            }, { started -> logins.navigationEvent(started) }) { logins.committed(web) }
             activity.container.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             logins.shown = true
         }

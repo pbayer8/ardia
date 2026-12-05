@@ -23,6 +23,7 @@ public final class WebEngine {
 
   @ObservationIgnored public var openUniversalLink: (@MainActor (URL) async -> Bool)?
   @ObservationIgnored public var onVisit: (@MainActor (UUID, PageVisit) -> Void)?
+  @ObservationIgnored public var onDocumentEvent: (@MainActor (UUID, PageDocumentEvent) -> Void)?
   @ObservationIgnored public var onCloseRequested: (@MainActor (UUID) -> Void)?
   @ObservationIgnored public var onPopup: (@MainActor (_ opener: WebTab, _ popup: WebTab) -> Void)?
   @ObservationIgnored public var onOpenLink: (@MainActor (_ url: URL, _ opener: UUID, _ inBackground: Bool) -> Void)?
@@ -344,6 +345,12 @@ public enum PageVisitKind: String, Sendable {
     default: self = .link
     }
   }
+}
+
+public enum PageDocumentEvent: Sendable, Equatable {
+  case started
+  case committed
+  case finished
 }
 
 public struct PageVisit: Sendable, Equatable {

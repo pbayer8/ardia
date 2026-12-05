@@ -202,7 +202,7 @@ pub(super) fn exit_field(
     let (height, radius) = if top {
         (row.field, row.field_radius)
     } else {
-        (ARC_FIELD_ROW, crate::sidebar::FIELD_RADIUS)
+        (ARC_FIELD_ROW, crate::sidebar::row_look::chrome_radius())
     };
     let p = *c.p;
     let id = "history-time-machine-exit".into();

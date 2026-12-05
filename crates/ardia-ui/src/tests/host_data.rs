@@ -130,6 +130,43 @@ fn an_extensions_own_menu_pins_and_unpins_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_extension_popup_cuts_no_page_hole_until_it_is_sized_and_shown(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| host.enable_page_slots());
+    let popup = |sized| ExtensionPopupView {
+        extension_id: "a".into(),
+        name: "Alpha".into(),
+        view: None,
+        size: (400.0, 300.0),
+        sized,
+    };
+    browser.redraw(cx);
+    cx.run_until_parked();
+    assert!(browser.host.measured_page_holes().is_empty());
+    browser
+        .host
+        .set_extension_popup(browser.window.clone(), Some(popup(false)));
+    browser.redraw(cx);
+    cx.run_until_parked();
+    assert!(
+        browser.bounds(cx, "extension-popup").is_some(),
+        "the unsized popup is laid out"
+    );
+    assert!(
+        browser.host.measured_page_holes().is_empty(),
+        "an invisible popup leaves the page whole"
+    );
+    browser
+        .host
+        .set_extension_popup(browser.window.clone(), Some(popup(true)));
+    browser.redraw(cx);
+    cx.run_until_parked();
+    assert!(
+        !browser.host.measured_page_holes().is_empty(),
+        "the shown popup cuts its hole"
+    );
+}
+
+#[gpui::test]
 fn an_extension_popup_waits_for_its_size_and_closes_on_escape(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let popup = |sized| ExtensionPopupView {

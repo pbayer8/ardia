@@ -89,10 +89,24 @@ pub fn plain(path: PathBuf) -> PathBuf {
 }
 
 fn folded_parts(path: &Path) -> Vec<String> {
-    path.components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect()
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some((true, _)) => {
+                    parts.pop();
+                }
+                Some((false, last)) if last != ".." => {}
+                _ => parts.push((false, "..".into())),
+            },
+            other => parts.push((
+                matches!(other, Component::Normal(_)),
+                other.as_os_str().to_string_lossy().to_lowercase(),
+            )),
+        }
+    }
+    parts.into_iter().map(|(_, part)| part).collect()
 }
 
 pub fn within(inner: &Path, outer: &Path) -> bool {
@@ -607,12 +621,16 @@ mod sys {
                 return Err(error);
             }
             class = FileFullDirectoryInfo;
+            let total = buffer.len() * 8;
             let mut offset = 0usize;
             loop {
+                if offset.checked_add(name_at).is_none_or(|header_end| header_end > total) {
+                    return Err(io::Error::other("directory entry runs past its buffer"));
+                }
                 let entry = unsafe { base.add(offset) };
                 let next = unsafe { std::ptr::read_unaligned(entry as *const u32) } as usize;
                 let length = unsafe { std::ptr::read_unaligned(entry.add(length_at) as *const u32) } as usize;
-                if name_at + length > buffer.len() * 8 - offset {
+                if !length.is_multiple_of(2) || name_at + length > total - offset {
                     return Err(io::Error::other("directory entry runs past its buffer"));
                 }
                 let mut wide = vec![0u16; length / 2];
@@ -625,7 +643,9 @@ mod sys {
                 if next == 0 {
                     break;
                 }
-                offset += next;
+                offset = offset
+                    .checked_add(next)
+                    .ok_or_else(|| io::Error::other("directory entry runs past its buffer"))?;
             }
         }
     }

@@ -22,6 +22,9 @@ import android.webkit.URLUtil
 import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.Navigation
+import androidx.webkit.NavigationListener
+import androidx.webkit.Page as NavigationPage
 import androidx.webkit.ScriptHandler
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
@@ -35,12 +38,14 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -123,16 +128,55 @@ internal class WebViewPage(
         }
     }
     private var pendingVisit: VisitKind? = null
+    private val coverNavigation = PageCoverNavigation<Navigation, NavigationPage>(SystemClock::uptimeMillis)
+    internal val coverNavigationAborted = coverNavigation.aborted
+
+    internal fun hasPendingCoverNavigation(web: WebView): Boolean =
+        web === webView && coverNavigation.isPending
+
+    @SuppressLint("RequiresFeature")
+    private fun observeCoverNavigation(web: WebView): Boolean {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.NAVIGATION_LISTENER)) return false
+        WebViewCompat.addNavigationListener(web, object : NavigationListener {
+            override fun onNavigationStarted(navigation: Navigation) {
+                if (web === webView) coverNavigation.navigationStarted(navigation, navigation.url, navigation.isSameDocument)
+            }
+
+            override fun onNavigationRedirected(navigation: Navigation) {
+                if (web === webView) coverNavigation.navigationRedirected(navigation, navigation.url)
+            }
+
+            override fun onNavigationCompleted(navigation: Navigation) {
+                if (web === webView) {
+                    coverNavigation.navigationCompleted(navigation, navigation.didCommit(), navigation.didCommitErrorPage(), navigation.page)
+                }
+            }
+
+            override fun onPageLoadEvent(page: NavigationPage) {
+                if (web === webView) coverNavigation.pageLoadEvent(page)
+            }
+
+            override fun onPageDeleted(page: NavigationPage) {
+                if (web === webView) coverNavigation.pageDeleted(page)
+            }
+        })
+        return true
+    }
     private var lastCommitAt = Long.MIN_VALUE / 2
     private var lastCommittedUrl: String? = null
-    internal val logins = com.ardia.logins.PageLogins(engine.appContext, isPrivate, committedUrl = { lastCommittedUrl })
+    internal val logins = com.ardia.logins.PageLogins(engine.appContext, isPrivate, committedUrl = { lastCommittedUrl }, tabId = id)
     private var failedUrl: String? = null
     private var titledUrl: String? = setup.url.takeIf { setup.title.isNotBlank() }
     private var findQuery = ""
     private var lastTouchX = 0f
+    private val pageTouched = MutableStateFlow(false)
+    private var touchReleasedAt = Long.MIN_VALUE
+    private var lastScrolledAt = 0L
+    private var toneScrollRevision = 0L
+    private var toneCopies = 0
     private var lastTouchY = 0f
     internal val answeredSignIns = HashSet<String>()
-    internal var lastCaptureRoute: CaptureRoute? = null
+    internal var lastToneRoute: CaptureRoute? = null
     internal var viewVersion = 0L
         private set
     private var viewMovedOnce: ((version: Long) -> Unit)? = null
@@ -163,11 +207,19 @@ internal class WebViewPage(
 
     override val isLive: Boolean get() = webView != null
 
+    private fun sizeLikeShownPage(web: WebView) {
+        val (width, height) = engine.pageSize ?: return
+        if (web.parent != null || width <= 0 || height <= 0) return
+        web.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+        web.layout(0, 0, width, height)
+    }
+
     override fun makeLive() {
         if (webView != null || released) return
         if (!processRecovery.loadsWhenMadeLive(isShownNow())) return
         val web = engine.createWebView(isPrivate)
         configure(web)
+        sizeLikeShownPage(web)
         webView = web
         mutableView.value = web
         viewMoved()
@@ -250,12 +302,14 @@ internal class WebViewPage(
         }
         clearHistoryNavigationGuard()
         pendingVisit = null
-        prepareNavigation(web, current)
+        prepareAppNavigation(web, current)
         web.reload()
     }
 
     override fun stop() {
+        coverNavigation.stopped()
         webView?.stopLoading()
+        update { it.copy(isLoading = false, progress = 0f) }
     }
 
     override fun goBack(): Boolean = goBy(-1)
@@ -285,7 +339,7 @@ internal class WebViewPage(
         scrollSource = ROOT_SCROLLER
         update { it.copy(failure = null, scrollDirection = ScrollDirection.Up) }
         val list = web.copyBackForwardList()
-        list.getItemAtIndex(list.currentIndex + step)?.url?.let { prepareNavigation(web, it) }
+        list.getItemAtIndex(list.currentIndex + step)?.url?.let { prepareAppNavigation(web, it) }
         pendingVisit = VisitKind.BackForward
         web.goBackOrForward(step)
         return true
@@ -345,7 +399,7 @@ internal class WebViewPage(
         }
         traceDesktop("switched ${if (enabled) "on" else "off"}: loading $current again as a new navigation, so no saved page scale is restored")
         pendingVisit = null
-        prepareNavigation(web, current)
+        prepareAppNavigation(web, current)
         web.loadUrl(current)
     }
 
@@ -365,7 +419,7 @@ internal class WebViewPage(
         }
     }
 
-    override suspend fun snapshot(maxWidth: Int, windowCopy: Boolean): Bitmap? = withContext(Dispatchers.Main.immediate) {
+    override suspend fun snapshot(maxWidth: Int, windowCopy: Boolean): Capture? = withContext(Dispatchers.Main.immediate) {
         val web = webView ?: return@withContext null
         if (mutableState.value.url == null) return@withContext null
         if (!ErrorPages.capturable(mutableState.value.failure)) return@withContext null
@@ -378,82 +432,155 @@ internal class WebViewPage(
         drawSnapshot(web, maxWidth, windowCopy)
     }
 
-    private suspend fun drawSnapshot(web: WebView, maxWidth: Int, windowCopy: Boolean): Bitmap? {
+    private suspend fun drawSnapshot(web: WebView, maxWidth: Int, windowCopy: Boolean): Capture? {
         if (!PageCapture.isDrawable(web)) return null
         return captureSnapshot(web, maxWidth, windowCopy)
     }
 
-    private suspend fun captureSnapshot(web: WebView, maxWidth: Int, windowCopy: Boolean): Bitmap? = withContext(Dispatchers.Main.immediate) {
-        val scale = min(1f, maxWidth.toFloat() / web.width)
-        val width = (web.width * scale).roundToInt().coerceAtLeast(1)
-        val height = (web.height * scale).roundToInt().coerceAtLeast(1)
-        val region = Rect(0, 0, web.width, web.height)
+    private suspend fun captureSnapshot(web: WebView, maxWidth: Int, windowCopy: Boolean): Capture? = withContext(Dispatchers.Main.immediate) {
         repeat(DRAW_ATTEMPTS) { attempt ->
             if (webView !== web || !PageCapture.isDrawable(web)) return@withContext null
-            val drawn = PageCapture.drawView(web, region, width, height)
-            if (!isSuspect(drawn)) {
-                lastCaptureRoute = CaptureRoute.ViewDraw
-                return@withContext drawn
+            val region = Rect(0, 0, web.width, web.height)
+            val (width, height) = snapshotSize(region, maxWidth)
+            val nativeScale = (windowCopy || attempt > 0) && PageCapture.isVisible(web) &&
+                region.width().toLong() * region.height() <= MAX_VISIBLE_CAPTURE_PIXELS
+            val drawn = if (nativeScale) {
+                PageCapture.drawAtNativeScale(web, region, width, height)
+            } else {
+                PageCapture.drawView(web, region, width, height)
             }
+            if (!isSuspect(web, drawn)) return@withContext Capture(drawn, CaptureRoute.ViewDraw)
             drawn.recycle()
             if (attempt < DRAW_ATTEMPTS - 1) awaitPaintedFrame(web)
         }
         if (!windowCopy || webView !== web || !PageCapture.windowCopyIsTrustworthy(web)) return@withContext null
+        val region = Rect(0, 0, web.width, web.height)
+        val (width, height) = snapshotSize(region, maxWidth)
+        val version = viewVersion
         val copied = PageCapture.copyWindow(web, region, width, height) ?: return@withContext null
-        if (isSuspect(copied)) {
+        if (webView !== web || viewVersion != version || isSuspect(web, copied)) {
             copied.recycle()
             return@withContext null
         }
-        lastCaptureRoute = CaptureRoute.WindowCopy
-        copied
+        Capture(copied, CaptureRoute.WindowCopy)
+    }
+
+    private fun snapshotSize(region: Rect, maxWidth: Int): Pair<Int, Int> {
+        val scale = min(1f, maxWidth.toFloat() / region.width())
+        return (region.width() * scale).roundToInt().coerceAtLeast(1) to (region.height() * scale).roundToInt().coerceAtLeast(1)
     }
 
     override suspend fun sampleTone(topInset: Int, bottomInset: Int): PageTone? = withContext(Dispatchers.Main.immediate) {
+        lastToneRoute = null
         val web = webView ?: return@withContext null
         if (!ErrorPages.capturable(mutableState.value.failure)) return@withContext null
+        val route = toneRoute(web) ?: return@withContext null
         if (!PageCapture.isDrawable(web)) return@withContext null
+        val width = web.width
+        val height = web.height
         val band = (ToneSampler.BAND_HEIGHT_DP * web.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
-        if (web.height <= topInset + bottomInset + band * 3) return@withContext null
-        val top = Rect(0, topInset + 1, web.width, topInset + 1 + band)
-        val bottomEdge = web.height - bottomInset - band - 2
-        val bottom = Rect(0, bottomEdge, web.width, bottomEdge + band)
-        var topCapture = sampleBand(web, top, CaptureRoute.ViewDraw) ?: return@withContext null
-        var bottomCapture = sampleBand(web, bottom, topCapture.route) ?: return@withContext null
-        if (topCapture.route != bottomCapture.route) {
-            topCapture.bitmap.recycle()
-            topCapture = sampleBand(web, top, bottomCapture.route) ?: return@withContext null
-            if (topCapture.route != bottomCapture.route) {
-                topCapture.bitmap.recycle()
-                bottomCapture.bitmap.recycle()
-                return@withContext null
-            }
+        if (height <= topInset + bottomInset + band * 3) return@withContext null
+        val top = Rect(0, topInset + 1, width, topInset + 1 + band)
+        val bottomEdge = height - bottomInset - band - 2
+        val bottom = Rect(0, bottomEdge, width, bottomEdge + band)
+        val origin = IntArray(2).also(web::getLocationInWindow)
+        val currentOrigin = IntArray(2)
+        val scrollX = web.scrollX
+        val scrollY = web.scrollY
+        val scrolled = toneScrollRevision
+        val contentVersion = viewVersion
+        val unchanged = {
+            web.getLocationInWindow(currentOrigin)
+            webView === web && viewVersion == contentVersion &&
+                web.width == width && web.height == height && web.scrollX == scrollX && web.scrollY == scrollY &&
+                toneScrollRevision == scrolled && currentOrigin.contentEquals(origin) && currentToneRoute(web) == route
         }
-        lastCaptureRoute = topCapture.route
-        val topPixels = PageCapture.pixels(topCapture.bitmap)
-        val bottomPixels = PageCapture.pixels(bottomCapture.bitmap)
-        topCapture.bitmap.recycle()
-        bottomCapture.bitmap.recycle()
+        lastToneRoute = route
+        val topPixels = sampleBand(web, top, route) ?: return@withContext null
+        if (!unchanged()) return@withContext null
+        val bottomPixels = sampleBand(web, bottom, route) ?: return@withContext null
+        if (!unchanged()) return@withContext null
         val tone = PageTone(ToneSampler.dominant(topPixels), ToneSampler.dominant(bottomPixels), ToneSampler.shade(topPixels), ToneSampler.shade(bottomPixels))
         if (tone == PageTone()) null else tone
     }
 
-    private suspend fun sampleBand(web: WebView, region: Rect, preferred: CaptureRoute): Capture? {
-        if (preferred == CaptureRoute.ViewDraw) {
-            val drawn = PageCapture.drawView(web, region, ToneSampler.SAMPLE_WIDTH, ToneSampler.SAMPLE_HEIGHT)
-            if (!PageCapture.isBlank(drawn, blackIsBlank = false)) return Capture(drawn, CaptureRoute.ViewDraw)
-            drawn.recycle()
+    override suspend fun awaitToneSettled(): Boolean = withContext(Dispatchers.Main.immediate) {
+        val web = webView ?: return@withContext false
+        val asked = SystemClock.uptimeMillis()
+        var stableSince = asked
+        var frame = IntArray(4)
+        val current = IntArray(4)
+        while (SystemClock.uptimeMillis() - asked < ToneRoute.MOTION_WAIT_MILLIS) {
+            if (webView !== web || !PageCapture.isDrawable(web)) return@withContext false
+            web.getLocationInWindow(current)
+            current[2] = web.width
+            current[3] = web.height
+            val now = SystemClock.uptimeMillis()
+            if (!current.contentEquals(frame)) {
+                frame = current.copyOf()
+                stableSince = now
+            }
+            if (!pageTouched.value && now - lastScrolledAt >= ToneRoute.SCROLL_SETTLE_MILLIS && now - stableSince >= ToneRoute.SCROLL_SETTLE_MILLIS) return@withContext true
+            delay(ToneRoute.MOTION_POLL_MILLIS)
         }
-        if (!PageCapture.windowCopyIsTrustworthy(web)) return null
-        val copied = PageCapture.copyWindow(web, region, ToneSampler.SAMPLE_WIDTH, ToneSampler.SAMPLE_HEIGHT) ?: return null
-        if (PageCapture.isBlank(copied, blackIsBlank = false)) {
-            copied.recycle()
-            return null
-        }
-        return Capture(copied, CaptureRoute.WindowCopy)
+        false
     }
 
-    private fun isSuspect(picture: Bitmap): Boolean =
-        PageCapture.isBlank(picture, blackIsBlank = true) || (reportsContent && PageCapture.isNearlyUniform(picture))
+    override suspend fun awaitToneRetryAfterTouch(startedAt: Long): Boolean = withContext(Dispatchers.Main.immediate) {
+        val web = webView ?: return@withContext false
+        if (!PageCapture.isDrawable(web)) return@withContext false
+        if (pageTouched.value) {
+            pageTouched.first { !it }
+        } else if (touchReleasedAt < startedAt) {
+            return@withContext false
+        }
+        webView === web && PageCapture.isDrawable(web)
+    }
+
+    private fun currentToneRoute(web: WebView): CaptureRoute? =
+        ToneRoute.of(PageCapture.windowCopyIsTrustworthy(web), pageTouched.value, SystemClock.uptimeMillis() - lastScrolledAt)
+
+    private suspend fun toneRoute(web: WebView): CaptureRoute? {
+        val asked = SystemClock.uptimeMillis()
+        while (true) {
+            if (webView !== web) return null
+            currentToneRoute(web)?.let { return it }
+            if (SystemClock.uptimeMillis() - asked >= ToneRoute.MOTION_WAIT_MILLIS) return null
+            delay(ToneRoute.MOTION_POLL_MILLIS)
+        }
+    }
+
+    private suspend fun sampleBand(web: WebView, region: Rect, route: CaptureRoute): IntArray? {
+        val picture = when (route) {
+            CaptureRoute.WindowCopy -> {
+                val cookie = toneCopies++
+                android.os.Trace.beginAsyncSection("ardia:tone window copy", cookie)
+                try {
+                    PageCapture.copyWindow(web, region, ToneSampler.SAMPLE_WIDTH, ToneSampler.SAMPLE_HEIGHT)
+                } finally {
+                    android.os.Trace.endAsyncSection("ardia:tone window copy", cookie)
+                }
+            }
+            CaptureRoute.ViewDraw -> {
+                android.os.Trace.beginSection("ardia:tone view draw")
+                try {
+                    PageCapture.drawView(web, region, ToneSampler.SAMPLE_WIDTH, ToneSampler.SAMPLE_HEIGHT)
+                } finally {
+                    android.os.Trace.endSection()
+                }
+            }
+        } ?: return null
+        return try {
+            PageCapture.pixels(picture).takeUnless { CaptureCheck.isBlank(it, blackIsBlank = false) }
+        } finally {
+            picture.recycle()
+        }
+    }
+
+    private fun isSuspect(web: WebView, picture: Bitmap): Boolean =
+        PageCapture.isBlank(picture, blackIsBlank = true) ||
+            (hasPendingCoverNavigation(web) && PageCapture.isEmptyNavigationFrame(picture)) ||
+            (reportsContent && PageCapture.isNearlyUniform(picture))
 
     @SuppressLint("RequiresFeature")
     private suspend fun awaitPaintedFrame(web: WebView) {
@@ -514,7 +641,9 @@ internal class WebViewPage(
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
         web.webViewClient = WebViewPageClient(this)
         web.webChromeClient = WebViewPageChromeClient(this)
+        coverNavigation.listening(observeCoverNavigation(web))
         web.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
+            if (web === webView) coverNavigation.legacyDownload(url)
             emitDownload(url, userAgent, contentDisposition, mimeType, contentLength)
         }
         web.setFindListener { ordinal, count, isDone ->
@@ -524,6 +653,7 @@ internal class WebViewPage(
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                 lastTouchX = event.x
                 lastTouchY = event.y
+                pageTouched.value = true
                 scrollTracker.touched(event.rawY.toDouble())
                 if (isNavigatingHistory) {
                     isNavigatingHistory = false
@@ -533,7 +663,13 @@ internal class WebViewPage(
                 }
             }
             if (event.actionMasked == MotionEvent.ACTION_MOVE) scrollTracker.dragged(event.rawY.toDouble())
-            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) scrollTracker.released()
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                if (pageTouched.value) {
+                    touchReleasedAt = SystemClock.uptimeMillis()
+                    pageTouched.value = false
+                }
+                scrollTracker.released()
+            }
             false
         }
         web.setOnLongClickListener { longPressed(web) }
@@ -559,7 +695,7 @@ internal class WebViewPage(
                     media.forget(reply)
                     sound.forget(reply)
                 },
-                receive = { reply, data -> if (!media.heard(data, reply, generation)) sound.heard(data, reply) },
+                receive = { reply, isMainFrame, data -> if (!media.heard(data, reply, generation, isMainFrame)) sound.heard(data, reply) },
             ).also { mediaDocument = it }
         } else null
         if (documents != null) {
@@ -599,7 +735,8 @@ internal class WebViewPage(
 
     @SuppressLint("RequiresFeature")
     private fun installLogins(web: WebView) {
-        com.ardia.logins.PageLoginScript.install(web, { web === webView }, { data, origin, isMainFrame, reply -> logins.heard(data, origin, isMainFrame, reply, web) }, logins::navigationEvent)
+        val installed = com.ardia.logins.PageLoginScript.install(web, { web === webView }, { data, origin, isMainFrame, reply -> logins.heard(data, origin, isMainFrame, reply, web) }, logins::navigationEvent) { logins.committed(web) }
+        logins.listensForCommits = installed?.navigationListener == true
     }
 
     @SuppressLint("RequiresFeature")
@@ -640,16 +777,17 @@ internal class WebViewPage(
             applyUserAgent(web)
         }
         if (host != null) desktopHost = host
-        prepareNavigation(web, url)
+        prepareAppNavigation(web, url)
         web.loadUrl(url)
     }
 
     private fun restore(web: WebView, saved: Bundle, url: String?): Boolean {
-        url?.let { prepareNavigation(web, it) }
+        url?.let { prepareAppNavigation(web, it) }
         pendingVisit = VisitKind.Restored
         val restored = web.restoreState(saved)
         if (restored != null && restored.currentItem != null) return true
         pendingVisit = null
+        coverNavigation.restoreFailed()
         return false
     }
 
@@ -664,6 +802,7 @@ internal class WebViewPage(
     }
 
     private fun tearDown(web: WebView) {
+        coverNavigation.reset()
         mediaDocument?.close()
         mediaDocument = null
         media.ended()
@@ -686,11 +825,13 @@ internal class WebViewPage(
         installedBundle = null
         web.stopLoading()
         (web.parent as? ViewGroup)?.removeView(web)
-        logins.navigated()
+        logins.forget()
         lastCommittedUrl = null
         engine.beforeDestroyWebView(web)
         web.destroy()
         webView = null
+        touchReleasedAt = Long.MIN_VALUE
+        pageTouched.value = false
         mutableView.value = null
         mainHandler.removeCallbacks(clearHistoryNavigationRunnable)
         isNavigatingHistory = false
@@ -698,6 +839,11 @@ internal class WebViewPage(
         scrollTracker.reset()
         scrollSource = ROOT_SCROLLER
         update { it.copy(isLive = false, isLoading = false, progress = 0f) }
+    }
+
+    private fun prepareAppNavigation(web: WebView, url: String) {
+        coverNavigation.prepareAppNavigation(web.url, url)
+        prepareNavigation(web, url)
     }
 
     internal fun prepareNavigation(web: WebView, url: String) {
@@ -777,7 +923,9 @@ internal class WebViewPage(
 
     internal fun pageStarted(web: WebView, url: String) {
         if (web !== webView) return
+        coverNavigation.legacyPageStarted(url)
         logins.navigated()
+        logins.documentStarted()
         mediaDocument?.started()
         viewMoved()
         filterPageUrl = url
@@ -839,6 +987,7 @@ internal class WebViewPage(
 
     internal fun pageFinished(web: WebView, url: String) {
         if (web !== webView) return
+        coverNavigation.legacyPageFinished(url, web.progress)
         processRecovery.loadFinished(SystemClock.elapsedRealtime())?.let { mutableEvents.tryEmit(PageEvent.ProcessEnded(it)) }
         progressThrottle.reset()
         answeredSignIns.clear()
@@ -856,6 +1005,7 @@ internal class WebViewPage(
             )
         }
         if (ErrorPages.takesFromPage(failedUrl)) readPageLook(web)
+        if (failedUrl == null) logins.finished(web)
         if (desktopSite) {
             val load = desktopLoad
             web.postDelayed({ if (load == desktopLoad) fitDesktopWidth(web, DESKTOP_FINISHED) }, FIT_WIDTH_DELAY_MILLIS)
@@ -867,12 +1017,17 @@ internal class WebViewPage(
         }
     }
 
+    internal fun pageCommitVisible(web: WebView) {
+        if (web === webView) logins.commitVisible(web)
+    }
+
     internal fun scaleChanged(web: WebView) {
         if (web === webView) viewMoved()
     }
 
     internal fun historyUpdated(web: WebView, url: String, isReload: Boolean) {
         if (web !== webView) return
+        coverNavigation.legacyHistoryUpdated(url, isReload)
         mediaDocument?.committed()
         processRecovery.pageCommitted(PageHost.key(url))
         viewMoved()
@@ -897,13 +1052,19 @@ internal class WebViewPage(
         mutableEvents.tryEmit(PageEvent.Visited(url, title, visit))
     }
 
-    internal fun rendererNavigationKind(hasGesture: Boolean): VisitKind = when {
+    private fun rendererNavigationKind(hasGesture: Boolean): VisitKind = when {
         hasGesture -> VisitKind.Link
         SystemClock.elapsedRealtime() - lastCommitAt < CLIENT_REDIRECT_WINDOW_MILLIS -> VisitKind.Redirect
         else -> VisitKind.Link
     }
 
-    internal fun startRendererNavigation(web: WebView, url: String, kind: VisitKind?) {
+    internal fun cancelLegacyRedirectCover(web: WebView) {
+        if (web === webView) coverNavigation.legacyRedirectCancelled()
+    }
+
+    internal fun startRendererNavigation(web: WebView, url: String, isRedirect: Boolean, hasGesture: Boolean) {
+        if (isRedirect) coverNavigation.legacyRedirect(url)
+        val kind = if (isRedirect) null else rendererNavigationKind(hasGesture)
         if (kind == VisitKind.Link) clearHistoryNavigationGuard()
         failedUrl = null
         if (mutableState.value.failure != null) update { it.copy(failure = null) }
@@ -933,6 +1094,7 @@ internal class WebViewPage(
 
     internal fun failed(web: WebView, url: String, reason: NetworkFailure) {
         if (web !== webView) return
+        coverNavigation.legacyFailed(url)
         logins.navigated()
         processRecovery.loadFailed()
         failedUrl = url
@@ -1074,7 +1236,7 @@ internal class WebViewPage(
         val pageMade = isBlob || isData
         val fallbackName = engine.appContext.getString(R.string.download_fallback_name)
         val linkName = if (!pageMade && mimeType == null && contentDisposition == null) DownloadRules.linkName(url, null, null) { null } else null
-        val guessedName = (knownName?.takeIf { it.isNotBlank() } ?: if (isData) fallbackName else linkName ?: URLUtil.guessFileName(url, contentDisposition, mimeType))
+        val guessedName = (knownName?.takeIf { it.isNotBlank() } ?: if (isData) fallbackName else linkName ?: DownloadRules.servedName(contentDisposition) { URLUtil.guessFileName(url, contentDisposition, mimeType) })
             .replace('/', '-')
             .replace(':', '-')
             .trim()
@@ -1140,6 +1302,8 @@ internal class WebViewPage(
 
     internal fun scrolled(web: WebView, scrollY: Int) {
         if (web !== webView) return
+        toneScrollRevision += 1
+        lastScrolledAt = SystemClock.uptimeMillis()
         val atTop = scrollY <= 1
         if (scrollSource != ROOT_SCROLLER) {
             scrollSource = ROOT_SCROLLER
@@ -1161,6 +1325,8 @@ internal class WebViewPage(
 
     internal fun innerScrolled(web: WebView, scroll: TouchScrollers.InnerScroll) {
         if (web !== webView) return
+        toneScrollRevision += 1
+        lastScrolledAt = SystemClock.uptimeMillis()
         if (isNavigatingHistory) {
             scrollSource = null
             return
@@ -1307,6 +1473,7 @@ internal class WebViewPage(
         private const val HISTORY_SETTLE_GUARD_MILLIS = 500L
         private const val BLOCKED_FLUSH_MILLIS = 250L
         private const val DRAW_ATTEMPTS = 2
+        private const val MAX_VISIBLE_CAPTURE_PIXELS = 4_000_000L
         private const val VISUAL_STATE_WAIT_MILLIS = 300L
         private const val FRAME_WAIT_MILLIS = 100L
         private const val REACHED_SECURELY = 1

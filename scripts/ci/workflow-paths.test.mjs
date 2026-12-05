@@ -55,7 +55,7 @@ function changeFilters(text) {
   const nameIndent = lines[blockAt + 1].match(/^ */)[0];
   const filters = {};
   for (let at = blockAt + 1; at < lines.length && lines[at].startsWith(nameIndent); at++) {
-    const name = lines[at].slice(nameIndent.length).match(/^([a-z-]+):$/);
+    const name = lines[at].slice(nameIndent.length).match(/^([a-z_-]+):$/);
     if (name) filters[name[1]] = listAfter(lines, at);
   }
   return filters;
@@ -265,4 +265,16 @@ test("the path globs these tests use read like GitHub's", () => {
   const repo = changeFilters(workflow("checks.yml")).repo;
   for (const path of ["apps/phone/android/app/src/test/java/com/ardia/browser/android/ShareSheetTest.kt", "apps/phone/test/release/a.test.sh", "engine/x/tests/test_a.py", "packages/sync/tests/ATests.swift"]) assert.ok(matched(repo, path), `a change to ${path} runs the repository job`);
   assert.equal(relative(REPO, dirname(fileURLToPath(import.meta.url))), "scripts/ci");
+});
+
+test("Rust workflow scopes update helper files deeply and honors the fork vouch gate", () => {
+  const text = workflow("rust.yml");
+  const filters = changeFilters(text);
+  assert.ok(matched(filters.update_helper, "packages/core-rs/crates/ardia-update-verify/src/main.rs"));
+  assert.ok(matched(filters.update_helper, "packages/core-rs/crates/ardia-update-core/src/lib.rs"));
+  for (const job of ["core-linux", "core-macos", "core-windows", "linux-update-helper", "plugin-broker"]) {
+    const section = text.match(new RegExp(`^  ${job}:\\n(?:    .*\\n)+`, "m"))?.[0];
+    assert.ok(section, `${job} exists in rust.yml`);
+    assert.match(section, /needs\.changes\.result == 'success'/, `${job} stays gated when changes is skipped by the vouch gate`);
+  }
 });

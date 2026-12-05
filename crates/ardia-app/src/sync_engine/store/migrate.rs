@@ -1040,7 +1040,11 @@ fn archived_input_matches(
         };
         let name = format!("{KEPT_COPY}{hash}.json");
         copies.push(data_dir.join(&name));
-        archived_fallbacks.extend(archives.iter().map(|dir| dir.join(&name)));
+        let hash_named = format!("{LEGACY_DOC}.{hash}");
+        for dir in &archives {
+            archived_fallbacks.push(dir.join(&hash_named));
+            archived_fallbacks.push(dir.join(&name));
+        }
     }
     copies.extend(archives.iter().map(|dir| dir.join(LEGACY_DOC)));
     copies.extend(archived_fallbacks);
@@ -2598,6 +2602,31 @@ mod tests {
             std::fs::read(legacy_aside(dir.path(), 1).join(LEGACY_DOC)).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn a_torn_stub_can_be_repaired_from_a_hash_named_archive_copy() {
+        let _quiet = quiet();
+        let dir = tempfile::tempdir().unwrap();
+        fixture("with-device", dir.path());
+        let path = dir.path().join(LEGACY_DOC);
+        let original = std::fs::read(&path).unwrap();
+        migrate(dir.path());
+        let archive = legacy_aside(dir.path(), 1);
+        let hash_named = archive.join(format!(
+            "{LEGACY_DOC}.{}",
+            &super::super::codec::hash_hex(&original)[..12]
+        ));
+        std::fs::rename(archive.join(LEGACY_DOC), &hash_named).unwrap();
+        let mut different = original.clone();
+        different.push(b'\n');
+        std::fs::write(archive.join(LEGACY_DOC), &different).unwrap();
+        let stub = stub_bytes();
+        std::fs::write(&path, &stub[..stub.len() / 2]).unwrap();
+
+        assert_eq!(migrate(dir.path()), Outcome::Current);
+        assert_eq!(std::fs::read(&path).unwrap(), stub);
+        assert_eq!(std::fs::read(&hash_named).unwrap(), original);
     }
 
     #[test]

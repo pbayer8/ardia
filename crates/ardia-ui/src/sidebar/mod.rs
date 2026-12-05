@@ -1,3 +1,4 @@
+pub mod app_menu;
 pub mod away_title;
 pub mod clean_up_upsell;
 pub mod clear_divider;
@@ -11,6 +12,7 @@ pub mod folders;
 pub mod footer;
 pub mod group_list;
 pub mod header;
+pub mod header_room;
 pub mod hover_card;
 pub mod icon_picker;
 pub mod list_motion;
@@ -60,6 +62,7 @@ use gpui::{
 
 use crate::msg::{MenuTarget, Msg};
 use crate::primitives::icons::Icon;
+use crate::primitives::scroll_bar::{TRACK_END, scroll_bar};
 use crate::sidebar::footer::{footer, footer_height, footer_moving};
 use crate::sidebar::header::header;
 use crate::sidebar::pager::{Phase, with_pager};
@@ -82,7 +85,6 @@ pub const DOCKED_ROW_PAD: f32 = 6.0;
 pub const DOCKED_LIST_PAD: f32 = 24.0;
 pub const TILES_TO_LIST: f32 = 6.0;
 pub const DOCKED_TILES_GAP: f32 = 6.0;
-pub const FIELD_RADIUS: f32 = 10.0;
 pub const FIELD_BORDER: f32 = 0.5;
 pub const FIELD_PLACEHOLDER: &str = "Search or enter address";
 pub const FIELD_CONTROL_BOX: f32 = 24.0;
@@ -316,7 +318,24 @@ fn list_scrolling(window: &str, key: &str, offset: f32, now: Instant) -> bool {
     })
 }
 
-pub(crate) struct Frames(pub bool);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Frames {
+    Still,
+    Ambient,
+    Interactive,
+}
+
+impl Frames {
+    pub(crate) fn for_motion(interactive: bool, ambient: bool) -> Self {
+        if interactive {
+            Frames::Interactive
+        } else if ambient {
+            Frames::Ambient
+        } else {
+            Frames::Still
+        }
+    }
+}
 
 impl Element for Frames {
     type RequestLayoutState = ();
@@ -353,8 +372,10 @@ impl Element for Frames {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        if self.0 {
-            window.request_animation_frame();
+        match self {
+            Frames::Interactive => window.request_interactive_frame(),
+            Frames::Ambient => window.request_animation_frame(),
+            Frames::Still => {}
         }
     }
 
@@ -391,7 +412,7 @@ fn address_field(c: &Chrome) -> AnyElement {
         .h(px(ARC_FIELD_ROW))
         .mb(px(ARC_FIELD_GAP))
         .relative()
-        .rounded(px(FIELD_RADIUS))
+        .rounded(px(row_look::chrome_radius()))
         .child(crate::window::hover_hold::sidebar_field_probe(
             c.window.id.as_str().to_owned(),
         ))
@@ -407,7 +428,7 @@ fn address_field(c: &Chrome) -> AnyElement {
                 this.group(crate::primitives::glass_states::GLASS_CONTROL_GROUP)
                     .child(crate::primitives::glass_states::stateful_glass(
                         c.look,
-                        FIELD_RADIUS,
+                        row_look::chrome_radius(),
                         states,
                         crate::primitives::glass_states::GlassBacking::Native,
                     ))
@@ -559,7 +580,7 @@ fn field_load(c: &Chrome, tab: &ardia_state::tabs::Tab) -> AnyElement {
             width,
             height: ARC_FIELD_ROW,
             color: crate::content::toolbar::field_load_color(c),
-            radius: FIELD_RADIUS,
+            radius: row_look::chrome_radius(),
         })
         .into_any_element()
 }
@@ -575,7 +596,10 @@ fn field_control(
     let p = c.p;
     crate::primitives::controls::IconButton::new(id, glyph, p)
         .selector(id)
-        .square(FIELD_CONTROL_BOX, FIELD_RADIUS - FIELD_CONTROL_INSET)
+        .square(
+            FIELD_CONTROL_BOX,
+            row_look::concentric(row_look::chrome_radius(), FIELD_CONTROL_INSET),
+        )
         .glyph(13.0)
         .toggled(active.then_some(p.toolbar_pressed))
         .tooltip(tip, p)
@@ -967,6 +991,7 @@ pub fn new_tab_at_top(c: &Chrome) -> bool {
 }
 
 pub const GLOW_ROOM: f32 = 24.0;
+pub const SCROLLER_CLEARANCE: f32 = crate::window::layout::RESIZE_HANDLE / 2.0 + 1.0;
 
 pub fn list_glow_room(scrolled: bool, lift: f32, under_fixed_tiles: bool) -> f32 {
     let room = if scrolled { lift.max(0.0) } else { GLOW_ROOM };
@@ -1125,51 +1150,66 @@ fn page(
         ))
         .child(
             div()
-                .id(SharedString::from(format!("sidebar-list:{key}")))
-                .debug_selector(|| "sidebar-list".into())
                 .flex_1()
                 .min_h_0()
                 .mx(px(-sidebar::INSET - side_room))
-                .px(px(sidebar::INSET + side_room))
                 .mt(px(-glow_room))
-                .pt(px(glow_room))
+                .relative()
                 .flex()
                 .flex_col()
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&handle)
                 .child(
                     div()
-                        .flex_none()
+                        .id(SharedString::from(format!("sidebar-list:{key}")))
+                        .debug_selector(|| "sidebar-list".into())
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(sidebar::INSET + side_room))
+                        .pt(px(glow_room))
                         .flex()
                         .flex_col()
-                        .children(drag::pin_slot_gap(c))
-                        .when(has_tiles && !fixed, |this| {
-                            this.child(crate::window::parts::inline_while(scrolling, || {
-                                tile_grid(c, profile, inner, 0.0)
-                            }))
-                        })
-                        .child(crate::window::parts::inline_while(scrolling, || {
-                            rows(
-                                c,
-                                sections,
-                                profile,
-                                !docked,
-                                has_tiles.then_some(fixed),
-                                (&key, &handle),
-                                (page_height - player_height).max(0.0),
-                            )
-                        }))
-                        .children(
-                            (*profile == c.window.profile_id)
-                                .then(|| clean_up_upsell::upsell(c))
-                                .flatten(),
-                        ),
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&handle)
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .children(drag::pin_slot_gap(c))
+                                .when(has_tiles && !fixed, |this| {
+                                    this.child(crate::window::parts::inline_while(
+                                        scrolling,
+                                        || tile_grid(c, profile, inner, 0.0),
+                                    ))
+                                })
+                                .child(crate::window::parts::inline_while(scrolling, || {
+                                    rows(
+                                        c,
+                                        sections,
+                                        profile,
+                                        !docked,
+                                        has_tiles.then_some(fixed),
+                                        (&key, &handle),
+                                        (page_height - player_height).max(0.0),
+                                    )
+                                }))
+                                .children(
+                                    (*profile == c.window.profile_id)
+                                        .then(|| clean_up_upsell::upsell(c))
+                                        .flatten(),
+                                ),
+                        )
+                        .child(empty_area(c, &key, docked))
+                        .when(docked, |this| {
+                            this.child(div().flex_none().h(px(DOCKED_LIST_PAD)))
+                        }),
                 )
-                .child(empty_area(c, &key, docked))
-                .when(docked, |this| {
-                    this.child(div().flex_none().h(px(DOCKED_LIST_PAD)))
-                }),
+                .child(
+                    scroll_bar(format!("sidebar-scroller:{key}"), &handle, c.p)
+                        .insets(glow_room + TRACK_END, TRACK_END)
+                        .trailing(side_room + SCROLLER_CLEARANCE)
+                        .counts("sidebar_scroller_drags"),
+                ),
         )
         .child(edge_slot(bottom_line, -sidebar::SCROLL_EDGE_LINE))
         .children(crate::media::sidebar_player::sidebar_player(
@@ -1902,7 +1942,7 @@ pub fn sidebar_body(c: &Chrome) -> AnyElement {
         0.0
     };
     let page_height = (c.layout.height - c.layout.header - field - footer_height(c)).max(0.0);
-    let moving = pager_moving || footer_moving(&window_key, now);
+    let frames = Frames::for_motion(pager_moving, footer_moving(&window_key, now));
     let swipe: SwipeHandler = std::rc::Rc::new(swipe_handler(c, c.layout.sidebar_width));
     let surface = c;
     let ink = c.ink();
@@ -1933,7 +1973,7 @@ pub fn sidebar_body(c: &Chrome) -> AnyElement {
         .when(arc, |this| this.child(address_field(c)))
         .child(pages(c, position, index, page_height))
         .children(footer(c, position))
-        .child(Frames(moving))
+        .child(frames)
         .child(folders::folder_panel(
             surface,
             &surface.sections.tiles,
@@ -1986,6 +2026,7 @@ pub fn floating_sidebar(
     rect: Rect,
     window_active: bool,
     keep_vibrancy_active: bool,
+    window_controls: Vec<AnyElement>,
 ) -> AnyElement {
     drag::note_sidebar(c.window.id.as_str(), Some((rect.x, rect.w)));
     let radius = c.layout.frame.peek.radius;
@@ -2014,8 +2055,10 @@ pub fn floating_sidebar(
         .w(px(rect.w))
         .h(px(rect.h))
         .occlude()
+        .child(crate::content::web_slot::page_hole(radius))
         .when(fades, |this| this.opacity(shown).opacity_group())
         .on_hover(move |hovered, window, cx| emit.send(Msg::PeekHover(*hovered), window, cx))
+        .on_drop::<crate::bookmarks_bar::BarDrag>(crate::bookmarks_bar::drop_on_floating_sidebar(c))
         .child(peek_backdrop::surface(
             "peek-sidebar-backdrop",
             backdrop,
@@ -2025,6 +2068,7 @@ pub fn floating_sidebar(
         ))
         .child(sidebar_body(c))
         .child(floating_sidebar_border(c.look, radius))
+        .children(window_controls)
         .into_any_element()
 }
 

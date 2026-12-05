@@ -12,16 +12,19 @@ const OPENERS = new Set<string>(MENU_OPENERS);
 
 const DEFINITIONS: readonly string[] = OPENER_DEFINITIONS;
 
-const OPAQUE_WRAPPERS = new Set(["TabsMenuTrigger", "PressMenu", "MoreMenu"]);
+const OPAQUE_WRAPPERS = new Set(["TabsMenuTrigger", "AddressMenuTrigger", "BrowsingPlusMenuTrigger", "PressMenu", "MoreMenu"]);
 
 const SITES: Record<string, Over[]> = {
+  "browsing/addressMenu.tsx": ["page", "page", "page", "page"],
   "browsing/BottomBar.tsx": ["page"],
   "browsing/BrowsingScreen.tsx": ["page", "page"],
-  "browsing/FloatingBar.tsx": ["page"],
+  "browsing/FloatingBar.tsx": ["page", "page", "page"],
+  "browsing/HostPill.tsx": ["page"],
   "browsing/MaterialPageMenu.tsx": ["sheet"],
   "browsing/PageMenu.tsx": ["sheet"],
   "browsing/PageMenuWords.tsx": ["sheet", "sheet"],
   "browsing/PageRequests.tsx": ["card", "page"],
+  "browsing/PersistentMaterialBar.tsx": ["page"],
   "browsing/ReaderView.tsx": ["page", "page"],
   "browsing/tabsMenu.tsx": ["page", "page"],
   "duo/DuoBrowsing.tsx": ["page"],
@@ -52,7 +55,7 @@ const SITES: Record<string, Over[]> = {
   "tabs/MaterialDeckChrome.tsx": ["frostable", "frostable"],
   "tabs/TabDeck.tsx": ["frostable", "frostable", "frostable", "card", "frostable"],
   "tabs/TabGrid.tsx": ["frostable"],
-  "ui/MaterialBottomBar.tsx": ["page", "page", "page"],
+  "ui/MaterialBottomBar.tsx": ["page", "page", "page", "page", "page"],
 };
 
 function sources(dir: string): string[] {

@@ -1,0 +1,48 @@
+mod capture_target;
+mod content_blocker;
+mod coordinator;
+mod download_watch;
+mod drain;
+mod drain_store_stuck;
+mod engine_bridge_visibility;
+mod hardening;
+mod history_downloads;
+mod host_data;
+mod lifecycle_invariants;
+mod menu_find;
+mod menu_marks;
+mod menu_targets;
+mod new_tab_extensions;
+mod pages_and_prompts;
+mod pin_handoff;
+mod profile_moves;
+mod program_control;
+mod reader;
+mod recently_closed;
+mod route_shortcut_parity;
+mod selection_search;
+mod shutdown_exit;
+mod state_invariants;
+mod strip_follow;
+mod translate;
+mod typed_redirects;
+mod usage_counts;
+
+mod chaos_support;
+#[path = "chaos_support/isolation.rs"]
+mod gpui_chaos_isolation;
+#[path = "chaos_support/lifecycle.rs"]
+mod gpui_chaos_lifecycle;
+#[path = "chaos_support/native_contracts.rs"]
+mod gpui_chaos_native_contracts;
+
+#[cfg(unix)]
+mod control_areas;
+#[cfg(unix)]
+mod control_doorbell;
+#[cfg(unix)]
+mod socket_methods;
+#[cfg(unix)]
+mod sync_init;
+#[cfg(unix)]
+mod sync_init_consent;

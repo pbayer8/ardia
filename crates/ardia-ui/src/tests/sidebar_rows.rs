@@ -243,6 +243,69 @@ fn a_selected_colourful_tile_asks_for_its_blurred_backdrop(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_colourful_top_app_warms_its_backdrop_before_it_is_clicked(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let colourful = browser.new_tab(cx, "https://www.google.com/");
+    let plain = browser.new_tab(cx, "https://github.com/");
+    for tab in [&colourful, &plain] {
+        browser.act(
+            cx,
+            ardia_state::Action::SetPin {
+                tab: tab.clone(),
+                pin: Some(ardia_state::model::TabPin::TILE),
+            },
+        );
+    }
+    browser.host.set_icon_theme(
+        colourful.clone(),
+        ardia_theme::IconTheme::Blur {
+            mean: ardia_theme::RgbaColor::new(0.4, 0.5, 0.6, 1.0),
+            spread: 0.2,
+        },
+    );
+    browser.host.set_icon_theme(
+        plain.clone(),
+        ardia_theme::IconTheme::Template {
+            mean: ardia_theme::RgbaColor::new(0.1, 0.1, 0.1, 1.0),
+            spread: 0.01,
+        },
+    );
+    browser.act(cx, ardia_state::Action::ActivateTab { tab: plain });
+    let warms = browser.host.pinned_backdrop_warms();
+    assert!(
+        !warms.is_empty(),
+        "the unselected colourful Top App blurs its icon ahead of its first click"
+    );
+    let state = browser.state();
+    let listed = state.tab(colourful.as_str()).unwrap();
+    let colourful_icon = crate::primitives::favicon::resolve_tab_favicon(
+        crate::primitives::favicon::tab_favicon_of(listed),
+        &listed.url,
+        listed.live.engine_tab_id.is_some(),
+        browser.host.as_ref(),
+        &listed.profile_id,
+    );
+    assert!(
+        warms.iter().all(|(icon, _)| *icon == colourful_icon),
+        "only Top Apps whose ring is blurred warm a backdrop"
+    );
+    assert!(browser.host.pinned_backdrop_asks().is_empty());
+    let before = browser.host.pinned_backdrop_warms().len();
+    browser.act(
+        cx,
+        ardia_state::Action::ActivateTab {
+            tab: colourful.clone(),
+        },
+    );
+    assert!(!browser.host.pinned_backdrop_asks().is_empty());
+    assert_eq!(
+        browser.host.pinned_backdrop_warms().len(),
+        before,
+        "the selected tile asks for its backdrop instead of warming it"
+    );
+}
+
+#[gpui::test]
 fn a_retired_backdrop_leaves_the_atlas_on_the_next_frame(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tile = browser.new_tab(cx, "https://www.google.com/");
@@ -1693,4 +1756,49 @@ fn dragging_a_split_row_into_a_group_brings_both_panes(cx: &mut TestAppContext) 
         Some(group)
     );
     assert!(state.split_of(a.as_str()).is_some());
+}
+
+#[gpui::test]
+fn pinned_tiles_are_painted_with_continuous_corners(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "https://example.org/");
+    browser.act(
+        cx,
+        ardia_state::Action::SetPin {
+            tab: tab.clone(),
+            pin: Some(ardia_state::model::TabPin::TILE),
+        },
+    );
+    browser.settle_rows(cx);
+    let tile = browser
+        .bounds(cx, selector("tile", &tab))
+        .expect("the tile");
+    let (quads, scale) = browser
+        .handle
+        .update(cx, |_, window, _| {
+            (window.painted_quads(), window.scale_factor())
+        })
+        .expect("the window");
+    let width = f32::from(tile.size.width) * scale;
+    let on_the_tile: Vec<_> = quads
+        .iter()
+        .filter(|quad| {
+            (quad.bounds.size.width.0 - width).abs() < 1.0
+                && (quad.bounds.origin.x.0 - f32::from(tile.origin.x) * scale).abs() < 1.0
+                && quad.corner_radii.top_left.0 > 0.0
+        })
+        .collect();
+    assert!(!on_the_tile.is_empty(), "the tile paints a rounded quad");
+    let reach = ardia_theme::layout::sidebar::PINNED_TILE_RADIUS
+        * gpui::BorderStyle::CONTINUOUS_EXTENT
+        * scale;
+    for quad in on_the_tile {
+        let drawn = if cfg!(target_vendor = "apple") {
+            gpui::BorderStyle::Continuous
+        } else {
+            gpui::BorderStyle::Solid
+        };
+        assert_eq!(quad.border_style, drawn);
+        assert!((quad.corner_radii.top_left.0 - reach).abs() < 0.01);
+    }
 }

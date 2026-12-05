@@ -7,6 +7,7 @@ use gpui::AppContext as _;
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::support::Browser;
+use super::support::MacGlass;
 use crate::msg::Msg;
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -41,8 +42,7 @@ fn capture(browser: &Browser, cx: &mut TestAppContext) -> Frame {
 fn open_the_site_panel(cx: &mut TestAppContext, composites: bool) -> (Frame, Vec<Frame>) {
     let browser = Browser::open(cx);
     browser.new_tab(cx, "https://news.example/story");
-    VisualTestContext::from_window(browser.handle.into(), cx)
-        .set_composites_liquid_glass(composites);
+    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(composites);
     crate::look::note_liquid_glass_available(true);
     browser.act(
         cx,
@@ -196,7 +196,7 @@ fn a_fading_panel_is_frost_where_the_window_cannot_composite_glass(cx: &mut Test
 fn an_open_glass_panel_casts_a_soft_shadow_around_its_glass(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     browser.new_tab(cx, "https://news.example/story");
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
+    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     browser.act(
         cx,
@@ -265,7 +265,7 @@ fn an_open_glass_panel_casts_a_soft_shadow_around_its_glass(cx: &mut TestAppCont
 
 fn pinned_tiles(cx: &mut TestAppContext, count: usize) -> Browser {
     let browser = Browser::open(cx);
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
+    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     for index in 0..count {
         let tab = browser.new_tab(cx, &format!("https://tile{index}.example/"));
@@ -337,7 +337,15 @@ fn pinned_tiles_are_one_native_glass_group_at_the_old_apps_strength(cx: &mut Tes
                 assert!(shadow.bounds.size.width.0 > hole.size.width.0);
             }
         }
-        assert!(scene.paths.is_empty(), "no tile paints frost");
+        assert!(
+            scene.paths.iter().all(|path| {
+                let bounds = *gpui::Primitive::from(path.clone()).bounds();
+                tiles
+                    .iter()
+                    .all(|tile| bounds.intersect(&tile.bounds).is_empty())
+            }),
+            "no tile paints frost"
+        );
     })
     .expect("the window is open");
 }

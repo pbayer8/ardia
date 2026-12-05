@@ -61,26 +61,23 @@ impl Tx<'_> {
             return;
         }
         let members = crate::groups::pinned_group_members(&self.s.groups);
-        let homed: Vec<(TabId, Option<String>)> = self
-            .s
-            .tabs
-            .values()
-            .filter(|t| {
-                groups_changed
-                    || prev
-                        .tabs
-                        .get(&t.id)
-                        .is_none_or(|before| !Arc::ptr_eq(before, t))
-            })
-            .filter_map(|t| {
-                let housed = t.pin.is_some() || members.contains(&t.id);
-                if !housed && t.live_item.is_some() {
-                    return None;
-                }
-                let home = pin_home_of(t, housed);
-                (home != t.pinned_url).then(|| (t.id.clone(), home))
-            })
-            .collect();
+        let rehome = |t: &Arc<Tab>| {
+            let housed = t.pin.is_some() || members.contains(&t.id);
+            if !housed && t.live_item.is_some() {
+                return None;
+            }
+            let home = pin_home_of(t, housed);
+            (home != t.pinned_url).then(|| (t.id.clone(), home))
+        };
+        let homed: Vec<(TabId, Option<String>)> = if groups_changed {
+            self.s.tabs.values().filter_map(rehome).collect()
+        } else {
+            crate::state::changed_tab_ids(&self.s.tabs, &prev.tabs)
+                .iter()
+                .filter_map(|id| self.s.tabs.get(id))
+                .filter_map(rehome)
+                .collect()
+        };
         for (id, home) in homed {
             if let Some(t) = self.tab_mut(&id) {
                 t.pinned_url = home;

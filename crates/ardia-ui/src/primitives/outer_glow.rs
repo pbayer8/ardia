@@ -4,6 +4,7 @@ use gpui::{
 };
 
 pub const MAX_CORNER_BANDS: usize = 64;
+const MAX_KNOCKOUT_OFFSET: f32 = 511.0;
 
 pub fn outer_glow(radius: Pixels, shadows: Vec<BoxShadow>) -> AnyElement {
     canvas(
@@ -17,12 +18,38 @@ pub fn outer_glow(radius: Pixels, shadows: Vec<BoxShadow>) -> AnyElement {
     .into_any_element()
 }
 
+fn supports_native_knockout(shadows: &[BoxShadow], scale_factor: f32) -> bool {
+    if !(cfg!(target_os = "macos") || cfg!(test)) {
+        return false;
+    }
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return false;
+    }
+    shadows.iter().all(|s| {
+        s.inset
+            || (s.spread_radius == Pixels::ZERO
+                && (f32::from(s.offset.x) * scale_factor).abs() <= MAX_KNOCKOUT_OFFSET
+                && (f32::from(s.offset.y) * scale_factor).abs() <= MAX_KNOCKOUT_OFFSET)
+    })
+}
+
 pub fn paint_outer_glow(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     radius: Pixels,
     shadows: &[BoxShadow],
 ) {
+    if supports_native_knockout(shadows, window.scale_factor()) {
+        let raw_radius = f32::from(radius);
+        let safe_radius = px(if raw_radius.is_finite() {
+            raw_radius.max(0.0)
+        } else {
+            0.0
+        });
+        let corner_radii = Corners::all(safe_radius).clamp_radii_for_quad_size(bounds.size);
+        window.paint_drop_shadows_outside(bounds, corner_radii, shadows);
+        return;
+    }
     let outset = shadows
         .iter()
         .filter(|s| !s.inset)
@@ -157,5 +184,88 @@ mod tests {
         assert_eq!(corner_bands(f32::NAN, 2.0), 0);
         assert_eq!(corner_bands(10.0, 2.0), 20);
         assert_eq!(corner_bands(1000.0, 2.0), MAX_CORNER_BANDS);
+    }
+
+    struct GlowHarness {
+        radius: Pixels,
+        shadows: Vec<BoxShadow>,
+    }
+
+    impl gpui::Render for GlowHarness {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use gpui::ParentElement;
+            gpui::div().size(px(300.0)).child(
+                gpui::div()
+                    .relative()
+                    .left(px(9.0))
+                    .top(px(100.0))
+                    .w(px(222.0))
+                    .h(px(34.0))
+                    .child(outer_glow(self.radius, self.shadows.clone())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn native_knockout_emits_one_shadow_primitive_per_box_shadow(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let glow = BoxShadow {
+            color: gpui::white().opacity(0.15),
+            offset: point(px(0.0), px(0.5)),
+            blur_radius: px(15.0),
+            spread_radius: px(0.0),
+            inset: false,
+        };
+        let handle = cx.add_window(|_, _| GlowHarness {
+            radius: px(10.0),
+            shadows: vec![glow],
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let shadows = &window.rendered_scene().shadows;
+            assert_eq!(shadows.len(), 1);
+            let hole = shadows[0]
+                .knocked_out_box()
+                .expect("native outside-only knockout");
+            assert!((hole.origin.x.0 - 9.0 * scale).abs() < 1e-3);
+            assert!((hole.origin.y.0 - 100.0 * scale).abs() < 1e-3);
+            assert!((hole.size.width.0 - 222.0 * scale).abs() < 1e-3);
+            assert!((hole.size.height.0 - 34.0 * scale).abs() < 1e-3);
+            assert_eq!(
+                shadows[0].shape_corner_radii,
+                Corners::all(px(10.0)).scale(scale)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn spread_shadow_falls_back_to_outside_regions(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let spread = BoxShadow {
+            color: gpui::white().opacity(0.15),
+            offset: point(px(0.0), px(0.5)),
+            blur_radius: px(15.0),
+            spread_radius: px(2.0),
+            inset: false,
+        };
+        let handle = cx.add_window(|_, _| GlowHarness {
+            radius: px(10.0),
+            shadows: vec![spread],
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let shadows = &window.rendered_scene().shadows;
+            assert!(shadows.len() > 4);
+            assert!(shadows.iter().all(|s| s.knocked_out_box().is_none()));
+        })
+        .unwrap();
     }
 }

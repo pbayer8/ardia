@@ -325,8 +325,8 @@ test("publish-engine.sh copies the dSYMs with the framework, packs them before s
   const strip = source.indexOf('strip-engine.sh" "$work/Ardia.app" "$out/symbols"');
   assert.ok(copy > 0 && locked > copy, "the dSYMs are copied in the same locked command as the framework");
   assert.ok(pack > locked && strip > pack, "pack-symbols.sh runs on the copies, before strip-engine.sh");
-  assert.match(source, /^symbols_archive="\$out\/\$\(engine_symbols_name "\$tag"\)"$/m);
-  assert.match(source, /^uuids_file="\$out\/\$\(engine_uuids_name "\$tag"\)"$/m);
+  assert.match(source, /^symbols_archive="\$out\/\$\(engine_symbols_name "\$tag" "\$cpu"\)"$/m);
+  assert.match(source, /^uuids_file="\$out\/\$\(engine_uuids_name "\$tag" "\$cpu"\)"$/m);
   assert.match(source, /^assets=\("\$archive" "\$archive\.sha256" "\$symbols_archive" "\$uuids_file" "\$source_archive"\)$/m);
   assert.match(source, /^  run gh release upload "\$tag" -R "\$REPO" --clobber "\$\{assets\[@\]\}"$/m);
   assert.match(source, /^  run gh release upload "\$tag" -R "\$REPO" "\$\{assets\[@\]\}"$/m);
@@ -337,6 +337,15 @@ test("the release names the symbolicate script looks for are the ones publish-en
     encoding: "utf8",
   }).trimEnd().split("\n");
   assert.deepEqual(names, ["ArdiaCore-4f3a9c0d1e2b-symbols.tar.xz", "ArdiaCore-4f3a9c0d1e2b-uuids.txt"]);
+  const perCpu = execFileSync("bash", ["-c", `. "${join(scripts, "lib/releases.sh")}"; for cpu in arm64 x64; do engine_symbols_name engine-4f3a9c0d1e2b $cpu; engine_uuids_name engine-4f3a9c0d1e2b $cpu; done`], {
+    encoding: "utf8",
+  }).trimEnd().split("\n");
+  assert.deepEqual(perCpu, [
+    "ArdiaCore-4f3a9c0d1e2b-symbols.tar.xz",
+    "ArdiaCore-4f3a9c0d1e2b-uuids.txt",
+    "ArdiaCore-4f3a9c0d1e2b-mac-x64-symbols.tar.xz",
+    "ArdiaCore-4f3a9c0d1e2b-mac-x64-uuids.txt",
+  ]);
 });
 
 test("pack-symbols --app names the app's own dSYM by UUID and packs only that dSYM", () => {

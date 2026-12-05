@@ -101,6 +101,25 @@ pub fn assign_positions(existing: &[Option<&str>]) -> Vec<String> {
     out
 }
 
+fn reaches_root(
+    parent_of: &IndexMap<String, String>,
+    rooted: &HashSet<String>,
+    from: &str,
+) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut at = from;
+    while let Some(parent) = parent_of.get(at) {
+        if rooted.contains(at) {
+            return true;
+        }
+        if !seen.insert(at) {
+            return false;
+        }
+        at = parent;
+    }
+    true
+}
+
 pub fn folder_children(
     parent_of: &mut IndexMap<String, String>,
     keys: &[String],
@@ -115,6 +134,9 @@ pub fn folder_children(
         while parent_of.contains_key(&at) && !rooted.contains(&at) {
             if seen.contains(&at) {
                 parent_of.insert(key.clone(), fallback.to_owned());
+                if !reaches_root(parent_of, &rooted, fallback) {
+                    parent_of.shift_remove(fallback);
+                }
                 looped = true;
                 break;
             }
@@ -168,6 +190,8 @@ mod tests {
             assign(&[Some("#"), Some("a b"), Some("V")]),
             vec!["G", "O", "V"]
         );
+        assert_eq!(assign(&[Some("#"), None, Some("$")]), vec!["V", "l", "t"]);
+        assert_eq!(assign(&[None, Some("#")]), vec!["V", "l"]);
     }
 
     #[test]
@@ -182,5 +206,39 @@ mod tests {
         assert_eq!(children["other"], vec!["a"]);
         assert_eq!(children["a"], vec!["b"]);
         assert_eq!(children["bar"], vec!["c"]);
+    }
+
+    fn acyclic(parents: &IndexMap<String, String>) -> bool {
+        parents.keys().all(|key| {
+            let mut seen = HashSet::from([key.as_str()]);
+            let mut at = key.as_str();
+            while let Some(parent) = parents.get(at) {
+                if !seen.insert(parent.as_str()) {
+                    return false;
+                }
+                at = parent;
+            }
+            true
+        })
+    }
+
+    #[test]
+    fn a_cycle_broken_to_a_fallback_inside_it_leaves_no_cycle_behind() {
+        for order in [
+            ["a", "b", "other"],
+            ["other", "a", "b"],
+            ["b", "other", "a"],
+        ] {
+            let mut parents: IndexMap<String, String> = [("a", "b"), ("b", "a"), ("other", "a")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let keys: Vec<String> = order.iter().map(|s| (*s).to_owned()).collect();
+            let children = folder_children(&mut parents, &keys, "other");
+            assert!(acyclic(&parents), "{order:?} left {parents:?}");
+            assert!(!parents.contains_key("other"), "{order:?} left {parents:?}");
+            let listed: usize = children.values().map(Vec::len).sum();
+            assert_eq!(listed, parents.len());
+        }
     }
 }

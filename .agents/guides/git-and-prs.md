@@ -35,6 +35,7 @@
 
 - **Issues first**: every PR must close an issue (`Closes #N` in the PR body); check assignee and linked PRs before claiming (`gh issue edit <n> --add-assignee @me`, or `/take` and `/drop` for external contributors).
 - **Outside PR rules**: team (`.github/TEAM.td`), vouched (`.github/VOUCHED.td`), and collaborators may send features; everyone else sends bug fixes (one problem per PR, closing a `bug` issue, max 3 open). `.github/vouch/vouch.cjs` labels PRs (`vouch:trusted|unvouched|denounced`, `ready|incomplete`); `/recheck` re-runs it. Outside PRs labelled `incomplete`, `needs-rebase`, or `vouch:unvouched` go stale after 7 quiet days and close after 7 more (`keep-open` holds one).
+- **Visual proof is enforced**: a PR that changes UI files (`crates/ardia-ui/src`, `crates/ardia-theme/src`, `apps/browser/src/components`, `apps/phone` app source, `apps/site/src`; tests excluded) fails the Land gate until its description embeds or links a video or before and after screenshots. A maintainer adds `visual-proof-waived` for a change nothing on screen shows. The exact rules are in [Landing](landing.md#visual-proof).
 - **Uploading before/after images to PRs from CLI**: GitHub has no CLI attachment API. Push PNGs to an orphan single-commit branch `media/<pr-or-issue>-<name>` without touching a worktree (`git hash-object -w`, `git mktree`, `git commit-tree`, `git push origin "${commit}:refs/heads/media/<name>"` — quote `${commit}:refs` in zsh so `:r` isn't parsed as a modifier), and link `https://raw.githubusercontent.com/ardia-browser/ardia/media/<name>/<file>.png`.
 - **GitHub API budget & landing**: all agents on a machine share one 5,000 REST calls/hour token (when exhausted, `gh auth status` misleadingly reports an invalid token — check `gh api rate_limit` first). Never poll GitHub in tight loops:
   - Read PR state from the `pr-board` branch via `scripts/agent/land --watch <pr> --deadline 3600` (uses zero API quota) or `scripts/agent/ci-status --run <id> --wait` for one run.
@@ -46,7 +47,7 @@
 For every bug fix, answer in the PR description (and ask reviewers the same):
 1. Why did it happen?
 2. Why did no test, check, or review catch it?
-3. Where else does the same kind of bug sit? Search for siblings, reproduce each, fix them, and close the gap that let it through.
+3. Where else does the same kind of bug sit? Search for siblings and reproduce each. Fix a sibling in this PR only when it shares the fixed code path; file every other one as its own issue and PR, so the fix under review stays the size of its bug.
 
 ## Second-Opinion Reviews (Risky Logic Only)
 
@@ -56,3 +57,6 @@ Request a Codex review only for risky logic (races, lifetimes, crashes, security
 - Start every brief with `"Do not load any skills."`, keep command outputs small (log to files, read tails), word terms neutrally around correctness/robustness/input validation, and ask for suspected crash paths as code findings (line + input) rather than crash demonstrations.
 - Give full context every round: what changed, how it was verified, and which earlier findings were fixed or rejected with reasons. Round 1 asks for all findings ranked by severity; later rounds check only fixes.
 - Reproduce each finding before fixing; stop once approved or only nits remain (file nits as follow-up issues). If a design keeps springing new blockers across rounds, replace or simplify the design rather than patching it again.
+- **Cap: 2 rounds.** A 3rd round only for a blocker still open in security, data loss, or concurrency, with a repro; anything left after that goes to the owner, not another round. The same cap and rules apply to CodeRabbit and Greptile threads.
+- **A finding never widens scope.** Accept a finding only when the intended case is wrong or your change broke a caller. Hardening for other paths, platforms, or theoretical states (extra retry budgets, timeouts, caches, mirrored state, journals) is a nit: decline it in one line and file a follow-up issue if it is real. Prefer deleting or narrowing code over adding a lock, cache, retry, or option.
+- **Watch the diff size.** Compare `git diff --shortstat <base>` against the first reviewed diff after every round. Past ~3× its first reviewed size, stop: simplify the design or split the extra work into its own issue before asking for another review. (Dec 2026 audit: 20 of 27 large PRs had grown 3–35× through review rounds, e.g. #6767's 177-line hotkey fix merged at 2,255 lines.)

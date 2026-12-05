@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AUTO_ARCHIVE_INTERVALS, autoArchiveSymbol, coverIsCapturable, offersArchiveCard, isAutoArchiveDue, pageStatePatch, POSITION_STEP, tabMatchesQuery, titleAfterFailedLoad } from "./tabModels.ts";
+import { AUTO_ARCHIVE_INTERVALS, autoArchiveSymbol, coverIsCapturable, offersArchiveCard, isAutoArchiveDue, pageStatePatch, plusMenuCloses, POSITION_STEP, tabMatchesQuery, titleAfterFailedLoad } from "./tabModels.ts";
 import {
   isPrivateOnScreen,
   archiveTabs,
@@ -307,4 +307,12 @@ test("Search Tabs matches a tab's title or address as main's TabText.matches doe
 test("every Archive Inactive Tabs choice has its own icon in the menu", () => {
   const symbols = (Object.keys(AUTO_ARCHIVE_INTERVALS) as (keyof typeof AUTO_ARCHIVE_INTERVALS)[]).map((interval) => [interval, autoArchiveSymbol(interval)]);
   assert.deepEqual(Object.fromEntries(symbols), { oneHour: "clock", fourHours: "clock", twelveHours: "clock", day: "calendar", threeDays: "calendar", week: "calendar", never: "infinity" });
+});
+
+test("the + menu in Incognito closes only the Incognito tabs, and offers nothing when there are none to close", () => {
+  assert.equal(plusMenuCloses(true, 2, 31), "incognito");
+  assert.equal(plusMenuCloses(true, 0, 29), null);
+  assert.equal(plusMenuCloses(false, 2, 31), "all");
+  assert.equal(plusMenuCloses(false, 0, 1), "all");
+  assert.equal(plusMenuCloses(false, 0, 0), null);
 });

@@ -2,7 +2,7 @@ package com.ardia.browser
 
 import org.json.JSONObject
 
-class PageMediaFrames<R : Any> {
+class PageMediaFrames<R : Any>(private val isTop: (R) -> Boolean = { false }) {
     class Frame<R>(
         val report: PageMediaReport,
         val reply: R,
@@ -69,6 +69,8 @@ class PageMediaFrames<R : Any> {
 
     fun holds(owner: R): Boolean = owner in frames
 
+    fun drop(owner: R) = forget(owner)
+
     private fun remember(owner: R, token: String) {
         if (known[owner] != token) {
             frames.remove(owner)
@@ -80,7 +82,7 @@ class PageMediaFrames<R : Any> {
     }
 
     private fun leastNeeded(keeping: R): R {
-        val others = known.keys.filter { it != keeping }
+        val others = known.keys.filter { it != keeping && !isTop(it) }
         return others.firstOrNull { it !in frames }
             ?: others.firstOrNull { frames[it]?.report?.state != PageMediaState.Playing }
             ?: others.first()
@@ -124,8 +126,10 @@ class PageMediaFrames<R : Any> {
             pausedAt = pausedAt,
         )
         while (frames.size > REPORTING_FRAMES) {
-            val idle = frames.entries.firstOrNull { it.key != owner && it.value.report.state != PageMediaState.Playing } ?: frames.entries.first { it.key != owner }
+            val others = frames.entries.filter { it.key != owner && !isTop(it.key) }
+            val idle = others.firstOrNull { it.value.report.state != PageMediaState.Playing } ?: others.first()
             frames.remove(idle.key)
+            held.remove(idle.key)
         }
     }
 
@@ -137,7 +141,8 @@ class PageMediaFrames<R : Any> {
 
     fun best(): Frame<R>? = frames.values.maxWithOrNull(
         compareBy<Frame<R>> { it.report.state == PageMediaState.Playing }
-            .thenBy { if (it.report.state == PageMediaState.Playing) it.startedAt else it.updatedAt },
+            .thenBy { if (it.report.state == PageMediaState.Playing) it.startedAt else it.updatedAt }
+            .thenBy { isTop(it.reply) },
     )
 
     fun order(command: String, seconds: Double?, playback: Int? = null, token: String? = null): Order<R>? {

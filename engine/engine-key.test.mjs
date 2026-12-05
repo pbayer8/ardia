@@ -606,7 +606,14 @@ function rows(table) {
     .map((line) => line.split('\t'))
 }
 
-for (const table of ['packages/ardiacore/prebuilt-engines.tsv', 'packages/ardiacore/prebuilt-engines-linux.tsv']) {
+const PREBUILT_TABLES = [
+  'packages/ardiacore/prebuilt-engines.tsv',
+  'packages/ardiacore/prebuilt-engines-mac-x64.tsv',
+  'packages/ardiacore/prebuilt-engines-linux.tsv',
+  'packages/ardiacore/prebuilt-engines-linux-arm64.tsv',
+]
+
+for (const table of PREBUILT_TABLES) {
   test(`${table} rows are key, tag, SHA-256 and an optional built key, each key once`, () => {
     const seen = new Set()
     for (const fields of rows(table)) {
@@ -749,7 +756,7 @@ function treeWithout(path, rev = 'HEAD') {
 
 function pinnedRevisions() {
   const revisions = new Set()
-  for (const table of ['packages/ardiacore/prebuilt-engines.tsv', 'packages/ardiacore/prebuilt-engines-linux.tsv']) {
+  for (const table of PREBUILT_TABLES) {
     let commit = null
     const log = execFileSync('git', ['log', '--format=commit %H', '-p', '--no-renames', '--', table], { cwd: repo, encoding: 'utf8', maxBuffer: 1 << 28 })
     for (const line of log.split('\n')) {

@@ -55,7 +55,7 @@ class PageMediaDocumentTest {
                 media.forget(it)
                 sound.forget(it)
             },
-            receive = { reply, data -> if (!media.heard(data, reply, media.currentGeneration)) sound.heard(data, reply) },
+            receive = { reply, isMain, data -> if (!media.heard(data, reply, media.currentGeneration, isMain)) sound.heard(data, reply) },
         )
 
         fun start() {

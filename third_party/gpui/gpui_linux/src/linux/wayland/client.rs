@@ -773,9 +773,11 @@ impl WaylandClientStatePtr {
             let layout_idx = keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
             let keymap = keymap_state.get_keymap();
             let layout_name = keymap.layout_get_name(layout_idx);
-            let changed = layout_name != state.keyboard_layout.name();
+            let refreshed = LinuxKeyboardLayout::from_keymap(&keymap, layout_idx);
+            let changed = layout_name != state.keyboard_layout.name()
+                || refreshed.shifted_symbols() != state.keyboard_layout.shifted_symbols();
             if changed {
-                state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
+                state.keyboard_layout = refreshed;
             }
             changed
         } else {

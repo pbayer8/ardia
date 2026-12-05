@@ -343,6 +343,12 @@ fn overlap_is_component_wise_and_case_insensitive() {
     assert!(overlapping(&p("/x/Local"), &p("/x/Local/Ardia")));
     assert!(!overlapping(&p("/x/Local/Ardia WebUI"), &p("/x/Local/Ardia")));
     assert!(!overlapping(&p("/x/Local/Ardia2"), &p("/x/Local/Ardia")));
+    assert!(!ardia_shell_migration::fsafe::within(&p("/a/b/../c"), &p("/a/b")));
+    assert!(ardia_shell_migration::fsafe::within(&p("/a/b/../b/c"), &p("/a/b")));
+    assert!(!overlapping(&p("/x/Local/Ardia/../Other"), &p("/x/Local/Ardia")));
+    assert!(ardia_shell_migration::fsafe::same_place(&p("/a/./b/../c"), &p("/a/c")));
+    assert!(ardia_shell_migration::fsafe::same_place(&p("/.."), &p("/")));
+    assert!(ardia_shell_migration::fsafe::within(&p("../x"), &p("..")));
 }
 
 fn environment(local: Option<&str>, roaming: Option<&str>, data: Option<&str>) -> Environment {
@@ -544,6 +550,21 @@ fn kept_names_stay_within_255_and_apart() {
         ardia_shell_migration::migrate::kept_name("session.json", run),
         "session.json.0123456789abcdef.kept"
     );
+}
+
+#[test]
+fn kept_names_cut_tags_and_names_on_character_boundaries() {
+    let wide_tag = "é".repeat(200);
+    let kept = ardia_shell_migration::migrate::kept_name("session.json", &wide_tag);
+    assert_eq!(kept, format!("session.json.{}.kept", "é".repeat(8)));
+    let wide_name = "日".repeat(120);
+    for tag in ["0123456789abcdef", wide_tag.as_str(), "a"] {
+        let kept = ardia_shell_migration::migrate::kept_name(&wide_name, tag);
+        assert!(kept.len() <= 255, "{} bytes", kept.len());
+        assert!(kept.encode_utf16().count() <= 255);
+        assert!(kept.starts_with("日"));
+        assert!(kept.ends_with(".kept"));
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@
 #   .claude/skills/release/scripts/nightly-gate.sh <version> --dmg <Ardia-<version>.dmg> [--host mini] [--fresh]
 #
 # Downloads the dry run's release artifact (gh), copies its DMG and this checkout's perf tooling to <host>
-# (~/ardia-scratch/nightly-gate/<version>/<candidate-id>/<attempt>), runs scripts/benchmarks/desktop/quick-gate.sh
+# (~/ardia-scratch/ng/<key>/<attempt>), runs scripts/benchmarks/desktop/quick-gate.sh
 # there detached under the perflab lock, waits for it (NIGHTLY_GATE_DEADLINE seconds, default 2400), prints the verdict
 # table and exits with the gate's status: 0 pass, 1 a row fails (don't publish; report the rows), 2 invalid (rerun),
 # 75 the lock stayed busy, 76 the deadline passed (the gate keeps running there; rerun this to read it). Copies the
@@ -41,7 +41,8 @@ fi
 dmg_sha="$(shasum -a 256 "$dmg" | awk '{ print $1 }')"
 prev_id="${previous:-auto}"
 prev_id="${prev_id//[^A-Za-z0-9._-]/_}"
-base="ardia-scratch/nightly-gate/$version/${dmg_sha:0:12}-$prev_id"
+key="$(printf '%s:%s:%s' "$version" "$dmg_sha" "$prev_id" | shasum -a 256 | cut -c1-6)"
+base="ardia-scratch/ng/$key"
 attempt=""
 if [ "$fresh" = 0 ]; then
   existing="$(ssh "$host" bash -s -- "$base" <<'EOF'
@@ -88,13 +89,13 @@ EOF
   esac
 fi
 if [ -z "$attempt" ]; then
-  attempt_rel="$base/attempt-$(date +%s)-$$-$RANDOM"
+  attempt_rel="$base/a$(printf '%04x' $((RANDOM % 65536)))"
   attempt="$(ssh "$host" bash -s -- "$attempt_rel" <<'EOF'
 set -euo pipefail
 dir="$HOME/$1"
 mkdir -p "$dir/repo"
 if [ ! -d "$dir/repo/.git" ]; then git -C "$dir/repo" init -q; fi
-touch "$HOME/ardia-scratch/nightly-gate/.metadata_never_index"
+touch "$HOME/ardia-scratch/ng/.metadata_never_index"
 printf '%s\n' "$dir"
 EOF
 )" || exit 10
@@ -112,7 +113,7 @@ nohup zsh -lc '
   previous="${3:-}"
   printf "%s\n" "$$" > "$dir/runner.pid"
   ln -sfn "$dir" "$base/current"
-  args=("$dir/candidate.dmg" --out "$dir/gate")
+  args=("$dir/candidate.dmg" --out "$dir/g")
   if [ -n "$previous" ]; then args+=(--previous "$previous"); fi
   "$dir/repo/scripts/benchmarks/desktop/quick-gate.sh" "${args[@]}"
   rc=$?

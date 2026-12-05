@@ -42,6 +42,7 @@ fn dialog(
                 .absolute()
                 .inset_0()
                 .bg(scrim)
+                .child(crate::content::web_slot::page_cover())
                 .on_click(c.emit.click(dismiss)),
         )
         .child(

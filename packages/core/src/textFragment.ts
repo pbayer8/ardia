@@ -15,11 +15,10 @@ const MAX_CONTEXT_WORDS = 5;
 const normalize = (s: string) => s.replace(/\s+/g, " ").trim();
 const wordsOf = (s: string) => normalize(s).split(" ").filter(Boolean);
 
-function occurrences(haystack: string, needle: string): number {
-  if (!needle) return 0;
-  let count = 0;
-  for (let i = haystack.indexOf(needle); i !== -1; i = haystack.indexOf(needle, i + 1)) count++;
-  return count;
+function hasMultipleMatches(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  const firstMatch = haystack.indexOf(needle);
+  return firstMatch !== -1 && haystack.includes(needle, firstMatch + 1);
 }
 
 const WORD_END = /[\p{L}\p{N}_]+$/u;
@@ -41,19 +40,19 @@ export function chooseTextFragment(context: SelectionContext): TextFragment | nu
   const blocks = selected.split(/\s*\n\s*/).map(normalize).filter(Boolean);
   if (!blocks.length) return null;
   const page = normalize(pageText).toLowerCase();
-  const count = (text: string) => occurrences(page, text.toLowerCase());
+  const isRepeated = (text: string) => hasMultipleMatches(page, text.toLowerCase());
   const all = blocks.flatMap(wordsOf);
   const beforeWords = wordsOf(before);
   const afterWords = wordsOf(after);
 
   if (blocks.length === 1 && all.length <= MAX_EXACT_WORDS) {
     const start = all.join(" ");
-    if (count(start) <= 1) return { start };
+    if (!isRepeated(start)) return { start };
     for (let n = 1; ; n++) {
       const prefix = beforeWords.slice(-n).join(" ");
       const suffix = afterWords.slice(0, n).join(" ");
       const exhausted = n >= MAX_CONTEXT_WORDS || n >= Math.max(beforeWords.length, afterWords.length);
-      if (exhausted || count([prefix, start, suffix].filter(Boolean).join(" ")) <= 1)
+      if (exhausted || !isRepeated([prefix, start, suffix].filter(Boolean).join(" ")))
         return { ...(prefix && { prefix }), start, ...(suffix && { suffix }) };
     }
   }
@@ -61,10 +60,10 @@ export function chooseTextFragment(context: SelectionContext): TextFragment | nu
   const last = wordsOf(blocks[blocks.length - 1]!);
   const most = blocks.length === 1 ? Math.floor(all.length / 2) : Math.min(first.length, last.length);
   let n = Math.min(RANGE_WORDS, most);
-  while (n < most && count(first.slice(0, n).join(" ")) > 1) n++;
+  while (n < most && isRepeated(first.slice(0, n).join(" "))) n++;
   const start = first.slice(0, n).join(" ");
   const end = last.slice(-n).join(" ");
-  if (count(start) <= 1 || !beforeWords.length) return { start, end };
+  if (!isRepeated(start) || !beforeWords.length) return { start, end };
   return { prefix: beforeWords.slice(-RANGE_WORDS).join(" "), start, end };
 }
 

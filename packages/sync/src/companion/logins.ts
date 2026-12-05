@@ -34,7 +34,7 @@ export function escapedBytes(text: string): number {
   return bytes;
 }
 
-const isSeal = (s: string) => s.length >= 4 && s.length <= LONGEST_SEALED && s.length % 4 === 0 && BASE64.test(s);
+export const isSeal = (s: string) => s.length >= 4 && s.length <= LONGEST_SEALED && s.length % 4 === 0 && BASE64.test(s);
 
 const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 const DOTTED_QUAD = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
@@ -63,6 +63,9 @@ function ownerLogins(scope: ScopeState | undefined): ViewLogin[] {
   }
   return sealed.sort(byKey);
 }
+
+export const MOST_PENDING_LOGINS = 64;
+export const LOGIN_SAVE_LIFETIME_MS = 10 * 60_000;
 
 export function viewLogins(owners: string[], scopes: Record<string, ScopeState>): ViewLogins {
   let count = 0;

@@ -1,0 +1,45 @@
+name: Save Rust cache
+description: Records unchanged source timestamps, prunes transient artifacts, and saves the Cargo cache under a PR-scoped or main key.
+inputs:
+  key_prefix:
+    required: true
+  cache_hit:
+    required: true
+  matched_key:
+    default: ""
+  cache_path:
+    default: |
+      ~/.cargo/registry/index
+      ~/.cargo/registry/cache
+      ~/.cargo/git/db
+      target
+  record_times:
+    default: "true"
+  times_file:
+    default: "target/gpui-source-times.json"
+runs:
+  using: composite
+  steps:
+    - name: Prune transient Cargo artifacts
+      if: ${{ inputs.cache_hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(inputs.matched_key, format('{0}-', inputs.key_prefix)))) }}
+      shell: bash
+      run: |
+        for dir in target packages/plugin-broker/target; do
+          [ -d "$dir" ] || continue
+          find "$dir" -maxdepth 4 -type d -name incremental -exec rm -rf {} + 2>/dev/null || true
+          find "$dir" -type f -name '*.pdb' -delete 2>/dev/null || true
+        done
+    - name: Record cached source timestamps
+      if: ${{ inputs.record_times == 'true' && inputs.cache_hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(inputs.matched_key, format('{0}-', inputs.key_prefix)))) }}
+      shell: bash
+      env:
+        TIMES_FILE: ${{ inputs.times_file }}
+      run: |
+        python_cmd=python3
+        if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
+        "$python_cmd" -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" "$TIMES_FILE"
+    - if: ${{ inputs.cache_hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(inputs.matched_key, format('{0}-', inputs.key_prefix)))) }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ inputs.cache_path }}
+        key: ${{ inputs.key_prefix }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('main-{0}', github.sha) }}

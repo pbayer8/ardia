@@ -44,6 +44,9 @@ mod fake {
     static TASKS: Mutex<Vec<Task>> = Mutex::new(Vec::new());
     static HELD_SERVICES: Mutex<Vec<HeldReply>> = Mutex::new(Vec::new());
     static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+    static ASK: Mutex<Option<(AskFn, usize)>> = Mutex::new(None);
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    static DURING_ASK: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static NEXT_TAB: AtomicU64 = AtomicU64::new(100);
     static UI_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
     static OFF_THREAD: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -56,6 +59,9 @@ mod fake {
     static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
 
     fn note(what: &str) {
+        if ASKING.load(Ordering::Acquire) {
+            DURING_ASK.lock().unwrap().push(what.to_owned());
+        }
         if STOPPED.load(Ordering::Acquire) {
             AFTER_STOP.lock().unwrap().push(what.to_owned());
         }
@@ -220,8 +226,35 @@ mod fake {
         DETACHED.lock().unwrap().push(window);
     }
 
-    unsafe extern "C" fn set_question_handler(_ask: Option<AskFn>, _context: *mut c_void) {
+    unsafe extern "C" fn set_question_handler(ask: Option<AskFn>, context: *mut c_void) {
         note("setQuestionHandler");
+        *ASK.lock().unwrap() = ask.map(|ask| (ask, context as usize));
+    }
+
+    unsafe extern "C" fn take_answer(answers: *mut c_void, json: *const c_char) {
+        let answers = unsafe { &mut *answers.cast::<Vec<Value>>() };
+        answers.push(serde_json::from_str(&text(json)).unwrap_or(Value::Null));
+    }
+
+    fn ask(question: Value) -> Option<Value> {
+        let (ask, context) = ASK
+            .lock()
+            .unwrap()
+            .expect("the app installed its question handler");
+        let question = CString::new(question.to_string()).unwrap();
+        let mut answers: Vec<Value> = Vec::new();
+        ASKING.store(true, Ordering::Release);
+        unsafe {
+            ask(
+                context as *mut c_void,
+                question.as_ptr(),
+                take_answer,
+                (&raw mut answers).cast(),
+            )
+        };
+        ASKING.store(false, Ordering::Release);
+        assert!(answers.len() <= 1, "a question got {answers:?}");
+        answers.pop()
     }
 
     unsafe extern "C" fn set_display_dispatch(
@@ -782,6 +815,69 @@ mod fake {
         assert!(REJECT_SLOT_ONCE.lock().unwrap().is_none());
         eprintln!("fake_engine: tab.show {key} in {tab_window}");
 
+        let menu = |tab: &str| {
+            ask(
+                json!({ "question": "contextMenuItems", "tab": tab, "on": "selection", "value": "fake" }),
+            )
+        };
+        assert_eq!(
+            menu(&key).and_then(|items| items[0]["id"].as_str().map(str::to_owned)),
+            Some("search".to_owned()),
+            "a question naming the tab's key reaches the app's policy"
+        );
+        assert_eq!(
+            menu("t-unknown"),
+            None,
+            "an unknown key gets the engine's default"
+        );
+        let key_a = |window: String| {
+            ask(
+                json!({ "question": "handleKey", "window": window, "event": {
+                "kind": "down", "keyCode": 0, "characters": "a", "charactersIgnoringModifiers": "a",
+                "modifiers": 0, "isRepeat": false
+            } }),
+            )
+        };
+        assert_eq!(
+            key_a(tab_window.to_string()),
+            Some(json!(false)),
+            "a question naming a hosted window's handle reaches the app's policy"
+        );
+        assert_eq!(
+            key_a("1".into()),
+            None,
+            "a window handle the app doesn't host gets the engine's default"
+        );
+        let shortcut = |tab: Option<&str>| {
+            let mut question = json!({ "question": "extensionActionShortcut", "payload": {} });
+            if let Some(tab) = tab {
+                question["tab"] = json!(tab);
+            }
+            ask(question)
+        };
+        assert_eq!(
+            shortcut(None),
+            Some(json!(false)),
+            "a question without a tab still reaches the app's policy"
+        );
+        assert_eq!(
+            shortcut(Some("t-unknown")),
+            None,
+            "a question naming an unknown tab gets the engine's default"
+        );
+        ask(json!({ "question": "runContextMenu", "tab": key, "menu": { "items": [] } }));
+        assert_eq!(
+            DURING_ASK.lock().unwrap().clone(),
+            Vec::<String>::new(),
+            "the app called the engine while answering a question"
+        );
+        assert_eq!(
+            ask(json!({ "question": "holdsTerminate" })),
+            None,
+            "holdsTerminate stays with the quit flow"
+        );
+        eprintln!("fake_engine: questions answered by the app's policy");
+
         send_event(
             "tab",
             json!({ "key": key, "name": "navigation", "data": {
@@ -834,6 +930,10 @@ mod fake {
         assert!(
             SINK.lock().unwrap().is_none(),
             "stop removes the event sink"
+        );
+        assert!(
+            ASK.lock().unwrap().is_none(),
+            "stop removes the question handler"
         );
         let held = std::mem::take(&mut *HELD_SERVICES.lock().unwrap());
         eprintln!(

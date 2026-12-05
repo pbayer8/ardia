@@ -100,6 +100,8 @@ pub struct Tx<'a> {
     pub(crate) out: Outcome,
     pub(crate) keeps_top_apps: Option<bool>,
     sidebar_moves: HashSet<TabId>,
+    noted_tabs: HashSet<TabId>,
+    noted_tabs_len: usize,
 }
 
 impl<'a> Tx<'a> {
@@ -129,6 +131,8 @@ impl<'a> Tx<'a> {
             out: Outcome::default(),
             keeps_top_apps: None,
             sidebar_moves: HashSet::new(),
+            noted_tabs: HashSet::new(),
+            noted_tabs_len: 0,
         }
     }
 
@@ -139,11 +143,32 @@ impl<'a> Tx<'a> {
 
     fn note_tab(&mut self, id: &TabId, topics: Topics, cosmetic: bool) {
         self.out.changes.note(topics, cosmetic);
-        push_unique(&mut self.out.changes.tabs, id);
+        let list = &mut self.out.changes.tabs;
+        if list.len() < 16 && self.noted_tabs.is_empty() {
+            push_unique(list, id);
+            return;
+        }
+        if self.noted_tabs_len != list.len() {
+            if self.noted_tabs_len < list.len() && !self.noted_tabs.is_empty() {
+                self.noted_tabs
+                    .extend(list[self.noted_tabs_len..].iter().cloned());
+            } else {
+                self.noted_tabs = list.iter().cloned().collect();
+            }
+            self.noted_tabs_len = list.len();
+        }
+        if self.noted_tabs.insert(id.clone()) {
+            list.push(id.clone());
+            self.noted_tabs_len = list.len();
+        }
     }
 
     fn note_window(&mut self, id: &WindowId, topics: Topics) {
-        self.out.changes.note(topics, false);
+        self.note_window_as(id, topics, false);
+    }
+
+    fn note_window_as(&mut self, id: &WindowId, topics: Topics, cosmetic: bool) {
+        self.out.changes.note(topics, cosmetic);
         push_unique(&mut self.out.changes.windows, id);
     }
 
@@ -166,10 +191,19 @@ impl<'a> Tx<'a> {
     }
 
     fn window_mut_as(&mut self, id: &WindowId, topics: Topics) -> Option<&mut BrowserWindow> {
+        self.window_mut_with(id, topics, false)
+    }
+
+    fn window_mut_with(
+        &mut self,
+        id: &WindowId,
+        topics: Topics,
+        cosmetic: bool,
+    ) -> Option<&mut BrowserWindow> {
         if !self.s.windows.contains_key(id) {
             return None;
         }
-        self.note_window(id, topics);
+        self.note_window_as(id, topics, cosmetic);
         Arc::make_mut(&mut self.s.windows)
             .get_mut(id)
             .map(Arc::make_mut)
@@ -673,10 +707,7 @@ impl<'a> Tx<'a> {
             }
             Action::UpdateGroup { group, patch } => self.update_group(group, patch),
             Action::AddToGroup { group, tabs } => self.add_to_group(group, tabs),
-            Action::DropIntoGroup { group, tabs } => {
-                self.unpin_into(&group, &tabs);
-                self.add_to_group(group, tabs)
-            }
+            Action::DropIntoGroup { group, tabs } => self.drop_into_group(group, tabs),
             Action::RemoveFromGroups { tabs } => self.remove_from_groups(tabs),
             Action::Ungroup { group } => self.ungroup(group),
             Action::CloseGroup { group } => self.close_group(&group),
@@ -725,6 +756,7 @@ impl<'a> Tx<'a> {
             Action::DropIntoSplit { tab, anchor, side } => {
                 self.drop_into_split(&tab, &anchor, side)
             }
+            Action::SplitLinkTab { tab, page } => self.split_link_tab(&tab, &page),
             Action::ReplaceSplitPane { pane, tab } => self.replace_split_pane(&pane, &tab),
             Action::RemoveEmptySplitPane { tab } => self.remove_empty_split_pane(&tab),
             Action::CreateProfile { name, color, icon } => {
@@ -740,6 +772,10 @@ impl<'a> Tx<'a> {
                 .map(|_| ()),
             Action::RememberFolderLooks { looks } => {
                 self.remember_folder_looks(looks);
+                Ok(())
+            }
+            Action::ForgetFolderLooks { engine, folders } => {
+                self.forget_folder_looks(&engine, &folders);
                 Ok(())
             }
             Action::SetSyncMark { mark } => {
@@ -787,7 +823,8 @@ impl<'a> Tx<'a> {
                 .open_peek_at(&window, &url, source, click_px)
                 .map(|_| ()),
             Action::ClosePeek { window } => self.close_peek(&window),
-            Action::PromotePeek { window } => self.promote_peek(&window).map(|_| ()),
+            Action::PromotePeek { window } => self.promote_peek(&window, false).map(|_| ()),
+            Action::PromotePeekBehind { window } => self.promote_peek(&window, true).map(|_| ()),
             Action::PushToast { window, toast } => self.push_toast(window, toast),
             Action::DismissToast { window, id } => self.dismiss_toast(window, id),
             Action::UpsertDownload { download } => self.upsert_download(download),
@@ -975,6 +1012,16 @@ impl<'a> Tx<'a> {
 }
 
 impl BrowserState {
+    pub(crate) fn placed_at_load(mut self, now: Millis) -> BrowserState {
+        let ids = IdGen::with_launch(format!("{}p", crate::ids::to_base36(now.max(0) as u64)));
+        let windows: Vec<WindowId> = self.windows.keys().cloned().collect();
+        let mut tx = Tx::new(&mut self, now, &ids);
+        for window in &windows {
+            tx.reorder_window(window);
+        }
+        self
+    }
+
     pub(crate) fn settled_at_load(mut self, now: Millis) -> BrowserState {
         let empty = BrowserState::default();
         let ids = IdGen::with_launch(format!("{}s", crate::ids::to_base36(now.max(0) as u64)));

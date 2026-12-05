@@ -11,7 +11,8 @@ use crate::omnibox::site_search::{ScopeKind, SearchScope, scoped_search_url};
 use crate::omnibox::url::{
     display_url, fixup_url, host_of, preserve_chrome_scheme, same_address, spaced_address_guess,
 };
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 const DAY_MS: f64 = 86_400_000.0;
 const MAX_INDEXED_SHOWN: usize = 2048;
@@ -263,6 +264,7 @@ struct Candidate {
     title: String,
     favicon: Option<String>,
     visits: u32,
+    visit_score: f64,
     last_visit: Millis,
     bookmarked: bool,
     key: String,
@@ -305,6 +307,7 @@ impl Candidate {
             title: title.to_owned(),
             favicon: favicon.map(str::to_owned),
             visits: 0,
+            visit_score: 0.0,
             last_visit: 0,
             bookmarked: false,
             key: page_key(url),
@@ -361,6 +364,7 @@ impl SuggestionIndex {
                 continue;
             }
             c.visits = h.visits;
+            c.visit_score = log_visits(h.visits);
             c.last_visit = h.last_visit;
             if let Some(mark) = marked.get(c.key.as_str()) {
                 c.bookmarked = true;
@@ -442,9 +446,18 @@ impl<'a> SuggestOptions<'a> {
     }
 }
 
+struct QueryToken {
+    raw: String,
+    spaced: String,
+    is_word: bool,
+    at_least_3_chars: bool,
+}
+
 struct Query {
     q: String,
-    tokens: Vec<String>,
+    spaced_q: String,
+    q_at_least_2_chars: bool,
+    tokens: Vec<QueryToken>,
     needle: String,
     word: bool,
     segment_starts: Option<[String; 2]>,
@@ -459,15 +472,25 @@ fn is_word(text: &str) -> bool {
 
 impl Query {
     fn new(q: &str) -> Self {
-        let tokens: Vec<String> = q.split_whitespace().map(str::to_owned).collect();
+        let tokens: Vec<QueryToken> = q
+            .split_whitespace()
+            .map(|token| QueryToken {
+                raw: token.to_owned(),
+                spaced: format!(" {token}"),
+                is_word: is_word(token),
+                at_least_3_chars: token.chars().count() >= 3,
+            })
+            .collect();
         let needle = tokens
             .iter()
-            .max_by_key(|t| t.len())
-            .cloned()
+            .max_by_key(|t| t.raw.len())
+            .map(|t| t.raw.clone())
             .unwrap_or_default();
         Query {
             segment_starts: (!q.contains(['.', '/'])).then(|| [format!(".{q}"), format!("/{q}")]),
             word: is_word(q),
+            q_at_least_2_chars: q.chars().count() >= 2,
+            spaced_q: format!(" {q}"),
             needle,
             tokens,
             q: q.to_owned(),
@@ -502,13 +525,12 @@ impl Query {
             return s;
         }
         for token in &self.tokens {
-            let spaced = format!(" {token}");
-            if is_word(token) && c.title_words.contains(&spaced) {
+            if token.is_word && c.title_words.contains(&token.spaced) {
                 s += 15.0;
-            } else if is_word(token) && c.shown_words.contains(&spaced) {
+            } else if token.is_word && c.shown_words.contains(&token.spaced) {
                 s += 10.0;
-            } else if token.chars().count() >= 3
-                && (title.contains(token.as_str()) || shown.contains(token.as_str()))
+            } else if token.at_least_3_chars
+                && (title.contains(token.raw.as_str()) || shown.contains(token.raw.as_str()))
             {
                 s += 5.0;
             } else {
@@ -527,7 +549,7 @@ impl Query {
         if si.is_none() && ti.is_none() {
             return 0.0;
         }
-        let long = q.chars().count() >= 2;
+        let long = self.q_at_least_2_chars;
         let mut s = match si {
             Some(0) => 100.0,
             Some(_)
@@ -543,7 +565,7 @@ impl Query {
         match ti {
             Some(0) => s += 40.0,
             Some(_) if long => s += 20.0,
-            _ if !long && self.word && c.title_words.contains(&format!(" {q}")) => s += 20.0,
+            _ if !long && self.word && c.title_words.contains(&self.spaced_q) => s += 20.0,
             _ => {}
         }
         s
@@ -564,6 +586,37 @@ struct Ranked<'c> {
     tab: Option<TabId>,
     m: f64,
     s: f64,
+}
+
+const TOP_RANKED_HEAP_MAX: usize = 256;
+
+struct TopRanked<'c> {
+    ranked: Ranked<'c>,
+    order: usize,
+}
+
+impl PartialEq for TopRanked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopRanked<'_> {}
+
+impl PartialOrd for TopRanked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopRanked<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .ranked
+            .s
+            .total_cmp(&self.ranked.s)
+            .then_with(|| self.order.cmp(&other.order))
+    }
 }
 
 fn inline_match(c: &Candidate, q: &str) -> bool {
@@ -771,6 +824,7 @@ pub fn build_suggestions(
     let current_key = options.current_url.map(page_key);
 
     let mut tab_of: HashMap<String, TabId> = HashMap::new();
+    let mut page_tabs: Vec<(usize, TabId)> = Vec::new();
     let mut extra: Vec<Candidate> = Vec::new();
     for tab in tabs
         .iter()
@@ -782,7 +836,10 @@ pub fn build_suggestions(
             continue;
         }
         tab_of.insert(key.clone(), tab.id.clone());
-        if index.by_key.contains_key(&key) && renamed.is_none() {
+        if let Some(&at) = index.by_key.get(&key)
+            && renamed.is_none()
+        {
+            page_tabs.push((at, tab.id.clone()));
             continue;
         }
         let mut c = Candidate::new(tab.url, renamed.unwrap_or(tab.title), tab.favicon);
@@ -793,6 +850,7 @@ pub fn build_suggestions(
             if let Some(&at) = index.by_key.get(&key) {
                 let listed = &index.pages[at];
                 c.visits = listed.visits;
+                c.visit_score = listed.visit_score;
                 c.last_visit = listed.last_visit;
                 c.bookmarked = listed.bookmarked;
             }
@@ -801,22 +859,35 @@ pub fn build_suggestions(
         c.fresh = true;
         extra.push(c);
     }
+    page_tabs.sort_unstable_by_key(|(at, _)| *at);
     let renamed_keys: HashSet<&str> = extra
         .iter()
         .filter(|c| c.renamed)
         .map(|c| c.key.as_str())
         .collect();
 
-    let mut ranked: Vec<Ranked<'_>> = Vec::new();
+    let keep = options.limit.saturating_add(1);
+    let use_heap = keep <= TOP_RANKED_HEAP_MAX;
+    let mut ranked_heap: BinaryHeap<TopRanked<'_>> = if use_heap {
+        BinaryHeap::with_capacity(keep)
+    } else {
+        BinaryHeap::new()
+    };
+    let mut ranked_all: Vec<TopRanked<'_>> = Vec::new();
     let mut tab_rows: Vec<Ranked<'_>> = Vec::new();
     let mut inline: Option<Ranked<'_>> = None;
-    for (listed, c) in index
+    let mut order = 0usize;
+    let has_renamed = !renamed_keys.is_empty();
+    let mut page_tab_cursor = 0usize;
+    let page_tabs_len = page_tabs.len();
+    for (page_idx, listed, c) in index
         .pages
         .iter()
-        .map(|c| (true, c))
-        .chain(extra.iter().map(|c| (false, c)))
+        .enumerate()
+        .map(|(i, c)| (i, true, c))
+        .chain(extra.iter().map(|c| (usize::MAX, false, c)))
     {
-        if listed && renamed_keys.contains(c.key.as_str()) {
+        if listed && has_renamed && renamed_keys.contains(c.key.as_str()) {
             continue;
         }
         let m = parsed.score(c);
@@ -834,26 +905,99 @@ pub fn build_suggestions(
         } else {
             10.0
         };
-        let tab = c.tab_id.clone().or_else(|| tab_of.get(&c.key).cloned());
-        let s = m + log_visits(c.visits) - age
+        let tab_ref = if listed {
+            while page_tab_cursor < page_tabs_len && page_tabs[page_tab_cursor].0 < page_idx {
+                page_tab_cursor += 1;
+            }
+            if page_tab_cursor < page_tabs_len && page_tabs[page_tab_cursor].0 == page_idx {
+                Some(&page_tabs[page_tab_cursor].1)
+            } else {
+                None
+            }
+        } else {
+            c.tab_id.as_ref()
+        };
+        let s = m + c.visit_score - age
             + if c.bookmarked { BOOKMARK_BONUS } else { 0.0 }
-            + if tab.is_some() { OPEN_TAB_BONUS } else { 0.0 }
+            + if tab_ref.is_some() {
+                OPEN_TAB_BONUS
+            } else {
+                0.0
+            }
             - derank;
-        let r = Ranked { c, tab, m, s };
         if completes
             && c.visits > 0
-            && inline_match(c, &q)
             && inline.as_ref().is_none_or(|i| s > i.s)
+            && inline_match(c, &q)
         {
-            inline = Some(r.clone());
+            inline = Some(Ranked {
+                c,
+                tab: tab_ref.cloned(),
+                m,
+                s,
+            });
         }
-        if r.tab.is_some() {
-            tab_rows.push(r.clone());
+        if let Some(tab) = tab_ref {
+            tab_rows.push(Ranked {
+                c,
+                tab: Some(tab.clone()),
+                m,
+                s,
+            });
         }
-        ranked.push(r);
+        if use_heap {
+            if ranked_heap.len() < keep {
+                ranked_heap.push(TopRanked {
+                    ranked: Ranked {
+                        c,
+                        tab: tab_ref.cloned(),
+                        m,
+                        s,
+                    },
+                    order,
+                });
+            } else if ranked_heap
+                .peek()
+                .is_some_and(|worst| worst.ranked.s.total_cmp(&s).is_lt())
+                && let Some(mut worst) = ranked_heap.peek_mut()
+            {
+                *worst = TopRanked {
+                    ranked: Ranked {
+                        c,
+                        tab: tab_ref.cloned(),
+                        m,
+                        s,
+                    },
+                    order,
+                };
+            }
+        } else {
+            ranked_all.push(TopRanked {
+                ranked: Ranked {
+                    c,
+                    tab: tab_ref.cloned(),
+                    m,
+                    s,
+                },
+                order,
+            });
+        }
+        order += 1;
     }
-    ranked.sort_by(|a, b| b.s.total_cmp(&a.s));
-    ranked.truncate(options.limit + 1);
+    let ranked: Vec<Ranked<'_>> = if use_heap {
+        ranked_heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|t| t.ranked)
+            .collect()
+    } else {
+        if keep < ranked_all.len() {
+            ranked_all.select_nth_unstable(keep);
+            ranked_all.truncate(keep);
+        }
+        ranked_all.sort_unstable();
+        ranked_all.into_iter().map(|t| t.ranked).collect()
+    };
     tab_rows.sort_by(|a, b| b.m.total_cmp(&a.m).then(b.s.total_cmp(&a.s)));
 
     let typed = fixup_url(query).map(|url| preserve_chrome_scheme(query, url));

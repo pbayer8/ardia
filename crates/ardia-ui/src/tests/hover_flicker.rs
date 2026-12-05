@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use super::support::Browser;
+use super::support::MacGlass;
 use crate::host::UiHost as _;
 use crate::host_data::{
     CastDevice, CastDeviceKind, CastDeviceState, CastPanel, ExtensionItem, ExtensionPopupView,
@@ -621,8 +622,7 @@ fn sidebar_site_controls_toggle_never_flickers_in_classic_or_glass(cx: &mut Test
         let browser = Browser::open_with(cx, |host| {
             host.set_extensions(vec![pinned_extension("ext-a", "Alpha", 0)]);
         });
-        VisualTestContext::from_window(browser.handle.into(), cx)
-            .set_composites_liquid_glass(glass);
+        VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(glass);
         crate::look::note_liquid_glass_available(glass);
         setting(&browser, cx, "addressBar", "sidebar");
         setting(&browser, cx, "addressBarButtons", "hover");
@@ -1135,8 +1135,7 @@ fn sidebar_extension_popup_dismiss_never_flickers(cx: &mut TestAppContext) {
 fn toolbar_site_controls_zoom_popups_and_url_menu_never_flicker(cx: &mut TestAppContext) {
     for glass in [false, true] {
         let browser = Browser::open(cx);
-        VisualTestContext::from_window(browser.handle.into(), cx)
-            .set_composites_liquid_glass(glass);
+        VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(glass);
         crate::look::note_liquid_glass_available(glass);
         setting(&browser, cx, "addressBar", "toolbar");
         setting(&browser, cx, "addressBarButtons", "hover");

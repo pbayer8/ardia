@@ -195,7 +195,7 @@ impl Carried {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Counted<T> {
     item: T,
     carried: Carried,

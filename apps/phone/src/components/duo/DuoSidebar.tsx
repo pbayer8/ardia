@@ -3,7 +3,7 @@ import { FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View, type
 import { useShallow } from "zustand/react/shallow";
 import { haptics } from "../../state/app/haptics";
 import { hideArchiveCard } from "../../state/browse/archiveCard";
-import { closeAllFromDeck, closeTabFromDeck, newTab, openTab } from "../../state/browse/store";
+import { closeAllFromDeck, closeTabFromDeck, leaveIncognito, newTab, openTab } from "../../state/browse/store";
 import { deckMoreMenuItems } from "../tabs/DeckHeader";
 import { PLUS_HINT, plusMenuItems } from "../tabs/ChromeButtons";
 import { menuOpenedHaptic, tabTitle } from "../../state/browse/tabMenus";
@@ -15,9 +15,9 @@ import type { PinnedTile, SyncedProfile } from "../../state/sync/store";
 import { useCanReopen, useDeckOrder, useIncognito, usePrivateCount, useSelectedTab } from "../../state/tabs/hooks";
 import { tabsInSpace } from "../../state/tabs/spaces";
 import { useTabs } from "../../state/tabs/store";
-import { recencyOrder, type BrowserTab } from "../../state/tabs/tabModels";
+import { plusMenuCloses, recencyOrder, type BrowserTab } from "../../state/tabs/tabModels";
 import { countUsage } from "../../state/telemetry/telemetry";
-import { actionWords } from "../../lib/sharedWords";
+import { actionWords, incognitoWords } from "../../lib/sharedWords";
 import { backdropShade, capsule, ChromeSurface, ConfirmSheet, Favicon, font, iconRoles, IncognitoSpecs, PlateInk, rolesFor, shadowCss, smoothCorners, startInk, startLayout, SurfaceInkProvider, surfaceInkFor, Symbol, Tappable, tabsInk, tabsLayout, useTheme, type Confirmation, usePressStyle } from "../ui";
 import { legibleInk } from "../../lib/color";
 import { plateIsDark } from "../../lib/readableInk";
@@ -60,6 +60,20 @@ export function DuoSidebar({ variant, onClose }: Props) {
     };
     confirmInSheet(ask, () => setConfirmation(ask));
   };
+  const confirmLeaveIncognito = () => {
+    const ask: Confirmation = {
+      title: `${incognitoWords.closeIncognitoTabs}?`,
+      message: incognitoWords.closingClears,
+      action: incognitoWords.closeIncognitoTabs,
+      run: () => {
+        haptics.press();
+        leaveIncognito();
+      },
+    };
+    confirmInSheet(ask, () => setConfirmation(ask));
+  };
+  const closes = plusMenuCloses(incognito, privateCount, order.length);
+  const closeFromPlus = closes === "incognito" ? confirmLeaveIncognito : closes === "all" ? confirmCloseAll : undefined;
   const choose = (id: string) => {
     if (id === current?.syncId) return;
     haptics.selection();
@@ -108,7 +122,7 @@ export function DuoSidebar({ variant, onClose }: Props) {
       <View style={styles.fieldRow}>
         <AddressField dark={dark} onClose={onClose} />
       </View>
-      <SpacePages spaces={spaces} current={current} showsTiles={variant === "overlay"} dark={dark} onChoose={choose} onClose={onClose} onCloseAll={order.length > 0 ? confirmCloseAll : undefined} />
+      <SpacePages spaces={spaces} current={current} showsTiles={variant === "overlay"} dark={dark} closing={`${closes}:${order.length}`} onChoose={choose} onClose={onClose} onCloseAll={closeFromPlus} />
       {confirmation ? <ConfirmSheet confirmation={confirmation} onClose={() => setConfirmation(null)} /> : null}
     </View>
   );
@@ -141,7 +155,7 @@ function AddressField({ dark, onClose }: { dark: boolean; onClose: () => void })
   return <DuoAddressField layout="sidebar" tab={tab} dark={dark} onPress={edit} />;
 }
 
-function SpacePages({ spaces, current, showsTiles, dark, onChoose, onClose, onCloseAll }: { spaces: SyncedProfile[]; current: SyncedProfile | null; showsTiles: boolean; dark: boolean; onChoose: (id: string) => void; onClose: () => void; onCloseAll?: () => void }) {
+function SpacePages({ spaces, current, showsTiles, dark, closing, onChoose, onClose, onCloseAll }: { spaces: SyncedProfile[]; current: SyncedProfile | null; showsTiles: boolean; dark: boolean; closing: string; onChoose: (id: string) => void; onClose: () => void; onCloseAll?: () => void }) {
   const [width, setWidth] = useState(0);
   const pager = useRef<FlatList<SyncedProfile>>(null);
   const index = Math.max(0, spaces.findIndex((space) => space.syncId === current?.syncId));
@@ -174,7 +188,7 @@ function SpacePages({ spaces, current, showsTiles, dark, onChoose, onClose, onCl
             bounces={false}
             showsHorizontalScrollIndicator={false}
             initialScrollIndex={index}
-            extraData={`${width}:${current?.syncId}:${dark}`}
+            extraData={`${width}:${current?.syncId}:${dark}:${closing}`}
             getItemLayout={(_data, at) => ({ length: width, offset: width * at, index: at })}
             onMomentumScrollEnd={settle}
             renderItem={({ item }) => {

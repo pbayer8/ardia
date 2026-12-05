@@ -17,8 +17,15 @@ case "$(channel_of "$version")" in
 esac
 
 dmg_name="Ardia-$version.dmg"
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
 local_sum=""
-[ -f "$dist/$dmg_name" ] && local_sum="$(shasum -a 256 "$dist/$dmg_name" | cut -d' ' -f1)"
+[ -f "$dist/$dmg_name" ] && local_sum="$(sha256_file "$dist/$dmg_name")"
 published="$(gh release view "v$version" -R "$REPO" --json assets \
   -q ".assets[] | select(.name == \"$dmg_name\") | .digest" 2>/dev/null || true)"
 published="${published#sha256:}"
@@ -42,7 +49,8 @@ fi
 [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)" = "$version" ] \
   || die "$tap's $cask is at $current, newer than $version"
 
-sed -i '' -e "s/^  version \".*\"$/  version \"$version\"/" -e "s/^  sha256 \".*\"$/  sha256 \"$sum\"/" "$file"
+sed -e "s/^  version \".*\"$/  version \"$version\"/" -e "s/^  sha256 \".*\"$/  sha256 \"$sum\"/" "$file" > "$file.tmp"
+mv "$file.tmp" "$file"
 changed="$(git -C "$work/tap" diff --numstat -- "$cask" | awk '{ print $1 "+" $2 }')"
 [ "$changed" = "2+2" ] || [ "$current" = "$version" ] || die "expected the version and sha256 lines to change in $cask, got $changed"
 git -C "$work/tap" --no-pager diff -- "$cask"

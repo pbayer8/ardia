@@ -149,6 +149,9 @@ impl Render for TooltipView {
                     .flex()
                     .items_center()
                     .rounded(px(NATIVE_TOOLTIP_RADIUS))
+                    .when(shown, |this| {
+                        this.child(crate::content::web_slot::page_hole(NATIVE_TOOLTIP_RADIUS))
+                    })
                     .bg(self.fill)
                     .text_size(px(NATIVE_TOOLTIP_TEXT))
                     .text_color(self.color)
@@ -242,7 +245,8 @@ pub fn glass_panel(
         .occlude()
         .rounded(px(radius))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(crate::content::web_slot::page_hole(radius));
     if glass {
         shell
             .shadow(crate::primitives::glass::glass_shadow(

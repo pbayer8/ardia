@@ -453,6 +453,9 @@ pub fn peek_overlay(c: &Chrome, tab: &Tab, body: AnyElement, shown: PeekShown) -
                 .bg(gpui::black().opacity(scrim))
                 .opacity(f.scrim_alpha.clamp(0.0, 1.0))
                 .when(scrim_shown, |this| {
+                    this.child(crate::content::web_slot::page_hole(radius))
+                })
+                .when(scrim_shown, |this| {
                     this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         emit.send(dismiss.clone(), window, cx);
                     })

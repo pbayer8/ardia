@@ -78,6 +78,34 @@ fn to_json<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
+pub fn changed_tab_ids(now: &TabMap, was: &TabMap) -> Vec<TabId> {
+    if now.len() == was.len() {
+        let mut changed = Vec::new();
+        let aligned = now
+            .iter()
+            .zip(was.iter())
+            .all(|((id, tab), (was_id, before))| {
+                if id != was_id {
+                    return false;
+                }
+                if !Arc::ptr_eq(tab, before) {
+                    changed.push(id.clone());
+                }
+                true
+            });
+        if aligned {
+            return changed;
+        }
+    }
+    let mut changed: Vec<TabId> = now
+        .iter()
+        .filter(|(id, tab)| was.get(*id).is_none_or(|before| !Arc::ptr_eq(tab, before)))
+        .map(|(id, _)| id.clone())
+        .collect();
+    changed.extend(was.keys().filter(|id| !now.contains_key(*id)).cloned());
+    changed
+}
+
 pub fn section_rank(tab: &Tab, pinned_members: &HashSet<TabId>) -> u8 {
     match &tab.pin {
         Some(TabPin::Tile { .. }) => 0,
@@ -136,6 +164,67 @@ fn sanitized_splits(splits: IndexMap<SplitId, SplitView>, tabs: &TabMap) -> (Spl
 }
 
 impl BrowserState {
+    pub fn same_apart_from_library(&self, other: &BrowserState) -> bool {
+        self.same_apart_from(other, false)
+    }
+
+    pub fn same_apart_from_library_and_tabs(&self, other: &BrowserState) -> bool {
+        self.same_apart_from(other, true)
+    }
+
+    pub fn tabs_differ_only_in_page_details(&self, other: &BrowserState) -> bool {
+        self.tabs.len() == other.tabs.len()
+            && other.tabs.iter().all(|(id, next)| {
+                self.tabs.get(id).is_some_and(|before| {
+                    Arc::ptr_eq(before, next) || before.differs_only_in_page_details(next)
+                })
+            })
+    }
+
+    fn same_apart_from(&self, other: &BrowserState, tabs_may_differ: bool) -> bool {
+        let BrowserState {
+            profiles,
+            profile_order,
+            windows,
+            window_order,
+            focus_order,
+            tabs,
+            groups,
+            splits,
+            closed,
+            settings,
+            settings_meta,
+            last_profile_id,
+            downloads: _,
+            history: _,
+            history_folder_owners: _,
+            bookmarks,
+            typed_redirects: _,
+            air_traffic: _,
+            cleared,
+            private_site_mutes,
+            persisted,
+            deselected,
+        } = self;
+        Arc::ptr_eq(profiles, &other.profiles)
+            && Arc::ptr_eq(profile_order, &other.profile_order)
+            && Arc::ptr_eq(windows, &other.windows)
+            && Arc::ptr_eq(window_order, &other.window_order)
+            && Arc::ptr_eq(focus_order, &other.focus_order)
+            && (tabs_may_differ || Arc::ptr_eq(tabs, &other.tabs))
+            && Arc::ptr_eq(groups, &other.groups)
+            && Arc::ptr_eq(splits, &other.splits)
+            && Arc::ptr_eq(closed, &other.closed)
+            && Arc::ptr_eq(settings, &other.settings)
+            && Arc::ptr_eq(settings_meta, &other.settings_meta)
+            && *last_profile_id == other.last_profile_id
+            && Arc::ptr_eq(bookmarks, &other.bookmarks)
+            && Arc::ptr_eq(cleared, &other.cleared)
+            && Arc::ptr_eq(private_site_mutes, &other.private_site_mutes)
+            && Arc::ptr_eq(persisted, &other.persisted)
+            && Arc::ptr_eq(deselected, &other.deselected)
+    }
+
     pub fn from_session(data: SessionData, now: Millis) -> BrowserState {
         Self::hydrate(data, now).0
     }
@@ -151,7 +240,7 @@ impl BrowserState {
             let p = Profile::default_profile();
             profiles.insert(p.id.clone(), Arc::new(p));
         }
-        let profile_ok = |p: &ProfileId| profiles.contains_key(p) || p.is_incognito();
+        let profile_ok = |p: &ProfileId| profiles.contains_key(p);
         let mut tabs: TabMap = TabMap::new();
         for (id, mut tab) in data.tabs {
             if !data.windows.contains_key(&tab.window_id) || !profile_ok(&tab.profile_id) {
@@ -184,7 +273,9 @@ impl BrowserState {
             };
             w.active_tab_ids
                 .retain(|p, t| tab_ids.contains(t) && &tabs[&*t].profile_id == p);
-            if !tab_ids.iter().any(|t| tabs[t].profile_id == w.profile_id) {
+            if !profiles.contains_key(&w.profile_id)
+                || !tab_ids.iter().any(|t| tabs[t].profile_id == w.profile_id)
+            {
                 w.profile_id = tabs[first].profile_id.clone();
             }
             let profile = w.profile_id.clone();
@@ -222,7 +313,13 @@ impl BrowserState {
             let tab_ids: Vec<TabId> = g
                 .tab_ids
                 .iter()
-                .filter(|t| tabs.get(*t).is_some_and(|tab| tab.window_id == g.window_id))
+                .filter(|t| {
+                    tabs.get(*t).is_some_and(|tab| {
+                        tab.window_id == g.window_id
+                            && tab.profile_id == g.profile_id
+                            && tab.pin.is_none()
+                    })
+                })
                 .cloned()
                 .collect();
             discarded += g.tab_ids.len() - tab_ids.len();
@@ -249,7 +346,10 @@ impl BrowserState {
                 None => discarded += before.tab_ids.len() + 1,
             }
         }
-        let groups = nested;
+        let mut groups = nested;
+        for w in windows.values() {
+            groups::sync_group_order(&mut groups, &w.id, &w.tab_ids);
+        }
         let (splits, split_losses) = sanitized_splits(data.splits, &tabs);
         discarded += split_losses;
         let mut profile_order: Vec<ProfileId> = Vec::with_capacity(profiles.len());
@@ -330,6 +430,7 @@ impl BrowserState {
             persisted: Arc::new(persisted),
             ..BrowserState::default()
         };
+        let state = state.placed_at_load(now);
         let state = if state.settings.restore_session {
             state
         } else {
@@ -429,6 +530,13 @@ impl BrowserState {
             .get(&peek.tab_id)
             .is_some_and(|t| t.live.peek && t.profile_id == w.profile_id);
         (source_shown && own).then_some(peek)
+    }
+
+    pub fn peek_source_of(&self, tab: &TabId) -> Option<&TabId> {
+        let window = self.tabs.get(tab)?.window_id.as_str();
+        let peek = self.windows.get(window)?.chrome.peek.as_ref()?;
+        (peek.tab_id == *tab).then_some(())?;
+        peek.source_tab_id.as_ref()
     }
 
     pub fn tab_is_active_or_peek(&self, window: &str, tab: &TabId) -> bool {
@@ -667,10 +775,20 @@ impl BrowserState {
     }
 
     pub fn page_frame_inset_in(&self, window: &str, full_screen: bool) -> f32 {
+        self.page_frame_inset_under_menu_bar(window, full_screen, false)
+    }
+
+    pub fn page_frame_inset_under_menu_bar(
+        &self,
+        window: &str,
+        full_screen: bool,
+        menu_bar_shown: bool,
+    ) -> f32 {
         let mut rules = self
             .settings
             .frame_rules(full_screen, self.auto_hides_tabs(window));
         rules.borderless_mode |= self.minimalism_in(window);
+        rules.menu_bar_shown = menu_bar_shown;
         ardia_theme::layout::page_frame_inset(self.settings.page_frame as f32, rules)
     }
 
@@ -767,7 +885,16 @@ impl BrowserState {
                 }
             }
         }
-        ProfileId::new(&self.settings.default_profile_id)
+        let default = ProfileId::new(&self.settings.default_profile_id);
+        if self.profiles.contains_key(&default) {
+            return default;
+        }
+        self.profile_order
+            .iter()
+            .find(|p| self.profiles.contains_key(*p))
+            .or_else(|| self.profiles.keys().next())
+            .cloned()
+            .unwrap_or(default)
     }
 
     pub fn main_window_for(&self, profile: Option<&ProfileId>) -> Option<&WindowId> {
@@ -1019,6 +1146,18 @@ impl BrowserState {
         ShortcutMap::resolve(
             &default_sources(platform, &self.profile_order),
             &self.settings.shortcuts,
+        )
+    }
+
+    pub fn shortcut_map_on(
+        &self,
+        platform: Platform,
+        layer: &crate::shortcuts::ShiftLayer,
+    ) -> ShortcutMap {
+        ShortcutMap::resolve_on(
+            &default_sources(platform, &self.profile_order),
+            &self.settings.shortcuts,
+            layer,
         )
     }
 
@@ -1291,5 +1430,94 @@ impl BrowserState {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod changed_tab_ids_tests {
+    use super::*;
+
+    fn tab(id: &str, url: &str) -> Arc<Tab> {
+        Arc::new(Tab::new(
+            TabId::new(id),
+            WindowId::new("w-1"),
+            ProfileId::new("p-1"),
+            url,
+            0,
+        ))
+    }
+
+    fn map(tabs: &[&Arc<Tab>]) -> TabMap {
+        tabs.iter().map(|t| (t.id.clone(), Arc::clone(t))).collect()
+    }
+
+    fn ids(now: &TabMap, was: &TabMap) -> Vec<String> {
+        changed_tab_ids(now, was)
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn aligned_maps_report_only_replaced_tabs() {
+        let (a, b, c) = (
+            tab("a", "https://a.test/"),
+            tab("b", "https://b.test/"),
+            tab("c", "https://c.test/"),
+        );
+        let edited = tab("b", "https://b.test/next");
+        let was = map(&[&a, &b, &c]);
+        assert!(ids(&was.clone(), &was).is_empty());
+        assert_eq!(ids(&map(&[&a, &edited, &c]), &was), ["b"]);
+    }
+
+    #[test]
+    fn reordered_keys_report_only_replaced_tabs() {
+        let (a, b, c) = (
+            tab("a", "https://a.test/"),
+            tab("b", "https://b.test/"),
+            tab("c", "https://c.test/"),
+        );
+        let edited = tab("c", "https://c.test/next");
+        let was = map(&[&a, &b, &c]);
+        assert!(ids(&map(&[&c, &a, &b]), &was).is_empty());
+        assert_eq!(ids(&map(&[&edited, &b, &a]), &was), ["c"]);
+    }
+
+    #[test]
+    fn additions_and_removals_list_new_ids_then_removed_ids() {
+        let (a, b, c) = (
+            tab("a", "https://a.test/"),
+            tab("b", "https://b.test/"),
+            tab("c", "https://c.test/"),
+        );
+        let was = map(&[&a, &b]);
+        assert_eq!(ids(&map(&[&a, &b, &c]), &was), ["c"]);
+        assert_eq!(ids(&map(&[&a]), &was), ["b"]);
+        assert_eq!(ids(&map(&[&c, &a]), &was), ["c", "b"]);
+    }
+
+    #[test]
+    fn equal_length_replacement_lists_added_and_removed_ids() {
+        let (a, b, c) = (
+            tab("a", "https://a.test/"),
+            tab("b", "https://b.test/"),
+            tab("c", "https://c.test/"),
+        );
+        assert_eq!(ids(&map(&[&a, &c]), &map(&[&a, &b])), ["c", "b"]);
+    }
+
+    #[test]
+    fn key_mismatch_after_a_changed_entry_discards_the_partial_fast_path() {
+        let (a, b, c) = (
+            tab("a", "https://a.test/"),
+            tab("b", "https://b.test/"),
+            tab("c", "https://c.test/"),
+        );
+        let edited = tab("a", "https://a.test/next");
+        let was = map(&[&a, &b, &c]);
+        assert_eq!(ids(&map(&[&edited, &c, &b]), &was), ["a"]);
+        let gone = map(&[&edited, &b, &tab("d", "https://d.test/")]);
+        assert_eq!(ids(&gone, &was), ["a", "d", "c"]);
     }
 }

@@ -51,3 +51,15 @@ export async function openAutoFillSettings() {
     await logins.openProviderSettings();
   } catch {}
 }
+
+export async function setPasswordsOfferToSave(on: boolean): Promise<LoginsState | null> {
+  const state = await settled(() => logins.setOffersToSave(on), null);
+  if (state) writes.pushed(state);
+  return state;
+}
+
+export async function clearNeverSavedSites(): Promise<LoginsState | null> {
+  const state = await settled(() => logins.clearNeverSaved(), null);
+  if (state) writes.pushed(state);
+  return state;
+}

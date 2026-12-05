@@ -146,6 +146,12 @@ impl Tx<'_> {
             .cloned()
             .collect();
         for w in showing {
+            if !w.kind.has_tabs() {
+                if let Some(w) = self.window_mut(&w.id) {
+                    w.profile_id = fallback.clone();
+                }
+                continue;
+            }
             let other = w
                 .tab_ids
                 .iter()
@@ -216,6 +222,8 @@ impl Tx<'_> {
         if engine_left {
             Arc::make_mut(&mut self.s.history).shift_remove(&engine);
             Arc::make_mut(&mut self.s.bookmarks).shift_remove(&engine);
+            let looks = self.s.orphaned_folder_looks(&engine);
+            self.forget_folder_looks(&engine, &looks);
             if self.s.typed_redirects.profiles().any(|(e, _)| e == engine) {
                 Arc::make_mut(&mut self.s.typed_redirects).forget(&engine);
                 self.out.changes.note(Topics::TYPED_REDIRECTS, false);
@@ -316,13 +324,29 @@ impl Tx<'_> {
         from_sync: bool,
         inferring: bool,
     ) {
+        let patch_len = patch.0.len();
+        let known = |value: &serde_json::Value| {
+            value.as_str().is_some_and(|id| {
+                self.s.profiles.contains_key(id) && !ProfileId::new(id).is_incognito()
+            })
+        };
+        let patch = &SettingsPatch(
+            patch
+                .0
+                .iter()
+                .filter(|(key, value)| key != "defaultProfileId" || known(value))
+                .cloned()
+                .collect(),
+        );
+        let unknown_profile = patch.0.len() < patch_len;
         let mut settings = (*self.s.settings).clone();
         let mut meta = (*self.s.settings_meta).clone();
         let applied = settings.apply(&mut meta, patch, from_sync, inferring);
-        if !applied.rejected.is_empty() {
+        let rejected = applied.rejected.len() + usize::from(unknown_profile);
+        if rejected > 0 {
             self.out
                 .counts
-                .push(("settings_writes_rejected", applied.rejected.len() as u64));
+                .push(("settings_writes_rejected", rejected as u64));
         }
         if !from_sync && !inferring {
             let before = &self.s.settings;

@@ -19,13 +19,15 @@
 #                                                                   under the tree (the ciopfs toolchain), so neither
 #                                                                   the seal nor the sticky disk's commit sees them
 #
-# Platforms: linux-x64 and win-x64 (Linux runners, sticky disk), mac-arm64 and win-arm64 (macOS runners, Actions
-# artifacts; a Mac host builds V8's arm64 snapshot natively, which an x64 host can't).
+# Platforms: linux-x64, linux-arm64 and win-x64 (Linux runners, sticky disk; linux-arm64 cross-compiles against
+# Chromium's Debian arm64 sysroot, which .gclient's target_cpu fetches), mac-arm64, mac-x64 and win-arm64 (macOS
+# runners, Actions artifacts; a Mac host builds V8's arm64 snapshot natively, which an x64 host can't, and V8's
+# clang_arm64_v8_x64 toolchain builds mac-x64's).
 # gn gen runs every build (about a minute): unchanged inputs leave every command line, so nothing rebuilds, and changed
 # graph inputs are picked up even when args.gn's bytes stay the same.
 set -euo pipefail
 cmd=${1:-}; shift || true
-platform="" root="" generation="" budget=60 dest=""
+platform="" root="" generation="" budget=60 dest="" os="" cpu=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --platform) platform=$2; shift 2 ;;
@@ -51,14 +53,18 @@ case "$cmd:$platform" in
 esac
 case "$platform" in
   none) ;;
-  linux-x64) os=linux base=$root/series-base-linux-x64 key_platform=linux out=out/Release_GN_linux_x64
+  linux-x64) os=linux cpu=x64 base=$root/series-base-linux-x64 key_platform=linux out=out/Release_GN_linux_x64
     export AC_TARGET_OS=linux AC_TARGET_CPU=x64 ;;
+  linux-arm64) os=linux cpu=arm64 base=$root/series-base-linux-arm64 key_platform=linux out=out/Release_GN_linux_arm64
+    export AC_TARGET_OS=linux AC_TARGET_CPU=arm64 ;;
   win-x64) os=win base=$root/series-base key_platform=win out=out/Release_GN_win_x64
     export WIN_CPU=x64 ;;
   win-arm64) os=win base=$root/series-base key_platform=win out=out/Release_GN_win_arm64
     export WIN_CPU=arm64 ;;
-  mac-arm64) os=mac base=$root/series-base key_platform=macos out=out/Release_GN_arm64
+  mac-arm64) os=mac cpu=arm64 base=$root/series-base key_platform=macos out=out/Release_GN_arm64
     export AC_TARGET_OS=mac AC_TARGET_CPU=arm64 ;;
+  mac-x64) os=mac cpu=x64 base=$root/series-base-mac-x64 key_platform=macos out=out/Release_GN_x64
+    export AC_TARGET_OS=mac AC_TARGET_CPU=x64 ;;
   *) echo "tree.sh: unknown platform $platform" >&2; exit 64 ;;
 esac
 cpus=$(getconf _NPROCESSORS_ONLN)
@@ -122,7 +128,7 @@ bounded() {
 metal_toolchain() {
   "$repo/scripts/ci/metal-toolchain.sh" || exit 1
 }
-[ "$platform" != mac-arm64 ] || case "$cmd" in seed | build | package) metal_toolchain ;; esac
+[ "$os" != mac ] || case "$cmd" in seed | build | package) metal_toolchain ;; esac
 
 win_packages() {
   local package missing=0
@@ -134,6 +140,14 @@ win_packages() {
   sudo apt-get install -y -qq msitools librsvg2-bin python3-pil git curl unzip zip patch fuse3 libfuse2t64 >/dev/null
 }
 [ "$platform" != win-x64 ] || case "$cmd" in seed | build | package) win_packages ;; esac
+
+cross_binutils() {
+  [ "$(uname -m)" != aarch64 ] || return 0
+  command -v aarch64-linux-gnu-strip >/dev/null && command -v aarch64-linux-gnu-objcopy >/dev/null && return 0
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq binutils-aarch64-linux-gnu >/dev/null
+}
+[ "$platform" != linux-arm64 ] || case "$cmd" in package) cross_binutils ;; esac
 
 case "$cmd" in
   seed)
@@ -187,7 +201,7 @@ case "$cmd" in
       TARGETS=chrome JOBS=$cpus BINDINGS_JOBS=4 bounded "$repo/scripts/agent/locked" chromium --wait 60 -- \
         "$repo/scripts/windows/engine/05-build.sh" --apply </dev/null
     else
-      python3 -I "$here/sync_tree.py" --src "$CHROMIUM_SRC" --base "$base" --platform "$os"
+      python3 -I "$here/sync_tree.py" --src "$CHROMIUM_SRC" --base "$base" --platform "$os" --cpu "$cpu"
       locked "$repo/engine/patches/build/02-gn-args.sh" --apply
       if [ "$os" = mac ]; then
         bounded "$repo/scripts/agent/engine-build" --as ci --wait 60 --no-series-check chrome_framework
@@ -201,10 +215,10 @@ case "$cmd" in
     mkdir -p "$dest"
     "$repo/engine/engine-key.sh" --platform "$key_platform" >"$dest/engine-key"
     case "$os" in
-      mac) "$repo/scripts/publish-engine.sh" --dry-run --out "$dest/publish" "$CHROMIUM_SRC/$out/Chromium Framework.framework"
+      mac) "$repo/scripts/publish-engine.sh" --dry-run --cpu "$cpu" --out "$dest/publish" "$CHROMIUM_SRC/$out/Chromium Framework.framework"
         find "$dest/publish" -maxdepth 1 -type f \( -name '*.tar.xz' -o -name '*.sha256' -o -name '*.txt' \) -exec mv {} "$dest/" \;
         rm -rf "$dest/publish" ;;
-      linux) "$repo/scripts/linux/publish-engine.sh" --out "$CHROMIUM_SRC/$out" --source "$repo" --dest "$dest/publish"
+      linux) "$repo/scripts/linux/publish-engine.sh" --out "$CHROMIUM_SRC/$out" --source "$repo" --cpu "$cpu" --dest "$dest/publish"
         find "$dest/publish" -maxdepth 1 -type f -exec mv {} "$dest/" \;
         rm -rf "$dest/publish" ;;
       win) PACKAGE_DIR=$dest/publish locked "$repo/scripts/windows/engine/06-package.sh" --apply </dev/null

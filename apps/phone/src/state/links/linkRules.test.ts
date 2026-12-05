@@ -97,6 +97,18 @@ test("a link leaves one surface: Spaces, Sync With Mac, a page or a tab close th
   assert.ok(coversToClose(linkAction({ kind: "macTabs" }, browsing)).includes("tray"));
 });
 
+test("a link never lands behind History, Bookmarks or Downloads: a page, a tab, a search and voice search all close the library", () => {
+  const closing = [
+    linkAction({ kind: "open", url: "https://example.com" }, browsing),
+    linkAction({ kind: "tab", id: "t1" }, browsing),
+    linkAction({ kind: "search", query: null }, browsing),
+    linkAction({ kind: "search", query: "otters" }, browsing),
+    linkAction({ kind: "voiceSearch" }, { ...browsing, canSearchByVoice: true }),
+  ];
+  for (const action of closing) assert.ok(coversToClose(action).includes("library"), action.kind);
+  assert.ok(!coversToClose(linkAction({ kind: "open", url: "https://example.com" }, { ...browsing, onboarding: true })).includes("library"));
+});
+
 test("an empty search link keeps the tray it reopens, voice keeps its screen, and links that do nothing close nothing", () => {
   assert.ok(!coversToClose(linkAction({ kind: "search", query: null }, browsing)).includes("tray"));
   assert.ok(coversToClose(linkAction({ kind: "search", query: null }, browsing)).includes("voice"));

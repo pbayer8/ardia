@@ -531,7 +531,7 @@ fn submitting_settings_urls_from_the_command_bar_keeps_the_typed_destination(
         ("chrome://settings/cookies", "ardia://settings/cookies"),
         ("ardia://settings/cookies", "ardia://settings/cookies"),
     ] {
-        cx.simulate_keystrokes(handle, "cmd-l");
+        cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
         cx.simulate_input(handle, input);
         cx.simulate_keystrokes(handle, "enter");
         cx.run_until_parked();
@@ -549,7 +549,7 @@ fn submitting_settings_urls_from_the_command_bar_keeps_the_typed_destination(
         );
     }
 
-    cx.simulate_keystrokes(handle, "cmd-l");
+    cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
     cx.simulate_input(handle, "ardia://settings/appearance");
     cx.simulate_keystrokes(handle, "enter");
     cx.run_until_parked();
@@ -581,7 +581,7 @@ fn alternate_command_bar_dispositions_still_route_native_app_urls(cx: &mut TestA
             ("ardia://settings", UtilityWindowKind::Settings),
         ] {
             let _ = browser.host.take_calls();
-            cx.simulate_keystrokes(handle, "cmd-l");
+            cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
             cx.simulate_input(handle, input);
             cx.simulate_keystrokes(handle, key);
             cx.run_until_parked();
@@ -606,7 +606,7 @@ fn alternate_command_bar_dispositions_still_route_native_app_urls(cx: &mut TestA
         }
 
         let _ = browser.host.take_calls();
-        cx.simulate_keystrokes(handle, "cmd-l");
+        cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
         cx.simulate_input(handle, "ardia://settings/appearance");
         cx.simulate_keystrokes(handle, key);
         cx.run_until_parked();
@@ -620,13 +620,13 @@ fn alternate_command_bar_dispositions_still_route_native_app_urls(cx: &mut TestA
         assert!(browser.state().splits.is_empty(), "{key}");
     }
 
-    cx.simulate_keystrokes(handle, "cmd-l");
+    cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
     cx.simulate_input(handle, "about:settings");
     cx.simulate_keystrokes(handle, "shift-enter");
     cx.run_until_parked();
     assert_eq!(browser.state().windows.len(), initial_windows + 1);
 
-    cx.simulate_keystrokes(handle, "cmd-l");
+    cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
     cx.simulate_input(handle, "chrome://settings");
     cx.simulate_keystrokes(handle, "alt-enter");
     cx.run_until_parked();

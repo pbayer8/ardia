@@ -266,6 +266,7 @@ class LookModule : Module() {
             Name("FrostSource")
             Prop("name") { view: FrostSourceView, value: String? -> view.sourceId = value }
             Prop("heldFill") { view: FrostSourceView, value: android.graphics.Color? -> view.heldFill = value?.toArgb() }
+            Prop("recordingPaused") { view: FrostSourceView, value: Boolean? -> view.recordingPaused = value == true }
             Prop("heldUntil") { view: FrostSourceView, value: String? -> view.heldUntil = value?.takeIf { it.isNotEmpty() } }
         }
 

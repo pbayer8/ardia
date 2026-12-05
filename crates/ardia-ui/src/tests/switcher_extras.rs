@@ -169,17 +169,17 @@ fn nightly3_one_destination_waits_for_control_up_without_showing_a_panel(cx: &mu
 }
 
 #[gpui::test]
-fn nightly3_hidden_and_holderless_pages_are_left_out_of_both_switcher_orders(
+fn restored_tabs_stay_in_both_switcher_orders_but_unloaded_pins_and_hidden_items_do_not(
     cx: &mut TestAppContext,
 ) {
     let browser = Browser::open(cx);
     let first = browser.active();
-    let unloaded = browser.new_tab(cx, "https://unloaded.example/");
+    let restored = browser.new_tab(cx, "https://restored.example/");
     let item = browser.new_tab(cx, "https://item.example/");
     browser.act(
         cx,
         ardia_state::Action::SetTabLiveItem {
-            tab: item,
+            tab: item.clone(),
             live_item: Some(ardia_state::model::LiveItem {
                 folder_id: "lf".into(),
                 item_id: "1".into(),
@@ -188,20 +188,46 @@ fn nightly3_hidden_and_holderless_pages_are_left_out_of_both_switcher_orders(
             home: None,
         },
     );
-    browser.act(cx, ardia_state::Action::ActivateTab { tab: first.clone() });
+    setting(&browser, cx, "tabSwitcherView", "thumbnails");
+    let unload_and_leave = |browser: &Browser, cx: &mut TestAppContext| {
+        browser.act(cx, ardia_state::Action::ActivateTab { tab: first.clone() });
+        browser.act(
+            cx,
+            ardia_state::Action::ForgetPages {
+                tabs: vec![restored.clone()],
+            },
+        );
+        assert!(ardia_state::pin_share::is_page_unloaded(
+            &browser.state(),
+            &restored
+        ));
+    };
+    for order in ["recent", "inOrder"] {
+        setting(&browser, cx, "tabSwitcherOrder", order);
+        unload_and_leave(&browser, cx);
+        start_switching(&browser, cx);
+        let ids = open_now(&browser).expect("the switcher opens").ids;
+        assert!(ids.contains(&restored) && !ids.contains(&item), "{ids:?}");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_modifiers_change(gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(browser.active(), restored, "{order}");
+    }
     browser.act(
         cx,
-        ardia_state::Action::ForgetPages {
-            tabs: vec![unloaded],
+        ardia_state::Action::SetPin {
+            tab: restored.clone(),
+            pin: Some(ardia_state::model::TabPin::Row),
         },
     );
     for order in ["recent", "inOrder"] {
         setting(&browser, cx, "tabSwitcherOrder", order);
+        unload_and_leave(&browser, cx);
         assert!(matches!(
             step_from_snapshot(&browser),
             tab_switcher::Step::Nothing
         ));
-        assert_eq!(browser.active(), first);
+        assert_eq!(browser.active(), first, "{order}");
     }
 }
 
@@ -296,7 +322,11 @@ fn the_close_key_closes_the_focused_row_not_the_active_tab(cx: &mut TestAppConte
         count - 1,
         "a held key closes no second row"
     );
-    tab_switcher::close_key_up(browser.window.as_str());
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("cmd-w").expect("a key"),
+    });
+    visual.run_until_parked();
     browser.keys(cx, "ctrl-w");
     browser.redraw(cx);
     assert_eq!(

@@ -78,8 +78,8 @@ UI update still happens.
   so a search or `apply` still running on it is abandoned then, not when the drain ends. The GPUI app differs on
   one point: a client that shuts down only its writing side and waits, as `printf … | nc -U` does, still gets an answer
   that comes within 5 s, as below. A peer that closes its end is gone at once: the app checks the socket each time a
-  request asks whether its connection is live, and every 200 ms while the request waits (`ipc.rs`, `peer_hung_up`),
-  and abandons the request then (`usage_counts.cli_socket_left_while_served`). A client that leaves while a confirmation it caused is up takes that question away (by key, `dismissShownOnly`) and
+  request asks whether its connection is live, and every 100 ms while the request waits (`ipc.rs`, `peer_hung_up`),
+  and abandons the request then (`usage_counts.cli_socket_left_while_served`, which also counts a subscriber found gone when Ardia next tries to send it an event). A client that leaves while a confirmation it caused is up takes that question away (by key, `dismissShownOnly`) and
   frees the window's close guard, as turning control off does. Ardia uses dismissal only where the platform's dialogs
   module says it can (`dismissesShownOnly: true`, native API 84 and later on macOS; Linux's bridge answers every
   method, so a callable is no proof), and the request lets go only once the dismissal succeeded: if it rejects, or

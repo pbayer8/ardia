@@ -245,7 +245,7 @@ function labelSpoofReason(label: string, tld: string): SpoofReason | null {
     for (const { script, lookalikes, tlds } of WHOLE_SCRIPT_CONFUSABLES) {
       const letters = chars.filter((c) => script.test(c));
       if (!letters.length || !letters.every((c) => lookalikes.test(c))) continue;
-      const tldUsesScript = Array.from(unicodeTld).every((c) => script.test(c));
+      const tldUsesScript = unicodeTld.length > 0 && Array.from(unicodeTld).every((c) => script.test(c));
       if (!tlds.includes(tld) && !tldUsesScript) return "wholeScriptConfusable";
     }
     return null;
@@ -316,12 +316,18 @@ function similarTopDomain(host: string): string | null {
 
 const cache = new Map<string, string>();
 
+const tldOf = (labels: string[]) =>
+  [labels.length - 1, labels.length - 2]
+    .filter((at) => at > 0)
+    .map((at) => labels[at])
+    .find((label) => !!label) ?? "";
+
 export function displayHost(host: string): string {
   if (!/(^|\.)xn--/i.test(host)) return host;
   const cached = cache.get(host);
   if (cached !== undefined) return cached;
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || labels[labels.length - 2] || "";
+  const tld = tldOf(labels);
   let changed = false;
   const shown = labels.map((label) => {
     const unicode = decodeLabel(label);
@@ -338,7 +344,7 @@ export function displayHost(host: string): string {
 
 export function hostSpoofReason(host: string): SpoofReason | null {
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || "";
+  const tld = tldOf(labels);
   for (const label of labels) {
     if (!/^xn--/.test(label)) continue;
     const unicode = decodeLabel(label);

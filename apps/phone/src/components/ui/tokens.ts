@@ -16,7 +16,16 @@ export const controlSize = { bar: FLOATING_BAR_PLACE.control, hitTarget: targetM
 
 export const stroke = { chrome: 0.5, hairline: StyleSheet.hairlineWidth, field: 1 } as const;
 
-export const press = { textOpacity: 0.35, iconOpacity: 0.35, filledOpacity: 0.8, disabledOpacity: 0.4 } as const;
+export const press = {
+  textOpacity: 0.35,
+  iconOpacity: 0.35,
+  filledOpacity: 0.8,
+  disabledOpacity: 0.4,
+  textScale: 0.97,
+  iconScale: 0.93,
+  filledScale: 0.97,
+  glyphScale: 0.94,
+} as const;
 
 
 const IOS_DARK_SURFACE = "#2C2C2E";

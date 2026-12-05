@@ -34,7 +34,7 @@ lock_message() {
 new_lock_commit() {
   local empty_tree
   empty_tree="$(lock_git hash-object -t tree -w /dev/null)"
-  lock_git commit-tree "$empty_tree" -m "publish lock: $1 by $lock_holder (pid $$) since $(date -u +%s)"
+  lock_git -c user.name="ardia-publish-lock" -c user.email="publish-lock@ardia.dev" commit-tree "$empty_tree" -m "publish lock: $1 by $lock_holder (pid $$) since $(date -u +%s)"
 }
 
 take_lock() {

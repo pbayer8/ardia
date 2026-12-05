@@ -496,6 +496,12 @@ pub trait Styled: Sized {
         self
     }
 
+    #[allow(missing_docs)]
+    fn continuous_corners(mut self) -> Self {
+        self.style().border_style = Some(BorderStyle::Continuous);
+        self
+    }
+
     /// Sets the border style of the element.
     fn border_dashed(mut self) -> Self {
         self.style().border_style = Some(BorderStyle::Dashed);

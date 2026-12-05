@@ -15,17 +15,55 @@ const HIDDEN_REPLACES_CLEANED_AFTER_MS: Millis = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Deselected {
-    at: HashMap<String, Millis>,
+    at: HashMap<std::sync::Arc<str>, Millis>,
+}
+
+fn family_of(t: &Tab) -> (&str, &str) {
+    (t.profile_id.as_str(), t.pin_key())
 }
 
 impl Deselected {
     pub fn note(&mut self, s: &BrowserState, ids: &[TabId], at: Millis) {
+        if s.tabs
+            .values()
+            .any(|t| t.profile_id.as_str().contains('\u{1}'))
+        {
+            self.note_by_encoded_keys(s, ids, at);
+            return;
+        }
+        let open_families: HashSet<(&str, &str)> = s.tabs.values().map(|t| family_of(t)).collect();
+        self.at.retain(|key, _| {
+            s.tabs.contains_key(&**key)
+                || key
+                    .split_once('\u{1}')
+                    .is_some_and(|family| open_families.contains(&family))
+        });
+        let left: Vec<&Tab> = ids
+            .iter()
+            .filter_map(|id| s.tabs.get(id))
+            .map(|t| &**t)
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        let left_families: HashSet<(&str, &str)> = left.iter().map(|t| family_of(t)).collect();
+        for t in &left {
+            self.at.insert(std::sync::Arc::from(family_key(t)), at);
+        }
+        for t in s.tabs.values() {
+            if left_families.contains(&family_of(t)) {
+                self.at.insert(std::sync::Arc::from(t.id.as_str()), at);
+            }
+        }
+    }
+
+    fn note_by_encoded_keys(&mut self, s: &BrowserState, ids: &[TabId], at: Millis) {
         let open: HashSet<String> = s
             .tabs
             .values()
             .flat_map(|t| [t.id.as_str().to_owned(), family_key(t)])
             .collect();
-        self.at.retain(|key, _| open.contains(key));
+        self.at.retain(|key, _| open.contains(&**key));
         let left: HashSet<String> = ids
             .iter()
             .filter_map(|id| s.tabs.get(id))
@@ -35,11 +73,11 @@ impl Deselected {
             return;
         }
         for key in &left {
-            self.at.insert(key.clone(), at);
+            self.at.insert(std::sync::Arc::from(key.as_str()), at);
         }
         for t in s.tabs.values() {
             if left.contains(&family_key(t)) {
-                self.at.insert(t.id.as_str().to_owned(), at);
+                self.at.insert(std::sync::Arc::from(t.id.as_str()), at);
             }
         }
     }
@@ -724,5 +762,39 @@ mod tests {
         assert!(expired.tabs.contains(&tabs[1]));
         assert!(expired.tabs.contains(&tabs[2]));
         assert!(!expired.tabs.contains(&tabs[3]));
+    }
+
+    #[test]
+    fn family_keys_that_encode_alike_still_share_a_deselection() {
+        let mut s = BrowserState::default();
+        let mut first = Tab::new(
+            TabId::new("t1"),
+            WindowId::new("w"),
+            ProfileId::new("a\u{1}b"),
+            "https://x.example/",
+            0,
+        );
+        first.pin_key = Some("c".into());
+        let mut second = Tab::new(
+            TabId::new("t2"),
+            WindowId::new("w"),
+            ProfileId::new("a"),
+            "https://y.example/",
+            0,
+        );
+        second.pin_key = Some("b\u{1}c".into());
+        let tabs = std::sync::Arc::make_mut(&mut s.tabs);
+        tabs.insert(first.id.clone(), std::sync::Arc::new(first));
+        tabs.insert(second.id.clone(), std::sync::Arc::new(second));
+        let mut deselected = Deselected::default();
+        deselected.note(&s, &[TabId::new("t2")], 5);
+        assert_eq!(deselected.of("t1"), 5, "both tabs share the encoded family");
+        std::sync::Arc::make_mut(&mut s.tabs).shift_remove("t2");
+        deselected.note(&s, &[], 9);
+        assert_eq!(
+            deselected.of("a\u{1}b\u{1}c"),
+            5,
+            "the family stays while t1 holds it"
+        );
     }
 }

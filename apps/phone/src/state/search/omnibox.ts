@@ -149,8 +149,16 @@ export const setSources = (sources: OmniboxSources) => mobileSetSources(sources)
 
 let engineIdentity = "";
 let engineRevision = 0;
+const engineListeners = new Set<() => void>();
 
 export const searchEngineRevision = () => engineRevision;
+
+export function whenSearchEngineChanges(onChange: () => void): () => void {
+  engineListeners.add(onChange);
+  return () => {
+    engineListeners.delete(onChange);
+  };
+}
 
 function chooseSearch(search: Parameters<typeof mobileSetSearch>[0]) {
   const identity = JSON.stringify(search);
@@ -158,6 +166,7 @@ function chooseSearch(search: Parameters<typeof mobileSetSearch>[0]) {
   if (identity !== engineIdentity) {
     engineIdentity = identity;
     engineRevision += 1;
+    for (const listener of engineListeners) listener();
   }
   return chosen;
 }

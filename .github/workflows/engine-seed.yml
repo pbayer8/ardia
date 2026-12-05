@@ -6,13 +6,13 @@ on:
       platform:
         description: The tree to seed
         type: choice
-        options: [linux-x64, win-x64, mac-arm64, win-arm64]
+        options: [linux-x64, win-x64, mac-arm64, win-arm64, linux-arm64, mac-x64]
       fresh:
         description: Empty the Linux or Windows disk first (after a tripwire failure or a killed build)
         type: boolean
         default: false
       resume:
-        description: Mac runners only (mac-arm64, win-arm64), resume the newest unfinished seed of this generation instead of starting over
+        description: Mac runners only (mac-arm64, win-arm64, mac-x64), resume the newest unfinished seed of this generation instead of starting over
         type: boolean
         default: false
 
@@ -51,7 +51,7 @@ jobs:
 
   tree-1:
     needs: plan
-    if: inputs.platform != 'mac-arm64' && inputs.platform != 'win-arm64'
+    if: inputs.platform != 'mac-arm64' && inputs.platform != 'win-arm64' && inputs.platform != 'mac-x64'
     uses: ./.github/workflows/engine-seed-tree.yml
     with: { platform: "${{ inputs.platform }}", generation: "${{ needs.plan.outputs.generation }}", sha: "${{ needs.plan.outputs.sha }}", fresh: "${{ inputs.fresh }}", first: true }
     secrets: inherit
@@ -70,7 +70,7 @@ jobs:
 
   mac-1:
     needs: plan
-    if: inputs.platform == 'mac-arm64' || inputs.platform == 'win-arm64'
+    if: inputs.platform == 'mac-arm64' || inputs.platform == 'win-arm64' || inputs.platform == 'mac-x64'
     uses: ./.github/workflows/engine-seed-mac.yml
     secrets: inherit
     with: { generation: "${{ needs.plan.outputs.generation }}", sha: "${{ needs.plan.outputs.sha }}", first: "${{ !inputs.resume }}", chunk: 1, platform: "${{ inputs.platform }}", from: "${{ inputs.resume && 'any' || github.run_id }}" }
@@ -95,7 +95,7 @@ jobs:
 
   tree-verdict:
     needs: [tree-1, tree-2, tree-3]
-    if: ${{ always() && inputs.platform != 'mac-arm64' && inputs.platform != 'win-arm64' }}
+    if: ${{ always() && inputs.platform != 'mac-arm64' && inputs.platform != 'win-arm64' && inputs.platform != 'mac-x64' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:

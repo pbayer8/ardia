@@ -64,6 +64,7 @@ export const SF_SYMBOL_NAMES: Record<SymbolName, SFSymbolName | null> = {
   laptop: "laptopcomputer",
   macDesktop: "desktopcomputer",
   iphone: "iphone",
+  addToHomeScreen: "apps.iphone.badge.plus",
   macStudio: "macstudio",
   macMini: "macmini",
   macAndPhone: "laptopcomputer.and.iphone",

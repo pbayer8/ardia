@@ -10,6 +10,7 @@ use crate::settings::rows::Pane;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuTarget {
+    App,
     SidebarOverflow,
     StripOverflow,
     Tab(TabId),
@@ -91,6 +92,7 @@ pub enum Msg {
     },
     Cast(TabId),
     Share(TabId),
+    CopyScreenshot(TabId),
     Download {
         id: String,
         command: DownloadCommand,
@@ -181,6 +183,8 @@ pub enum Msg {
         range: bool,
     },
     PickTabIntoGroup(TabId),
+    OfferHoverFieldFocus(gpui::FocusHandle),
+    ReturnHoverFieldFocus(gpui::FocusHandle),
     CloseTab(TabId),
     PressTabClose(TabId),
     ClearUnpinned,
@@ -214,6 +218,7 @@ pub enum Msg {
     TileLetters(Option<TabId>),
     HoverTab(Option<TabId>),
     EdgeHover(bool),
+    PaneHover(Option<TabId>),
     PeekHover(bool),
     SidebarWidth(f32),
     SidebarResized,
@@ -321,6 +326,7 @@ impl Msg {
             },
             Msg::Cast(tab) => host.show_cast(tab),
             Msg::Share(tab) => host.share_tab(tab),
+            Msg::CopyScreenshot(tab) => host.copy_screenshot(tab),
             Msg::Download { id, command } => host.download_command(id, command),
             Msg::Reveal(path) => host.reveal_path(path),
             Msg::OpenDownload(path) => host.open_download(path),

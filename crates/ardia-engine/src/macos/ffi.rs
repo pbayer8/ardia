@@ -186,6 +186,7 @@ unsafe extern "C" {
     pub fn ardia_bridge_alert(json: *const c_char, window: *mut c_void, request: u64) -> Status;
     pub fn ardia_bridge_alert_take_away(request: u64) -> Status;
     pub fn ardia_bridge_alert_describe(json: *const c_char, out_json: *mut *mut c_char) -> Status;
+    pub fn ardia_bridge_alert_dismiss(tag: *const c_char) -> Status;
     pub fn ardia_bridge_file_panel(
         json: *const c_char,
         window: *mut c_void,

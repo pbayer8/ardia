@@ -10,6 +10,7 @@ const DISABLED_FEATURES: &str = "MacAppCodeSignClone,DevToolsAcceptDebuggingConn
 const ENABLED_FEATURES: &str = "WebContentsDiscard,BrowserInitiatedAutomaticPictureInPicture,MacOcclusionForceShutoff,\
 ImprovedStartupBestEffortDelay:StartupDelayStopOnLoadingTimedOut/true,CPUMeasurementInFreezingPolicy:freezing_visible_protection_time/0s";
 pub const UNFOCUSED_FULL_SCREEN_REFUSAL: &str = "SuppressFullscreenFromUnfocusedView";
+pub const ENERGY_SAVER_KEEPS_FULL_FRAME_RATE: &str = "--energy-saver-fps-limit=9001";
 const AUTO_ACCEPT_PREFIXES: &[&str] = &[
     "auto-accept-",
     "auto-grant-",
@@ -106,6 +107,7 @@ impl LaunchOptions {
             self.unfocused_full_screen_switch(),
             "--profile-directory=Default".into(),
             "--js-flags=--no-memory-reducer".into(),
+            ENERGY_SAVER_KEEPS_FULL_FRAME_RATE.into(),
         ];
         if self.mock_keychain {
             args.push("--use-mock-keychain".into());
@@ -554,6 +556,34 @@ mod tests {
             })
             .expect("the gate's switch is there");
         assert!(disabled < terminator, "{args:?}");
+    }
+
+    #[test]
+    fn battery_saver_leaves_the_frame_rate_alone_unless_a_later_switch_asks() {
+        let plain = LaunchOptions::new("/tmp/x").to_args();
+        let at = plain
+            .iter()
+            .position(|arg| arg == ENERGY_SAVER_KEEPS_FULL_FRAME_RATE)
+            .expect("every launch keeps Battery Saver off the frame rate");
+        assert_eq!(
+            plain
+                .iter()
+                .filter(|arg| arg.starts_with("--energy-saver-fps-limit"))
+                .count(),
+            1
+        );
+        let mut asked = LaunchOptions::new("/tmp/x");
+        asked.extra_switches = strings(&["--energy-saver-fps-limit=30"]);
+        let args = asked.to_args();
+        let ours = args
+            .iter()
+            .position(|arg| arg == ENERGY_SAVER_KEEPS_FULL_FRAME_RATE)
+            .expect("kept");
+        let theirs = args
+            .iter()
+            .position(|arg| arg == "--energy-saver-fps-limit=30")
+            .expect("forwarded");
+        assert!(at > 0 && ours < theirs, "{args:?}");
     }
 
     #[test]

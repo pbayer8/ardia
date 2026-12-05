@@ -614,6 +614,7 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
         .w(px(CARD_WIDTH))
         .occlude()
         .rounded(px(radius::sheet()))
+        .child(crate::content::web_slot::page_hole(radius::sheet()))
         .bg(p.popover_fill)
         .border(px(0.5))
         .border_color(p.popover_border)

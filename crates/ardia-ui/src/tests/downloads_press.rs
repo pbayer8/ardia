@@ -1,5 +1,6 @@
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
+use super::support::MacGlass;
 use crate::mock::HostCall;
 use crate::msg::{MenuTarget, Msg};
 use crate::site::SitePage;
@@ -353,12 +354,20 @@ fn a_press_on_the_close_confirmation_dialog_keeps_the_downloads_panel_open(
 
 type Surface = (String, Option<[[f32; 2]; 3]>, [f32; 4]);
 
+struct SteppedMotionClock;
+
+impl Drop for SteppedMotionClock {
+    fn drop(&mut self) {
+        crate::sidebar::motion_clock::run_freely();
+    }
+}
+
 fn downloads_surfaces(cx: &mut TestAppContext, glass: bool) -> Vec<Surface> {
     use gpui::AppContext as _;
     let browser = Browser::open(cx);
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.set_composites_visual_effects(true);
-    visual.set_composites_liquid_glass(glass);
+    visual.composite_mac_glass(glass);
     crate::look::note_liquid_glass_available(glass);
     browser.act(
         cx,
@@ -367,7 +376,10 @@ fn downloads_surfaces(cx: &mut TestAppContext, glass: bool) -> Vec<Surface> {
             from_sync: false,
         },
     );
+    crate::sidebar::motion_clock::step_by_hand();
+    let _clock = SteppedMotionClock;
     open_downloads_as_a_download_does(&browser, cx);
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(150));
     cx.update_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);

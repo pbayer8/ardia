@@ -1,5 +1,7 @@
 pub mod backdrop;
+pub mod backdrop_fallback;
 pub mod browser_window;
+pub mod caption_buttons;
 pub mod capture;
 pub mod chrome;
 pub mod command_home;
@@ -21,6 +23,7 @@ pub mod peek_stage;
 pub mod profile_pager;
 pub mod retiring_page;
 pub mod sidebar_peek;
+pub mod slide_frames;
 mod snapshot_bar;
 pub mod swipe_overlay;
 pub mod swipe_tracker;
@@ -134,6 +137,14 @@ pub fn looks_active_in(window: &gpui::Window, cx: &App) -> bool {
     looks_active(window) || holding_theme_key_look(cx)
 }
 
+pub const fn chrome_background() -> WindowBackgroundAppearance {
+    if cfg!(target_os = "macos") {
+        WindowBackgroundAppearance::LiquidGlass
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
 pub fn window_options(spec: WindowSpec) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(spec.bounds)),
@@ -142,7 +153,7 @@ pub fn window_options(spec: WindowSpec) -> WindowOptions {
             appears_transparent: true,
             traffic_light_position: Some(spec.lights),
         }),
-        window_background: WindowBackgroundAppearance::LiquidGlass,
+        window_background: chrome_background(),
         focus: !spec.background,
         show: true,
         is_resizable: spec.resizable,

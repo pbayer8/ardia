@@ -18,7 +18,14 @@ mod mac {
     #[derive(Clone, Copy)]
     struct Known {
         started: u64,
+        bsd_started: (u64, u64),
         renderer: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct BsdInfo {
+        ppid: i32,
+        started: (u64, u64),
     }
 
     fn known() -> &'static Mutex<HashMap<i32, Known>> {
@@ -61,13 +68,16 @@ mod mac {
         (read == 0).then_some(usage)
     }
 
-    fn parent_of(pid: i32) -> Option<i32> {
+    fn bsd_info(pid: i32) -> Option<BsdInfo> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
         let read = unsafe {
             libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
         };
-        (read == size).then_some(info.pbi_ppid as i32)
+        (read == size).then_some(BsdInfo {
+            ppid: info.pbi_ppid as i32,
+            started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        })
     }
 
     fn command_line(pid: i32) -> Option<String> {
@@ -127,23 +137,51 @@ mod mac {
         let mut alive = HashMap::new();
         let mut rows = Vec::new();
         for pid in pids[..count].iter().copied().filter(|pid| *pid > 0) {
+            let Some(bsd) = bsd_info(pid) else {
+                continue;
+            };
+            if bsd.ppid != me {
+                continue;
+            }
+            if let Some(&cached) = known.get(&pid).filter(|k| k.bsd_started == bsd.started) {
+                if !cached.renderer {
+                    alive.insert(pid, cached);
+                    continue;
+                }
+                let Some(usage) = rusage(pid) else {
+                    continue;
+                };
+                if usage.ri_proc_start_abstime != cached.started {
+                    continue;
+                }
+                alive.insert(pid, cached);
+                let ticks = usage.ri_user_time.wrapping_add(usage.ri_system_time);
+                rows.push(CpuReading {
+                    pid,
+                    started: cached.started as f64,
+                    cpu_ms: ticks as f64 * ticks_to_nanos() / 1_000_000.0,
+                });
+                continue;
+            }
+            let renderer = command_line(pid).is_some_and(|line| is_renderer_command(&line));
             let Some(usage) = rusage(pid) else {
                 continue;
             };
-            let started = usage.ri_proc_start_abstime;
-            let renderer = known
-                .get(&pid)
-                .filter(|k| k.started == started)
-                .map(|k| k.renderer)
-                .unwrap_or_else(|| {
-                    command_line(pid).is_some_and(|line| is_renderer_command(&line))
-                });
-            if parent_of(pid) != Some(me)
-                || rusage(pid).map(|u| u.ri_proc_start_abstime) != Some(started)
-            {
+            let Some(after) = bsd_info(pid) else {
+                continue;
+            };
+            if after.ppid != me || after.started != bsd.started {
                 continue;
             }
-            alive.insert(pid, Known { started, renderer });
+            let started = usage.ri_proc_start_abstime;
+            alive.insert(
+                pid,
+                Known {
+                    started,
+                    bsd_started: bsd.started,
+                    renderer,
+                },
+            );
             if !renderer {
                 continue;
             }
@@ -187,5 +225,21 @@ mod tests {
     #[test]
     fn sampling_this_process_works_without_children() {
         assert!(sample().is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sampling_caches_child_classification_across_ticks() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn child");
+        let first = sample().expect("first sample");
+        let second = sample().expect("second sample");
+        let _ = child.kill();
+        let _ = child.wait();
+        let pid = child.id() as i32;
+        assert!(first.iter().all(|row| row.pid != pid));
+        assert!(second.iter().all(|row| row.pid != pid));
     }
 }

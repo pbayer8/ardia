@@ -41,6 +41,7 @@ fn sharing_on(tag: &str) -> Sharing {
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
+        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some(), "sharing is on for this test");
@@ -122,11 +123,158 @@ fn escape_with_nothing_focused_counts_an_unfocused_close(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn copy_url_in_little_ardia_shows_a_toast_that_expires(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-copy-url-toast");
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, false);
+    let window = handle
+        .read_with(cx, |view, _| view.window_id().clone())
+        .expect("open");
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("shift-cmd-c"));
+    cx.run_until_parked();
+    let toasts = |host: &MockUiHost| {
+        host.store()
+            .snapshot()
+            .window(window.as_str())
+            .expect("window")
+            .chrome
+            .toasts
+            .clone()
+    };
+    let shown = toasts(&host);
+    assert_eq!(shown.len(), 1);
+    let copied_id = shown[0].id;
+    assert_eq!(shown[0].message, "Copied Current URL");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("https://news.example/story")
+    );
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    let bounds = visual.debug_bounds("toasts").expect("toasts layer");
+    let viewport = visual.update(|window, _| window.viewport_size());
+    assert!(
+        f32::from(bounds.top()) > f32::from(viewport.height) * 0.5,
+        "toasts should anchor at the bottom of the card, got top={:?} in height={:?}",
+        bounds.top(),
+        viewport.height
+    );
+    assert_eq!(taken(&sharing)("little_ardia_url_copies"), 1);
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::popovers::toast::TOAST_MS as u64 + 1,
+        ));
+    visual.run_until_parked();
+    assert!(
+        handle
+            .read_with(&visual, |view, _| view.toast_leaving_since(copied_id))
+            .expect("open")
+            .is_some()
+    );
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::popovers::toast_motion::LEAVE_MS as u64 + 100,
+        ));
+    visual.run_until_parked();
+    assert!(toasts(&host).is_empty());
+
+    let reveal = format!("{}/tmp/report.pdf", crate::popovers::toast::REVEAL_ACTION);
+    host.dispatch(Action::PushToast {
+        window: window.clone(),
+        toast: crate::popovers::toast::toast(
+            "Saved report.pdf",
+            ardia_state::windows::ToastKind::Info,
+            Some(&reveal),
+            ardia_state::store::now_ms(),
+        ),
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&crate::tests::support::chord("shift-cmd-c"));
+    visual.run_until_parked();
+    assert_eq!(toasts(&host).len(), 2);
+    let button = visual
+        .debug_bounds("toast-action")
+        .expect("the toast's button");
+    host.take_calls();
+    visual.simulate_click(button.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    assert!(
+        host.calls()
+            .contains(&crate::mock::HostCall::Reveal("/tmp/report.pdf".into()))
+    );
+    assert_eq!(toasts(&host).len(), 1);
+    assert_eq!(toasts(&host)[0].message, "Copied Current URL");
+}
+
+#[gpui::test]
+fn little_ardia_toast_rearms_expiry_from_first_paint(cx: &mut TestAppContext) {
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, false);
+    let window = handle
+        .read_with(cx, |view, _| view.window_id().clone())
+        .expect("open");
+    let created = ardia_state::store::now_ms() - 2_000;
+    let delayed = crate::popovers::toast::toast(
+        "Delayed toast",
+        ardia_state::windows::ToastKind::Info,
+        None,
+        created,
+    );
+    let delayed_id = delayed.id;
+    host.dispatch(Action::PushToast {
+        window: window.clone(),
+        toast: delayed,
+    });
+    let visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1_000));
+    visual.run_until_parked();
+    let live = host
+        .store()
+        .snapshot()
+        .window(window.as_str())
+        .expect("window")
+        .chrome
+        .toasts
+        .iter()
+        .any(|toast| toast.id == delayed_id);
+    assert!(live, "first paint should rearm the full toast lifetime");
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::popovers::toast::TOAST_MS as u64,
+        ));
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::popovers::toast_motion::LEAVE_MS as u64 + 100,
+        ));
+    visual.run_until_parked();
+    assert!(
+        host.store()
+            .snapshot()
+            .window(window.as_str())
+            .expect("window")
+            .chrome
+            .toasts
+            .is_empty()
+    );
+}
+
+#[gpui::test]
 fn escape_from_the_page_counts_a_page_close(cx: &mut TestAppContext) {
     let sharing = sharing_on("little-escape-page");
     let host = MockUiHost::fresh();
     let (handle, tab) = little_ardia(cx, &host, true);
-    cx.simulate_keystrokes(handle.into(), "cmd-l");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-l"));
     cx.run_until_parked();
     cx.simulate_keystrokes(handle.into(), "escape");
     cx.run_until_parked();
@@ -173,7 +321,7 @@ fn a_little_ardia_fitted_below_its_saved_size_is_counted(cx: &mut TestAppContext
 fn a_press_on_the_bar_leaves_keyboard_focus_on_the_page(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
     let (handle, tab) = little_ardia(cx, &host, true);
-    cx.simulate_keystrokes(handle.into(), "cmd-l");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-l"));
     cx.run_until_parked();
     cx.simulate_keystrokes(handle.into(), "escape");
     cx.run_until_parked();
@@ -461,5 +609,94 @@ fn clicking_calc_and_command_rows_in_little_ardias_dropdown_uses_panel_outcomes(
             .into_iter()
             .any(|call| matches!(call, crate::mock::HostCall::Navigate { .. })),
         "clicking a command row does not navigate"
+    );
+}
+
+#[gpui::test]
+fn little_ardia_toast_reflow_slides_upper_toast_down_on_stepped_clock(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_secs(2));
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, false);
+    let window = handle
+        .read_with(cx, |view, _| view.window_id().clone())
+        .expect("open");
+    let now_ms = crate::sidebar::motion_clock::now_ms();
+    let first = crate::popovers::toast::toast(
+        "First toast",
+        ardia_state::windows::ToastKind::Info,
+        None,
+        now_ms,
+    );
+    let second = crate::popovers::toast::toast(
+        "Second toast",
+        ardia_state::windows::ToastKind::Info,
+        None,
+        now_ms,
+    );
+    let second_id = second.id;
+    host.dispatch(Action::PushToast {
+        window: window.clone(),
+        toast: first,
+    });
+    host.dispatch(Action::PushToast {
+        window: window.clone(),
+        toast: second,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    let upper_before = visual
+        .debug_bounds("toast-slot:0")
+        .expect("upper toast slot")
+        .origin
+        .y;
+    let lower_before = visual
+        .debug_bounds("toast-slot:1")
+        .expect("lower toast slot")
+        .origin
+        .y;
+    assert!(
+        upper_before < lower_before,
+        "first toast sits above second toast"
+    );
+    host.dispatch(Action::DismissToast {
+        window,
+        id: second_id,
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    let start_y = visual
+        .debug_bounds("toast-slot:0")
+        .expect("surviving toast slot at slide start")
+        .origin
+        .y;
+    assert!(
+        (start_y - upper_before).abs() < gpui::px(0.5),
+        "surviving upper toast should start at its old position ({upper_before:?}), not jump to {start_y:?}"
+    );
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(100));
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    let mid_y = visual
+        .debug_bounds("toast-slot:0")
+        .expect("surviving toast slot mid-slide")
+        .origin
+        .y;
+    assert!(
+        mid_y > upper_before && mid_y < lower_before,
+        "surviving upper toast should slide down toward bottom ({upper_before:?} < {mid_y:?} < {lower_before:?})"
+    );
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(250));
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    let settled_y = visual
+        .debug_bounds("toast-slot:0")
+        .expect("surviving toast slot settled")
+        .origin
+        .y;
+    assert!(
+        (settled_y - lower_before).abs() < gpui::px(0.5),
+        "surviving upper toast should settle at bottom slot ({lower_before:?}), got {settled_y:?}"
     );
 }

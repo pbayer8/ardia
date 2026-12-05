@@ -14,10 +14,10 @@ of scope creep and don't be scared to push back.
 
 ## Budget
 
-- Default: 3 rounds total. Round 1 is full. Later rounds check only
+- Default: 2 rounds total. Round 1 is full. Later rounds check only
   changed code and open findings.
-- Extend to 5 only for security, permissions, auth, data loss, or
-  state/concurrency, while a blocker or should stays open with evidence. Or when
+- Extend to 3 only for security, permissions, auth, data loss, or
+  state/concurrency, while a blocker stays open with a repro. Or when
   the user asks.
 - Stop early if a round returns only nits. Declined nits and comment,
   doc, or format-only fixes need no new round.
@@ -68,7 +68,7 @@ Review only. Do not edit, commit, push, comment on PRs, or start subagents.
 Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <results>
 See: git diff <base> [-- <paths>]; git status --short (read untracked).
 Read surrounding code. Find bugs, broken callers, mismatch with intent.
-For a bug fix: say why the bug happened, why tests/review missed it, and search the repo for the same kind of bug elsewhere; report each similar instance you can confirm as a finding with file:line.
+For a bug fix: say why the bug happened, why tests/review missed it, and search the repo for the same kind of bug elsewhere; report each similar instance outside the changed code path as a nit with file:line (it becomes a follow-up issue, not part of this change).
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,
 tests, or guards the intent does not need. Other paths, rare cases, small
 perf, extra compat: nits.
@@ -88,10 +88,12 @@ small cost is a nit, whatever label it came with.
   that fails without the fix, if intent needs it.
 - Disagree: say why, with evidence (file:line, test, output).
 - Out of scope or nit: decline in one line. List as follow-up.
-- Similar bugs Sol found elsewhere: reproduce each, then fix it (here or in its own PR); never just list it.
+- Similar bugs Sol found elsewhere: reproduce each, then file it as its own issue (fix it here only when it is the same code path); never just list it.
+- Hardening for paths, platforms, or states the intent doesn't cover (new retry budgets, timeouts, caches, mirrored state) is a nit, whatever its label: decline it and file a follow-up if it is real.
 
 Update the ledger. Re-run checks and `git diff --shortstat <base>`. If
-review grew the diff, cut first. Do not agree just to end the loop.
+review grew the diff, cut first; past ~3× the round 1 diff, stop the loop and
+simplify or split before another round. Do not agree just to end the loop.
 
 ## 4. Next round
 

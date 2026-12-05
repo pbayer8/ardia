@@ -59,6 +59,15 @@ pub fn keys_held(binding: Modifiers, control: bool, command: bool, option: bool)
     (binding.control && control) || (binding.command && command) || (binding.option && option)
 }
 
+pub fn keys_held_in(
+    platform: ardia_state::shortcuts::Platform,
+    binding: Modifiers,
+    pressed: &gpui::Modifiers,
+) -> bool {
+    let pressed = crate::keybindings::pressed_modifiers_on(platform, pressed);
+    keys_held(binding, pressed.control, pressed.command, pressed.option)
+}
+
 pub fn shot_height() -> f32 {
     (CARD / SHOT_ASPECT).round()
 }
@@ -167,7 +176,7 @@ fn switchable(state: &BrowserState, window: &BrowserWindow, tab: &Tab) -> bool {
     tab.window_id == window.id
         && tab.profile_id == window.profile_id
         && !tab.page.is_asleep()
-        && !ardia_state::pin_share::is_page_unloaded(state, &tab.id)
+        && !ardia_state::pin_share::is_unloaded_pin(state, &tab.id)
         && super::model::has_sidebar_row(state, tab)
 }
 
@@ -380,15 +389,8 @@ pub fn in_order_tab_ids(state: &BrowserState, window: &str) -> Vec<TabId> {
 }
 
 pub fn step_from(ids: &[TabId], from: Option<&TabId>, delta: i32) -> usize {
-    let n = ids.len() as i64;
-    if n == 0 {
-        return 0;
-    }
-    match from.and_then(|f| ids.iter().position(|id| id == f)) {
-        Some(at) => (at as i64 + i64::from(delta)).rem_euclid(n) as usize,
-        None if delta > 0 => 0,
-        None => (n - 1) as usize,
-    }
+    let at = from.and_then(|f| ids.iter().position(|id| id == f));
+    crate::primitives::list::wrapped_step(at, ids.len(), delta).unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -400,7 +402,7 @@ pub struct Switcher {
     pub offset: f32,
     pub hovered: Option<usize>,
     pub pointer_moved: bool,
-    pub shown_counted: bool,
+    pub drawn: bool,
     pub revealed: Option<(usize, f32)>,
     pub wheeled: bool,
     pub pictured: Option<HashSet<TabId>>,
@@ -437,6 +439,38 @@ impl Switcher {
         } else {
             n * CARD + (n - 1.0).max(0.0) * GAP
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitcherSlice {
+    pub range: std::ops::Range<usize>,
+    pub leading: f32,
+    pub trailing: f32,
+}
+
+pub fn visible_slice(
+    count: usize,
+    offset: f32,
+    viewport: f32,
+    stride: f32,
+    gap: f32,
+) -> SwitcherSlice {
+    let range = pictured_range(count, offset, viewport, stride);
+    let leading = if range.start > 0 {
+        (range.start as f32 * stride - gap).max(0.0)
+    } else {
+        0.0
+    };
+    let trailing = if range.end < count {
+        ((count - range.end) as f32 * stride - gap).max(0.0)
+    } else {
+        0.0
+    };
+    SwitcherSlice {
+        range,
+        leading,
+        trailing,
     }
 }
 
@@ -551,7 +585,7 @@ pub fn row_to_close(window: &str, now: Instant) -> Option<TabId> {
     SWITCHERS.with(|s| {
         let s = s.borrow();
         let open = s.get(window)?;
-        if !open.visible(now) {
+        if !open.drawn {
             return None;
         }
         open.chosen(now).cloned()
@@ -650,12 +684,27 @@ pub fn is_open(window: &str) -> bool {
     SWITCHERS.with(|s| s.borrow().contains_key(window))
 }
 
-pub fn panel_showing(window: &str) -> bool {
-    SWITCHERS.with(|s| {
-        s.borrow()
-            .get(window)
-            .is_some_and(|open| open.visible(Instant::now()))
-    })
+fn panel_drawn(window: &str) -> bool {
+    SWITCHERS.with(|s| s.borrow().get(window).is_some_and(|open| open.drawn))
+}
+
+pub fn press_catcher(window: &str) -> AnyElement {
+    let key = window.to_owned();
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window: &mut Window, _: &mut App| {
+            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, window, _| {
+                if phase == gpui::DispatchPhase::Capture && is_open(&key) && !panel_drawn(&key) {
+                    cancel(&key);
+                    ardia_telemetry::counts::count("tab_switcher_dismissed_by_click");
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+    .into_any_element()
 }
 
 pub enum Step {
@@ -742,7 +791,7 @@ pub fn step(state: &BrowserState, window: &str, backward: bool, now: Instant) ->
                 offset: f32::NAN,
                 hovered: None,
                 pointer_moved: false,
-                shown_counted: false,
+                drawn: false,
                 revealed: None,
                 wheeled: false,
                 pictured: None,
@@ -782,7 +831,7 @@ pub fn commit(state: &BrowserState, window: &str, index: Option<usize>) -> Optio
     let now = Instant::now();
     let open = SWITCHERS.with(|s| s.borrow_mut().remove(window))?;
     close_key_up(window);
-    if !open.visible(now) && open.view != TabSwitcherView::None {
+    if !open.drawn && open.view != TabSwitcherView::None {
         ardia_telemetry::counts::count("tab_switcher_quick_switches");
     }
     let id = match index {
@@ -948,12 +997,6 @@ impl Element for Watcher {
             )
         });
         listen_for_keys(_cx);
-        let key = self.window.clone();
-        window.on_key_event(move |event: &gpui::KeyUpEvent, _, _, _| {
-            if event.keystroke.key == "w" {
-                close_key_up(&key);
-            }
-        });
     }
 }
 
@@ -1096,8 +1139,10 @@ fn card(
     let emit = c.emit.clone();
     let key = c.window.id.as_str().to_owned();
     let state_key = key.clone();
+    let debug_id = tab.id.clone();
     div()
         .id(SharedString::from(format!("switcher-card:{}", tab.id)))
+        .debug_selector(move || format!("switcher-card:{debug_id}"))
         .flex_none()
         .w(px(CARD))
         .p(px(CARD_INSET))
@@ -1182,8 +1227,10 @@ fn list_row(c: &Chrome, tab: &Tab, pick: Pick, colors: &SwitcherColors) -> AnyEl
     let emit = c.emit.clone();
     let key = c.window.id.as_str().to_owned();
     let state_key = key.clone();
+    let debug_id = tab.id.clone();
     div()
         .id(SharedString::from(format!("switcher-row:{}", tab.id)))
+        .debug_selector(move || format!("switcher-row:{debug_id}"))
         .h(px(LIST_ROW))
         .px(px(LIST_INSET))
         .rounded(px(CARD_RADIUS))
@@ -1267,10 +1314,10 @@ pub fn overlay(c: &Chrome) -> Option<AnyElement> {
         return Some(div().child(watcher).children(sweep).into_any_element());
     }
     let overflows = size.count < open.ids.len();
-    if !open.shown_counted {
+    if !open.drawn {
         SWITCHERS.with(|s| {
             if let Some(shown) = s.borrow_mut().get_mut(&key) {
-                shown.shown_counted = true;
+                shown.drawn = true;
             }
         });
         if let Some(field) = shown_field(open.view) {
@@ -1303,32 +1350,56 @@ pub fn overlay(c: &Chrome) -> Option<AnyElement> {
             }
         });
     }
+    let slice = visible_slice(
+        open.ids.len(),
+        offset,
+        size.viewport,
+        stride,
+        if list { 0.0 } else { GAP },
+    );
     let asked: &[TabId] = if list {
         &[]
     } else {
-        &open.ids[pictured_range(open.ids.len(), offset, size.viewport, stride)]
+        &open.ids[slice.range.clone()]
     };
     let pictures = pictures_for(c, asked);
     note_late_pictures(&key, asked, pictures.keys().cloned());
-    let items: Vec<AnyElement> = open
-        .ids
-        .iter()
-        .enumerate()
-        .filter_map(|(i, id)| {
-            let tab = c.state.tab(id.as_str())?;
-            let focused = i == open.index;
-            let pick = Pick {
-                index: i,
-                focused,
-                overflows,
-            };
-            Some(if list {
-                list_row(c, tab, pick, &colors)
-            } else {
-                card(c, tab, pick, &colors, pictures.get(id).cloned())
-            })
-        })
-        .collect();
+    let mut items: Vec<AnyElement> = Vec::with_capacity(slice.range.len() + 2);
+    if slice.leading > 0.0 {
+        items.push(
+            div()
+                .flex_none()
+                .when(list, |this| this.h(px(slice.leading)))
+                .when(!list, |this| this.w(px(slice.leading)))
+                .into_any_element(),
+        );
+    }
+    for i in slice.range.clone() {
+        let id = &open.ids[i];
+        let Some(tab) = c.state.tab(id.as_str()) else {
+            continue;
+        };
+        let focused = i == open.index;
+        let pick = Pick {
+            index: i,
+            focused,
+            overflows,
+        };
+        items.push(if list {
+            list_row(c, tab, pick, &colors)
+        } else {
+            card(c, tab, pick, &colors, pictures.get(id).cloned())
+        });
+    }
+    if slice.trailing > 0.0 {
+        items.push(
+            div()
+                .flex_none()
+                .when(list, |this| this.h(px(slice.trailing)))
+                .when(!list, |this| this.w(px(slice.trailing)))
+                .into_any_element(),
+        );
+    }
     let strip = div()
         .absolute()
         .when(list, |this| this.left_0().right_0().top(px(-offset)))
@@ -1351,6 +1422,7 @@ pub fn overlay(c: &Chrome) -> Option<AnyElement> {
             .border(px(0.5))
             .border_color(c.p.popover_border)
             .shadow(vec![shadow(gpui::black().opacity(0.45), 14.0, 32.0)])
+            .child(crate::content::web_slot::page_hole(PANEL_RADIUS))
             .occlude()
             .on_mouse_down_out({
                 let key = key.clone();
@@ -1387,6 +1459,35 @@ pub fn overlay(c: &Chrome) -> Option<AnyElement> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ctrl_tab_switcher_stays_held_through_shift_on_windows_and_linux() {
+        use ardia_state::shortcuts::Platform;
+        let binding = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..gpui::Modifiers::none()
+        };
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(keys_held_in(platform, binding, &ctrl_shift), "{platform:?}");
+            assert!(!keys_held_in(platform, binding, &gpui::Modifiers::shift()));
+            assert!(!keys_held_in(
+                platform,
+                binding,
+                &gpui::Modifiers::command()
+            ));
+        }
+        let mac_control = Modifiers {
+            control: true,
+            ..Modifiers::NONE
+        };
+        assert!(keys_held_in(Platform::Mac, mac_control, &ctrl_shift));
+        assert!(!keys_held_in(Platform::Mac, binding, &ctrl_shift));
+    }
+
     use super::*;
     use ardia_state::actions::NewTab;
     use ardia_state::ids::{IdGen, WindowId};
@@ -1462,6 +1563,60 @@ mod tests {
         assert_eq!(pictured_range(4, 0.0, viewport, stride), 0..4);
         assert_eq!(pictured_range(0, 0.0, viewport, stride), 0..0);
         assert_eq!(pictured_range(30, f32::NAN, viewport, stride), 0..9);
+    }
+
+    #[test]
+    fn visible_slice_spacers_preserve_exact_item_positions_and_content_size() {
+        let count = 400usize;
+        let card_stride = CARD + GAP;
+        let card_viewport = 7.0 * CARD + 6.0 * GAP;
+        let card_total = count as f32 * CARD + (count - 1) as f32 * GAP;
+        for offset in [
+            0.0,
+            card_stride * 1.5,
+            card_stride * 100.0,
+            card_stride * 200.0 + 37.0,
+            card_total - card_viewport,
+        ] {
+            let s = visible_slice(count, offset, card_viewport, card_stride, GAP);
+            assert!(s.range.len() <= MAX_CARDS + 2 * PICTURE_LOOK_AHEAD + 2);
+            let first_x = if s.leading > 0.0 {
+                s.leading + GAP
+            } else {
+                0.0
+            };
+            assert!((first_x - s.range.start as f32 * card_stride).abs() < 1e-3);
+            let rendered_span =
+                s.range.len() as f32 * CARD + s.range.len().saturating_sub(1) as f32 * GAP;
+            let total = first_x
+                + rendered_span
+                + if s.trailing > 0.0 {
+                    GAP + s.trailing
+                } else {
+                    0.0
+                };
+            assert!((total - card_total).abs() < 1e-2);
+        }
+
+        let list_viewport = LIST_MAX_ROWS as f32 * LIST_ROW;
+        let list_total = count as f32 * LIST_ROW;
+        for offset in [0.0, LIST_ROW * 50.0 + 13.0, list_total - list_viewport] {
+            let s = visible_slice(count, offset, list_viewport, LIST_ROW, 0.0);
+            assert!(s.range.len() <= LIST_MAX_ROWS + 2 * PICTURE_LOOK_AHEAD + 2);
+            assert!((s.leading - s.range.start as f32 * LIST_ROW).abs() < 1e-3);
+            let total = s.leading + s.range.len() as f32 * LIST_ROW + s.trailing;
+            assert!((total - list_total).abs() < 1e-2);
+        }
+
+        let small = visible_slice(4, 0.0, card_viewport, card_stride, GAP);
+        assert_eq!(small.range, 0..4);
+        assert_eq!(small.leading, 0.0);
+        assert_eq!(small.trailing, 0.0);
+
+        let empty = visible_slice(0, 0.0, card_viewport, card_stride, GAP);
+        assert_eq!(empty.range, 0..0);
+        assert_eq!(empty.leading, 0.0);
+        assert_eq!(empty.trailing, 0.0);
     }
 
     #[test]

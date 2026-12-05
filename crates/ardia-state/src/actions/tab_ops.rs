@@ -7,6 +7,9 @@ impl Tx<'_> {
         spec: NewTab,
     ) -> Result<TabId, ActionError> {
         let w = self.require_window(window)?;
+        if !w.kind.has_tabs() {
+            return Err(ActionError::Invalid("this window doesn't hold tabs"));
+        }
         if spec
             .require_profile
             .as_ref()
@@ -56,6 +59,9 @@ impl Tx<'_> {
         if spec.pin.is_some() {
             tab.pin = spec.pin;
         }
+        if profile.is_incognito() {
+            tab.pin = None;
+        }
         if tab.pin.is_some() && tab.pinned_url.is_none() {
             tab.pinned_url = Some(tab.url.clone()).filter(|u| !u.is_empty());
         }
@@ -95,7 +101,7 @@ impl Tx<'_> {
             });
         self.insert_tab_at(tab, index);
         if let Some(opener) = opener {
-            self.group_with_opener(&id, &opener, spec.background);
+            self.group_with_opener(&id, &opener, spec.background && !spec.opens_split);
         }
         self.reorder_window(window);
         if !spec.background {
@@ -254,7 +260,7 @@ impl Tx<'_> {
                 .counts
                 .push(("focused_tab_activation_profile_updates", 1));
         }
-        if let Some(w) = self.window_mut(&tab.window_id) {
+        if let Some(w) = self.window_mut_with(&tab.window_id, Topics::WINDOWS, !leaving) {
             if kind != Some(WindowKind::Incognito) {
                 w.profile_id = tab.profile_id.clone();
             }
@@ -308,6 +314,9 @@ impl Tx<'_> {
     ) -> Result<(), ActionError> {
         let tab = self.require_listed_tab(id)?;
         let target = self.require_window(window)?;
+        if !target.kind.has_tabs() {
+            return Err(ActionError::Invalid("this window doesn't hold tabs"));
+        }
         if target.kind == WindowKind::Incognito && !tab.profile_id.is_incognito()
             || (tab.profile_id.is_incognito() && target.id != tab.window_id)
         {
@@ -722,8 +731,9 @@ impl Tx<'_> {
     pub(super) fn update_page(
         &mut self,
         id: &TabId,
-        update: PageUpdate,
+        mut update: PageUpdate,
     ) -> Result<(), ActionError> {
+        update.url = update.url.map(crate::tabs::app_new_tab_address);
         let tab = self.require_tab(id)?;
         let filled_blank_little = tab.url.is_empty()
             && update.url.as_deref().is_some_and(|u| !u.is_empty())
@@ -1028,37 +1038,40 @@ impl Tx<'_> {
         owners
     }
 
-    fn row_entry(&self, id: &TabId) -> NumberedEntry {
-        match self.s.split_of(id.as_str()) {
+    fn row_entry_with(&self, id: &TabId, split_of_tab: &HashMap<TabId, SplitId>) -> NumberedEntry {
+        match split_of_tab.get(id) {
             Some(split) if crate::tidy::split_row_panes(self.s, id).contains(id) => {
-                NumberedEntry::Split(split.id.clone(), id.clone())
+                NumberedEntry::Split(split.clone(), id.clone())
             }
             _ => NumberedEntry::Tab(id.clone()),
         }
     }
 
-    fn group_entries(&self, group: &GroupId) -> Vec<NumberedEntry> {
+    fn group_entries(
+        &self,
+        group: &GroupId,
+        children_of: &HashMap<&GroupId, Vec<&TabGroup>>,
+        split_of_tab: &HashMap<TabId, SplitId>,
+    ) -> Vec<NumberedEntry> {
         let Some(g) = self.s.groups.get(group) else {
             return Vec::new();
         };
         let mut child_of: HashMap<&TabId, &GroupId> = HashMap::new();
-        for child in self
-            .s
-            .groups
-            .values()
-            .filter(|c| c.parent_id.as_ref() == Some(group))
-        {
-            for id in &child.tab_ids {
-                child_of.insert(id, &child.id);
+        if let Some(children) = children_of.get(group) {
+            for child in children {
+                for id in &child.tab_ids {
+                    child_of.insert(id, &child.id);
+                }
             }
         }
         let mut out: Vec<NumberedEntry> = Vec::new();
+        let mut seen: HashSet<NumberedEntryKey> = HashSet::new();
         for id in &g.tab_ids {
             let entry = match child_of.get(id) {
                 Some(child) => NumberedEntry::Group((*child).clone()),
-                None => self.row_entry(id),
+                None => self.row_entry_with(id, split_of_tab),
             };
-            if !out.iter().any(|e| e.same(&entry)) {
+            if seen.insert(entry.key()) {
                 out.push(entry);
             }
         }
@@ -1092,10 +1105,25 @@ impl Tx<'_> {
             return Vec::new();
         };
         let active = w.active_tab().cloned();
+        let group_index = groups::group_index_arc(&self.s.groups);
+        let mut split_of_tab: HashMap<TabId, SplitId> = HashMap::new();
+        for split in self.s.splits.values() {
+            if &split.window_id == window {
+                for pane in split.tab_ids() {
+                    split_of_tab.insert(pane, split.id.clone());
+                }
+            }
+        }
+        let mut children_of: HashMap<&GroupId, Vec<&TabGroup>> = HashMap::new();
+        for group in self.s.groups.values() {
+            if let Some(parent) = &group.parent_id {
+                children_of.entry(parent).or_default().push(group);
+            }
+        }
         let mut tiles: Vec<TabId> = Vec::new();
         let mut pinned: Vec<NumberedEntry> = Vec::new();
         let mut list: Vec<NumberedEntry> = Vec::new();
-        let mut seen: Vec<NumberedEntry> = Vec::new();
+        let mut seen: HashSet<NumberedEntryKey> = HashSet::new();
         for tab in self.s.view_tabs(window.as_str(), None) {
             if (tab.live_item.is_some() && tab.pin.is_none()) || self.s.hidden_empty_card(tab) {
                 continue;
@@ -1104,24 +1132,27 @@ impl Tx<'_> {
                 if pin.is_tile() {
                     tiles.push(tab.id.clone());
                 } else {
-                    let entry = self.row_entry(&tab.id);
-                    if !seen.iter().any(|e| e.same(&entry)) {
-                        seen.push(entry.clone());
+                    let entry = self.row_entry_with(&tab.id, &split_of_tab);
+                    if seen.insert(entry.key()) {
                         pinned.push(entry);
                     }
                 }
                 continue;
             }
-            let root = groups::innermost_group_of(&self.s.groups, tab.id.as_str())
-                .and_then(|g| groups::root(&self.s.groups, g.as_str()));
+            let root = group_index.innermost.get(tab.id.as_str()).and_then(|g| {
+                match self.s.groups.get(g) {
+                    Some(group) if group.parent_id.is_none() => Some(g.clone()),
+                    Some(_) => groups::root(&self.s.groups, g.as_str()),
+                    None => None,
+                }
+            });
             let entry = match &root {
                 Some(g) => NumberedEntry::Group(g.clone()),
-                None => self.row_entry(&tab.id),
+                None => self.row_entry_with(&tab.id, &split_of_tab),
             };
-            if seen.iter().any(|e| e.same(&entry)) {
+            if !seen.insert(entry.key()) {
                 continue;
             }
-            seen.push(entry.clone());
             if root
                 .as_ref()
                 .and_then(|g| self.s.groups.get(g))
@@ -1134,7 +1165,14 @@ impl Tx<'_> {
         }
         let mut out = tiles;
         for entry in pinned.iter().chain(list.iter()) {
-            self.numbered_row(entry, active.as_ref(), eligible, &mut out);
+            self.numbered_row(
+                entry,
+                active.as_ref(),
+                eligible,
+                &children_of,
+                &split_of_tab,
+                &mut out,
+            );
         }
         out
     }
@@ -1155,6 +1193,8 @@ impl Tx<'_> {
         entry: &NumberedEntry,
         active: Option<&TabId>,
         eligible: &dyn Fn(&Tab) -> bool,
+        children_of: &HashMap<&GroupId, Vec<&TabGroup>>,
+        split_of_tab: &HashMap<TabId, SplitId>,
         out: &mut Vec<TabId>,
     ) {
         match entry {
@@ -1171,10 +1211,10 @@ impl Tx<'_> {
                 let Some(group) = self.s.groups.get(g) else {
                     return;
                 };
-                let entries = self.group_entries(g);
+                let entries = self.group_entries(g, children_of, split_of_tab);
                 if !group.collapsed {
                     for e in &entries {
-                        self.numbered_row(e, active, eligible, out);
+                        self.numbered_row(e, active, eligible, children_of, split_of_tab, out);
                     }
                     return;
                 }
@@ -1204,7 +1244,7 @@ impl Tx<'_> {
                 };
                 out.extend(header);
                 for e in kept {
-                    self.numbered_row(e, active, eligible, out);
+                    self.numbered_row(e, active, eligible, children_of, split_of_tab, out);
                 }
             }
         }
@@ -1234,11 +1274,14 @@ impl Tx<'_> {
                     .map(|t| t.id.clone())
             })
         };
-        let mut stops: Vec<TabId> = Vec::new();
+        let mut stops: Vec<TabId> = Vec::with_capacity(rows.len());
+        let mut stops_seen: HashSet<TabId> = HashSet::with_capacity(rows.len());
         let mut groups_seen: HashSet<&GroupId> = HashSet::new();
         for id in &rows {
             let Some(owner) = owners.get(id) else {
-                push_unique(&mut stops, id);
+                if stops_seen.insert(id.clone()) {
+                    stops.push(id.clone());
+                }
                 continue;
             };
             if !groups_seen.insert(owner) {
@@ -1248,8 +1291,10 @@ impl Tx<'_> {
                 .clone()
                 .filter(|a| owners.get(a) == Some(owner))
                 .or_else(|| newest(owner));
-            if let Some(stop) = stop {
-                push_unique(&mut stops, &stop);
+            if let Some(stop) = stop
+                && stops_seen.insert(stop.clone())
+            {
+                stops.push(stop);
             }
         }
         if stops.is_empty() {
@@ -1304,13 +1349,19 @@ enum NumberedEntry {
     Group(GroupId),
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NumberedEntryKey {
+    Tab(TabId),
+    Split(SplitId),
+    Group(GroupId),
+}
+
 impl NumberedEntry {
-    fn same(&self, other: &NumberedEntry) -> bool {
-        match (self, other) {
-            (NumberedEntry::Tab(a), NumberedEntry::Tab(b)) => a == b,
-            (NumberedEntry::Split(a, _), NumberedEntry::Split(b, _)) => a == b,
-            (NumberedEntry::Group(a), NumberedEntry::Group(b)) => a == b,
-            _ => false,
+    fn key(&self) -> NumberedEntryKey {
+        match self {
+            NumberedEntry::Tab(id) => NumberedEntryKey::Tab(id.clone()),
+            NumberedEntry::Split(id, _) => NumberedEntryKey::Split(id.clone()),
+            NumberedEntry::Group(id) => NumberedEntryKey::Group(id.clone()),
         }
     }
 }

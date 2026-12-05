@@ -18,3 +18,16 @@ export function pasteTap(pasted: string | null | undefined, opensAddress: (text:
   if (!text) return { go: null, count: "paste_and_go_unread" };
   return { go: text, count: opensAddress(text) ? "paste_and_go_links" : "paste_and_go_texts" };
 }
+
+export function canCompleteCurrentTabPaste(
+  startedTab: { id: string; isPrivate: boolean } | null | undefined,
+  currentTab: { id: string; isPrivate: boolean } | null | undefined,
+  startedIncognito: boolean,
+  currentIncognito: boolean,
+): boolean {
+  const startedPrivate = startedIncognito || Boolean(startedTab?.isPrivate);
+  if (startedPrivate && !currentIncognito) return false;
+  if (startedTab && !currentTab) return false;
+  if (startedPrivate && currentTab && !currentTab.isPrivate) return false;
+  return true;
+}

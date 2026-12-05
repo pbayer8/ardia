@@ -66,6 +66,11 @@ class PhoneBrowsingSource(
         if (!inbox.remove(HistoryRemoval(profileSyncId, urls))) throw java.io.IOException("couldn't keep the history the Mac removed")
     }
 
+    fun profileOf(tabId: String): com.ardia.sync.TabProfile? = runCatching {
+        ready()
+        query("SELECT profileSyncId FROM tabs WHERE id = ?", listOf(tabId))?.firstOrNull()?.let { row -> com.ardia.sync.TabProfile(row.firstOrNull() as? String) }
+    }.getOrNull()
+
     override fun receive(tabs: List<ReceivedTab>): Boolean = ready().let { _ -> inbox.receive(tabs.filter { isSyncable(it.url) }) }
 
     private val session = ThreadLocal<BrowserQuery?>()

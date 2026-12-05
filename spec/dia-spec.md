@@ -96,7 +96,11 @@ Measured materials (our own non-activating panels over solid backdrops; sRGB; ac
   `windowLayout.ts`, `components/window/cardFrame.ts`). A `borderlessMode` switch (off by default, synced) overrides the
   effective inset to 0 and leaves `pageFrame` saved. Issue #999 adds two off-by-default synced flags
   (`pageFrameZeroInFullScreen`, `pageFrameZeroWhenTabsHidden`): the first drops the effective inset to 0 in macOS full
-  screen; the second only when full screen and Auto-Hide Tabs are both on (`pageFrameInsetOf`); borderless wins over both.
+  screen while the menu bar isn't shown over the window, so pointing at the top edge or setting the menu bar to never
+  hide brings the frame back (#4778); the second drops it when full screen and Auto-Hide Tabs are both on, menu bar or
+  not (`page_frame_inset` in `crates/ardia-theme/src/layout.rs`); borderless wins over both. The Mac app reads `NSMenu.menuBarVisible()` for a window on the
+  active Space whose screen holds the pointer (or has a camera housing), or sees the window span its screen and stop below the menu bar (never hide;
+  the camera housing's safe area doesn't count), again on HIToolbox's menu bar shown and hidden events and on Space changes (`full_screen_menu_bar.rs`).
   Otherwise the slider still applies. The inset applies at the window's edges, below the top strip's
   sides, in Little Ardia below its bar, and to the floating sidebar (the peek), which sits `max(1, frame)` from the window's left, top and bottom, so it lines up with the card at every frame and keeps 1 pt off the edges at 0 (#3381);
   split panes and the extension side panel sit `max(frame, 2)` apart, so two panes still read as two edge to edge.
@@ -382,7 +386,7 @@ recording: of three unpinned tabs, the two unselected close and the selected one
   `checkmark.circle.fill`, as Dia's do. Both icons animate after Dia's `ToastLinkCopiedIconView` and
   `ToastTabCreatedIconView` (`popovers/toast_motion.rs`), timed from the first visible frame. Every frame shows parts
   of the real SF Symbol raster, clipped or scaled, never a redrawn copy, so the last moving frame is the resting glyph
-  pixel for pixel (`crates/ardia-app/tests/toast_icons.rs`, at 1x and 2x, light and dark, interface scales 0.8 to
+  pixel for pixel (`crates/ardia-app/tests/macos_integration/toast_icons.rs`, at 1x and 2x, light and dark, interface scales 0.8 to
   1.5, with the icon on a half point). The icon paints its own raster through clips (`IconElement::in_pieces`), so
   the pieces share the resting glyph's exact placement:
   - Copied: the filled circle (`circle.fill`) grows from a dot at 180 ms over 160 ms (quadratic ease-out, no

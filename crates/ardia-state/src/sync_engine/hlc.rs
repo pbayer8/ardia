@@ -34,8 +34,8 @@ fn parse36(text: &str) -> u64 {
 pub fn format_hlc(wall: Millis, counter: u64, device: &str) -> Hlc {
     format!(
         "{:0>w$}.{:0>c$}.{device}",
-        base36(wall.max(0) as u64),
-        base36(counter),
+        base36(wall.clamp(0, WALL_MAX as Millis) as u64),
+        base36(counter.min(COUNTER_MAX)),
         w = WALL_DIGITS,
         c = COUNTER_DIGITS
     )
@@ -230,5 +230,24 @@ mod tests {
         }
         let edited = ahead.at(past_the_last_wall());
         assert!(is_hlc(&edited), "{edited} can't be read back");
+    }
+
+    #[test]
+    fn every_formatted_stamp_reads_back() {
+        for (wall, counter) in [
+            (past_the_last_wall(), 0),
+            (i64::MAX, 0),
+            (-5, 0),
+            (fixed(), COUNTER_MAX + 1),
+            (fixed(), u64::MAX),
+        ] {
+            let h = format_hlc(wall, counter, "D");
+            assert!(is_hlc(&h), "{h} can't be read back");
+        }
+        assert_eq!(
+            format_hlc(past_the_last_wall(), u64::MAX, "D"),
+            format_hlc(last_wall(), COUNTER_MAX, "D")
+        );
+        assert_eq!(format_hlc(-5, 0, "D"), format_hlc(0, 0, "D"));
     }
 }

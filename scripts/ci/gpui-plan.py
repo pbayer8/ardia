@@ -6,31 +6,43 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-FULL = ("Cargo.toml", "Cargo.lock", "*/Cargo.toml", "*/Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml",
-        "third_party/*", ".github/workflows/*", "scripts/ci/gpui-*", "scripts/gpui-checks.sh")
-BUNDLE = ("Cargo.toml", "Cargo.lock", "*/Cargo.toml", "*/Cargo.lock", "third_party/gpui/*", "scripts/build-gpui-macos*",
-          "scripts/release/gpui-*", "resources/*", "*/resources/*", "*/icons/*", "*.icns",
-          "*.xcassets/*")
-MAC_ONLY = ("crates/ardia-app/src/webkit/*", "crates/ardia-app/swift/*", "*.mm", "*.swift",
-            "*_macos.rs", "scripts/build-gpui-macos*")
-PORTABLE = {
-    "state": ("ardia-state",),
-    "support": ("ardia-engine", "ardia-profile", "ardia-telemetry", "ardia-theme"),
-    "ui": ("ardia-ui",),
-}
-NATIVE = {
-    "app-unit": ("ardia-app",),
-    "app-race-1": ("ardia-app",),
-    "app-race-2": ("ardia-app",),
-    "app-race-3": ("ardia-app",),
-    "app-race-4": ("ardia-app",),
-    "app-integration-1": ("ardia-app",),
-    "app-integration-2": ("ardia-app",),
-    "app-integration-3": ("ardia-app",),
-    "ui-native": ("ardia-ui",),
-    "support-native": PORTABLE["support"] + PORTABLE["state"] + ("ardia-app-host",),
-    "visual": ("ardia-ui",),
-}
+FULL = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "*/Cargo.toml",
+    "*/Cargo.lock",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "clippy.toml",
+    "third_party/*",
+    ".github/workflows/*",
+    ".github/actions/rust-*",
+    "scripts/ci/gpui-*",
+    "scripts/gpui-checks.sh",
+)
+BUNDLE = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "*/Cargo.toml",
+    "*/Cargo.lock",
+    "third_party/gpui/*",
+    "scripts/build-gpui-macos*",
+    "scripts/release/gpui-*",
+    "resources/*",
+    "*/resources/*",
+    "*/icons/*",
+    "*.icns",
+    "*.xcassets/*",
+)
+MAC_ONLY = (
+    "crates/ardia-app/src/webkit/*",
+    "crates/ardia-app/swift/*",
+    "crates/ardia-app/tests/macos_integration/*",
+    "*.mm",
+    "*.swift",
+    "*_macos.rs",
+    "scripts/build-gpui-macos*",
+)
 
 
 def cargo_packages():
@@ -67,36 +79,29 @@ def reverse_closure(packages, touched):
 
 def plan(packages, paths, full=False):
     touched = {package for package in packages if any(path.startswith(package + "/") for path in paths)}
-    if full or any(matches(path, FULL) or not any(path.startswith(owner + "/") for owner in packages)
-                   for path in paths):
+    if full or any(
+        matches(path, FULL) or not any(path.startswith(owner + "/") for owner in packages)
+        for path in paths
+    ):
         selected = set(packages)
     else:
         selected = reverse_closure(packages, touched)
     names = sorted(packages[path]["name"] for path in selected)
-    routed = {name for lanes in (NATIVE, PORTABLE) for members in lanes.values() for name in members}
-    if missing := set(names) - routed:
-        raise ValueError(f"GPUI test lanes are missing crates: {', '.join(sorted(missing))}")
-    portable = [{"lane": lane, "cache": lane, "crates": ",".join(p for p in names if p in members),
-                 "runner": "blacksmith-16vcpu-ubuntu-2404" if lane == "ui" else "blacksmith-4vcpu-ubuntu-2404"}
-                for lane, members in PORTABLE.items() if set(names) & set(members)]
-    native = [{"lane": lane, "cache": "app-unit" if lane.startswith("app-race-") else lane,
-               "crates": ",".join(p for p in names if p in members)}
-              for lane, members in NATIVE.items() if set(names) & set(members)]
-    if names:
-        native.append({"lane": "docs", "cache": "docs", "crates": ",".join(names)})
-    native.append({"lane": "attached", "cache": "attached", "crates": "gpui_platform"})
-    for job in native:
-        cores = 12 if job["lane"].startswith("app-") or job["lane"] == "visual" else 6
-        job["runner"] = f"blacksmith-{cores}vcpu-macos-27"
+    is_full = selected == set(packages)
     bundle = full or any(matches(path, BUNDLE) for path in paths)
+    desktop = full or not paths or not all(matches(path, MAC_ONLY) for path in paths)
+    macos_attached = full or not paths or any(
+        matches(path, FULL) or path.startswith("third_party/gpui/") for path in paths
+    )
     return {
-        "native": {"include": native},
-        "portable": {"include": portable},
+        "crates": names,
+        "crates_csv": ",".join(names),
+        "full": is_full,
+        "desktop": desktop,
         "bundle": bundle,
         "plugin_host": not bundle and any(path.startswith("packages/plugin-broker/") for path in paths),
-        "desktop": full or not paths or not all(matches(path, MAC_ONLY) for path in paths),
-        "crates": names,
-        "full": selected == set(packages),
+        "macos_visual": "ardia-ui" in names,
+        "macos_attached": macos_attached,
     }
 
 
@@ -117,12 +122,8 @@ def main():
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a") as stream:
             for name, value in data.items():
-                stream.write(f"{name}={json.dumps(value, separators=(',', ':'))}\n")
-            stream.write(f"has_portable={json.dumps(bool(data['portable']['include']))}\n")
-            stream.write("lanes=" + json.dumps(
-                [item["lane"] for key in ("native", "portable") for item in data[key]["include"]],
-                separators=(",", ":"),
-            ) + "\n")
+                encoded = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+                stream.write(f"{name}={encoded}\n")
 
 
 if __name__ == "__main__":

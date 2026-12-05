@@ -8,6 +8,8 @@ import { actionWords, blockingWords } from "../../lib/sharedWords";
 import type { MaterialScheme } from "../../lib/material/schemes";
 import type { Design } from "../../lib/design";
 import {
+  addCurrentToHomeScreen,
+  canAddPagesToHomeScreen,
   canPrintPages,
   canSummarizePages,
   printCurrentPage,
@@ -53,6 +55,7 @@ import { MaterialPageMenu, MaterialPageMenuItems, MaterialSiteSettingsContent, M
 import { countSearchExpansion, MaterialSearchField, MaterialSearchResults, useMaterialSheetSearch } from "../search/MaterialSearchView";
 import { barAddress } from "./FloatingBar";
 import { PageMenuWords, usePageMenuInk } from "./PageMenuWords";
+import { useMenuToneCoverage, type MenuToneCoverage } from "./pageMenuTone";
 import { AddressButton, useMenuAddress } from "./pageMenuAddress";
 import { classicPageMenu, pageMenuCards } from "./pageMenuTokens";
 import { SystemPageMenu, usesSystemPageMenu } from "./SystemPageMenu";
@@ -71,19 +74,19 @@ const menuArrived = () => markMenuPhase("appeared");
 const MENU_CATCH_UP_PING_MS = Platform.OS === "android" ? FABRIC_CATCH_UP_PING_MS : undefined;
 const FLOATING_MENU = Platform.OS === "android";
 
-type PageMenuProps = { tabId: string; open: boolean; onHidden: (showing: number) => void };
+type PageMenuProps = { tabId: string; open: boolean; onHidden: (showing: number) => void; onToneCoverage?: MenuToneCoverage };
 
 export const usesWarmPageMenu = (design: Design, systemMenu: boolean) => design === "redesigned" && !systemMenu;
 
-export const WarmPageMenuHost = memo(function WarmPageMenuHost({ tabId }: { tabId: string }) {
+export const WarmPageMenuHost = memo(function WarmPageMenuHost({ tabId, onToneCoverage }: { tabId: string; onToneCoverage?: MenuToneCoverage }) {
   const open = useMenuOpen();
   const [armed, setArmed] = useState(open);
   const quiet = usePageQuiet(tabId, armed);
   if (!armed && (open || quiet)) setArmed(true);
-  return armed ? <ArmedPageMenu tabId={tabId} open={open} /> : null;
+  return armed ? <ArmedPageMenu tabId={tabId} open={open} onToneCoverage={onToneCoverage} /> : null;
 });
 
-function ArmedPageMenu({ tabId, open }: { tabId: string; open: boolean }) {
+function ArmedPageMenu({ tabId, open, onToneCoverage }: { tabId: string; open: boolean; onToneCoverage?: MenuToneCoverage }) {
   const opening = useMenuOpening();
   const [showing, setShowing] = useState<number | null>(open ? opening : null);
   if (open && showing !== opening) setShowing(opening);
@@ -92,7 +95,7 @@ function ArmedPageMenu({ tabId, open }: { tabId: string; open: boolean }) {
   const model = useMenuModel(tabId, live);
   return (
     <Activity mode={live ? "visible" : "hidden"}>
-      <DrawnPageMenu tabId={tabId} model={model} open={open} onHidden={hidden} />
+      <DrawnPageMenu tabId={tabId} model={model} open={open} onHidden={hidden} onToneCoverage={onToneCoverage} />
     </Activity>
   );
 }
@@ -111,7 +114,7 @@ function presentSystemPageMenu(event: MenuPresentation, onHidden: (showing: numb
   if (event.phase === "dismiss") onHidden(event.token);
 }
 
-function DrawnPageMenu({ tabId, model, open, onHidden }: PageMenuProps & { model: MenuModel }) {
+function DrawnPageMenu({ tabId, model, open, onHidden, onToneCoverage }: PageMenuProps & { model: MenuModel }) {
   const opening = useMenuOpening();
   useLayoutEffect(() => {
     if (open) markMenuPhase("rendered");
@@ -125,7 +128,9 @@ function DrawnPageMenu({ tabId, model, open, onHidden }: PageMenuProps & { model
   const design = useDesign();
   const redesigned = design === "redesigned";
   const ink = usePageMenuInk();
+  const toneHidden = useMenuToneCoverage(open, design === "material" && docked ? undefined : onToneCoverage);
   const hidden = () => {
+    toneHidden();
     onHidden(opening);
     pageMenuHidden(opening);
     if (!pageUi().menuOpen && pageUi().menuOpening === opening) endMenuTiming();
@@ -138,7 +143,7 @@ function DrawnPageMenu({ tabId, model, open, onHidden }: PageMenuProps & { model
   ) : null;
   const tappedAway = isPrivate ? undefined : () => countUsage("page_menu_tapped_away");
   if (design === "material" && docked) {
-    return <DockedPageMenu tabId={tabId} tab={tab} model={model} page={page} open={open} onHidden={hidden} onTranslate={translate}>{confirmation}</DockedPageMenu>;
+    return <DockedPageMenu tabId={tabId} tab={tab} model={model} page={page} open={open} onHidden={hidden} onTranslate={translate} onToneCoverage={onToneCoverage}>{confirmation}</DockedPageMenu>;
   }
   if (redesigned) {
     return (
@@ -170,7 +175,7 @@ function DrawnPageMenu({ tabId, model, open, onHidden }: PageMenuProps & { model
 
 const SHEET_MENU_EDGES = { top: concentricRadius(menuLayout.sheetRadius, pageMenuCards.padding), bottom: pageMenuCards.groupRadius } as const;
 
-function DockedPageMenu({ tabId, tab, model, page, open, onHidden, onTranslate, children }: { tabId: string; tab: BrowserTab | null; model: MenuModel; page: MenuPage; open: boolean; onHidden: () => void; onTranslate: () => void; children: ReactNode }) {
+function DockedPageMenu({ tabId, tab, model, page, open, onHidden, onTranslate, onToneCoverage, children }: { tabId: string; tab: BrowserTab | null; model: MenuModel; page: MenuPage; open: boolean; onHidden: () => void; onTranslate: () => void; onToneCoverage?: MenuToneCoverage; children: ReactNode }) {
   const { height } = useWindowDimensions();
   const { top, bottom } = useSafeAreaInsets();
   const { scheme: sheetScheme, dark: sheetDark } = useMaterialTheme();
@@ -184,6 +189,12 @@ function DockedPageMenu({ tabId, tab, model, page, open, onHidden, onTranslate, 
   const [keepsSearch, setKeepsSearch] = useState(false);
   const searching = startsSearch || (!open && keepsSearch && searchFromMenu);
   const search = useMaterialSheetSearch(searching);
+  const sheetOpen = searching ? searchOpen : open;
+  const toneHidden = useMenuToneCoverage(sheetOpen, onToneCoverage);
+  const hidden = () => {
+    toneHidden();
+    onHidden();
+  };
   useEffect(() => {
     if (startsSearch || open) setKeepsSearch(startsSearch);
   }, [startsSearch, open]);
@@ -198,10 +209,10 @@ function DockedPageMenu({ tabId, tab, model, page, open, onHidden, onTranslate, 
   const compactMaxHeight = listHeight + materialSize.touchTarget + addressHeight + bottom;
   return (
     <MaterialSheet
-      open={searching ? searchOpen : open}
+      open={sheetOpen}
       onDismiss={searching ? cancelSearch : closePageMenu}
       onBack={!searching && page === "siteSettings" ? closeMenuSubpage : undefined}
-      onHidden={onHidden}
+      onHidden={hidden}
       search={searching ? search : undefined}
       expandableList={{ scrollY, compactMaxHeight, onExpand: searching ? countSearchExpansion : tab?.isPrivate ? undefined : countPageMenuExpansion }}
       dockedBar={tab ? (spread) => searching ? <MaterialSearchField key={session} open={searchOpen} dockedMenu spread={spread} /> : <DockedMainPageMenuBar tab={tab} model={model} spread={spread} /> : undefined}
@@ -292,6 +303,8 @@ function MenuMain({ tabId, model, onTranslate }: { tabId: string; model: MenuMod
   const { fontScale } = useWindowDimensions();
   const large = fontScale >= copy().menuLargeTextScale;
   const offersSummary = usePageSummariesEnabled() && canSummarizePages();
+  const isPrivate = useTab(tabId)?.isPrivate ?? false;
+  const addsToHomeScreen = model.isWebPage && !isPrivate && canAddPagesToHomeScreen();
   const offersPasswords = usePasswordFillOffered(tabId);
   return (
     <ScrollView contentContainerStyle={styles.column} bounces={false}>
@@ -314,8 +327,9 @@ function MenuMain({ tabId, model, onTranslate }: { tabId: string; model: MenuMod
         {offersPasswords ? <Row icon="lockFill" title="Fill Password" enabled divider={offersSummary || model.pageRows} onPress={fillCurrentPassword} /> : null}
         {offersSummary ? <Row icon="sparkles" title="Summarize Page" enabled={model.summarize} divider={model.pageRows} onPress={summarizeCurrentPage} /> : null}
         {model.pageRows ? <SendRow tabId={tabId} enabled={model.isWebPage} /> : null}
-        {model.pageRows ? <Row icon="translate" title={model.translateTitle} enabled={model.translate} divider={canPrintPages()} onPress={onTranslate} /> : null}
-        {model.pageRows && canPrintPages() ? <Row icon="printer" title="Print" enabled={model.print} divider={false} onPress={printCurrentPage} /> : null}
+        {model.pageRows ? <Row icon="translate" title={model.translateTitle} enabled={model.translate} divider={canPrintPages() || addsToHomeScreen} onPress={onTranslate} /> : null}
+        {model.pageRows && canPrintPages() ? <Row icon="printer" title="Print" enabled={model.print} divider={addsToHomeScreen} onPress={printCurrentPage} /> : null}
+        {addsToHomeScreen ? <Row icon="addToHomeScreen" title="Add to Home screen" enabled={model.addToHomeScreen} divider={false} onPress={addCurrentToHomeScreen} /> : null}
       </Group>
       {model.pageRows ? (
         <>

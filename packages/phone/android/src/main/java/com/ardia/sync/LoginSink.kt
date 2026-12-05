@@ -5,6 +5,10 @@ import java.util.concurrent.atomic.AtomicLong
 
 data class LoginConnection(val id: String, val transition: Long)
 
+data class TabProfile(val syncId: String?)
+
+class PreparedLogin internal constructor(val sealed: String, val profile: String, val owner: String, internal val engine: Any, internal val connection: LoginConnection?)
+
 fun interface PasswordKeyWrapper {
     fun wrap(public: PublicKey, binding: ByteArray): ByteArray?
 }

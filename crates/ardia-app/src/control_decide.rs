@@ -153,7 +153,7 @@ fn plain_host(given: &str) -> Option<String> {
         let inner = inner.strip_suffix(']')?;
         return (canonical_ipv6(inner).as_deref() == Some(inner)).then(|| given.to_owned());
     }
-    let host = crate::host_idn::ascii_host(given)?.to_ascii_lowercase();
+    let host = ardia_state::host_idn::ascii_host(given)?.to_ascii_lowercase();
     if !is_name(&host) {
         return None;
     }

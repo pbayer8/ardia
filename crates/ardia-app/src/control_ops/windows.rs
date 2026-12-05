@@ -345,10 +345,12 @@ fn close_in(
     c.spawn(async move {
         let mut taken_away = false;
         let answer = loop {
-            match futures::future::select(&mut reply, timer(POLL)).await {
+            match futures::future::select(&mut reply, question_poll()).await {
                 futures::future::Either::Left((answer, _)) => break answer.unwrap_or_default(),
                 futures::future::Either::Right((Err(_), _)) => {
-                    let _ = ask.take_away();
+                    if !taken_away && !serving.serving() {
+                        taken_away = ask.take_away();
+                    }
                     break (&mut reply).await.unwrap_or_default();
                 }
                 futures::future::Either::Right((Ok(()), _)) => {
@@ -365,11 +367,20 @@ fn close_in(
             )));
         }
         let Ok(coordinator) = serving.still() else {
+            let why =
+                if crate::request_ticket::current().is_some_and(|ticket| ticket.left().is_zero()) {
+                    "the close request ran out of time"
+                } else {
+                    "the client left or control was turned off before anyone answered"
+                };
+            let took = if taken_away {
+                ", so Ardia took the question away"
+            } else {
+                ""
+            };
             return finish(Err(ControlError::new(
                 "refused",
-                format!(
-                    "Window {w} stayed open: the client left or control was turned off before anyone answered, so Ardia took the question away."
-                ),
+                format!("Window {w} stayed open: {why}{took}."),
             )));
         };
         if answer.suppressed {
@@ -389,6 +400,20 @@ fn close_in(
         });
         watch_close(&coordinator, w, serving, Box::new(finish));
     });
+}
+
+#[cfg(target_os = "macos")]
+fn question_poll() -> futures::channel::oneshot::Receiver<()> {
+    let (done, wait) = futures::channel::oneshot::channel();
+    crate::counted::main_queue::later_under(crate::counted::token(), POLL, move || {
+        let _ = done.send(());
+    });
+    wait
+}
+
+#[cfg(not(target_os = "macos"))]
+fn question_poll() -> futures::channel::oneshot::Receiver<()> {
+    timer(POLL)
 }
 
 fn closing_tabs(c: &AppCoordinator, window: &WindowId) -> bool {

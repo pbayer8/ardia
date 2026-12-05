@@ -29,18 +29,14 @@ fn words_of(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
 
-fn occurrences(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    let mut count = 0;
-    let mut from = 0;
-    while let Some(found) = haystack[from..].find(needle) {
-        count += 1;
-        let at = from + found;
-        from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
-    }
-    count
+fn has_multiple_matches(haystack: &str, needle: &str) -> bool {
+    let Some(first_char) = needle.chars().next() else {
+        return false;
+    };
+    let Some(first_match) = haystack.find(needle) else {
+        return false;
+    };
+    haystack[first_match + first_char.len_utf8()..].contains(needle)
 }
 
 fn is_word(c: char) -> bool {
@@ -109,14 +105,14 @@ pub fn choose_text_fragment(context: &SelectionContext) -> Option<TextFragment> 
         return None;
     }
     let page = normalize(&page_text).to_lowercase();
-    let count = |text: &str| occurrences(&page, &text.to_lowercase());
+    let is_repeated = |text: &str| has_multiple_matches(&page, &text.to_lowercase());
     let all: Vec<String> = blocks.iter().flat_map(|b| words_of(b)).collect();
     let before_words = words_of(&before);
     let after_words = words_of(&after);
 
     if blocks.len() == 1 && all.len() <= MAX_EXACT_WORDS {
         let start = all.join(" ");
-        if count(&start) <= 1 {
+        if !is_repeated(&start) {
             return Some(TextFragment {
                 start,
                 ..TextFragment::default()
@@ -133,7 +129,7 @@ pub fn choose_text_fragment(context: &SelectionContext) -> Option<TextFragment> 
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            if exhausted || count(&joined) <= 1 {
+            if exhausted || !is_repeated(&joined) {
                 return Some(TextFragment {
                     prefix: non_empty(prefix),
                     start,
@@ -152,12 +148,12 @@ pub fn choose_text_fragment(context: &SelectionContext) -> Option<TextFragment> 
         first.len().min(last.len())
     };
     let mut n = RANGE_WORDS.min(most);
-    while n < most && count(&first[..n].join(" ")) > 1 {
+    while n < most && is_repeated(&first[..n].join(" ")) {
         n += 1;
     }
     let start = first[..n].join(" ");
     let end = last[last.len() - n..].join(" ");
-    if count(&start) <= 1 || before_words.is_empty() {
+    if !is_repeated(&start) || before_words.is_empty() {
         return Some(TextFragment {
             start,
             end: Some(end),
@@ -269,6 +265,39 @@ pub fn link_to_selection(url: &str, context: &SelectionContext) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn multiple_matches_agree_with_counting_at_character_boundaries(
+            haystack in prop_oneof!["[abé中😀]{0,40}", "(?s:.{0,40})"],
+            needle in "[abé中😀]{0,5}",
+            start in any::<prop::sample::Index>(),
+            length in 1..6usize,
+        ) {
+            let derived: String = haystack
+                .chars()
+                .skip(start.index(haystack.chars().count() + 1))
+                .take(length)
+                .collect();
+            for (haystack, needle) in [
+                (haystack.as_str(), needle.as_str()),
+                (haystack.as_str(), derived.as_str()),
+                ("😀😀😀", "😀😀"),
+                ("abé", "é"),
+                ("ab", ""),
+            ] {
+                let count = haystack
+                    .char_indices()
+                    .filter(|&(index, _)| haystack[index..].starts_with(needle))
+                    .count();
+                prop_assert_eq!(
+                    has_multiple_matches(haystack, needle),
+                    !needle.is_empty() && count > 1,
+                );
+            }
+        }
+    }
 
     fn context(selected: &str, before: &str, after: &str, page: &str) -> SelectionContext {
         SelectionContext {

@@ -177,7 +177,7 @@ pub(crate) fn existing_install_for_daily(data_dir: &Path, has_saved_session: boo
     has_saved_session || crate::onboarding_doc::read(data_dir).is_some_and(|o| o.completed)
 }
 
-pub fn start(data_dir: &Path, scratch: bool, has_saved_session: bool) {
+pub fn start(data_dir: &Path, io_dir: &Path, scratch: bool, has_saved_session: bool) {
     let info = app_info(scratch);
     let url = ardia_telemetry::test_endpoint(
         scratch,
@@ -220,6 +220,7 @@ pub fn start(data_dir: &Path, scratch: bool, has_saved_session: bool) {
             poster,
             continuing: false,
             launch_props,
+            io_dir: Some(io_dir.to_path_buf()),
         },
         Box::new(crate::telemetry_events::hardware_props_after_first_window),
     );
@@ -227,7 +228,7 @@ pub fn start(data_dir: &Path, scratch: bool, has_saved_session: bool) {
     share_native_consent();
     ardia_telemetry::crash::install_panic_hook();
     if let Some(client) = ardia_telemetry::client() {
-        let existing = existing_install_for_daily(data_dir, has_saved_session);
+        let existing = existing_install_for_daily(io_dir, has_saved_session);
         ardia_telemetry::daily::start_daily(client, existing, None);
     }
     if let Some(client) = ardia_telemetry::client() {
@@ -756,6 +757,7 @@ pub(crate) mod test_client {
             poster: None,
             continuing: true,
             launch_props: Map::new(),
+            io_dir: None,
         });
         let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
         Started {

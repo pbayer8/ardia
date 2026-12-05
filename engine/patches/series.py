@@ -180,7 +180,7 @@ def is_applied(step, tree):
         return p.returncode == 0
     cwd = tree
     return run(["git", "apply", "--check", "-R", step.patch], cwd).returncode == 0 or \
-        run(["patch", "-p1", "--dry-run", "-R", "-s", "-f", "-i", step.patch], cwd).returncode == 0
+        run(["patch", "-p1", "--dry-run", "-R", "-s", "-f", "-F0", "-i", step.patch], cwd).returncode == 0
 
 
 def touched(steps):

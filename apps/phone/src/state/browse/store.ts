@@ -9,6 +9,7 @@ import {
   isRefusedSnapshot,
   livePageIds,
   listenToPages,
+  pageHandle,
   pageNavigation,
   settled,
   snapshotIsCurrent,
@@ -65,8 +66,8 @@ import { noteViewMoved, noteWarmPicture } from "../tabs/warmPictures";
 import { deckOrder, findTab, isPrivateOnScreen, isPrivateTab, selectedTab, tabBefore } from "../tabs/tabsState";
 import { setHidesFromRecents } from "../../platform/links";
 import { copyText, pasteForGo } from "../../platform/system";
-import { pasteTap } from "../search/pasteRow";
-import { anyPicturePainted, noteSnapshotPageTop, noteSnapshotShown, pictureKey, picturePainted } from "../../lib/shownSnapshots";
+import { canCompleteCurrentTabPaste, pasteTap } from "../search/pasteRow";
+import { anyPicturePainted, noteSnapshotPageTop, noteSnapshotShown, pictureKey, picturePainted, whenPicturePainted } from "../../lib/shownSnapshots";
 import { DECK_PULL } from "../../lib/deckPull";
 import { tabWords } from "../../lib/sharedWords";
 import { runOnJS, runOnUI } from "react-native-reanimated";
@@ -74,7 +75,7 @@ import { showToast } from "../toasts/store";
 import { PRIVATE_PAGES_UNAVAILABLE, refuseIncognito } from "../tabs/privatePages";
 import { hideArchiveCard } from "./archiveCard";
 import { tabSwitchCuts } from "./tabSwitch";
-import { cutDeckPullFromRest, deckPull, deckPullArmed, deckPullFades, deckPullGrowing, deckStandbyId, endDeckPull, fadeDeckPullFromRest, landDeckPullFromRest, noteDeckPullEntrance, pageBarPreviewShown, pageBarShown, pageBodyShown, peekDeckPullEntrance, previewPageBar, PULL_STAGE, restorePageAfterRefusedCut, showPulledPage, whenDeckStandby } from "./deckPull";
+import { cutDeckPullFromRest, deckPull, deckPullArmed, deckPullFades, deckPullGrowing, deckStandbyId, endDeckPull, fadeDeckPullFromRest, landDeckPullFromRest, noteDeckPullEntrance, pageBarPreviewShown, pageBarShown, pageBodyShown, peekDeckPullEntrance, previewPageBar, PULL_STAGE, releaseLiveDeckPreview, restorePageAfterRefusedCut, showPulledPage, whenDeckStandby } from "./deckPull";
 import { advancePhoneGeneration, currentPhoneGeneration, deckHitLive, settleDeckCommand, deckReadyFor, deckRevisionOf, deckTurn, noteDeckRevision, deckTurnReconciled, dropDeckHits, noteDeckTurnReconciled, queueDeckHit, type DeckHitCommand } from "./deckTurn";
 import { useScreenLayout } from "../app/screenLayout";
 import { dropEarlyStandby } from "../search/standbyReveal";
@@ -196,9 +197,10 @@ const show = (surface: Surface) => {
   useBrowse.setState({ surface });
 };
 
-export function openPage(url: string, origin: TabOrigin) {
+export function openPage(url: string, origin: TabOrigin, beforeOpen?: () => void) {
   showPulledPage();
   takeLeavingPicture(null);
+  beforeOpen?.();
   dismissSearch("submitted");
   const tab = openNewTab({ url, origin });
   if (origin === "search" && !tab.isPrivate) countUsage("searches");
@@ -229,10 +231,10 @@ export function closeTabBackToOpeningApp(id: string): boolean {
   return true;
 }
 
-export function submitSearch(text: string): boolean {
+export function submitSearch(text: string, beforeOpen?: () => void): boolean {
   const target = enterTarget(text);
   if (!target) return false;
-  openPage(target.url, target.origin);
+  openPage(target.url, target.origin, beforeOpen);
   return true;
 }
 
@@ -242,7 +244,28 @@ export function searchFor(query: string) {
   if (resolution) openPage(resolution.url, "search");
 }
 
-export function activateRow(row: TrayRow) {
+export function pasteAndGoCurrentTab() {
+  const tab = findTab(currentTabs(), currentTabs().selectedId ?? "");
+  const startedIncognito = useTabs.getState().incognito;
+  void settled(() => pasteForGo(), "").then((pasted) => {
+    const tap = pasteTap(pasted, (text) => enterTarget(text)?.origin === "typed");
+    if (!startedIncognito && !useTabs.getState().incognito) countUsage(tap.count);
+    if (!tap.go) return;
+    const target = enterTarget(tap.go);
+    if (!target) return;
+    const current = tab ? findTab(currentTabs(), tab.id) : null;
+    if (!canCompleteCurrentTabPaste(tab, current, startedIncognito, useTabs.getState().incognito)) return;
+    const handle = current ? pageHandle(current.id) : null;
+    if (handle) {
+      if (target.origin === "search" && !current!.isPrivate) countUsage("searches");
+      void handle.loadUrl(target.url);
+    } else {
+      openPage(target.url, target.origin);
+    }
+  });
+}
+
+export function activateRow(row: TrayRow, beforeOpen?: () => void) {
   if (row.kind === "browseForMe") {
     startBrowseForMe(row.query);
     return;
@@ -259,7 +282,7 @@ export function activateRow(row: TrayRow) {
       const tap = pasteTap(pasted, (text) => enterTarget(text)?.origin === "typed");
       if (!endPasteRead(session, tap.go !== null)) return;
       if (!startedIncognito && !useTabs.getState().incognito) countUsage(tap.count);
-      if (tap.go) submitSearch(tap.go);
+      if (tap.go) submitSearch(tap.go, beforeOpen);
     });
     return;
   }
@@ -268,7 +291,7 @@ export function activateRow(row: TrayRow) {
     return;
   }
   const target = rowTarget(row);
-  if (target) openPage(target.url, target.origin);
+  if (target) openPage(target.url, target.origin, beforeOpen);
 }
 
 function copyCalculation(value: string) {
@@ -722,7 +745,7 @@ function enterDeck() {
   useBrowse.setState({ surface: "deck", deckEntrance: leaving, frozenOrder: null, opening: null, veiled: null, covered: null, leaving });
 }
 
-type DeckCapture = { id: string; pageTop: number | null; done: Promise<void> | null };
+type DeckCapture = { id: string; pageTop: number | null; done: Promise<string | null> | null };
 
 let deckCapture: DeckCapture | null = null;
 let landingFromRest: string | null = null;
@@ -799,7 +822,10 @@ const PULL_PERF = "deck pull";
 const PULLED_PAGE_TOP = 0;
 const PULL_LANDING_PERF = "deck pull landing";
 
-const pictureIsCurrent = (id: string) => Boolean(findTab(currentTabs(), id)?.snapshotFileName) && snapshotIsCurrent(id) === true;
+const pictureIsCurrent = (id: string) => {
+  const picture = findTab(currentTabs(), id)?.snapshotFileName;
+  return Boolean(picture && snapshotIsCurrent(id, picture) === true);
+};
 
 export function keepFrontPictureCurrent() {
   const id = currentTabs().selectedId;
@@ -820,10 +846,12 @@ function latchDeckCapture(id: string, covered: boolean, pageTop: number | null, 
 
 function takeDeckCapture(latched: DeckCapture) {
   if (latched.done) return latched.done;
-  latched.done = captureSnapshot(latched.id, latched.pageTop, true).then(() => {
+  const previous = findTab(currentTabs(), latched.id)?.snapshotFileName;
+  latched.done = captureSnapshot(latched.id, latched.pageTop, true).then((published) => {
     if (deckCapture === latched) deckCapture = null;
+    if (!published) return null;
     const fresh = findTab(currentTabs(), latched.id)?.snapshotFileName;
-    if (fresh) noteSnapshotShown(fresh);
+    return fresh && fresh !== previous ? fresh : null;
   });
   return latched.done;
 }
@@ -834,6 +862,7 @@ const cardPictureShown = (id: string) => {
 };
 
 export function deckMotionDone(id: string) {
+  if (Platform.OS === "android" && (useBrowse.getState().surface !== "deck" || useBrowse.getState().leaving !== id)) return;
   if (!cardPictureShown(id) && pullCounts(id)) countUsage("deck_pictures_late");
   const latched = deckCapture?.id === id ? deckCapture : null;
   if (!latched || latched.done) {
@@ -860,7 +889,7 @@ export function deckPullBegan(id: string, tracked = true, captureLater = false) 
     pullBusySince = Date.now();
     beginInteraction(PULL_PERF, INTERACTION_WINDOW_MS.deckPull);
   }
-  if (!PULL_COPIES_PAGE) deckCapture = null;
+  if (!PULL_COPIES_PAGE) latchDeckCapture(id, pageCovered(), null, true);
   else if (captureLater) requestAnimationFrame(() => latchDeckCapture(id, pageCovered(), PULLED_PAGE_TOP, false));
   else latchDeckCapture(id, pageCovered(), PULLED_PAGE_TOP, false);
 }
@@ -950,7 +979,7 @@ export function deckPullSettled(id: string, landed: boolean, worstFrameMs: numbe
     refreshHiddenDeck();
     return;
   }
-  if (deckCapture?.id === id) void takeDeckCapture(deckCapture);
+  if (Platform.OS !== "android" && deckCapture?.id === id) void takeDeckCapture(deckCapture);
   if (deckTurnReconciled(turn)) return;
   if (!cardPictureShown(id)) {
     if (pullCounts(id)) countUsage("deck_pictures_late");
@@ -970,13 +999,44 @@ function enterDeckOnTurn(id: string, turn: number): boolean {
     else if (deckPullGrowing() === null) endDeckPull();
     return false;
   }
+  const capture = Platform.OS === "android" && deckCapture?.id === id ? deckCapture : null;
   noteDeckTurnReconciled(turn);
   dismissSearch();
   noteDeckPullEntrance({ id, turn, phone: currentPhoneGeneration() });
   labTrace(`PAGELAB deck shown with ${currentTabs().open.length} tabs, ${currentTabs().privates.length} private`);
   markTiming("deck taps");
   useBrowse.setState({ surface: "deck", deckEntrance: null, frozenOrder: null, opening: null, veiled: null, covered: null, leaving: null });
+  if (Platform.OS === "android") {
+    if (turn !== 0) finishLiveDeckPreview(id, turn, capture);
+    else if (capture) void takeDeckCapture(capture);
+  }
   return true;
+}
+
+function finishLiveDeckPreview(id: string, turn: number, capture: DeckCapture | null) {
+  const release = () => runOnUI(releaseLiveDeckPreview)(turn, true);
+  if (capture === null) {
+    release();
+    return;
+  }
+  const done = () => {
+    clearTimeout(hold);
+    release();
+  };
+  const hold = setTimeout(release, CAPTURE_HOLDS_PAGE_MS);
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (deckTurn.live.value !== turn || useBrowse.getState().surface !== "deck") {
+      done();
+      return;
+    }
+    void takeDeckCapture(capture).then((picture) => {
+      if (!picture || findTab(currentTabs(), id)?.snapshotFileName !== picture) {
+        done();
+        return;
+      }
+      whenPicturePainted(pictureKey(`deck:${id}`, picture), CAPTURE_HOLDS_PAGE_MS, done);
+    });
+  }));
 }
 
 export function deckHitAccepted(hit: DeckHitCommand) {
@@ -1141,13 +1201,21 @@ export function switchToNeighbour(id: string, swiped = false) {
 export const swipeToNeighbour = (id: string) => switchToNeighbour(id, true);
 
 const ARRIVAL_COVER_LOST_MS = 400;
-const CUT_ARRIVAL_HELD_MS = 4_000;
+const CUT_ARRIVAL_HELD_MS = 12_000;
 let stopArrivalWait: (() => void) | null = null;
 
 function cancelArrivalWait() {
   const stop = stopArrivalWait;
   stopArrivalWait = null;
   stop?.();
+}
+
+function finishArrival(id: string, cover: string) {
+  const now = useBrowse.getState();
+  if (now.arriving === id && now.arrivalCover === cover) {
+    cancelArrivalWait();
+    useBrowse.setState({ arriving: null, arrivalCover: null, covered: now.covered === id ? null : now.covered });
+  }
 }
 
 export function arriveAtNeighbour(id: string, onScreen = false) {
@@ -1167,25 +1235,16 @@ export function arriveAtNeighbour(id: string, onScreen = false) {
   earlyCoverHides.delete(id);
   const cover = `${ARRIVAL_COVER_ID}-${arrivalSeq}`;
   useBrowse.setState({ covered: id, arriving: id, arrivalCover: cover });
-  const waitForDrawn = (): (() => void) =>
-    whenPageCoverHidden(
+  stopArrivalWait = whenPageCoverHidden(
     id,
     tabSwitchCuts() ? CUT_ARRIVAL_HELD_MS : ARRIVAL_COVER_LOST_MS,
     (reason) => {
       stopArrivalWait = null;
-      const still = useBrowse.getState();
-      if (reason === "lost" && tabSwitchCuts() && still.arriving === id && still.arrivalCover === cover) {
-        labTrace(`PAGELAB arrival ${id} still unconfirmed after ${CUT_ARRIVAL_HELD_MS} ms, its card stays and waits again`);
-        stopArrivalWait = waitForDrawn();
-        return;
-      }
       if (COUNTS_CAPPED_COVERS && reason !== "drawn" && !isPrivateTab(currentTabs(), id) && !useTabs.getState().incognito) countUsage("page_covers_capped");
-      const now = useBrowse.getState();
-      if (now.arriving === id && now.arrivalCover === cover) useBrowse.setState({ arriving: null, arrivalCover: null, covered: now.covered === id ? null : now.covered });
+      finishArrival(id, cover);
     },
     cover,
   );
-  stopArrivalWait = waitForDrawn();
   noteTabSwiped(from, id);
 }
 
@@ -1226,7 +1285,7 @@ function pageVisited(id: string, url: string, reported: string, kind: VisitKind)
   if (!tab) return;
   const title = pageNavigation(id)?.failure ? "" : reported;
   if (kind !== "restored") saveFrontTabSoon(id);
-  if (isSyncableUrl(url)) updateTabById(id, { url, title: title.trim() ? title : undefined });
+  if (isSyncableUrl(url)) updateTabById(id, { url: url === tab.url ? undefined : url, title: title.trim() ? title : undefined });
   const transition = transitions[kind];
   if (!transition || tab.isPrivate) return;
   if (warmedPages.has(id) && currentTabs().selectedId !== id) {
@@ -1251,6 +1310,7 @@ function pageEvent(event: PageEngineEvent) {
   else if (event.name === "page.processEnded") pageProcessEnded(event.pageId, event.outcome);
   else if (event.name === "page.snapshotLanded") snapshotLanded(event.pageId, event.uri, event.generation);
   else if (event.name === "page.viewMoved") noteViewMoved(event.pageId, event.viewId, event.view);
+  else if (event.name === "page.blankHeld" && pictureCountable(event.pageId)) countUsage("page_blank_frames_held");
   else if (event.name === "page.scrollSettled") frontScrollCameToRest(event.pageId, event.y, frontPageId(), pictureScrolledOrQuietPage);
 }
 
@@ -1311,6 +1371,7 @@ export async function captureSnapshot(id: string, pageTop: number | null = null,
   if (step) publishedCaptureStarted.set(id, startedAt);
   if (step && step.show === snapshot.uri) noteWarmPicture(id, { uri: snapshot.uri, url: capturedUrl, window: capturedWindow, frame: snapshot.frame, settled: snapshot.viewSettled, view: snapshot.view, viewId: snapshot.viewId, generation: snapshot.generation });
   if (step && tab.snapshotFileName !== step.show) {
+    if (latched && step.show === snapshot.uri) noteSnapshotShown(snapshot.uri);
     updateTabById(id, { snapshotFileName: step.show });
     showHiddenDeckThePicture(id);
   }
@@ -1363,7 +1424,7 @@ function snapshotLanded(id: string, uri: string, generation: number) {
 
 function frontPageShown(id: string) {
   if (currentTabs().selectedId !== id) return true;
-  return useBrowse.getState().surface === "browsing" && !pageCovered();
+  return useBrowse.getState().surface === "browsing" && !pageCovered() && (Platform.OS !== "android" || !arrivalCovers(id));
 }
 
 function snapshotAllowed(id: string) {
@@ -1416,6 +1477,8 @@ function pageProcessEnded(id: string, outcome: PageProcessOutcome) {
 
 export function pageStateChanged(id: string, state: PageState) {
   storeNavigation(id, state);
+  const arrival = useBrowse.getState().arrivalCover;
+  if (Platform.OS === "android" && state.failure && arrival) finishArrival(id, arrival);
   const tab = findTab(currentTabs(), id);
   if (!tab) return;
   keepTitleThroughFailure(tab, state);

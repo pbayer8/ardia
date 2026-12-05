@@ -3,6 +3,7 @@ use ardia_state::{Action, TabId};
 use gpui::AppContext as _;
 use gpui::TestAppContext;
 
+use super::support::MacGlass;
 use crate::UiHost;
 use crate::media::session::{MediaAction, NowPlaying};
 use crate::mock::HostCall;
@@ -621,8 +622,7 @@ fn a_drop_installs_nothing_unless_every_file_is_a_crx_on_disk(cx: &mut TestAppCo
 #[gpui::test]
 fn the_sidebar_players_glass_shadow_is_not_cut_at_the_card(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    gpui::VisualTestContext::from_window(browser.handle.into(), cx)
-        .set_composites_liquid_glass(true);
+    gpui::VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     browser.act(
         cx,

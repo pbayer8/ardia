@@ -1,3 +1,5 @@
+import { useLayoutEffect } from "react";
+import { Platform } from "react-native";
 import { useSearch } from "./store";
 
 export const useSearchOpen = () => useSearch((s) => s.open);
@@ -12,3 +14,13 @@ export const useSearchRows = () => useSearch((s) => s.rows);
 export const useSearchFieldVersion = () => useSearch((s) => s.fieldVersion);
 export const useSearchCompletion = () => useSearch((s) => s.completion);
 export const useSearchCompletedFor = () => useSearch((s) => s.completedFor);
+
+export const useSearchCoversTone = () => useSearch((s) => s.coversTone);
+
+export function useSearchToneCoverage(drawn: boolean) {
+  useLayoutEffect(() => {
+    if (!drawn || Platform.OS !== "android") return;
+    useSearch.setState({ coversTone: true });
+    return () => useSearch.setState({ coversTone: false });
+  }, [drawn]);
+}

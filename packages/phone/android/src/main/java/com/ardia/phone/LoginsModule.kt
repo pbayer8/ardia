@@ -1,6 +1,7 @@
 package com.ardia.phone
 
 import android.content.Context
+import com.ardia.logins.LoginSaveSettings
 import com.ardia.logins.LoginStore
 import com.ardia.logins.PageLogins
 import com.ardia.sync.SyncController
@@ -47,6 +48,7 @@ class LoginsModule : Module() {
                 val saved = LoginStore.switchOn(app, false)
                 if (!saved) lab("the switch couldn't be saved off; it reads off until a retry saves it")
                 store.revoke()
+                PageLogins.eligibilityChangedSoon()
             }
             state(app)
         }
@@ -55,11 +57,29 @@ class LoginsModule : Module() {
             val app = context
             val saved = LoginStore.switchOn(app, false)
             val ok = LoginStore.shared(app).revoke()
+            PageLogins.eligibilityChangedSoon()
             lab("remove from phone asked: ${if (ok) "nothing left" else "still something on this phone"}; filling turned off${if (saved) "" else " (not saved yet)"}")
             state(app)
         }
 
         AsyncFunction("openProviderSettings") { -> Unit }
+
+        AsyncFunction("setOffersToSave") { on: Boolean ->
+            val app = context
+            val saved = LoginSaveSettings.serially { LoginSaveSettings.shared(app).setOffers(on) }
+            lab("offer to save asked ${if (on) "on" else "off"}${if (saved) "" else " (not saved)"}")
+            LoginStore.changed()
+            PageLogins.eligibilityChangedSoon()
+            state(app)
+        }
+
+        AsyncFunction("clearNeverSaved") { ->
+            val app = context
+            val saved = LoginSaveSettings.serially { LoginSaveSettings.shared(app).clearNever() }
+            if (!saved) lab("the never-saved sites couldn't be cleared")
+            LoginStore.changed()
+            state(app)
+        }
 
         OnStartObserving("onLoginsChange") {
             watching?.cancel()
@@ -106,6 +126,9 @@ class LoginsModule : Module() {
             put("supported", supported)
             put("providerEnabled", on)
             put("count", if (ready) store.count else 0)
+            val saves = LoginSaveSettings.shared(app)
+            put("offersToSave", saves.offers())
+            put("neverSaved", saves.never().size)
             if (on) {
                 when (LoginStore.lock(app)) {
                     com.ardia.logins.Readiness.NOT_READY -> put("needsScreenLock", true)

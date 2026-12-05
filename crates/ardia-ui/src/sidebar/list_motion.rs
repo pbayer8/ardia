@@ -7,8 +7,8 @@ use ardia_theme::layout::sidebar;
 use ardia_theme::motion::CubicBezier;
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, ParentElement, Pixels, SharedString, Styled, Window, canvas, div, point,
-    prelude::*,
+    IntoElement, LayoutId, ParentElement, Pixels, Point, SharedString, Styled, Window, canvas, div,
+    point, prelude::*,
 };
 
 use crate::primitives::fade_label::fade_label;
@@ -258,7 +258,7 @@ pub fn pass_probe(window: &str) -> AnyElement {
     .into_any_element()
 }
 
-fn pass(window: &str) -> u64 {
+pub fn pass(window: &str) -> u64 {
     PASSES.with(|passes| passes.borrow().get(window).copied().unwrap_or(0))
 }
 
@@ -509,6 +509,14 @@ pub fn row_top(window: &str, tab: &TabId) -> Option<f32> {
             return None;
         }
         Some(place.top)
+    })
+}
+
+pub fn row_origin_since(window: &str, tab: &TabId, pass: u64) -> Option<Point<f32>> {
+    PLACES.with(|places| {
+        let places = places.borrow();
+        let place = places.get(&(window.to_owned(), tab.clone()))?;
+        (fresh(window, place) && place.pass > pass).then(|| point(place.left, place.top))
     })
 }
 

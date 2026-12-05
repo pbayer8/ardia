@@ -3,11 +3,13 @@ package com.ardia.phone
 import android.view.View
 
 internal class PageVisuals(private val clock: () -> Long = android.os.SystemClock::uptimeMillis) {
-    enum class Change(val word: String) { Drew("drew"), State("changed state") }
+    enum class Change(val word: String) { Drew("drew"), Scrolled("scrolled"), State("changed state") }
 
     private class Record {
         var generation = 0L
         var captured: Long? = null
+        var pictureUri: String? = null
+        var fileGeneration = 0L
         var capturedAt = 0L
         var reported = false
     }
@@ -34,18 +36,21 @@ internal class PageVisuals(private val clock: () -> Long = android.os.SystemCloc
     fun generation(pageId: String): Long = pages[pageId]?.generation ?: 0L
 
     @Synchronized
-    fun captured(pageId: String, generation: Long) {
+    fun captured(pageId: String, generation: Long, uri: String? = null, fileGeneration: Long = 0) {
         val record = pages.getOrPut(pageId, ::Record)
+        if (fileGeneration < record.fileGeneration) return
         record.captured = generation
+        record.pictureUri = uri
+        record.fileGeneration = fileGeneration
         record.capturedAt = clock()
         record.reported = record.generation != generation
     }
 
     @Synchronized
-    fun isCurrent(pageId: String): Boolean? {
+    fun isCurrent(pageId: String, uri: String? = null): Boolean? {
         val record = pages[pageId] ?: return null
         val captured = record.captured ?: return null
-        return captured == record.generation
+        return captured == record.generation && (uri == null || record.pictureUri == uri)
     }
 
     @Synchronized

@@ -204,6 +204,105 @@ impl HostPolicy for DefaultPolicy {
     }
 }
 
+fn key_event(question: &Value) -> Option<KeyEvent> {
+    question
+        .get("event")
+        .and_then(|event| serde_json::from_value(event.clone()).ok())
+}
+
+pub fn decide(
+    policy: &dyn HostPolicy,
+    listening: &dyn Fn() -> bool,
+    question: &Value,
+) -> Option<bool> {
+    let window = question
+        .get("window")
+        .and_then(Value::as_u64)
+        .and_then(EngineWindowId::from_raw);
+    let tab = question
+        .get("tab")
+        .and_then(Value::as_u64)
+        .and_then(EngineTabId::from_raw);
+    let payload = question.get("payload").cloned().unwrap_or(Value::Null);
+    Some(match question.get("question")?.as_str()? {
+        "listening" => listening(),
+        "reservedKey" => {
+            let modifiers = Modifiers(
+                question
+                    .get("modifiers")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
+            );
+            ["key", "unshiftedKey"]
+                .iter()
+                .filter_map(|field| question.get(*field).and_then(Value::as_str))
+                .any(|key| {
+                    !key.is_empty() && policy.is_reserved_key(&KeyChord::new(key, modifiers))
+                })
+        }
+        "reservedKeyEvent" => policy.is_reserved_key(&key_event(question)?.chord()),
+        "windowShouldClose" => policy.window_should_close(window?),
+        "preHandleKey" => policy.pre_handle_key(window?, &key_event(question)?),
+        "handleKey" => policy.handle_key(window?, &key_event(question)?),
+        "extensionActionPopup" => listening() && policy.takes_extension_popup(tab, &payload),
+        "extensionActionShortcut" => listening() && policy.takes_extension_shortcut(tab, &payload),
+        "holdsTerminate" => policy.holds_terminate(),
+        "validateMenuItem" => policy.menu_item_enabled(
+            question.get("command")?.as_str()?,
+            question.get("arg").and_then(Value::as_str),
+        ),
+        _ => return None,
+    })
+}
+
+pub fn answer_json(policy: &dyn HostPolicy, question: &Value) -> Option<Value> {
+    if question.get("question")?.as_str()? == "armedFilePanel" {
+        let window = question
+            .get("window")
+            .and_then(Value::as_u64)
+            .and_then(EngineWindowId::from_raw)?;
+        let ask = FilePanelAsk::from_question(question);
+        return Some(policy.armed_file_panel(window, &ask).to_answer());
+    }
+    let tab = question
+        .get("tab")
+        .and_then(Value::as_u64)
+        .and_then(EngineTabId::from_raw)?;
+    match question.get("question")?.as_str()? {
+        "armedFileChooser" => {
+            let ask = FileChooserAsk::from_question(question)?;
+            Some(policy.armed_file_chooser(tab, &ask).to_answer())
+        }
+        "contextMenuItems" => {
+            let value = question
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let target = match question.get("on").and_then(Value::as_str)? {
+                "selection" => ContextMenuTarget::Selection(value),
+                "page" => ContextMenuTarget::Page(value),
+                _ => return None,
+            };
+            serde_json::to_value(policy.context_menu_items(tab, &target)).ok()
+        }
+        "runContextMenu" => {
+            policy.run_context_menu(tab, question.get("menu").unwrap_or(&Value::Null))
+        }
+        _ => None,
+    }
+}
+
+pub fn answer(
+    policy: &dyn HostPolicy,
+    listening: &dyn Fn() -> bool,
+    question: &Value,
+) -> Option<Value> {
+    decide(policy, listening, question)
+        .map(Value::Bool)
+        .or_else(|| answer_json(policy, question))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

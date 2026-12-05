@@ -212,8 +212,7 @@ pub fn moves_into_pane(state: &BrowserState, pane: &TabId, tab: &TabId) -> bool 
 }
 
 pub fn shows_split_empty(state: &BrowserState, tab: &Tab) -> bool {
-    (tab.url.is_empty() || tab.url.starts_with("ardia://newtab"))
-        && state.split_of(tab.id.as_str()).is_some()
+    ardia_state::tabs::is_new_tab_url(&tab.url) && state.split_of(tab.id.as_str()).is_some()
 }
 
 impl BrowserWindowView {

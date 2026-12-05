@@ -64,27 +64,44 @@ chmod 0755 "$work"
 generated_older=0
 if [ -z "$older" ]; then
   generated_older=1
-  builder=fedora:43
-  pull "$builder" || { echo "FAIL could not pull $builder to make the older build"; exit 1; }
-  echo "== making the older build in $builder"
-  "$engine" run --rm -v "$rpm_file:/pkg/new.rpm:ro" -v "$here:/scripts:ro" -v "$work:/out" "$builder" bash -c '
-    set -euo pipefail
-    echo "retries=5" >> /etc/dnf/dnf.conf
-    dnf install -y -q rpm-build python3 cpio binutils >/tmp/older-deps.log 2>&1 || { tail -30 /tmp/older-deps.log; exit 1; }
-    version=$(rpm -qp --qf "%{VERSION}" /pkg/new.rpm 2>/dev/null)
+  if command -v rpmbuild >/dev/null && command -v rpm >/dev/null && command -v rpm2cpio >/dev/null && command -v cpio >/dev/null && command -v python3 >/dev/null; then
+    echo "== making the older build on host"
+    version=$(rpm -qp --qf "%{VERSION}" "$rpm_file" 2>/dev/null)
     version=${version/\~/-}
     if [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-nightly\.([0-9]+)$ ]]; then
-      if ((BASH_REMATCH[2] > 0)); then older="${BASH_REMATCH[1]}-nightly.$((BASH_REMATCH[2] - 1))"; else echo "no version sorts before $version"; exit 1; fi
+      if ((BASH_REMATCH[2] > 0)); then older_version="${BASH_REMATCH[1]}-nightly.$((BASH_REMATCH[2] - 1))"; else echo "no version sorts before $version"; exit 1; fi
     else
-      older="$version-nightly.1"
+      older_version="$version-nightly.1"
     fi
-    mkdir -p /tmp/tree && cd /tmp/tree
-    rpm2cpio /pkg/new.rpm | cpio -idm --quiet
-    echo "$older" > usr/lib/ardia/VERSION
-    echo older > usr/lib/ardia/older-build-only
-    python3 -I /scripts/linux_formats.py rpm --fast --tree /tmp/tree --version "$older" --destination /out/older.rpm >/dev/null
-    echo "older build $older"
-  ' || { echo "FAIL could not make the older build"; exit 1; }
+    mkdir -p "$work/tree"
+    (cd "$work/tree" && rpm2cpio "$rpm_file" | cpio -idm --quiet)
+    echo "$older_version" > "$work/tree/usr/lib/ardia/VERSION"
+    echo older > "$work/tree/usr/lib/ardia/older-build-only"
+    python3 -I "$here/linux_formats.py" rpm --fast --tree "$work/tree" --version "$older_version" --destination "$work/older.rpm" >/dev/null
+    echo "older build $older_version"
+  else
+    builder=fedora:43
+    pull "$builder" || { echo "FAIL could not pull $builder to make the older build"; exit 1; }
+    echo "== making the older build in $builder"
+    "$engine" run --rm -v "$rpm_file:/pkg/new.rpm:ro" -v "$here:/scripts:ro" -v "$work:/out" "$builder" bash -c '
+      set -euo pipefail
+      echo "retries=5" >> /etc/dnf/dnf.conf
+      dnf install -y -q rpm-build python3 cpio binutils >/tmp/older-deps.log 2>&1 || { tail -30 /tmp/older-deps.log; exit 1; }
+      version=$(rpm -qp --qf "%{VERSION}" /pkg/new.rpm 2>/dev/null)
+      version=${version/\~/-}
+      if [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-nightly\.([0-9]+)$ ]]; then
+        if ((BASH_REMATCH[2] > 0)); then older="${BASH_REMATCH[1]}-nightly.$((BASH_REMATCH[2] - 1))"; else echo "no version sorts before $version"; exit 1; fi
+      else
+        older="$version-nightly.1"
+      fi
+      mkdir -p /tmp/tree && cd /tmp/tree
+      rpm2cpio /pkg/new.rpm | cpio -idm --quiet
+      echo "$older" > usr/lib/ardia/VERSION
+      echo older > usr/lib/ardia/older-build-only
+      python3 -I /scripts/linux_formats.py rpm --fast --tree /tmp/tree --version "$older" --destination /out/older.rpm >/dev/null
+      echo "older build $older"
+    ' || { echo "FAIL could not make the older build"; exit 1; }
+  fi
   older="$work/older.rpm"
 fi
 
@@ -180,17 +197,27 @@ diff -u /tmp/before /tmp/after || fail "removing ardia changed the files above"
 echo "ok   removal leaves nothing behind"
 '
 
+pids=()
+for i in "${!images[@]}"; do
+  image=${images[$i]}
+  (
+    echo "== $image"
+    if ! pull "$image"; then
+      echo "FAIL $image: could not pull it"
+      exit 1
+    fi
+    if ! "$engine" run --rm -e GENERATED_OLDER="$generated_older" -v "$rpm_file:/pkg/new.rpm:ro" -v "$older:/pkg/older.rpm:ro" "$image" bash -c "$check"; then
+      echo "FAIL $image"
+      exit 1
+    fi
+  ) >"$work/log-$i.txt" 2>&1 &
+  pids+=($!)
+done
 status=0
-for image in "${images[@]}"; do
-  echo "== $image"
-  if ! pull "$image"; then
-    echo "FAIL $image: could not pull it"
-    status=1
-    continue
-  fi
-  if ! "$engine" run --rm -e GENERATED_OLDER="$generated_older" -v "$rpm_file:/pkg/new.rpm:ro" -v "$older:/pkg/older.rpm:ro" "$image" bash -c "$check"; then
-    echo "FAIL $image"
-    status=1
-  fi
+for i in "${!pids[@]}"; do
+  rc=0
+  wait "${pids[$i]}" || rc=$?
+  cat "$work/log-$i.txt"
+  [ "$rc" = 0 ] || status=1
 done
 exit $status

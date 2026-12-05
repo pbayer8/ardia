@@ -747,7 +747,9 @@ impl crate::coordinator::Bridge {
     pub(crate) fn forget_extension_load(&mut self, profile: &ProfileId) {
         self.extension_watched.remove(profile);
         self.extension_loads.remove(profile);
-        self.extension_lists.remove(profile);
+        if self.extension_lists.remove(profile).is_some() {
+            self.extension_lists_revision = self.extension_lists_revision.wrapping_add(1);
+        }
         self.new_tab_pages.forget_extension_list(profile);
     }
 }
@@ -1030,6 +1032,7 @@ impl AppCoordinator {
                     return;
                 }
                 bridge.extension_lists.insert(profile.clone(), items);
+                bridge.extension_lists_revision = bridge.extension_lists_revision.wrapping_add(1);
                 bridge.action_states.clear();
             }
             me.read_new_tab_list(&profile, listed.ok(), profile_dir, request);
@@ -1053,7 +1056,10 @@ impl AppCoordinator {
                 .chain(bridge.extension_lists.keys())
                 .cloned()
                 .collect();
-            bridge.extension_lists.clear();
+            if !bridge.extension_lists.is_empty() {
+                bridge.extension_lists.clear();
+                bridge.extension_lists_revision = bridge.extension_lists_revision.wrapping_add(1);
+            }
             profiles
         };
         for profile in profiles {
@@ -1360,7 +1366,13 @@ impl AppCoordinator {
                     if pinned { "pinned" } else { "unpinned" }
                 );
             }
-            me.bridge.lock().extension_lists.remove(&profile);
+            {
+                let mut bridge = me.bridge.lock();
+                if bridge.extension_lists.remove(&profile).is_some() {
+                    bridge.extension_lists_revision =
+                        bridge.extension_lists_revision.wrapping_add(1);
+                }
+            }
             me.reload_extensions(&profile);
         });
     }
@@ -1549,7 +1561,13 @@ impl AppCoordinator {
             if let Err(problem) = removed {
                 log::warn!("{id} couldn't be removed: {problem}");
             }
-            me.bridge.lock().extension_lists.remove(&profile);
+            {
+                let mut bridge = me.bridge.lock();
+                if bridge.extension_lists.remove(&profile).is_some() {
+                    bridge.extension_lists_revision =
+                        bridge.extension_lists_revision.wrapping_add(1);
+                }
+            }
             me.reload_extensions(&profile);
         });
     }
@@ -1605,7 +1623,12 @@ impl AppCoordinator {
             };
             if let Err(problem) = configured {
                 log::warn!("{id} couldn't move: {problem}");
-                me.bridge.lock().extension_lists.remove(&profile);
+                let mut bridge = me.bridge.lock();
+                if bridge.extension_lists.remove(&profile).is_some() {
+                    bridge.extension_lists_revision =
+                        bridge.extension_lists_revision.wrapping_add(1);
+                }
+                drop(bridge);
                 me.reload_extensions(&profile);
             }
         });
@@ -1992,6 +2015,7 @@ impl AppCoordinator {
 
     pub(crate) fn drop_tab_held_prompts(&self, tab: EngineTabId) {
         let dropped = self.bridge.lock().prompts.forget_engine_tab(tab);
+        self.decline_held_app_links(dropped.external_apps);
         if !dropped.installs.is_empty() {
             if let Some(engine) = self.engine() {
                 for request_id in &dropped.installs {

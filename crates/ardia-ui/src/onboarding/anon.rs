@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use ardia_theme::RgbaColor;
 use ardia_theme::tokens::{radius, space};
 use gpui::{
@@ -119,12 +117,14 @@ impl OnboardingWindowView {
         let me = identity(&self.host.install_id());
         let dark = self.look.dark;
         let accent = self.look.theme.roles.accent;
-        let started = *self.anon_started.get_or_insert_with(Instant::now);
+        let started = *self
+            .anon_started
+            .get_or_insert_with(crate::sidebar::motion_clock::now);
         let t = if crate::sidebar::motion_clock::still() {
             0.0
         } else {
             window.request_animation_frame();
-            (started.elapsed().as_secs_f32() * 1000.0 / FLOAT_MS).fract()
+            (crate::sidebar::motion_clock::since(started).as_secs_f32() * 1000.0 / FLOAT_MS).fract()
         };
         let glare_x = {
             let travel = WIDTH + SHEEN_WIDTH * 2.0;

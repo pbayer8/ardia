@@ -60,7 +60,7 @@ impl BrowserWindowView {
                 view.finish_peek(outcome, window, cx)
             });
         }
-        if self.peek_motion.motion().animating() {
+        if shown.is_some() && self.peek_motion.motion().animating() {
             window.request_animation_frame();
         }
     }
