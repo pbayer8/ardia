@@ -48,7 +48,7 @@ fn origin(url: &str) -> Option<&str> {
     Some(&url[..scheme.len() + 3 + host.len()])
 }
 
-fn between(left: &Snapshot, right: &Snapshot) -> Snapshot {
+pub(super) fn between(left: &Snapshot, right: &Snapshot) -> Snapshot {
     let mut state = left.clone();
     state.inferred = true;
     state.active = None;
@@ -56,6 +56,8 @@ fn between(left: &Snapshot, right: &Snapshot) -> Snapshot {
     if left.window != right.window {
         state.window.clear();
         state.in_window = false;
+    }
+    if state.window.is_empty() || left.order != right.order {
         state.order = None;
     }
     state.pinned = left.pinned && right.pinned;
@@ -159,7 +161,6 @@ impl Run {
                     &snapshot(&pair[1].row.placement, window),
                 )),
             ));
-            trace.inferred.push((from, to));
         }
     }
 }
@@ -200,43 +201,8 @@ fn collect(
             times.extend(visit.opening_recorded.then_some(visit.opened_at));
         }
     }
-    for entry in state.closed.tabs.iter().chain(&state.closed.cleaned_tabs) {
-        if &entry.tab.profile_id == profile
-            && !entry.pinned_tile
-            && let Some(id) = entry.tab_id.as_ref()
-        {
-            boundaries
-                .entry(id.as_str())
-                .or_default()
-                .push(entry.closed_at);
-        }
-    }
-    for closed in &state.closed.windows {
-        for tab in &closed.tabs {
-            if &tab.snapshot.profile_id == profile
-                && let Some(id) = tab.tab_id.as_ref()
-            {
-                boundaries
-                    .entry(id.as_str())
-                    .or_default()
-                    .push(closed.closed_at);
-            }
-        }
-    }
-    for closed in state
-        .closed
-        .groups
-        .iter()
-        .chain(&state.closed.deleted_groups)
-    {
-        for (id, tab) in closed.tab_ids.iter().flatten().zip(&closed.tabs) {
-            if &tab.profile_id == profile {
-                boundaries
-                    .entry(id.as_str())
-                    .or_default()
-                    .push(closed.closed_at);
-            }
-        }
+    for (id, at) in state.closed.history_tab_closures(profile) {
+        boundaries.entry(id).or_default().push(at);
     }
     let can_bridge = |id: &TabId, earlier, later| {
         boundaries
@@ -537,7 +503,6 @@ pub(super) fn apply(
                 reconstructed: false,
                 visits: Vec::new(),
                 moves: Vec::new(),
-                inferred: Vec::new(),
             });
             timeline.traces.len() - 1
         });

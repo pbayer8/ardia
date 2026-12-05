@@ -1,5 +1,5 @@
 use super::{
-    FolderKey, Row, SnapshotAppearance, TimelineView,
+    FolderKey, INFERRED_LAYOUT_LABEL, Row, SnapshotAppearance, TimelineView,
     restore::{Destination, Selection},
 };
 use crate::look::Look;
@@ -7,7 +7,7 @@ use crate::primitives::controls::tooltip;
 use crate::primitives::favicon::Favicon;
 use crate::primitives::hover_fill::press_motion;
 use crate::primitives::icons::{Icon, icon};
-use crate::primitives::tokens::{Curve, duration, hover_fade};
+use crate::primitives::tokens::{Curve, duration, hover_fade, line_height, space, type_size};
 use crate::scale::px;
 use crate::sidebar::{hover_card, motion_clock};
 use ardia_theme::motion::{HOVER_CARD_DELAY_MS, Spring};
@@ -84,7 +84,8 @@ pub(super) fn attach(
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     attach_card(
-        face.debug_selector(|| format!("history-snapshot-tab-face:{}", row.lane.id)),
+        face.debug_selector(|| format!("history-snapshot-tab-face:{}", row.lane.id))
+            .when(row.meta.inferred, |s| s.opacity(0.75)),
         view,
         style,
         &row.meta.window,
@@ -275,7 +276,7 @@ impl Render for Card {
         if self.dismissed || ui.pending_restore.is_some() || ui.playhead != self.selection.at {
             return div();
         }
-        let (favicon, title, url, key, label, can_restore) = match &self.target {
+        let (favicon, title, url, key, label, can_restore, inferred) = match &self.target {
             Target::Tab(lane) => {
                 let Some(row) = self.selection.tab(lane) else {
                     return div();
@@ -287,6 +288,7 @@ impl Render for Card {
                     "put-back",
                     "Put back",
                     row.can_restore(),
+                    row.meta.inferred,
                 )
             }
             Target::Folder(key, title) => (
@@ -296,6 +298,7 @@ impl Render for Card {
                 "put-back-group",
                 "Put back group",
                 self.selection.restorable_rows(Some(key)).next().is_some(),
+                false,
             ),
         };
         let put_back = hover_card::card_action(
@@ -362,7 +365,15 @@ impl Render for Card {
             hover_card::card_title(title, &self.look),
             url,
             self.full_url,
-            None,
+            inferred.then(|| {
+                div()
+                    .mt(px(space::XS))
+                    .text_size(px(type_size::caption()))
+                    .line_height(px(line_height::caption()))
+                    .text_color(self.look.p.text_secondary)
+                    .child(INFERRED_LAYOUT_LABEL)
+                    .into_any_element()
+            }),
             if can_restore {
                 vec![put_back, inspect]
             } else {

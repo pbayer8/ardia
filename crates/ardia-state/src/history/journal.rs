@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 use std::sync::Weak;
 
+pub(super) mod restarts;
+#[cfg(test)]
+mod tests;
+
 const MAX_BYTES: usize = Limits::DOCUMENT.max_bytes;
 
 #[derive(Deserialize)]
@@ -65,6 +69,15 @@ fn name(profile: &ProfileId) -> String {
 
 fn deletion_marker(profile: &ProfileId) -> String {
     format!("{}.clear", name(profile))
+}
+
+fn same_lifetime(saved: &TabVisit, resumed: &TabVisit, live: Option<&crate::tabs::Tab>) -> bool {
+    saved.generation == resumed.generation
+        && (saved.opened_at == resumed.opened_at
+            || saved.opening_recorded
+                && !resumed.opening_recorded
+                && resumed.opened_at == resumed.at
+                && live.is_some_and(|tab| tab.created_at == saved.opened_at))
 }
 
 fn save_origins(dir: &DataDir, state: &BrowserState) -> Result<(), PersistError> {
@@ -280,7 +293,41 @@ impl JournalFiles {
                     v.limit_moves();
                     Arc::make_mut(&mut restored.tab_visits).push_back(row);
                 }
-                restored.pause_recording(saved.observed_at.saturating_add(1).min(now));
+                let evidence = restarts::RestartEvidence::new(
+                    &profile,
+                    h.layouts.get(&profile).map_or(&[], Vec::as_slice),
+                    &state.closed,
+                    &restored.tab_visits,
+                );
+                let blocked = h.passive_capture_blocked(&profile);
+                for row in Arc::make_mut(&mut restored.tab_visits) {
+                    Arc::make_mut(&mut row.visit).retain_restart_gaps(
+                        |v, window, observed, end| evidence.allows(v, window, observed, end),
+                    );
+                }
+                let resumed: HashMap<_, _> =
+                    current.iter().map(|r| (&r.visit.tab, &r.visit)).collect();
+                let cut = saved.observed_at.saturating_add(1).min(now);
+                restored.interrupt_recording(cut, |v| {
+                    let next = resumed.get(&v.tab)?;
+                    if blocked
+                        || v.url != next.url
+                        || !same_lifetime(v, next, state.tabs.get(&v.tab).map(AsRef::as_ref))
+                    {
+                        return None;
+                    }
+                    let left = v
+                        .moves
+                        .last()
+                        .map_or(Some((v.at, &v.placement)), |(at, p)| {
+                            p.as_ref().map(|p| (*at, p))
+                        })?;
+                    (left.0 < cut
+                        && cut < next.at
+                        && left.1.window == next.placement.window
+                        && evidence.allows(v, &left.1.window, left.0, next.at))
+                    .then_some(next.at)
+                });
             } else {
                 Arc::make_mut(&mut h.redacted).insert(profile.clone());
                 h.import_layout(profile.clone(), Vec::new(), now);
@@ -297,6 +344,11 @@ impl JournalFiles {
                 if let Some(previous) = previous
                     && previous.visit.ended.is_none()
                     && previous.visit.url == v.url
+                    && same_lifetime(
+                        &previous.visit,
+                        v,
+                        state.tabs.get(&v.tab).map(AsRef::as_ref),
+                    )
                 {
                     let original = Arc::make_mut(&mut previous.visit);
                     original.moves.push((v.at, Some(v.placement.clone())));

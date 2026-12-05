@@ -35,6 +35,8 @@ use crate::primitives::tokens::{space, type_size};
 use crate::primitives::virtual_list::{VirtualItem, owned_scroll_handle, virtual_list};
 use crate::scale::px;
 
+pub(super) const INFERRED_LAYOUT_LABEL: &str = "Tab layout inferred between recordings";
+
 struct TimelineUi {
     history: Option<Arc<ardia_state::history::History>>,
     closed: Arc<ardia_state::closed::ClosedLists>,

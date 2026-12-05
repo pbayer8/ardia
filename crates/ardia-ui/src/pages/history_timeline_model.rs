@@ -1,4 +1,6 @@
 mod layouts;
+#[cfg(test)]
+mod tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -160,7 +162,6 @@ struct Trace {
     opening_recorded: bool,
     visits: Vec<TraceVisit>,
     moves: Vec<(i64, Option<Snapshot>)>,
-    inferred: Vec<(i64, i64)>,
 }
 
 fn snapshot(placement: &ardia_state::history::TabPlacement, window: &WindowId) -> Snapshot {
@@ -271,7 +272,6 @@ impl Timeline {
                     outcome: None,
                     visits: Vec::new(),
                     moves: Vec::new(),
-                    inferred: Vec::new(),
                 });
             trace.visits.push(TraceVisit {
                 saved_chromium_page: visit.observation
@@ -294,12 +294,17 @@ impl Timeline {
                 },
                 snapshot: Some(snapshot(&visit.placement, window)),
             });
-            trace.moves.extend(
-                visit
-                    .moves
-                    .iter()
-                    .map(|(at, placement)| (*at, placement.as_ref().map(|p| snapshot(p, window)))),
-            );
+            trace
+                .moves
+                .extend(visit.moves.iter().enumerate().map(|(i, (at, placement))| {
+                    let state = match placement {
+                        Some(observed) => Some(snapshot(observed, window)),
+                        None => visit.restart_placements(i).map(|(left, right)| {
+                            layouts::between(&snapshot(left, window), &snapshot(right, window))
+                        }),
+                    };
+                    (*at, state)
+                }));
             if let Some((at, outcome)) = visit.ended {
                 trace.end = Some(at);
                 trace.outcome = outcome;
@@ -352,7 +357,15 @@ impl Timeline {
                 trace
                     .visits
                     .dedup_by(|a, b| a.page.at == b.page.at && a.page.url == b.page.url);
-                let last = trace.visits.last().expect("a trace has a visit").page.at;
+                let last_page = trace.visits.last().expect("a trace has a visit").page.at;
+                let last = trace
+                    .moves
+                    .iter()
+                    .filter(|(at, state)| *at <= now && state.as_ref().is_some_and(|s| !s.inferred))
+                    .map(|(at, _)| *at)
+                    .max()
+                    .unwrap_or(last_page)
+                    .max(last_page);
                 let live = state.tab(id.as_str());
                 if trace.end.is_none()
                     && !live.is_some_and(|tab| {
@@ -505,10 +518,9 @@ impl Timeline {
         anchors.retain(|key, (first, last)| {
             !gaps.iter().any(|at| *first < *at && *at <= *last)
                 && bindings.get(key).copied().flatten().is_some_and(|i| {
-                    !timeline.traces[i]
-                        .moves
-                        .iter()
-                        .any(|(at, p)| p.is_none() && *first < *at && *at <= *last)
+                    !timeline.traces[i].moves.iter().any(|(at, p)| {
+                        *first < *at && *at <= *last && p.as_ref().is_none_or(|s| s.inferred)
+                    })
                 })
         });
         let binding_at = |key: &(i64, Option<i64>), at: i64| {
@@ -583,7 +595,6 @@ impl Timeline {
                 opening_recorded: false,
                 visits: Vec::new(),
                 moves: Vec::new(),
-                inferred: Vec::new(),
             });
             if v.at <= trace.opened {
                 trace.opened = v.at;
@@ -865,7 +876,7 @@ impl Timeline {
                 first.saturating_sub(1)
             };
             let placements = &self.placements[index];
-            let first_placement = placements.partition_point(|(at, _)| *at < start);
+            let first_placement = placements.partition_point(|(at, _)| *at <= start);
             let last_placement = placements.partition_point(|(at, _)| *at < limit);
             let snapshots = placements[first_placement.saturating_sub(1)..last_placement].to_vec();
             lanes.push(Lane {
@@ -892,13 +903,12 @@ impl Timeline {
                     observed_until.min(trace.end.unwrap_or(now)),
                     |s| s.is_none(),
                 ),
-                inferred: trace
-                    .inferred
-                    .iter()
-                    .copied()
-                    .map(|(a, b)| (a.max(start), b.min(observed_until)))
-                    .filter(|&(a, b)| a < b)
-                    .collect(),
+                inferred: state_ranges(
+                    &snapshots,
+                    trace.opened,
+                    observed_until.min(trace.end.unwrap_or(now)),
+                    |s| s.is_some_and(|s| s.inferred),
+                ),
                 snapshots,
                 attributed: true,
                 visits: trace.visits[from..stop]

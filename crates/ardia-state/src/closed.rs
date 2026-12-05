@@ -482,6 +482,39 @@ pub struct ClosedLists {
 }
 
 impl ClosedLists {
+    pub fn history_tab_closures<'a>(
+        &'a self,
+        profile: &'a ProfileId,
+    ) -> impl Iterator<Item = (&'a str, Millis)> {
+        let tabs = self
+            .tabs
+            .iter()
+            .chain(&self.cleaned_tabs)
+            .filter(move |row| &row.tab.profile_id == profile && !row.pinned_tile)
+            .filter_map(|row| Some((row.tab_id.as_ref()?.as_str(), row.closed_at)));
+        let windows = self.windows.iter().flat_map(move |window| {
+            window
+                .tabs
+                .iter()
+                .filter(move |tab| &tab.snapshot.profile_id == profile)
+                .filter_map(move |tab| Some((tab.tab_id.as_ref()?.as_str(), window.closed_at)))
+        });
+        let groups = self
+            .groups
+            .iter()
+            .chain(&self.deleted_groups)
+            .flat_map(move |group| {
+                group
+                    .tab_ids
+                    .iter()
+                    .flatten()
+                    .zip(&group.tabs)
+                    .filter(move |(_, tab)| &tab.profile_id == profile)
+                    .map(move |(id, _)| (id.as_str(), group.closed_at))
+            });
+        tabs.chain(windows).chain(groups)
+    }
+
     pub fn push_tabs(&mut self, entries: impl IntoIterator<Item = ClosedTab>) {
         self.tabs.extend(entries);
         let over = self.tabs.len().saturating_sub(MAX_CLOSED_TABS);

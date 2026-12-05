@@ -243,9 +243,6 @@ fn strips(day: &TimelineSlice, index: usize) -> Vec<(Route, Strip)> {
             break;
         }
         let current = sections.last_mut().unwrap();
-        if placement.as_ref().is_some_and(|s| s.inferred) && current.1.is_some() {
-            continue;
-        }
         let next = placement.as_ref().map(Route::of);
         let order = placement
             .as_ref()

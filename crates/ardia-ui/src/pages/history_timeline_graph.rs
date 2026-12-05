@@ -2,6 +2,8 @@ mod axis;
 mod interaction;
 mod projection;
 mod ruler;
+#[cfg(test)]
+mod tests;
 
 pub(super) use projection::FolderKey;
 use projection::LaneLayout;
@@ -23,6 +25,7 @@ use gpui::{
 };
 
 use super::history_model::host_label;
+use super::history_timeline::INFERRED_LAYOUT_LABEL;
 use super::history_timeline_model::{DAY_MS, Lane, TimelineSlice, Visit};
 use crate::look::Palette;
 use crate::primitives::a11y::{Accessible, Role};
@@ -562,7 +565,7 @@ fn page_fill(color: Hsla, asleep: bool, p: &Palette) -> Hsla {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Evidence {
     Page,
     Asleep,
@@ -572,28 +575,33 @@ enum Evidence {
 }
 
 fn interval_at(ranges: &[(i64, i64)], at: i64) -> bool {
+    containing_interval(ranges, at).is_some()
+}
+
+fn containing_interval(ranges: &[(i64, i64)], at: i64) -> Option<(i64, i64)> {
     ranges
         .get(ranges.partition_point(|&(_, end)| end <= at))
-        .is_some_and(|&(start, _)| start <= at)
+        .copied()
+        .filter(|&(start, _)| start <= at)
 }
 
 fn evidence_at(lane: &Lane, visit: &Visit, at: i64) -> Evidence {
     if interval_at(&lane.unknown, at) {
         return Evidence::Unknown;
     }
-    if interval_at(&lane.sleeping, at) {
-        return Evidence::Asleep;
-    }
     let recorded_end = visit
         .at
         .saturating_add(visit.duration_ms.unwrap_or_default());
-    if at >= recorded_end {
-        if interval_at(&lane.inferred, at) {
-            return Evidence::Inferred;
-        }
-        if lane.reconstructed || !lane.attributed || visit.url.is_empty() {
-            return Evidence::Unmeasured;
-        }
+    if let Some((start, _)) = containing_interval(&lane.inferred, at)
+        && !(visit.inferred_tab && start <= visit.at && at < recorded_end)
+    {
+        return Evidence::Inferred;
+    }
+    if interval_at(&lane.sleeping, at) {
+        return Evidence::Asleep;
+    }
+    if at >= recorded_end && (lane.reconstructed || !lane.attributed || visit.url.is_empty()) {
+        return Evidence::Unmeasured;
     }
     Evidence::Page
 }
@@ -606,7 +614,7 @@ fn evidence_boundaries(lane: &Lane, visit: &Visit, start: i64, end: i64) -> Vec<
             times.extend([a.max(start), b.min(end)]);
         }
     }
-    if (lane.reconstructed || !lane.inferred.is_empty())
+    if (lane.reconstructed || !lane.attributed || visit.inferred_tab || visit.url.is_empty())
         && let Some(duration) = visit.duration_ms
     {
         times.push(visit.at.saturating_add(duration).clamp(start, end));
@@ -616,21 +624,30 @@ fn evidence_boundaries(lane: &Lane, visit: &Visit, start: i64, end: i64) -> Vec<
     times
 }
 
-fn observation_end(lane: &Lane, visit: &Visit, next: i64) -> i64 {
+fn observation_span(lane: &Lane, visit: &Visit, next: i64, at: i64) -> (i64, i64) {
     let recorded = visit.at.saturating_add(visit.duration_ms.unwrap_or(0));
+    if visit.inferred_tab
+        && let Some((_, until)) = containing_interval(&lane.inferred, visit.at)
+        && at < until
+    {
+        return (visit.at, next.min(until).min(recorded));
+    }
+    let mut start = visit.at;
     let mut end = if lane.reconstructed || !lane.attributed {
         next.min(recorded)
     } else {
-        let i = lane.inferred.partition_point(|&(_, b)| b <= visit.at);
-        lane.inferred
-            .get(i)
-            .map_or(next, |&(a, _)| next.min(a.max(recorded)))
+        next
     };
-    let i = lane.unknown.partition_point(|&(_, b)| b <= visit.at);
-    if let Some(&(start, _)) = lane.unknown.get(i) {
-        end = end.min(start.max(visit.at));
+    for ranges in [&lane.unknown, &lane.inferred] {
+        let i = ranges.partition_point(|&(_, b)| b <= at);
+        if let Some(&(_, until)) = ranges[..i].last() {
+            start = start.max(until);
+        }
+        if let Some(&(from, _)) = ranges.get(i) {
+            end = end.min(from);
+        }
     }
-    end
+    (start, end.max(start))
 }
 
 struct BarBounds {
@@ -912,27 +929,55 @@ impl Drawing<'_> {
         }
     }
 
-    fn hover_card(&self, mark: projection::Mark, icon: Favicon) -> ExpandedTitle {
-        let lane = &self.day.lanes[mark.lane];
-        let visit = &lane.visits[mark.visit];
-        let next = lane
-            .visits
-            .get(mark.visit + 1)
-            .map(|v| v.at)
-            .or(lane.end)
-            .unwrap_or(self.day.observed_until);
-        let end = observation_end(lane, visit, next);
-        ExpandedTitle {
-            lane: lane.id.clone(),
-            at: mark.start.clamp(self.chart.start, self.chart.observed),
-            title: label(visit),
-            url: visit.url.clone().into(),
-            timing: time_span(visit.at, end).into(),
-            icon,
-            seek: self.on_seek.clone(),
-            inspect: self.on_inspect.clone(),
-            open: self.on_open.clone(),
-            p: self.p,
+    fn hover_card(
+        &self,
+        mark: projection::Mark,
+        icon: Favicon,
+    ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + use<> {
+        let day = self.layout.day.clone();
+        let chart = self.chart.clone();
+        let graph = self.graph.clone();
+        let seek = self.on_seek.clone();
+        let inspect = self.on_inspect.clone();
+        let open = self.on_open.clone();
+        let p = self.p;
+        move |window, cx| {
+            let lane = &day.lanes[mark.lane];
+            let x = window.mouse_position().x - graph.read(cx).scroll.bounds().left();
+            let hovered = chart.at(points(x));
+            let at = if (mark.start..mark.end).contains(&hovered) {
+                hovered
+            } else {
+                mark.start
+            };
+            let i = lane.visits[mark.visit..].partition_point(|visit| visit.at <= at);
+            let index = mark.visit + i.saturating_sub(1);
+            let visit = &lane.visits[index];
+            let (at, timing) = if evidence_at(lane, visit, at) == Evidence::Inferred {
+                (at, INFERRED_LAYOUT_LABEL.into())
+            } else {
+                let next = lane
+                    .visits
+                    .get(index + 1)
+                    .map(|v| v.at)
+                    .or(lane.end)
+                    .unwrap_or(day.observed_until);
+                let (start, end) = observation_span(lane, visit, next, at);
+                (start.max(mark.start), time_span(start, end).into())
+            };
+            cx.new(|_| ExpandedTitle {
+                lane: lane.id.clone(),
+                at: at.clamp(chart.start, chart.observed),
+                title: label(visit),
+                url: visit.url.clone().into(),
+                timing,
+                icon: icon.clone(),
+                seek: seek.clone(),
+                inspect: inspect.clone(),
+                open: open.clone(),
+                p,
+            })
+            .into()
         }
     }
 
@@ -1074,11 +1119,7 @@ impl Drawing<'_> {
                 let (fill, stroke) = match evidence {
                     Evidence::Page => (page_fill(color, false, &p), 0.52),
                     Evidence::Asleep => (page_fill(color, true, &p), 0.19),
-                    Evidence::Inferred => (
-                        p.card
-                            .blend(color.opacity(if p.dark { 0.17 } else { 0.13 })),
-                        0.29,
-                    ),
+                    Evidence::Inferred => (color.opacity(if p.dark { 0.17 } else { 0.13 }), 0.29),
                     _ => (p.card.blend(color.opacity(0.10)), 0.26),
                 };
                 let left = if i == 0 {
@@ -1120,7 +1161,7 @@ impl Drawing<'_> {
                 cx.stop_propagation();
             })
             .when(self.allow_hover, |s| {
-                s.hoverable_tooltip(move |_, cx| cx.new(|_| preview.clone()).into())
+                s.hoverable_tooltip(preview)
                     .tooltip_show_delay(Duration::from_millis(200))
             });
         for (i, (left, span)) in unknown.into_iter().enumerate() {
@@ -1230,7 +1271,7 @@ impl Drawing<'_> {
                     cx.stop_propagation();
                 })
                 .when(self.allow_hover, |s| {
-                    s.hoverable_tooltip(move |_, cx| cx.new(|_| preview.clone()).into())
+                    s.hoverable_tooltip(preview)
                         .tooltip_show_delay(Duration::from_millis(200))
                 })
                 .into_any_element(),

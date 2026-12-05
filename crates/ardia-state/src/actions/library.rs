@@ -310,6 +310,7 @@ fn timeline_visit(
         engine,
         observation,
         moves: Vec::new(),
+        restart_gaps: Vec::new(),
         ended: None,
     }
 }
@@ -399,6 +400,7 @@ pub(super) fn seed_timeline_tabs(s: &mut BrowserState, now: Millis) {
                 engine: tab.engine.unwrap_or_default(),
                 ended: Some((entry.closed_at, Some(outcome))),
                 moves: Vec::new(),
+                restart_gaps: Vec::new(),
                 placement: crate::history::TabPlacement {
                     window: entry.window_id.clone(),
                     active: None,

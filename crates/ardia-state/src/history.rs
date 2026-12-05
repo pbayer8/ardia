@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub const MAX_ENTRIES: usize = 100_000;
 pub const MAX_VISIT_TIMES: usize = 50;
 const MAX_TAB_VISITS: usize = 4_096;
+const MAX_TAB_MOVES: usize = 256;
 const DAY_MS: i64 = 86_400_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,6 +103,8 @@ pub struct TabVisit {
     pub title: String,
     pub placement: TabPlacement,
     pub moves: Vec<(Millis, Option<TabPlacement>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_gaps: Vec<(Millis, Millis)>,
     #[serde(default, deserialize_with = "read_tab_end")]
     pub ended: Option<(Millis, Option<&'static str>)>,
 }
@@ -144,11 +147,59 @@ pub struct HistoryLayoutTab {
 }
 
 impl TabVisit {
+    fn adjacent_restart_placements(
+        &self,
+        i: usize,
+    ) -> Option<(Millis, Millis, &TabPlacement, &TabPlacement)> {
+        let (start, None) = self.moves.get(i)? else {
+            return None;
+        };
+        let (end, Some(right)) = self.moves.get(i + 1)? else {
+            return None;
+        };
+        let (at, left) = i
+            .checked_sub(1)
+            .map_or(Some((self.at, &self.placement)), |prev| {
+                let (at, p) = &self.moves[prev];
+                p.as_ref().map(|p| (*at, p))
+            })?;
+        (at < *start
+            && start < end
+            && left.window == right.window
+            && self.ended.is_none_or(|(at, _)| *end < at))
+        .then_some((*start, *end, left, right))
+    }
+
+    pub fn restart_placements(&self, i: usize) -> Option<(&TabPlacement, &TabPlacement)> {
+        let (start, end, left, right) = self.adjacent_restart_placements(i)?;
+        self.restart_gaps
+            .binary_search(&(start, end))
+            .is_ok()
+            .then_some((left, right))
+    }
+
+    fn retain_restart_gaps(&mut self, allowed: impl Fn(&Self, &WindowId, Millis, Millis) -> bool) {
+        let mut gaps = std::mem::take(&mut self.restart_gaps);
+        gaps.sort_unstable();
+        gaps.dedup();
+        gaps.retain(|&(start, end)| {
+            let i = self.moves.partition_point(|(at, _)| *at < start);
+            self.adjacent_restart_placements(i)
+                .is_some_and(|(a, b, left, _)| {
+                    let observed = self.moves[..i].last().map_or(self.at, |(at, _)| *at);
+                    (a, b) == (start, end) && allowed(self, &left.window, observed, end)
+                })
+        });
+        self.restart_gaps = gaps;
+    }
+
     fn limit_moves(&mut self) {
-        if self.moves.len() > 256 {
+        if self.moves.len() > MAX_TAB_MOVES {
             let first = self.moves[0].0;
-            self.moves.drain(..self.moves.len() - 255);
+            self.moves.drain(..self.moves.len() - (MAX_TAB_MOVES - 1));
             self.moves.insert(0, (first, None));
+            self.restart_gaps.retain(|(start, _)| *start > first);
+            self.retain_restart_gaps(|_, _, _, _| true);
         }
     }
 }
@@ -358,6 +409,21 @@ impl History {
         }
         let over = snapshots.len().saturating_sub(128);
         snapshots.drain(..over);
+        if self
+            .tab_visits
+            .iter()
+            .any(|row| row.visit.profile == profile && !row.visit.restart_gaps.is_empty())
+        {
+            for row in Arc::make_mut(&mut self.tab_visits) {
+                if row.visit.profile == profile && !row.visit.restart_gaps.is_empty() {
+                    Arc::make_mut(&mut row.visit).retain_restart_gaps(
+                        |v, window, observed, end| {
+                            journal::restarts::layouts_allow(&snapshots, v, window, observed, end)
+                        },
+                    );
+                }
+            }
+        }
         Arc::make_mut(&mut self.layouts).insert(profile, snapshots);
     }
 
@@ -374,17 +440,29 @@ impl History {
     }
 
     pub(crate) fn pause_recording(&mut self, at: Millis) {
+        self.interrupt_recording(at, |_| None);
+    }
+
+    fn interrupt_recording(
+        &mut self,
+        at: Millis,
+        resumed_at: impl Fn(&TabVisit) -> Option<Millis>,
+    ) {
         let mut seen = HashSet::new();
         for row in Arc::make_mut(&mut self.tab_visits).iter_mut().rev() {
             let v = &row.visit;
             if seen.insert((v.profile.clone(), v.tab.clone(), v.generation))
                 && v.ended.is_none()
-                && v.at < at
+                && v.at <= at
                 && v.moves.last().is_none_or(|(t, p)| *t <= at && p.is_some())
             {
                 let v = Arc::make_mut(&mut row.visit);
+                let end = resumed_at(v);
                 v.moves.push((at, None));
                 v.limit_moves();
+                if let Some(end) = end {
+                    v.restart_gaps.push((at, end));
+                }
             }
         }
     }
@@ -775,15 +853,20 @@ impl History {
                 continue;
             }
             let v = Arc::make_mut(&mut row.visit);
+            let missing = gaps.remove(&i).unwrap_or_default();
+            v.restart_gaps.retain(|&(start, end)| {
+                cut.is_none_or(|r| end < r.start || r.end <= start)
+                    && !missing.iter().any(|at| (start..=end).contains(at))
+            });
             if let Some(cut) = cut {
                 v.moves.retain(|(at, _)| !cut.contains(at));
                 v.moves.push((cut.start, None));
             }
-            v.moves
-                .extend(gaps.remove(&i).into_iter().flatten().map(|at| (at, None)));
+            v.moves.extend(missing.into_iter().map(|at| (at, None)));
             v.moves
                 .sort_by_key(|(at, placement)| (*at, placement.is_some()));
             v.moves.dedup_by(|a, b| a.1.is_none() && b.1.is_none());
+            v.retain_restart_gaps(|_, _, _, _| true);
             v.limit_moves();
         }
     }

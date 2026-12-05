@@ -7,7 +7,7 @@ pub(super) use hover::{ContextCard, PutBackPulse};
 pub(super) use restore::PendingRestore;
 
 use super::super::history_timeline_model::{Lane, Snapshot};
-use super::{FolderKey, TimelineSession, TimelineView, Visit};
+use super::{FolderKey, INFERRED_LAYOUT_LABEL, TimelineSession, TimelineView, Visit};
 use crate::look::{Look, Palette};
 use crate::primitives::a11y::Accessible;
 use crate::primitives::controls::{focus_ring, keyboard_focus, keyboard_only};
@@ -140,7 +140,7 @@ pub(super) fn placement_label(meta: &Snapshot) -> Option<String> {
         }
     }
     if meta.inferred {
-        parts.push("Between saved layouts".to_owned());
+        parts.push(INFERRED_LAYOUT_LABEL.to_owned());
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
