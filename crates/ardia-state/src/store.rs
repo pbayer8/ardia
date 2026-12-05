@@ -868,7 +868,7 @@ fn save_dirty(
     let mut note = |ok: Result<(), String>, flag: &mut bool| {
         if let Err(e) = ok {
             *flag = true;
-            error = Some(e);
+            error.get_or_insert(e);
         }
     };
     if dirty.session {
