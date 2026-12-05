@@ -3938,7 +3938,7 @@ impl UiHost for AppCoordinator {
         &self.store
     }
 
-    fn dispatch(&self, action: Action) {
+    fn dispatch_for_tab(&self, action: Action) -> Option<TabId> {
         if let Action::SetPopover {
             window,
             popover: Some(_),
@@ -3952,19 +3952,18 @@ impl UiHost for AppCoordinator {
         let asked_at = ardia_telemetry::ids::now_ms();
         let blank_tab = matches!(&action, Action::NewTab { tab, .. } if tab.url.is_none());
         let name = action_name(&action);
-        match self.dispatch_action(action) {
-            Ok(outcome) if blank_tab => {
-                if let Some(tab) = outcome.tab {
-                    ardia_telemetry::journeys::begin_new_tab(
-                        tab.as_str(),
-                        asked_at,
-                        ardia_telemetry::ids::now_ms(),
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(problem) => log::debug!("{name} changed nothing: {problem}"),
+        let outcome = self
+            .dispatch_action(action)
+            .inspect_err(|problem| log::debug!("{name} changed nothing: {problem}"))
+            .ok()?;
+        if blank_tab && let Some(tab) = &outcome.tab {
+            ardia_telemetry::journeys::begin_new_tab(
+                tab.as_str(),
+                asked_at,
+                ardia_telemetry::ids::now_ms(),
+            );
         }
+        outcome.tab
     }
 
     fn note_typed_navigation(&self, tab: &TabId, url: &str) {

@@ -443,6 +443,7 @@ pub struct HistoryPage {
     profile: ProfileId,
     history: Option<Arc<History>>,
     timeline: Option<(BrowserState, super::history_timeline::SnapshotAppearance)>,
+    session: Option<super::TimelineSession>,
     url_query: String,
     active: bool,
     profile_name: Option<String>,
@@ -451,11 +452,11 @@ pub struct HistoryPage {
 }
 
 impl HistoryPage {
-    pub fn new(
+    pub(crate) fn new(
         c: &Chrome,
         tab: &ardia_state::tabs::Tab,
         url_query: &str,
-        corners: crate::content::web_slot::SlotCorners,
+        slot: super::InternalSlot,
     ) -> Self {
         let original = if tab.profile_id.is_incognito() {
             tab.profile_id.incognito_original()
@@ -473,9 +474,15 @@ impl HistoryPage {
             timeline: (c.state.settings.history_time_machine && !tab.is_incognito()).then(|| {
                 (
                     c.state.clone(),
-                    super::history_timeline::SnapshotAppearance::of(c, corners),
+                    super::history_timeline::SnapshotAppearance::of(
+                        c,
+                        slot.corners,
+                        slot.width,
+                        slot.toolbar_gap,
+                    ),
                 )
             }),
+            session: slot.timeline.cloned(),
             url_query: url_query.to_owned(),
             active: c.is_active(&tab.id),
             profile_name,
@@ -689,7 +696,18 @@ impl RenderOnce for HistoryPage {
                             .tooltip("Clear browsing data", &p)
                             .on_click(move |_, window, cx| clear.open_clear_dialog(window, cx)),
                     );
+            let session = self.session.unwrap_or_else(|| {
+                super::TimelineSession::prepare(
+                    timeline,
+                    &self.tab,
+                    &self.profile,
+                    &self.window,
+                    window,
+                    cx,
+                )
+            });
             let timeline = super::history_timeline::render(
+                session,
                 timeline,
                 Arc::clone(&self.host),
                 &self.profile,

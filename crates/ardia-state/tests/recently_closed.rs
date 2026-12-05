@@ -2,6 +2,8 @@ mod common;
 
 use ardia_state::actions::{Action, PageUpdate};
 use ardia_state::ids::{ProfileId, WindowId};
+use ardia_state::model::PageEngine;
+use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use common::{World, check_invariants, reloaded};
 
@@ -14,6 +16,64 @@ fn open_in(w: &mut World, kind: WindowKind, profile: Option<ProfileId>) -> Windo
     })
     .window
     .expect("a window")
+}
+
+#[test]
+fn putting_a_tab_back_keeps_history_selected_for_new_and_existing_tabs() {
+    for still_open in [false, true] {
+        let mut w = World::new();
+        let window = w.open();
+        let profile = w.default_profile();
+        w.act(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("historyTimeMachine", true),
+            from_sync: false,
+        });
+        let url = "https://snapshot.example/";
+        let source = w.open_tab(&window, url);
+        w.act(Action::RecordTabVisit {
+            tab: source.clone(),
+            engine: PageEngine::Chromium,
+            profile: profile.clone(),
+            url: url.into(),
+            title: "Snapshot".into(),
+            favicon: None,
+        });
+        let visited_at = w.now;
+        let history = w.open_tab(&window, "ardia://history");
+        if !still_open {
+            w.close(&[&source]);
+        }
+
+        let saved_visit = |w: &World| {
+            w.state
+                .history_of(&profile)?
+                .tab_visits()
+                .find_map(|(_, visit)| {
+                    (visit.tab == source && visit.at == visited_at).then(|| visit.clone())
+                })
+        };
+        let saved = saved_visit(&w).expect("the visit in the snapshot");
+        let before = w.order(&window).len();
+        let outcome = w.act(Action::PutBackHistoryTab {
+            window: window.clone(),
+            profile: profile.clone(),
+            source: Some((source.clone(), saved.generation)),
+            url: saved.url.clone(),
+            title: saved.title.clone(),
+            favicon: saved.favicon.clone(),
+            placement: Box::new(saved.placement.clone()),
+        });
+        let restored = outcome.tab.expect("the restored tab");
+        assert_eq!(w.active(&window), history);
+        assert_eq!(w.state.tabs[&restored].url, url);
+        assert_eq!(restored == source, still_open);
+        assert_eq!(w.order(&window).len(), before + usize::from(!still_open));
+        if !still_open {
+            assert_eq!(w.order(&window)[saved.placement.order.unwrap()], restored);
+        }
+        assert_eq!(saved_visit(&w).as_ref(), Some(&saved));
+        check_invariants(&w.state);
+    }
 }
 
 fn close_three(w: &mut World, window: &WindowId, prefix: &str) {

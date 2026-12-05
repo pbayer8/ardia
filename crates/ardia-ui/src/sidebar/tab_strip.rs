@@ -3589,6 +3589,16 @@ fn reveal_peek(window: &WindowId) -> (bool, bool) {
     })
 }
 
+pub(crate) fn peek_frame(look: &crate::look::Look) -> gpui::Div {
+    div()
+        .rounded(px(12.))
+        .border(px(PEEK_BORDER))
+        .border_color(look.p.popover_border)
+        .bg(hsla(look.theme.window_tint[0]))
+        .shadow(crate::primitives::controls::panel_shadows(&look.p))
+        .overflow_hidden()
+}
+
 pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
     let now = std::time::Instant::now();
     let (slide, running) = with_peek(&c.window.id, |p| {
@@ -3602,7 +3612,6 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
     let exit_window = c.window.id.clone();
     let pointer_window = c.window.id.clone();
     let release_window = c.window.id.clone();
-    let p = *c.p;
     div()
         .absolute()
         .inset_0()
@@ -3677,7 +3686,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
         )
         .when(slide > 0.0, |this| {
             this.child(
-                div()
+                peek_frame(c.look)
                     .id("strip-peek")
                     .debug_selector(|| "strip-peek".into())
                     .absolute()
@@ -3686,13 +3695,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                     .top(px(PEEK_TOP + (1.0 - slide) * -(PEEK_HEIGHT + 8.0)))
                     .h(px(PEEK_HEIGHT))
                     .opacity(slide)
-                    .rounded(px(12.))
-                    .border(px(PEEK_BORDER))
-                    .border_color(p.popover_border)
-                    .bg(hsla(c.look.theme.window_tint[0]))
-                    .shadow(crate::primitives::controls::panel_shadows(&p))
                     .occlude()
-                    .overflow_hidden()
                     .on_mouse_move(move |event, w, cx| {
                         if event.pressed_button.is_some() || cx.has_active_drag() {
                             return;

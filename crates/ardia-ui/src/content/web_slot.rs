@@ -195,19 +195,12 @@ pub fn page_area(
     }
 }
 
-pub(crate) fn web_slot(
-    c: &Chrome,
-    tab: &Tab,
-    page: Option<NativeView>,
-    devtools: Option<NativeView>,
-    devtools_layout: Option<ardia_engine::DevToolsLayout>,
-    corners: SlotCorners,
-    slots: Option<&PageSlots>,
-) -> AnyElement {
-    if let Some(internal) = crate::pages::InternalPage::of(&tab.url)
-        .and_then(|internal| crate::pages::internal_page(c, tab, &internal, corners))
-    {
-        return div()
+fn internal_slot(c: &Chrome, tab: &Tab, slot: crate::pages::InternalSlot) -> Option<AnyElement> {
+    let page = crate::pages::InternalPage::of(&tab.url)?;
+    let internal = crate::pages::internal_page(c, tab, &page, slot)?;
+    let corners = slot.corners;
+    Some(
+        div()
             .size_full()
             .relative()
             .rounded_t(px(corners.top))
@@ -217,8 +210,23 @@ pub(crate) fn web_slot(
             .when(corners.top > 0. || corners.bottom > 0., |slot| {
                 slot.child(backdrop_corner_cutout(corners.native()))
             })
-            .into_any_element();
+            .into_any_element(),
+    )
+}
+
+pub(crate) fn web_slot(
+    c: &Chrome,
+    tab: &Tab,
+    page: Option<NativeView>,
+    devtools: Option<NativeView>,
+    devtools_layout: Option<ardia_engine::DevToolsLayout>,
+    slot: crate::pages::InternalSlot,
+    slots: Option<&PageSlots>,
+) -> AnyElement {
+    if let Some(internal) = internal_slot(c, tab, slot) {
+        return internal;
     }
+    let corners = slot.corners;
     let Some(page) = page else {
         let page = placeholder(c, tab, corners);
         return if let Some(slots) = slots {

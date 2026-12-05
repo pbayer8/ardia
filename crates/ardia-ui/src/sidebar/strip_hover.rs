@@ -34,6 +34,7 @@ pub struct StripHover {
     pub shown: Option<Card>,
     pub leaving: Option<Card>,
     pub anchors: HashMap<TabId, Bounds<Pixels>>,
+    pub(crate) requested_anchor: Option<super::hover_card::AnchorRequest>,
     pub show_when_placed: Option<u64>,
     pub pointed_other_profile: bool,
 }
@@ -286,6 +287,12 @@ pub fn anchor_probe(window_key: &str, tab: &TabId) -> AnyElement {
     canvas(
         move |bounds, window, _| {
             let placed = with(&key, |s| {
+                super::hover_card::place_requested_anchor(
+                    &mut s.requested_anchor,
+                    &tab,
+                    bounds,
+                    window.content_mask().bounds,
+                );
                 s.anchors.insert(tab.clone(), bounds);
                 if let Some(card) = s.shown.as_mut().filter(|card| card.tab == tab) {
                     card.anchor = bounds;

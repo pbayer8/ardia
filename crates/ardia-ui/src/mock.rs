@@ -955,12 +955,6 @@ impl MockUiHost {
     fn record(&self, call: HostCall) {
         self.recorded.lock().calls.push(call);
     }
-
-    fn act(&self, action: Action) {
-        if let Err(error) = self.store.dispatch(action) {
-            log::debug!("mock host action failed: {error}");
-        }
-    }
 }
 
 impl UiHost for MockUiHost {
@@ -1348,8 +1342,12 @@ impl UiHost for MockUiHost {
             .sidebar_player_tab(&state, window_id, profile_id)
     }
 
-    fn dispatch(&self, action: Action) {
-        self.act(action);
+    fn dispatch_for_tab(&self, action: Action) -> Option<TabId> {
+        self.store
+            .dispatch(action)
+            .inspect_err(|error| log::debug!("mock host action failed: {error}"))
+            .ok()?
+            .tab
     }
 
     fn note_typed_navigation(&self, tab: &TabId, url: &str) {
@@ -1373,7 +1371,7 @@ impl UiHost for MockUiHost {
             tab: tab.clone(),
             input: input.clone(),
         });
-        self.act(Action::Navigate {
+        self.dispatch(Action::Navigate {
             tab: tab.clone(),
             input,
         });
@@ -1383,7 +1381,7 @@ impl UiHost for MockUiHost {
                 .and_then(|t| t.live.navigation.clone())
         });
         if let Some(url) = pending {
-            self.act(Action::UpdatePage {
+            self.dispatch(Action::UpdatePage {
                 tab,
                 update: PageUpdate {
                     url: Some(url),
@@ -1419,7 +1417,7 @@ impl UiHost for MockUiHost {
             tab: tab.clone(),
             muted,
         });
-        self.act(Action::SetMuted { tab, muted });
+        self.dispatch(Action::SetMuted { tab, muted });
     }
 
     fn set_zoom(&self, tab: TabId, factor: f64) {
@@ -1427,7 +1425,7 @@ impl UiHost for MockUiHost {
             tab: tab.clone(),
             factor,
         });
-        self.act(Action::SetZoom { tab, zoom: factor });
+        self.dispatch(Action::SetZoom { tab, zoom: factor });
     }
 
     fn zoom_step(&self, tab: TabId, direction: i32) {
@@ -1438,7 +1436,7 @@ impl UiHost for MockUiHost {
         let current = self
             .store
             .read(|state| state.tab(tab.as_str()).map_or(1.0, |t| t.zoom));
-        self.act(Action::SetZoom {
+        self.dispatch(Action::SetZoom {
             tab,
             zoom: zoom_after(current, direction),
         });
@@ -1468,7 +1466,7 @@ impl UiHost for MockUiHost {
             } else {
                 1
             };
-            self.act(Action::SetFind {
+            self.dispatch(Action::SetFind {
                 tab,
                 find: FindState {
                     open: true,
@@ -1612,7 +1610,7 @@ impl UiHost for MockUiHost {
 
     fn open_little_ardia_in_main(&self, window_id: WindowId) {
         self.record(HostCall::LittleToMain(window_id.clone()));
-        self.act(Action::PromoteLittleArdia { window: window_id });
+        self.dispatch(Action::PromoteLittleArdia { window: window_id });
     }
 
     fn open_utility_window(&self, kind: UtilityWindowKind) {
@@ -1717,7 +1715,7 @@ impl UiHost for MockUiHost {
 
     fn request_window_close(&self, window_id: WindowId) {
         self.record(HostCall::CloseWindow(window_id.clone()));
-        self.act(Action::CloseWindow { window: window_id });
+        self.dispatch(Action::CloseWindow { window: window_id });
     }
 
     fn register_gpui_window(&self, window_id: WindowId, _handle: AnyWindowHandle) {
@@ -2050,7 +2048,7 @@ impl UiHost for MockUiHost {
             request,
         });
         if request.history {
-            self.act(Action::ClearHistory {
+            self.dispatch(Action::ClearHistory {
                 profile: profile_id,
                 since: request.since,
                 until: request.started_at,

@@ -1172,9 +1172,14 @@ impl LittleArdiaWindowView {
                 page,
                 devtools,
                 dt_layout,
-                SlotCorners {
-                    top: card_top_radius,
-                    bottom: card_bottom_radius,
+                crate::pages::InternalSlot {
+                    corners: SlotCorners {
+                        top: card_top_radius,
+                        bottom: card_bottom_radius,
+                    },
+                    width: card.w,
+                    toolbar_gap: 0.,
+                    timeline: None,
                 },
                 page_slots.as_ref(),
             ),

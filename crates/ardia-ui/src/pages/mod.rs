@@ -9,6 +9,8 @@ pub mod links;
 pub mod reader;
 mod shell;
 
+pub(crate) use history_timeline::TimelineSession;
+
 use ardia_state::omnibox::url::encode_uri_component;
 use ardia_state::{BrowserState, TabId, WindowId};
 use gpui::{AnyElement, IntoElement};
@@ -194,16 +196,34 @@ pub fn plan_open(state: &BrowserState, window: &WindowId, kind: PageKind) -> Ope
     }
 }
 
-pub fn internal_page(
+pub(crate) fn shows_timeline(state: &BrowserState, tab: &ardia_state::tabs::Tab) -> bool {
+    state.settings.history_time_machine
+        && !tab.is_incognito()
+        && !crate::window::frozen_page::is_frozen(tab)
+        && matches!(
+            InternalPage::of(&tab.url),
+            Some(InternalPage::History { .. })
+        )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InternalSlot<'a> {
+    pub corners: crate::content::web_slot::SlotCorners,
+    pub width: f32,
+    pub toolbar_gap: f32,
+    pub timeline: Option<&'a TimelineSession>,
+}
+
+pub(crate) fn internal_page(
     c: &Chrome,
     tab: &ardia_state::tabs::Tab,
     page: &InternalPage,
-    corners: crate::content::web_slot::SlotCorners,
+    slot: InternalSlot,
 ) -> Option<AnyElement> {
     Some(match page {
         InternalPage::NewTab => return None,
         InternalPage::History { query } => {
-            history::HistoryPage::new(c, tab, query, corners).into_any_element()
+            history::HistoryPage::new(c, tab, query, slot).into_any_element()
         }
         InternalPage::Bookmarks { query } => {
             bookmarks::BookmarksPage::new(c, tab, query).into_any_element()

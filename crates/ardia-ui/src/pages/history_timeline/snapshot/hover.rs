@@ -7,7 +7,9 @@ use ardia_state::history::TabPlacement;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, TabId, WindowId};
 use ardia_theme::motion::HOVER_CARD_DELAY_MS;
-use gpui::{App, Context, IntoElement, ParentElement, Render, Window, div, prelude::*};
+use gpui::{App, Context, IntoElement, ParentElement, Render, Window, canvas, div, prelude::*};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 pub(super) fn attach(
@@ -22,12 +24,15 @@ pub(super) fn attach(
         return face.tooltip(tooltip(row.accessible_title(), &style.look.p));
     }
     let meta = row.meta;
+    let source = Rc::new(Cell::new(None));
     let card = Card {
         view: view.clone(),
         look: style.look.surface().clone(),
         lane: row.lane.id.clone(),
         at: view.ui.read(cx).playhead,
         visit: row.visit.clone(),
+        source: source.clone(),
+        top: style.top,
         placement: TabPlacement {
             window: WindowId::from(meta.window.as_str()),
             active: meta.active,
@@ -41,7 +46,18 @@ pub(super) fn attach(
         full_url: state.settings.show_full_url_in_tab_hover_menu,
         dismissed: false,
     };
-    face.hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
+    face.debug_selector(|| format!("history-snapshot-tab-face:{}", row.lane.id))
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    source.set(Some(bounds.intersect(&window.content_mask().bounds)));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
         .tooltip_show_delay(Duration::from_millis(HOVER_CARD_DELAY_MS))
 }
 
@@ -52,13 +68,21 @@ struct Card {
     lane: String,
     at: i64,
     visit: Visit,
+    source: hover_card::TabAnchor,
+    top: bool,
     placement: TabPlacement,
     full_url: bool,
     dismissed: bool,
 }
 
+pub(super) struct RestoredTab {
+    pub(super) window: WindowId,
+    pub(super) tab: TabId,
+    pub(super) existing: bool,
+}
+
 impl Card {
-    fn put_back(&self) {
+    fn put_back(&self, cx: &mut App) -> Option<RestoredTab> {
         let host = self.view.host.as_ref();
         let state = host.store().snapshot();
         let window = [&self.placement.window, &self.view.window]
@@ -69,26 +93,44 @@ impl Card {
                     .get(*id)
                     .is_some_and(|w| w.kind == WindowKind::Main)
             })
-            .or_else(|| state.main_window_for(Some(&self.view.profile)));
-        let Some(window) = window.cloned() else {
-            return;
-        };
+            .or_else(|| state.main_window_for(Some(&self.view.profile)))?
+            .clone();
+        let key = (window.clone(), self.lane.clone(), self.visit.at);
         let source = self
-            .lane
-            .strip_prefix("tab:")
-            .and_then(|id| id.rsplit_once(':'))
-            .and_then(|(id, generation)| Some((TabId::from(id), generation.parse().ok()?)));
-        let raised = (state.focus_order.first() != Some(&window)).then(|| window.clone());
-        host.dispatch(Action::PutBackHistoryTab {
-            window,
+            .view
+            .ui
+            .read(cx)
+            .restored_tabs
+            .get(&key)
+            .cloned()
+            .or_else(|| {
+                let (id, generation) = self.lane.strip_prefix("tab:")?.rsplit_once(':')?;
+                Some((TabId::from(id), generation.parse().ok()?))
+            });
+        let tab = host.dispatch_for_tab(Action::PutBackHistoryTab {
+            window: window.clone(),
             profile: self.view.profile.clone(),
             source,
             url: self.visit.url.clone(),
             title: self.visit.title.clone(),
             favicon: self.visit.favicon.clone(),
             placement: Box::new(self.placement.clone()),
-        });
-        crate::switch_tab::bring_forward(host, raised);
+        })?;
+        let existing = state.tabs.contains_key(&tab);
+        if !existing
+            && let Some(generation) = host
+                .store()
+                .read(|s| s.tabs.get(&tab).map(|t| t.profile_generation))
+        {
+            self.view.ui.update(cx, |ui, _| {
+                ui.restored_tabs.insert(key, (tab.clone(), generation));
+            });
+        }
+        Some(RestoredTab {
+            window,
+            tab,
+            existing,
+        })
     }
 }
 
@@ -103,10 +145,39 @@ impl Render for Card {
             Icon::Undo,
             "Put back",
             false,
-            cx.listener(|card, _, _, cx| {
+            cx.listener(|card, _, window, cx| {
                 card.dismissed = true;
                 ardia_telemetry::counts::count("history_time_machine_tabs_put_back");
-                card.put_back();
+                if let Some(restored) = card.put_back(cx)
+                    && let Some(source) = card.source.get()
+                {
+                    let anchor =
+                        (restored.window == card.view.window && !cx.reduce_motion()).then(|| {
+                            hover_card::request_anchor(
+                                restored.window.as_str(),
+                                restored.tab,
+                                card.top,
+                            )
+                        });
+                    super::super::feedback::Feedback::show(
+                        &card.view,
+                        &card.visit,
+                        source,
+                        anchor,
+                        restored.existing,
+                        if card.top {
+                            !card.placement.pinned
+                                && source.size.width
+                                    >= crate::scale::px(
+                                        crate::sidebar::strip_layout::TITLE_MIN_CHIP,
+                                    )
+                        } else {
+                            !card.placement.tile
+                        },
+                        cx,
+                    );
+                    window.refresh();
+                }
                 cx.notify();
                 cx.stop_propagation();
             }),

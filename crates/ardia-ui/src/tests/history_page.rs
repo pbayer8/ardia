@@ -49,6 +49,229 @@ fn open_history(browser: &Browser, cx: &mut TestAppContext) {
     browser.redraw(cx);
 }
 
+fn time_machine(cx: &mut TestAppContext, layout: &str, side: &str, hidden: bool) -> Browser {
+    use crate::UiHost;
+    use ardia_state::settings::SettingsPatch;
+
+    let browser = Browser::open_with(cx, |host| {
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("historyTimeMachine", true)
+                .set("tabLayout", layout)
+                .set("sidebarSide", side)
+                .set("autoHideTabs", hidden)
+                .set("pageFrame", 8)
+                .set("showBookmarks", false),
+            from_sync: false,
+        });
+    });
+    visit(&browser, cx, "https://recorded.example/", "Recorded tab");
+    browser
+}
+
+fn close_window(browser: Browser, cx: &mut TestAppContext) {
+    browser
+        .handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn shown(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    browser
+        .bounds(cx, selector)
+        .unwrap_or_else(|| panic!("{selector} is on screen"))
+}
+
+#[gpui::test]
+fn history_snapshot_sidebars_reserve_room_on_their_live_side(cx: &mut TestAppContext) {
+    for (side, hidden) in [
+        ("left", false),
+        ("right", false),
+        ("left", true),
+        ("right", true),
+    ] {
+        let browser = time_machine(cx, "sidebar", side, hidden);
+        let live = browser.bounds(cx, "sidebar");
+        let page = shown(&browser, cx, "page");
+        open_history(&browser, cx);
+        let rail = shown(&browser, cx, "history-tab-snapshot");
+        let body = shown(&browser, cx, "history-timeline-content");
+        assert_eq!(page, shown(&browser, cx, "history-page"));
+        assert_eq!(live, browser.bounds(cx, "sidebar"));
+        let (outer_gap, inner_gap) = if side == "left" {
+            (rail.left() - page.left(), body.left() - rail.right())
+        } else {
+            (page.right() - rail.right(), rail.left() - body.right())
+        };
+        if hidden {
+            assert!(live.is_none());
+            assert!(outer_gap > gpui::Pixels::ZERO && inner_gap > gpui::Pixels::ZERO);
+            assert!(rail.top() > page.top() && rail.bottom() < page.bottom());
+            assert!(browser.bounds(cx, "history-snapshot-seam").is_none());
+        } else {
+            let live = live.expect("the docked sidebar");
+            let seam = shown(&browser, cx, "history-snapshot-seam");
+            assert_eq!(rail.size.width, live.size.width);
+            assert_eq!(
+                (outer_gap, inner_gap),
+                (gpui::Pixels::ZERO, gpui::Pixels::ZERO)
+            );
+            assert!(seam.top() > rail.top() && seam.bottom() < rail.bottom());
+            if side == "left" {
+                assert_eq!(seam.left(), live.right());
+            } else {
+                assert_eq!(seam.right(), live.left());
+            }
+        }
+        browser.click(cx, "timeline-snapshot");
+        assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
+        assert_eq!(shown(&browser, cx, "history-timeline-content"), page);
+        close_window(browser, cx);
+    }
+}
+
+#[gpui::test]
+fn history_snapshot_top_strips_sit_above_the_heading_and_yield_to_the_toolbar(
+    cx: &mut TestAppContext,
+) {
+    for hidden in [false, true] {
+        let browser = time_machine(cx, "top", "left", hidden);
+        let live = browser.bounds(cx, "tab-strip");
+        let toolbar = shown(&browser, cx, "toolbar");
+        open_history(&browser, cx);
+        let rail = shown(&browser, cx, "history-tab-snapshot");
+        let caption = shown(&browser, cx, "history-snapshot-caption");
+        let heading = shown(&browser, cx, "timeline-snapshot");
+        let page = shown(&browser, cx, "history-page");
+        assert_eq!(live, browser.bounds(cx, "tab-strip"));
+        assert!(rail.bottom() <= caption.top() && caption.bottom() <= heading.top());
+        if hidden {
+            assert!(live.is_none());
+            assert_eq!(toolbar, shown(&browser, cx, "toolbar"));
+            assert!(rail.left() > page.left() && rail.right() < page.right());
+            assert!(rail.top() > page.top() && rail.bottom() < caption.top());
+            assert!(browser.bounds(cx, "history-snapshot-seam").is_none());
+        } else {
+            let seam = shown(&browser, cx, "history-snapshot-seam");
+            let shifted = shown(&browser, cx, "toolbar");
+            assert_eq!(live.expect("the docked strip").bottom(), rail.top());
+            assert_eq!(seam.top(), rail.top());
+            assert!(seam.left() > rail.left() && seam.right() < rail.right());
+            assert_eq!(rail.bottom(), shifted.top());
+            assert_eq!(shifted.bottom(), caption.top());
+        }
+        browser.click(cx, "timeline-snapshot");
+        assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
+        assert_eq!(toolbar, shown(&browser, cx, "toolbar"));
+        browser.click(cx, "timeline-snapshot");
+        assert_eq!(rail, shown(&browser, cx, "history-tab-snapshot"));
+        if !hidden {
+            browser.click(cx, "url-field");
+            assert!(
+                browser.view(cx, |view| view.panel.is_open()),
+                "the moved address field accepts a click"
+            );
+            browser.keys(cx, "escape");
+        }
+        close_window(browser, cx);
+    }
+}
+
+#[gpui::test]
+fn putting_back_a_snapshot_tab_animates_in_place_and_reuses_the_restored_tab(
+    cx: &mut TestAppContext,
+) {
+    use crate::sidebar::motion_clock;
+    use std::time::Duration;
+
+    for (layout, hidden, reduce_motion) in [
+        ("sidebar", false, false),
+        ("top", false, false),
+        ("sidebar", true, false),
+        ("top", false, true),
+    ] {
+        cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+        let browser = time_machine(cx, layout, "left", hidden);
+        let tab = browser.active();
+        let generation = browser.state().tabs[&tab].profile_generation;
+        let source_selector: &'static str =
+            Box::leak(format!("history-snapshot-tab-face:tab:{tab}:{generation}").into_boxed_str());
+        browser.act(
+            cx,
+            Action::RecordTabVisit {
+                tab,
+                engine: ardia_state::model::PageEngine::Chromium,
+                profile: profile(&browser),
+                url: "https://old.example/".into(),
+                title: "Recorded page".into(),
+                favicon: None,
+            },
+        );
+        open_history(&browser, cx);
+        let history = browser.active();
+        let count = browser.tab_count();
+        let source = shown(&browser, cx, source_selector);
+        motion_clock::step_by_hand();
+        for existing in [false, true] {
+            hover(&browser, cx, source_selector);
+            cx.executor().advance_clock(Duration::from_millis(
+                ardia_theme::motion::HOVER_CARD_DELAY_MS + 1,
+            ));
+            browser.redraw(cx);
+            browser.click(cx, "hover-card-put-back");
+            browser.redraw(cx);
+            browser
+                .handle
+                .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+                .expect("open");
+            browser.redraw(cx);
+            assert_eq!(browser.active(), history);
+            assert_eq!(browser.tab_count(), count + 1);
+            assert_eq!(shown(&browser, cx, source_selector), source);
+            let effect = if hidden || reduce_motion {
+                "history-put-back-confirmation"
+            } else if existing {
+                "history-put-back-highlight"
+            } else {
+                "history-put-back-flight"
+            };
+            shown(&browser, cx, effect);
+            if !existing && !hidden && !reduce_motion {
+                let start = shown(&browser, cx, effect);
+                motion_clock::advance(Duration::from_millis(70));
+                browser.redraw(cx);
+                let frame = shown(&browser, cx, effect);
+                assert_eq!(shown(&browser, cx, source_selector), source);
+                if layout == "sidebar" {
+                    assert!(frame.center().x < start.center().x);
+                } else {
+                    assert!(frame.center().y < start.center().y);
+                }
+            }
+            let interior = shown(&browser, cx, "history-timeline-content").center();
+            let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+            visual.simulate_mouse_move(interior, None, Modifiers::none());
+            visual.run_until_parked();
+            motion_clock::advance(Duration::from_millis(1200));
+            cx.executor().advance_clock(Duration::from_millis(1200));
+            browser.redraw(cx);
+            assert!(browser.bounds(cx, effect).is_none());
+            assert_eq!(shown(&browser, cx, source_selector), source);
+        }
+        motion_clock::run_freely();
+        browser
+            .handle
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("open");
+        cx.run_until_parked();
+    }
+}
+
 #[gpui::test]
 fn history_lists_days_and_opens_rows_in_the_tab(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);

@@ -36,7 +36,10 @@ pub struct OpenWindowTarget {
 
 pub trait UiHost: Send + Sync + 'static {
     fn store(&self) -> &Arc<BrowserStore>;
-    fn dispatch(&self, action: Action);
+    fn dispatch(&self, action: Action) {
+        let _ = self.dispatch_for_tab(action);
+    }
+    fn dispatch_for_tab(&self, action: Action) -> Option<TabId>;
     fn sleep_tabs_from_menu(&self, tabs: Vec<TabId>) {
         self.dispatch(Action::SleepTabs { tabs });
     }

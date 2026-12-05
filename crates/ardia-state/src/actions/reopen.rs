@@ -597,7 +597,6 @@ impl Tx<'_> {
                     == chain.last().map(|(id, _, _)| id)
         }) {
             let id = tab.id.clone();
-            self.activate(&id);
             self.reopened_into_emptied(&id);
             self.out.tab = Some(id);
             return Ok(());
@@ -663,7 +662,6 @@ impl Tx<'_> {
             }
         }
         self.reorder_window(window);
-        self.activate(&id);
         self.reopened_into_emptied(&id);
         Ok(())
     }

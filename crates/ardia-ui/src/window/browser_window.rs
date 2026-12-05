@@ -3778,6 +3778,8 @@ impl BrowserWindowView {
         page: Rect,
         natives: &HashMap<TabId, (Option<NativeView>, Option<NativeView>)>,
         slots: Option<&PageSlots>,
+        timeline: Option<&crate::pages::TimelineSession>,
+        snapshot_height: f32,
     ) -> AnyElement {
         let Some(active) = chrome.active else {
             return div().into_any_element();
@@ -3834,6 +3836,16 @@ impl BrowserWindowView {
                     self.host.frozen_picture(&self.window_id),
                 );
             }
+            let slot = crate::pages::InternalSlot {
+                corners,
+                width: rect.w,
+                toolbar_gap: if snapshot_height > 0. {
+                    chrome.layout.toolbar
+                } else {
+                    0.
+                },
+                timeline,
+            };
             let (page_view, devtools) = natives.get(&tab.id).cloned().unwrap_or((None, None));
             let dt_layout = devtools.as_ref().and_then(|_| {
                 self.host
@@ -3848,8 +3860,8 @@ impl BrowserWindowView {
                     .retiring_page(tab.id.clone())
                     .is_some_and(|retiring| retiring.above);
                 return retiring_swap(
-                    web_slot(chrome, tab, page_view, devtools, dt_layout, corners, slots),
-                    web_slot(chrome, tab, Some(old), None, None, corners, None),
+                    web_slot(chrome, tab, page_view, devtools, dt_layout, slot, slots),
+                    web_slot(chrome, tab, Some(old), None, None, slot, None),
                     above,
                 );
             }
@@ -3858,12 +3870,12 @@ impl BrowserWindowView {
                 .and_then(|(view, _)| view.clone())
             {
                 return crate::window::switch_hold::held_swap(
-                    web_slot(chrome, tab, page_view, devtools, dt_layout, corners, slots),
-                    web_slot(chrome, tab, Some(old), None, None, corners, None),
+                    web_slot(chrome, tab, page_view, devtools, dt_layout, slot, slots),
+                    web_slot(chrome, tab, Some(old), None, None, slot, None),
                     &tab.id,
                 );
             }
-            web_slot(chrome, tab, page_view, devtools, dt_layout, corners, slots)
+            web_slot(chrome, tab, page_view, devtools, dt_layout, slot, slots)
         };
         if let Some(full) = self.full_screen_page() {
             return div()
@@ -3917,7 +3929,21 @@ impl BrowserWindowView {
                         )
                     },
                 )
-                .child(slot(active, page))
+                .child({
+                    let content = slot(active, page);
+                    if snapshot_height > 0. {
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .top(px(-snapshot_height - chrome.layout.toolbar))
+                            .child(content)
+                            .into_any_element()
+                    } else {
+                        content
+                    }
+                })
                 .child(crate::content::split_view::page_drop_targets(
                     chrome,
                     vec![(active.id.clone(), Rect::new(0.0, 0.0, page.w, page.h))],
@@ -4130,6 +4156,35 @@ impl BrowserWindowView {
         let share_bar = if page_full { 0.0 } else { share_bar };
         if share_bar > 0.0 {
             layout.toolbar += share_bar;
+            self.layout = Some(layout);
+        }
+        let timeline = state
+            .active_tab(self.window_id.as_str())
+            .filter(|tab| {
+                crate::pages::shows_timeline(&state, tab)
+                    && state.split_of(tab.id.as_str()).is_none()
+            })
+            .map(|tab| {
+                crate::pages::TimelineSession::prepare(
+                    &state,
+                    &tab.id,
+                    &tab.profile_id,
+                    &tab.window_id,
+                    window,
+                    cx,
+                )
+            });
+        let snapshot_height = if layout.strip.is_some()
+            && timeline.as_ref().is_some_and(|ui| ui.shows_snapshot(cx))
+        {
+            crate::sidebar::strip_layout::STRIP_HEIGHT
+        } else {
+            0.
+        };
+        let full_card = layout.card;
+        if snapshot_height > 0. {
+            layout.card.y += snapshot_height;
+            layout.card.h = (layout.card.h - snapshot_height).max(0.);
             self.layout = Some(layout);
         }
         let panel_motion = crate::popovers::side_panel::appear(
@@ -4361,6 +4416,10 @@ impl BrowserWindowView {
             Some((_, sections)) => Rc::clone(sections),
             None => crate::sidebar::model::shared_sections(&state, self.window_id.as_str()),
         };
+        let side_panel_frame = Rect {
+            w: layout.card.w,
+            ..full_card
+        };
         let plugin_layer = crate::plugins::plugin_layer(
             &self.host,
             &self.window_id,
@@ -4373,7 +4432,7 @@ impl BrowserWindowView {
                                 layout.frame.split_gap,
                             ) * panel_motion.appear
                         }),
-                    ..layout.card
+                    ..side_panel_frame
                 },
                 gap: layout.frame.split_gap,
                 radius: layout.frame.radius,
@@ -4629,7 +4688,14 @@ impl BrowserWindowView {
                 Arc::clone(&self.host),
                 self.window_id.clone(),
                 self.swipe_panes(page),
-                self.page_content(&chrome, page, &natives, page_slots.as_ref()),
+                self.page_content(
+                    &chrome,
+                    page,
+                    &natives,
+                    page_slots.as_ref(),
+                    timeline.as_ref(),
+                    snapshot_height,
+                ),
             ))
             .children(
                 frozen_bridge.map(|picture| {
@@ -4675,7 +4741,7 @@ impl BrowserWindowView {
                 this.child(crate::popovers::side_panel::side_panel(
                     &chrome,
                     &panel,
-                    card,
+                    side_panel_frame,
                     side_panel_body,
                     panel_motion.appear,
                 ))

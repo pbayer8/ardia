@@ -1143,26 +1143,41 @@ pub fn card_fill(
     rect: Rect,
     fill: Hsla,
 ) -> gpui::Stateful<gpui::Div> {
+    let timeline = |tab: &ardia_state::tabs::Tab| crate::pages::shows_timeline(c.state, tab);
     let split = c.active.and_then(|tab| c.state.split_of(tab.id.as_str()));
+    let toolbar = c.layout.toolbar.max(0.);
+    let radius = px(c.layout.frame.radius);
     let Some(split) = split else {
+        if c.active.is_some_and(|tab| timeline(tab)) {
+            return card.when(toolbar > 0., |card| {
+                card.child(div().w_full().h(px(toolbar)).rounded_t(radius).bg(fill))
+            });
+        }
         return card.bg(fill);
     };
-    let radius = c.layout.frame.radius;
-    let toolbar = c.layout.toolbar.max(0.0);
-    let page_h = (rect.h - toolbar).max(0.0);
+    let page_h = (rect.h - toolbar).max(0.);
     let panes = card_panes(
         pane_rects(split, rect.w, page_h, c.layout.frame.split_gap),
         toolbar,
     );
     card.children(panes.into_iter().map(|(tab, pane)| {
+        let page_draws_fill = c.state.tab(tab.as_str()).is_some_and(|tab| timeline(tab));
+        let height = if page_draws_fill && pane.y > 0.5 {
+            crate::content::toolbar::lower_pane_bar(c.state, toolbar, pane.y)
+        } else if page_draws_fill {
+            toolbar
+        } else {
+            pane.h
+        };
         div()
             .id(SharedString::from(format!("pane-card:{tab}")))
             .absolute()
             .left(px(pane.x))
             .top(px(pane.y))
             .w(px(pane.w))
-            .h(px(pane.h))
-            .rounded(px(radius))
+            .h(px(height))
+            .rounded_t(radius)
+            .when(!page_draws_fill, |panel| panel.rounded_b(radius))
             .bg(fill)
     }))
 }

@@ -354,6 +354,62 @@ fn no_plugin_host_means_no_layer(cx: &mut TestAppContext) {
     let _ = cx.new(|_| ());
 }
 
+fn notes_panel() -> SidePanelState {
+    SidePanelState {
+        shown: Some(SidePanelCard {
+            plugin: "notes".into(),
+            panel: "main".into(),
+            generation: 1,
+            title: "Notes".into(),
+            icon: "star".into(),
+            content: PanelContent::Missing,
+        }),
+        retained: Vec::new(),
+    }
+}
+
+#[gpui::test]
+fn history_snapshot_keeps_a_side_panel_at_its_original_height(cx: &mut TestAppContext) {
+    use crate::tests::support::Browser;
+    use ardia_state::{Action, settings::SettingsPatch};
+
+    let browser = Browser::open_with(cx, |host| {
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("historyTimeMachine", true)
+                .set("tabLayout", "top"),
+            from_sync: false,
+        });
+    });
+    let profile = browser.state().tabs[&browser.active()].profile_id.clone();
+    browser.act(
+        cx,
+        Action::RecordVisit {
+            profile,
+            url: "https://recorded.example/".into(),
+            title: "Recorded tab".into(),
+            favicon: None,
+        },
+    );
+    let fake = Arc::new(FakePlugins::default());
+    *fake.panel.lock() = notes_panel();
+    browser.host.set_plugins(Some(fake));
+    browser.redraw(cx);
+    let extent = |cx: &mut TestAppContext| {
+        let bounds = browser
+            .bounds(cx, "plugin-side-panel")
+            .expect("the side panel");
+        (bounds.top(), bounds.bottom())
+    };
+    let before = extent(cx);
+    browser.keys(cx, "cmd-y");
+    assert!(browser.bounds(cx, "history-tab-snapshot").is_some());
+    assert_eq!(extent(cx), before);
+    browser.click(cx, "timeline-snapshot");
+    assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
+    assert_eq!(extent(cx), before);
+}
+
 #[gpui::test]
 fn the_window_layer_shows_quick_picks_and_side_panels_from_the_host(cx: &mut TestAppContext) {
     let browser = crate::tests::support::Browser::open(cx);
@@ -377,17 +433,7 @@ fn the_window_layer_shows_quick_picks_and_side_panels_from_the_host(cx: &mut Tes
         }],
         options: QuickPickOptions::default(),
     });
-    *fake.panel.lock() = SidePanelState {
-        shown: Some(SidePanelCard {
-            plugin: "notes".into(),
-            panel: "main".into(),
-            generation: 1,
-            title: "Notes".into(),
-            icon: "star".into(),
-            content: PanelContent::Missing,
-        }),
-        retained: Vec::new(),
-    };
+    *fake.panel.lock() = notes_panel();
     let plugins: Arc<dyn PluginHost> = fake.clone();
     browser.host.set_plugins(Some(plugins));
     browser.redraw(cx);

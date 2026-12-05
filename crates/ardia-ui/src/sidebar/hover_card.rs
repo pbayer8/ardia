@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +57,7 @@ pub struct CardState {
     pub leaving: Option<Shown>,
     pub card_hovered: bool,
     pub anchors: HashMap<TabId, Bounds<Pixels>>,
+    requested_anchor: Option<AnchorRequest>,
     pub card: Option<Bounds<Pixels>>,
     pub exit: Option<Point<Pixels>>,
     pub aim_generation: u64,
@@ -492,8 +494,50 @@ pub fn card_probe(window_key: &str) -> AnyElement {
     .into_any_element()
 }
 
-fn note_anchor(key: &str, tab: &TabId, bounds: Bounds<Pixels>) {
+pub(crate) type TabAnchor = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct AnchorRequest {
+    tab: TabId,
+    bounds: Weak<Cell<Option<Bounds<Pixels>>>>,
+}
+
+pub(crate) fn request_anchor(key: &str, tab: TabId, top: bool) -> (TabId, TabAnchor) {
+    let anchor = Rc::new(Cell::new(None));
+    let request = Some(AnchorRequest {
+        tab: tab.clone(),
+        bounds: Rc::downgrade(&anchor),
+    });
+    if top {
+        super::strip_hover::with(key, |s| s.requested_anchor = request);
+    } else {
+        with_state(key, |s| s.requested_anchor = request);
+    }
+    (tab, anchor)
+}
+
+pub(crate) fn place_requested_anchor(
+    request: &mut Option<AnchorRequest>,
+    tab: &TabId,
+    bounds: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+) {
+    let Some(target) = request.as_ref().filter(|target| &target.tab == tab) else {
+        return;
+    };
+    if let Some(anchor) = target.bounds.upgrade() {
+        anchor.set(
+            clip.contains(&bounds.center())
+                .then(|| bounds.intersect(&clip)),
+        );
+    } else {
+        *request = None;
+    }
+}
+
+fn note_anchor(key: &str, tab: &TabId, bounds: Bounds<Pixels>, clip: Bounds<Pixels>) {
     with_state(key, |s| {
+        place_requested_anchor(&mut s.requested_anchor, tab, bounds, clip);
         if s.pending.as_ref() == Some(tab)
             || s.shown.as_ref().is_some_and(|shown| &shown.tab == tab)
         {
@@ -508,12 +552,13 @@ pub fn anchor_probe(window_key: &str, tab: &TabId) -> AnyElement {
     let key = window_key.to_owned();
     let tab = tab.clone();
     canvas(
-        move |bounds, _, _| {
-            note_anchor(&key, &tab, bounds);
+        move |bounds, window, _| {
+            let clip = window.content_mask().bounds;
+            note_anchor(&key, &tab, bounds, clip);
             crate::window::parts::on_reuse(|| {
                 let key = key.clone();
                 let tab = tab.clone();
-                std::rc::Rc::new(move |_, _| note_anchor(&key, &tab, bounds))
+                Rc::new(move |_, _| note_anchor(&key, &tab, bounds, clip))
             });
         },
         |_, _, _, _| {},

@@ -1960,6 +1960,27 @@ pub fn docked_sidebar(c: &Chrome, rect: Rect) -> AnyElement {
 pub const PEEK_SHADOW_Y: f32 = 6.0;
 pub const PEEK_SHADOW_RADIUS: f32 = 20.0;
 
+pub(crate) fn floating_sidebar_frame(look: &crate::look::Look, radius: f32) -> gpui::Div {
+    div()
+        .rounded(px(radius))
+        .shadow(vec![crate::primitives::controls::shadow(
+            gpui::black().opacity(look.theme.roles.panel_shadow_opacity),
+            PEEK_SHADOW_Y,
+            PEEK_SHADOW_RADIUS,
+        )])
+}
+
+pub(crate) fn floating_sidebar_border(look: &crate::look::Look, radius: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .border(px(0.5))
+        .border_color(crate::primitives::theme_bridge::hsla(
+            look.theme.roles.panel_border,
+        ))
+}
+
 pub fn floating_sidebar(
     c: &Chrome,
     rect: Rect,
@@ -1984,7 +2005,7 @@ pub fn floating_sidebar(
     } else {
         gpui::VisualEffectState::FollowsWindowActiveState
     };
-    div()
+    floating_sidebar_frame(c.look, radius)
         .id("peek-sidebar")
         .debug_selector(|| "peek-sidebar".into())
         .absolute()
@@ -1992,13 +2013,7 @@ pub fn floating_sidebar(
         .top(px(rect.y))
         .w(px(rect.w))
         .h(px(rect.h))
-        .rounded(px(radius))
         .occlude()
-        .shadow(vec![crate::primitives::controls::shadow(
-            gpui::black().opacity(c.look.theme.roles.panel_shadow_opacity),
-            PEEK_SHADOW_Y,
-            PEEK_SHADOW_RADIUS,
-        )])
         .when(fades, |this| this.opacity(shown).opacity_group())
         .on_hover(move |hovered, window, cx| emit.send(Msg::PeekHover(*hovered), window, cx))
         .child(peek_backdrop::surface(
@@ -2009,16 +2024,7 @@ pub fn floating_sidebar(
             gpui::Corners::all(px(radius)),
         ))
         .child(sidebar_body(c))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(radius))
-                .border(px(0.5))
-                .border_color(crate::primitives::theme_bridge::hsla(
-                    c.look.theme.roles.panel_border,
-                )),
-        )
+        .child(floating_sidebar_border(c.look, radius))
         .into_any_element()
 }
 

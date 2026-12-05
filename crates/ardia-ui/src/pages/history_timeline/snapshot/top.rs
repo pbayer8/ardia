@@ -35,35 +35,49 @@ pub(super) fn render(
     appearance: &SnapshotAppearance,
     rows: &[Row<'_>],
     selected: Option<&str>,
-    caption: AnyElement,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let p = &appearance.look.p;
-    let panel = appearance
-        .background(window)
-        .id("history-tab-snapshot")
-        .w_full()
-        .flex_none()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .border_b(px(1.))
-        .border_color(p.divider)
-        .child(caption);
+    let floating = appearance.floating;
+    let outer_inset = if floating {
+        tab_strip::PEEK_LEFT + tab_strip::PEEK_BORDER
+    } else {
+        0.
+    };
+    let inner_inset = if floating { tab_strip::PEEK_PAD } else { FLARE };
+    let width = (appearance.page_width - 2. * (outer_inset + inner_inset)).max(1.);
+    let panel = if floating {
+        tab_strip::peek_frame(&appearance.look)
+            .h(px(tab_strip::PEEK_HEIGHT))
+            .pt(px(tab_strip::PEEK_PAD - ITEM_TOP))
+    } else {
+        div().h(px(STRIP_HEIGHT)).child(appearance.seam(window))
+    }
+    .id("history-tab-snapshot")
+    .debug_selector(|| "history-tab-snapshot".into())
+    .relative()
+    .w_full()
+    .min_w_0()
+    .overflow_hidden();
+    let rail = div().w_full().min_w_0().flex_none().when(floating, |rail| {
+        rail.px(px(tab_strip::PEEK_LEFT))
+            .py(px(tab_strip::PEEK_TOP))
+    });
     if rows.is_empty() {
-        return panel
+        return rail
             .child(
-                div()
-                    .relative()
-                    .h(px(STRIP_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .px(px(12.))
-                    .text_size(px(11.))
-                    .text_color(p.text_secondary)
-                    .child("No tab layout recorded at this time"),
+                panel.child(
+                    div()
+                        .relative()
+                        .h(px(STRIP_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .px(px(12.))
+                        .text_size(px(11.))
+                        .text_color(p.text_secondary)
+                        .child("No tab layout recorded at this time"),
+                ),
             )
             .into_any_element();
     }
@@ -145,7 +159,6 @@ pub(super) fn render(
         needs_title: &needs_title,
         new_tab_room: 0.,
     };
-    let width = (appearance.page_width - 2. * FLARE).max(1.);
     let fit = if even {
         strip_modes::EVEN_FIT
     } else {
@@ -155,6 +168,7 @@ pub(super) fn render(
     let chip_width = |id: &TabId| layout.tab_width(id, &selected_id, &needs_title);
     let mut strip = div()
         .id("history-snapshot-top-strip")
+        .debug_selector(|| "history-snapshot-top-strip".into())
         .relative()
         .w_full()
         .min_w_0()
@@ -163,7 +177,7 @@ pub(super) fn render(
         .flex()
         .items_start()
         .gap(px(GAP))
-        .px(px(FLARE));
+        .px(px(inner_inset));
     for entry in entries {
         match entry {
             Entry::Dock(ids) => {
@@ -372,7 +386,7 @@ pub(super) fn render(
             Entry::Member(_) => {}
         }
     }
-    panel.child(strip).into_any_element()
+    rail.child(panel.child(strip)).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -568,7 +582,7 @@ fn tab(
         .w(px(width))
         .h(px(STRIP_HEIGHT))
         .when(active, |s| {
-            s.child(tab_strip::strip_selection(p, width, None, false))
+            s.child(tab_strip::strip_selection(p, width, None, style.floating))
         })
         .child(item)
         .into_any_element()
