@@ -387,12 +387,7 @@ impl RenderOnce for HistoryButton {
         };
         frame(self.id, &self.place, &self.ink, enabled, tip.clone())
             .debug_selector(move || self.id.into())
-            .when(enabled, |this| gesture.attach(this, state.clone(), reduce))
-            .when(!enabled, |this| {
-                this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            })
+            .map(|this| gesture.attach(this, state.clone(), reduce, enabled))
             .tooltip(tooltip(tip, &self.p))
             .children(face)
     }
@@ -413,6 +408,7 @@ impl HistoryGesture {
         this: gpui::Stateful<gpui::Div>,
         state: gpui::Entity<HistoryButtonState>,
         reduce: bool,
+        enabled: bool,
     ) -> gpui::Stateful<gpui::Div> {
         let direction = self.direction;
         let menu: MenuHandler = {
@@ -433,6 +429,18 @@ impl HistoryGesture {
                 );
             })
         };
+        let right_menu = Rc::clone(&menu);
+        let this = this.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            cx.stop_propagation();
+            if enabled || direction == HistoryDirection::Back {
+                right_menu(window, cx);
+            }
+        });
+        if !enabled {
+            return this
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
+        }
         let press: PressHandler = {
             let emit = self.emit;
             let tab = self.tab;
@@ -470,7 +478,6 @@ impl HistoryGesture {
         let click_state = state.clone();
         let click = Rc::clone(&press);
         let middle = Rc::clone(&press);
-        let right_menu = Rc::clone(&menu);
         this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_any_mouse_down(move |event, window, cx| {
                 if event.button != MouseButton::Left {
@@ -524,10 +531,6 @@ impl HistoryGesture {
                 cx.stop_propagation();
                 let m = event.modifiers;
                 middle(open_mode_for(m.platform, m.shift, m.alt, true), window, cx);
-            })
-            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                cx.stop_propagation();
-                right_menu(window, cx);
             })
     }
 }

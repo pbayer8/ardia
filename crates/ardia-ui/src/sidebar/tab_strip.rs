@@ -3592,7 +3592,7 @@ fn reveal_peek(window: &WindowId) -> (bool, bool) {
         let was_out = p.out;
         let changed = !was_out || p.leave_at.is_some();
         if changed {
-            p.show(std::time::Instant::now());
+            p.show(crate::sidebar::motion_clock::now());
         }
         (changed, !was_out)
     })
@@ -3609,7 +3609,7 @@ pub(crate) fn peek_frame(look: &crate::look::Look) -> gpui::Div {
 }
 
 pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
-    let now = std::time::Instant::now();
+    let now = crate::sidebar::motion_clock::now();
     let (slide, running) = with_peek(&c.window.id, |p| {
         p.tick(now);
         (p.value(now), p.running(now))
@@ -3633,7 +3633,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                         if phase == gpui::DispatchPhase::Capture {
                             let dragging = cx.has_active_drag();
                             with_peek(&exit_window, |p| {
-                                p.leave_from(std::time::Instant::now(), dragging)
+                                p.leave_from(crate::sidebar::motion_clock::now(), dragging)
                             });
                             w.refresh();
                         }
@@ -3645,7 +3645,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                         let inside = over_peek(event.position, window_width);
                         let dragging = event.pressed_button.is_some() || cx.has_active_drag();
                         let changed = with_peek(&pointer_window, |p| {
-                            p.pointer_moved(inside, dragging, std::time::Instant::now())
+                            p.pointer_moved(inside, dragging, crate::sidebar::motion_clock::now())
                         });
                         if changed {
                             w.refresh();
@@ -3657,7 +3657,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                         }
                         let inside = over_peek(event.position, window_width);
                         let changed = with_peek(&release_window, |p| {
-                            p.pointer_moved(inside, false, std::time::Instant::now())
+                            p.pointer_moved(inside, false, crate::sidebar::motion_clock::now())
                         });
                         if changed {
                             w.refresh();

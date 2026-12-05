@@ -841,8 +841,7 @@ impl<'a> Tx<'a> {
                 snapshots,
                 deletion_version,
             } => {
-                if self.s.settings.history_time_machine
-                    && !profile.is_incognito()
+                if !profile.is_incognito()
                     && self.s.profiles.contains_key(&profile)
                     && self
                         .s
@@ -870,7 +869,6 @@ impl<'a> Tx<'a> {
                 deletion_version,
             } => {
                 if self.s.exclusive_timeline_history(&profile)
-                    && self.s.settings.history_time_machine
                     && self
                         .s
                         .history_of(&profile)
@@ -998,9 +996,7 @@ impl BrowserState {
         tx.mirror_pins(&empty, &HashSet::new());
         tx.mirror_top_apps(&empty, &authored_pins);
         tx.activate_shown_at_load();
-        if self.settings.history_time_machine {
-            library::seed_timeline_tabs(&mut self, now);
-        }
+        library::seed_timeline_tabs(&mut self, now);
         self
     }
 

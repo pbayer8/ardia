@@ -1024,13 +1024,14 @@ fn incognito_windows_stay_private() {
         Err(ActionError::Invalid(_))
     ));
     let profile = w.state.tabs[&tab].profile_id.clone();
+    let history_before = w.state.history.clone();
     w.act(Action::RecordVisit {
         profile,
         url: "https://secret.com".into(),
         title: "Secret".into(),
         favicon: None,
     });
-    assert!(w.state.history.is_empty());
+    assert_eq!(w.state.history, history_before);
     w.close(&[&tab]);
     assert!(!w.state.session_json().contains("secret.com"));
     assert_eq!(w.state.last_profile_id.as_ref(), Some(&w.default_profile()));
@@ -1353,7 +1354,11 @@ fn deleting_a_profile_forgets_everything_it_closed() {
             .all(|g| g.tab_indexes.iter().all(|i| *i < kept.tabs.len()))
     );
     assert!(
-        w.state.history.is_empty(),
+        w.state.history.values().all(|h| {
+            h.get("https://work-one.com/").is_none()
+                && h.tab_visits().all(|(_, visit)| visit.profile != work)
+                && h.layout_snapshots(&work).next().is_none()
+        }),
         "a deleted profile's history goes with it"
     );
     assert!(

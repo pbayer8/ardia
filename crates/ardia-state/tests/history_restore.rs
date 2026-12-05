@@ -3,7 +3,6 @@ mod common;
 use ardia_state::actions::{Action, HistoryRestoreTab};
 use ardia_state::ids::TabId;
 use ardia_state::model::{Orientation, PageEngine, PageKind, TabPin};
-use ardia_state::settings::SettingsPatch;
 use common::{World, check_invariants, reloaded};
 
 #[test]
@@ -12,7 +11,6 @@ fn putting_a_tab_back_keeps_history_selected_for_new_and_existing_tabs() {
         let mut w = World::new();
         let window = w.open();
         let profile = w.default_profile();
-        enable_time_machine(&mut w);
         let url = "https://snapshot.example/";
         let source = w.open_tab(&window, url);
         w.act(Action::RecordTabVisit {
@@ -24,7 +22,7 @@ fn putting_a_tab_back_keeps_history_selected_for_new_and_existing_tabs() {
             favicon: None,
         });
         let visited_at = w.now;
-        let history = w.open_tab(&window, "ardia://history");
+        let history = w.open_tab(&window, "ardia://time-machine");
         if !still_open {
             w.close(&[&source]);
         }
@@ -94,19 +92,11 @@ fn record_snapshot_tab(w: &mut World, tab: &TabId) -> HistoryRestoreTab {
     }
 }
 
-fn enable_time_machine(w: &mut World) {
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("historyTimeMachine", true),
-        from_sync: false,
-    });
-}
-
 #[test]
 fn a_snapshot_restores_nested_groups_in_order_and_reuses_each_open_tab_once() {
     let mut w = World::new();
     let window = w.open();
     let profile = w.default_profile();
-    enable_time_machine(&mut w);
     let shared_url = "https://same.example/";
     let first = w.open_tab(&window, shared_url);
     let second = w.open_tab(&window, shared_url);
@@ -141,7 +131,7 @@ fn a_snapshot_restores_nested_groups_in_order_and_reuses_each_open_tab_once() {
     w.close(&[&first, &third]);
     let replacement = w.open_tab(&window, shared_url);
     let extra = w.open_tab(&window, "https://extra.example/");
-    let history = w.open_tab(&window, "ardia://history");
+    let history = w.open_tab(&window, "ardia://time-machine");
     let restore = Action::RestoreHistorySnapshot {
         window: window.clone(),
         profile,
@@ -188,7 +178,6 @@ fn replacing_a_snapshot_closes_extra_tabs_only_in_the_history_space_and_keeps_th
     let mut w = World::new();
     let window = w.open();
     let home = w.default_profile();
-    enable_time_machine(&mut w);
     let saved = w.open_tab(&window, "https://saved.example/");
     let row = record_snapshot_tab(&mut w, &saved);
     let extra = w.open_tab(&window, "https://extra.example/");
@@ -212,7 +201,7 @@ fn replacing_a_snapshot_closes_extra_tabs_only_in_the_history_space_and_keeps_th
         profile: home.clone(),
     });
     w.close(&[&saved]);
-    let history = w.open_tab(&window, "ardia://history?q=test");
+    let history = w.open_tab(&window, "ardia://time-machine?q=test");
     let restore = Action::RestoreHistorySnapshot {
         window: window.clone(),
         profile: home,
@@ -248,10 +237,9 @@ fn a_stale_or_invalid_snapshot_cannot_replace_any_tabs() {
     let mut w = World::new();
     let window = w.open();
     let profile = w.default_profile();
-    enable_time_machine(&mut w);
     let existing = w.open_tab(&window, "https://keep.example/");
     let row = record_snapshot_tab(&mut w, &existing);
-    let history = w.open_tab(&window, "ardia://history");
+    let history = w.open_tab(&window, "ardia://time-machine");
     let restore = |tabs| Action::RestoreHistorySnapshot {
         window: window.clone(),
         profile: profile.clone(),
@@ -278,11 +266,10 @@ fn replacing_a_snapshot_keeps_history_open_when_its_pinned_split_partner_closes(
     let mut w = World::new();
     let window = w.open();
     let profile = w.default_profile();
-    enable_time_machine(&mut w);
     let kept = w.open_tab(&window, "https://keep.example/");
     let row = record_snapshot_tab(&mut w, &kept);
     let extra = w.open_tab(&window, "https://pin.example/");
-    let history = w.open_tab(&window, "ardia://history");
+    let history = w.open_tab(&window, "ardia://time-machine");
     for tab in [&history, &extra] {
         w.act(Action::SetPin {
             tab: tab.clone(),
@@ -315,11 +302,10 @@ fn restoring_a_recorded_history_tab_reuses_the_control_tab() {
     let mut w = World::new();
     let window = w.open();
     let profile = w.default_profile();
-    enable_time_machine(&mut w);
-    let previous = w.open_tab(&window, "ardia://history");
+    let previous = w.open_tab(&window, "ardia://time-machine");
     let row = record_snapshot_tab(&mut w, &previous);
     w.close(&[&previous]);
-    let history = w.open_tab(&window, "ardia://history");
+    let history = w.open_tab(&window, "ardia://time-machine");
     for close_others in [false, true] {
         let outcome = w.act(Action::RestoreHistorySnapshot {
             window: window.clone(),
@@ -346,10 +332,9 @@ fn restoring_a_snapshot_returns_its_recorded_active_page_or_first_restored_page(
     let mut w = World::new();
     let window = w.open();
     let profile = w.default_profile();
-    enable_time_machine(&mut w);
     let first = w.open_tab(&window, "https://first.example/");
     let second = w.open_tab(&window, "https://second.example/");
-    let history = w.open_tab(&window, "ardia://history");
+    let history = w.open_tab(&window, "ardia://time-machine");
     let rows = [&history, &first, &second].map(|tab| record_snapshot_tab(&mut w, tab));
     for (active, expected) in [(Some(2), &second), (Some(0), &first), (None, &first)] {
         let tabs = rows
@@ -387,12 +372,11 @@ fn switching_spaces_leaves_only_that_windows_time_machine_and_preserves_live_tab
         })
         .profile
         .unwrap();
-    enable_time_machine(&mut w);
     let window = w.open();
     let live = w.open_tab(&window, "https://live.example/");
-    let history = w.open_tab(&window, "ardia://history?q=old");
+    let history = w.open_tab(&window, "ardia://time-machine?q=old");
     let other = w.open();
-    let other_history = w.open_tab(&other, "ardia://history");
+    let other_history = w.open_tab(&other, "ardia://time-machine");
     assert!(w.state.tabs.contains_key(&history));
     w.act(Action::SwitchProfile {
         window: window.clone(),
@@ -412,7 +396,7 @@ fn switching_spaces_leaves_only_that_windows_time_machine_and_preserves_live_tab
         window: window.clone(),
         profile: home,
     });
-    assert_ne!(w.active_url(&window), "ardia://history?q=old");
+    assert_ne!(w.active_url(&window), "ardia://time-machine?q=old");
     check_invariants(&w.state);
 }
 
@@ -422,10 +406,14 @@ fn ordinary_history_and_a_history_tab_navigating_to_a_page_remain_open_on_tab_sw
         let mut w = World::new();
         let window = w.open();
         let live = w.active(&window);
-        if navigating {
-            enable_time_machine(&mut w);
-        }
-        let history = w.open_tab(&window, "ardia://history");
+        let history = w.open_tab(
+            &window,
+            if navigating {
+                "ardia://time-machine"
+            } else {
+                "ardia://history"
+            },
+        );
         if navigating {
             w.act(Action::Navigate {
                 tab: history.clone(),
@@ -444,7 +432,6 @@ fn leaving_time_machine_on_a_pinned_site_preserves_its_home() {
     let mut w = World::new();
     let window = w.open();
     let live = w.active(&window);
-    enable_time_machine(&mut w);
     let url = "https://pinned.example/";
     let pinned = w.open_tab(&window, url);
     w.act(Action::SetPin {
@@ -454,7 +441,7 @@ fn leaving_time_machine_on_a_pinned_site_preserves_its_home() {
     w.act(Action::UpdatePage {
         tab: pinned.clone(),
         update: ardia_state::actions::PageUpdate {
-            url: Some("ardia://history".into()),
+            url: Some("ardia://time-machine".into()),
             ..Default::default()
         },
     });
@@ -463,5 +450,28 @@ fn leaving_time_machine_on_a_pinned_site_preserves_its_home() {
     assert_eq!(w.active(&window), live);
     assert_eq!(w.state.tabs[&pinned].url, url);
     assert!(w.state.tabs[&pinned].is_pinned());
+    check_invariants(&w.state);
+}
+
+#[test]
+fn entering_the_time_machine_address_preserves_the_page_and_its_history_tab() {
+    let mut w = World::new();
+    let window = w.open();
+    let history = w.open_tab(&window, "ardia://history");
+    let mode = w
+        .act(Action::Navigate {
+            tab: history.clone(),
+            input: "ardia://time-machine".into(),
+        })
+        .tab
+        .unwrap();
+    assert_ne!(mode, history);
+    assert_eq!(w.active(&window), mode);
+    assert_eq!(w.state.tabs[&history].url, "ardia://history");
+    w.act(Action::ActivateTab {
+        tab: history.clone(),
+    });
+    assert!(!w.state.tabs.contains_key(&mode));
+    assert_eq!(w.active(&window), history);
     check_invariants(&w.state);
 }

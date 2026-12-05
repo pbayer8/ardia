@@ -207,7 +207,6 @@ pub(super) struct Link {
     pub at: i64,
     pub from: Endpoint,
     pub to: Endpoint,
-    pub opens_tab: bool,
 }
 
 fn page_indices(lane: &Lane) -> Vec<usize> {
@@ -477,7 +476,6 @@ impl LaneLayout {
                         at: after.start,
                         from,
                         to,
-                        opens_tab: false,
                     });
                 }
             }
@@ -493,12 +491,7 @@ impl LaneLayout {
                     layout.birth_mark(child_slot, child, at),
                 )
             {
-                layout.links.push(Link {
-                    at,
-                    from,
-                    to,
-                    opens_tab: true,
-                });
+                layout.links.push(Link { at, from, to });
             }
         }
         layout.links.sort_by_key(|link| link.at);

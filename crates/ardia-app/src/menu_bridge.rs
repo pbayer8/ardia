@@ -772,6 +772,14 @@ impl AppCoordinator {
                 ran
             }
             "downloads" => self.toggle_popover(need_window()?, Popover::Downloads),
+            "showTimeMachine" => {
+                if let Some(window) = &window {
+                    self.open_internal_page(window, PageKind::TimeMachine)?;
+                } else {
+                    self.open_in_tab(&PageKind::TimeMachine.page().url())?;
+                }
+                ran
+            }
             "showHistory" => {
                 let window = need_window()?;
                 self.open_internal_page(&window, PageKind::History)?;

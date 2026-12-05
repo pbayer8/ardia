@@ -1,6 +1,6 @@
 use super::*;
 use crate::history::{HistoryGroup, TabPlacement};
-use crate::omnibox::url::{address_key, is_history_url};
+use crate::omnibox::url::{address_key, is_time_machine_url};
 use std::collections::VecDeque;
 
 const RESTORED_FROM: &str = "historyRestoredFrom";
@@ -15,9 +15,6 @@ fn recorded_group_id(group: &TabGroup) -> &str {
 
 impl Tx<'_> {
     pub(super) fn dismiss_departed_time_machines(&mut self, previous: &BrowserState) {
-        if !previous.settings.history_time_machine || !self.s.settings.history_time_machine {
-            return;
-        }
         let departed: Vec<_> = self
             .out
             .changes
@@ -34,14 +31,18 @@ impl Tx<'_> {
                 let tab = self.s.tabs.get(active)?;
                 (previous.shows_time_machine(was)
                     && self.s.shows_time_machine(tab)
-                    && tab.live.navigation.as_deref().is_none_or(is_history_url)
+                    && tab
+                        .live
+                        .navigation
+                        .as_deref()
+                        .is_none_or(is_time_machine_url)
                     && tab.window_id == *id
                     && tab.profile_id == before.profile_id)
                     .then(|| active.clone())
             })
             .collect();
         for id in departed {
-            if is_history_url(self.s.tabs[&id].pin_home()) {
+            if is_time_machine_url(self.s.tabs[&id].pin_home()) {
                 self.remove_tabs(&[id], false);
             } else {
                 let _ = self.return_to_pinned(&id);
@@ -103,7 +104,7 @@ impl Tx<'_> {
             });
             let id = self.restore_history_tab(window, profile, tab, existing);
             if (active || preferred.is_none())
-                && !is_history_url(&self.s.tabs[&id].url)
+                && !is_time_machine_url(&self.s.tabs[&id].url)
                 && !self.s.tabs[&id].live.peek
             {
                 preferred = Some(id.clone());

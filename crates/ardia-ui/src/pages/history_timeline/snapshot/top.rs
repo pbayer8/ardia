@@ -48,6 +48,7 @@ pub(super) fn render(
     let width = (available_width - 2. * inner_inset).max(1.);
     let mut strip = div()
         .id("history-snapshot-top-strip")
+        .track_scroll(&view.ui.read(cx).snapshot_scroll)
         .debug_selector(|| "history-snapshot-top-strip".into())
         .relative()
         .flex_1()

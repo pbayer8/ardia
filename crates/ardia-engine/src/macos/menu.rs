@@ -828,6 +828,9 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
     };
     let mut history_items = vec![
         command("Show History…", "showHistory").key("y", CMD).item(),
+        command("Open Time Machine", "showTimeMachine")
+            .key("y", SHIFT | CMD)
+            .item(),
         command("Clear Browsing Data…", "clearBrowsingData")
             .key(BACKSPACE, SHIFT | CMD)
             .item(),
@@ -1093,6 +1096,11 @@ mod tests {
                 "Window",
                 "Help"
             ]
+        );
+        assert!(
+            matches!(&bar.menus[6].items[..2], [MenuItem::Command(history), MenuItem::Command(machine)]
+            if history.command == "showHistory" && history.shortcut == Some(Shortcut::new("y", CMD))
+                && machine.command == "showTimeMachine" && machine.shortcut == Some(Shortcut::new("y", SHIFT | CMD)))
         );
         assert_eq!(bar.menus[8].role, Some(MenuRole::Windows));
         assert_eq!(bar.menus[9].role, Some(MenuRole::Help));

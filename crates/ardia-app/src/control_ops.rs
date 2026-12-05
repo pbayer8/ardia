@@ -376,6 +376,7 @@ fn internal_page(url: &str) -> bool {
         ardia_ui::pages::InternalPage::of(url),
         Some(
             ardia_ui::pages::InternalPage::History { .. }
+                | ardia_ui::pages::InternalPage::TimeMachine
                 | ardia_ui::pages::InternalPage::Bookmarks { .. }
                 | ardia_ui::pages::InternalPage::Downloads
         )
@@ -402,7 +403,7 @@ pub fn openable_url(value: &str) -> Result<String, String> {
         Some(parts) if parts.scheme == "http" || parts.scheme == "https" => Ok(url),
         Some(parts) if parts.scheme == "file" && parts.authority => Ok(url),
         _ => Err(format!(
-            "{}: the ardia command opens http, https and file URLs, about:blank and ardia://history, bookmarks, downloads and newtab.",
+            "{}: the ardia command opens http, https and file URLs, about:blank and ardia://history, time-machine, bookmarks, downloads and newtab.",
             shown_value(value)
         )),
     }
@@ -853,6 +854,7 @@ pub(crate) mod tests {
         url.is_empty()
             || url == "about:blank"
             || url.starts_with("ardia://history")
+            || ardia_state::omnibox::url::is_time_machine_url(url)
             || url.starts_with("ardia://bookmarks")
             || url.starts_with("ardia://downloads")
             || ["http:", "https:", "file:"]

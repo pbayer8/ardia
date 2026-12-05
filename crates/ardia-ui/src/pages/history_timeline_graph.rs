@@ -8,7 +8,7 @@ mod tests;
 pub(super) use projection::FolderKey;
 use projection::LaneLayout;
 
-use axis::{Activity, Axis, Chart};
+use axis::{Activity, Axis, Chart, Folding};
 use interaction::{CanvasGrab, PanAxis};
 
 use std::cell::{Cell, RefCell};
@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use ardia_state::groups::GroupColor;
 use chrono::{Local, TimeZone};
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, Hsla, IntoElement, MouseButton, ParentElement,
-    Pixels, Render, ScrollHandle, SharedString, Styled, Window, canvas, div, point, prelude::*,
+    AnyElement, App, Entity, FontWeight, Hsla, IntoElement, MouseButton, ParentElement, Pixels,
+    ScrollHandle, SharedString, Styled, Window, canvas, div, point, prelude::*,
 };
 
 use super::history_model::host_label;
@@ -29,7 +29,6 @@ use super::history_timeline::INFERRED_LAYOUT_LABEL;
 use super::history_timeline_model::{DAY_MS, Lane, TimelineSlice, Visit};
 use crate::look::Palette;
 use crate::primitives::a11y::{Accessible, Role};
-use crate::primitives::controls::hover_card_surface;
 use crate::primitives::favicon::{Favicon, render_favicon};
 use crate::scale::{points, px};
 use crate::sidebar::group_list::{CHEVRON_BOX, disclosure};
@@ -51,14 +50,48 @@ const TITLE_SIZE: f32 = 12.0;
 
 type Seek = Rc<dyn Fn(i64, &mut App)>;
 type Inspect = Rc<dyn Fn(String, &mut App)>;
-type OpenVisit = Rc<dyn Fn(&str, &str, &mut App)>;
+type TabPreview = Rc<dyn Fn(&Lane, &Visit, i64, SharedString, &mut App) -> gpui::AnyView>;
 type ResolveIcon<'a> = &'a dyn Fn(&Visit) -> Favicon;
 type FolderIcon<'a> = &'a dyn Fn(usize, Option<GroupColor>, bool) -> AnyElement;
 type IconColors = Rc<RefCell<HashMap<u64, Option<Hsla>>>>;
 
+#[derive(Clone)]
 enum FocusTarget {
     Lane(String),
     Folder(FolderKey),
+}
+
+enum OutlineTarget {
+    Timeline(FocusTarget),
+    SnapshotTab(String),
+}
+
+struct RevealOutline {
+    target: OutlineTarget,
+    at: i64,
+    started: Instant,
+}
+
+impl RevealOutline {
+    const DURATION: Duration = Duration::from_millis(350);
+
+    fn new(target: OutlineTarget, at: i64) -> Rc<Self> {
+        Rc::new(Self {
+            target,
+            at,
+            started: crate::sidebar::motion_clock::now(),
+        })
+    }
+
+    fn width(&self, reduced_motion: bool) -> f32 {
+        let elapsed = crate::sidebar::motion_clock::since(self.started);
+        if reduced_motion || elapsed >= Self::DURATION {
+            return 2.;
+        }
+        let t = elapsed.as_secs_f32() / Self::DURATION.as_secs_f32();
+        let strength = if t < 0.25 { t / 0.25 } else { (1. - t) / 0.75 };
+        2. + 2. * strength * strength * (3. - 2. * strength)
+    }
 }
 
 struct ScrollFocus {
@@ -84,6 +117,7 @@ pub struct GraphState {
     range: Option<(i64, i64)>,
     grab: Option<CanvasGrab>,
     focus: Option<ScrollFocus>,
+    outline: Option<Rc<RevealOutline>>,
     selected_folder: Option<(FolderKey, i64)>,
     overview_grab: Option<i64>,
     pan_axis: PanAxis,
@@ -124,6 +158,12 @@ impl GraphState {
         self.layout = None;
     }
 
+    pub(super) fn reveal_snapshot_parents(&mut self, day: &TimelineSlice, lane: usize, at: i64) {
+        if self.folds.reveal(day, lane, at) {
+            self.layout = None;
+        }
+    }
+
     pub(super) fn clear_folder_selection(&mut self) -> bool {
         self.selected_folder.take().is_some()
     }
@@ -136,6 +176,7 @@ impl GraphState {
             range: None,
             grab: None,
             focus: None,
+            outline: None,
             selected_folder: None,
             overview_grab: None,
             pan_axis: Default::default(),
@@ -153,12 +194,16 @@ impl GraphState {
         }) {
             return;
         }
+        let folding = self.axis.as_ref().map_or_else(
+            || Folding::for_span(DAY_MS as f64),
+            |axis| axis.activity.folding,
+        );
         let activity = self
             .axis
             .as_ref()
             .filter(|axis| Rc::ptr_eq(&axis.activity.points, &points))
             .map_or_else(
-                || Rc::new(Activity::new(points)),
+                || Rc::new(Activity::new(points, folding)),
                 |axis| axis.activity.clone(),
             );
         let axis = Rc::new(Axis::new(activity, first, last));
@@ -186,14 +231,18 @@ impl GraphState {
     pub fn set_range(&mut self, start: i64, end: i64) {
         self.stop_focus();
         if let Some(axis) = &self.axis {
+            let axis = axis.for_span(end.abs_diff(start) as f64);
             self.range = Some(axis.centered_range(start, end));
+            self.axis = Some(axis);
         }
     }
 
     pub fn set_centered_window(&mut self, at: i64, span: i64) {
         self.stop_focus();
         if let Some(axis) = &self.axis {
+            let axis = axis.for_span(span as f64);
             self.range = Some(axis.centered_window(at, span));
+            self.axis = Some(axis);
         }
     }
 
@@ -214,13 +263,15 @@ impl GraphState {
 
     pub fn zoom(&mut self, direction: i32) {
         if let Some(chart) = self.chart() {
-            self.scale_centered(&chart, if direction < 0 { 1.5 } else { 1. / 1.5 });
+            self.zoom_at(&chart, 0.5, if direction < 0 { 1.5 } else { 1. / 1.5 });
         }
     }
 
-    fn scale_centered(&mut self, chart: &Chart, factor: f64) {
+    fn zoom_at(&mut self, chart: &Chart, fraction: f64, factor: f64) {
         self.stop_focus();
-        self.range = Some(chart.axis.centered(chart.center(), chart.units * factor));
+        let (axis, range) = chart.zoom_at(fraction, factor);
+        self.axis = Some(axis);
+        self.range = Some(range);
     }
 
     fn pan_from(&mut self, center: i64, units: f64, fraction: f64) {
@@ -241,6 +292,10 @@ impl GraphState {
     }
 
     fn focus_on(&mut self, target: FocusTarget, at: i64) {
+        self.outline = Some(RevealOutline::new(
+            OutlineTarget::Timeline(target.clone()),
+            at,
+        ));
         self.focus = Some(ScrollFocus {
             target,
             at,
@@ -250,11 +305,43 @@ impl GraphState {
         });
     }
 
+    pub(super) fn highlight_snapshot_tab(&mut self, lane: String, at: i64) {
+        self.hover_viewport = None;
+        self.outline = Some(RevealOutline::new(OutlineTarget::SnapshotTab(lane), at));
+    }
+
+    pub(super) fn highlight_timeline_tab(&mut self, lane: String, at: i64) {
+        self.hover_viewport = None;
+        self.outline = Some(RevealOutline::new(
+            OutlineTarget::Timeline(FocusTarget::Lane(lane)),
+            at,
+        ));
+    }
+
+    pub(super) fn snapshot_outline(
+        &self,
+        lane: &str,
+        at: i64,
+        reduced_motion: bool,
+    ) -> Option<f32> {
+        let outline = self.outline.as_ref()?;
+        (outline.at == at
+            && matches!(&outline.target, OutlineTarget::SnapshotTab(id) if id == lane))
+        .then(|| outline.width(reduced_motion))
+    }
+
     pub fn stop_focus(&mut self) {
         self.focus = None;
     }
 
     pub fn advance_focus(&mut self, window: &Window, reduce_motion: bool) {
+        if !reduce_motion
+            && self.outline.as_ref().is_some_and(|outline| {
+                crate::sidebar::motion_clock::since(outline.started) < RevealOutline::DURATION
+            })
+        {
+            window.request_animation_frame();
+        }
         let Some(focus) = &mut self.focus else { return };
         let now = Instant::now();
         if let Some(start) = focus.started {
@@ -357,104 +444,6 @@ fn label(visit: &Visit) -> SharedString {
         visit.title.clone()
     };
     ardia_state::tabs::single_line(&title).into()
-}
-
-#[derive(Clone)]
-struct ExpandedTitle {
-    lane: String,
-    at: i64,
-    title: SharedString,
-    url: SharedString,
-    timing: SharedString,
-    icon: Favicon,
-    seek: Seek,
-    inspect: Inspect,
-    open: OpenVisit,
-    p: Palette,
-}
-
-impl Render for ExpandedTitle {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = self.p;
-        let lane = self.lane.clone();
-        let link_lane = lane.clone();
-        let url = self.url.clone();
-        let at = self.at;
-        let seek = self.seek.clone();
-        let inspect = self.inspect.clone();
-        let open = self.open.clone();
-        hover_card_surface(&p)
-            .id("history-timeline-hover-card")
-            .a11y_button(self.title.clone())
-            .focusable()
-            .tab_index(0)
-            .on_click(move |_, _, cx| {
-                seek(at, cx);
-                inspect(lane.clone(), cx);
-                cx.stop_propagation();
-            })
-            .cursor_pointer()
-            .max_w(px(430.0))
-            .px(px(11.0))
-            .py(px(9.0))
-            .flex()
-            .items_start()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(2.0))
-                    .child(render_favicon(&self.icon, 16.0, &p)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .text_color(p.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(13.0))
-                            .child(self.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(8.))
-                            .when(!url.is_empty(), |s| {
-                                s.child(
-                                    div()
-                                        .id("history-timeline-hover-url")
-                                        .a11y(Role::Link, url.clone())
-                                        .focusable()
-                                        .tab_index(0)
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.5))
-                                        .text_color(p.accent)
-                                        .cursor_pointer()
-                                        .hover(|s| s.underline())
-                                        .child(url.clone())
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            open(&link_lane, &url, cx);
-                                        }),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_secondary)
-                                    .child(self.timing.clone()),
-                            ),
-                    ),
-            )
-    }
 }
 
 fn vertical_line(x: f32, y: f32, height: f32, color: Hsla) -> gpui::Div {
@@ -667,7 +656,7 @@ struct Drawing<'a> {
     day: &'a TimelineSlice,
     layout: &'a LaneLayout,
     graph: Entity<GraphState>,
-    on_open: OpenVisit,
+    tab_preview: TabPreview,
     left: f32,
     first_row: usize,
     last_row: usize,
@@ -675,6 +664,8 @@ struct Drawing<'a> {
     playhead: i64,
     selected: Option<&'a str>,
     selected_folder: Option<(FolderKey, i64)>,
+    outline: Option<Rc<RevealOutline>>,
+    outline_width: f32,
     resolve_icon: ResolveIcon<'a>,
     folder_icon: FolderIcon<'a>,
     icon_colors: IconColors,
@@ -863,7 +854,10 @@ impl Drawing<'_> {
                     .child(
                         group_box(fill, stroke, 1.)
                             .when(selected, |s| {
-                                s.border(px(2.)).border_color(self.p.text_secondary)
+                                let pulsing = self.outline.as_ref().is_some_and(|outline| {
+                                    matches!((&outline.target, &heading.key), (OutlineTarget::Timeline(FocusTarget::Folder(target)), projection::FoldTarget::Folder(key)) if target == key)
+                                });
+                                s.border(px(if pulsing { self.outline_width } else { 2. })).border_color(self.p.text_secondary)
                             })
                             .rounded_l(px(if start >= left_edge {
                                 BAR_RADIUS + folder.padding
@@ -932,29 +926,21 @@ impl Drawing<'_> {
     fn hover_card(
         &self,
         mark: projection::Mark,
-        icon: Favicon,
     ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + use<> {
         let day = self.layout.day.clone();
         let chart = self.chart.clone();
         let graph = self.graph.clone();
-        let seek = self.on_seek.clone();
-        let inspect = self.on_inspect.clone();
-        let open = self.on_open.clone();
-        let p = self.p;
+        let preview = self.tab_preview.clone();
         move |window, cx| {
             let lane = &day.lanes[mark.lane];
             let x = window.mouse_position().x - graph.read(cx).scroll.bounds().left();
-            let hovered = chart.at(points(x));
-            let at = if (mark.start..mark.end).contains(&hovered) {
-                hovered
-            } else {
-                mark.start
-            };
+            let hovered = chart.at(points(x)).clamp(chart.start, chart.observed);
+            let at = hovered.clamp(mark.start, mark.end.saturating_sub(1).max(mark.start));
             let i = lane.visits[mark.visit..].partition_point(|visit| visit.at <= at);
             let index = mark.visit + i.saturating_sub(1);
             let visit = &lane.visits[index];
-            let (at, timing) = if evidence_at(lane, visit, at) == Evidence::Inferred {
-                (at, INFERRED_LAYOUT_LABEL.into())
+            let timing = if evidence_at(lane, visit, at) == Evidence::Inferred {
+                INFERRED_LAYOUT_LABEL.into()
             } else {
                 let next = lane
                     .visits
@@ -963,21 +949,9 @@ impl Drawing<'_> {
                     .or(lane.end)
                     .unwrap_or(day.observed_until);
                 let (start, end) = observation_span(lane, visit, next, at);
-                (start.max(mark.start), time_span(start, end).into())
+                time_span(start, end).into()
             };
-            cx.new(|_| ExpandedTitle {
-                lane: lane.id.clone(),
-                at: at.clamp(chart.start, chart.observed),
-                title: label(visit),
-                url: visit.url.clone().into(),
-                timing,
-                icon: icon.clone(),
-                seek: seek.clone(),
-                inspect: inspect.clone(),
-                open: open.clone(),
-                p,
-            })
-            .into()
+            preview(lane, visit, at, timing, cx)
         }
     }
 
@@ -1059,8 +1033,18 @@ impl Drawing<'_> {
         if only_unknown && !(a <= visit.at && visit.at <= b) {
             return None;
         }
-        let selected = self.selected == Some(lane.id.as_str());
-        let stroke_width = px(if selected { 2. } else { 1. });
+        let revealed = self.outline.as_ref().is_some_and(|outline| {
+            matches!(&outline.target, OutlineTarget::Timeline(FocusTarget::Lane(id)) if id == &lane.id)
+                && (mark.start..=mark.end).contains(&outline.at)
+        });
+        let selected = revealed || self.selected == Some(lane.id.as_str());
+        let stroke_width = px(if revealed {
+            self.outline_width
+        } else if selected {
+            2.
+        } else {
+            1.
+        });
         let (top, height) = self.track_band(row);
         let radius = (height * 0.5).min(BAR_RADIUS).min(width * 0.5);
         let mut band = div()
@@ -1068,7 +1052,7 @@ impl Drawing<'_> {
             .a11y_button(format!("{} at {}. Inspect history", title, clock(visit.at)))
             .focusable()
             .tab_index(0)
-            .debug_selector(move || format!("history-timeline-visit-{}-{}", mark.lane, mark.visit))
+            .debug_selector(|| format!("history-timeline-visit:{}:{}", lane.id, mark.visit))
             .absolute()
             .left(px(x))
             .top(px(top))
@@ -1146,7 +1130,7 @@ impl Drawing<'_> {
             }
             band = band.child(block);
         }
-        let preview = self.hover_card(mark, icon);
+        let preview = self.hover_card(mark);
         let seek = self.on_seek.clone();
         let inspect = self.on_inspect.clone();
         let id = lane.id.clone();
@@ -1162,7 +1146,9 @@ impl Drawing<'_> {
             })
             .when(self.allow_hover, |s| {
                 s.hoverable_tooltip(preview)
-                    .tooltip_show_delay(Duration::from_millis(200))
+                    .tooltip_show_delay(Duration::from_millis(
+                        ardia_theme::motion::HOVER_CARD_DELAY_MS,
+                    ))
             });
         for (i, (left, span)) in unknown.into_iter().enumerate() {
             band = band.child(
@@ -1232,7 +1218,7 @@ impl Drawing<'_> {
                 title = site.into();
             }
         }
-        let preview = self.hover_card(*first, icon.clone());
+        let preview = self.hover_card(*first);
         let at = first.start.clamp(self.chart.start, self.chart.observed);
         let id = lane.id.clone();
         let seek = self.on_seek.clone();
@@ -1272,7 +1258,9 @@ impl Drawing<'_> {
                 })
                 .when(self.allow_hover, |s| {
                     s.hoverable_tooltip(preview)
-                        .tooltip_show_delay(Duration::from_millis(200))
+                        .tooltip_show_delay(Duration::from_millis(
+                            ardia_theme::motion::HOVER_CARD_DELAY_MS,
+                        ))
                 })
                 .into_any_element(),
         )
@@ -1552,18 +1540,9 @@ impl Drawing<'_> {
                 let radius = BAR_RADIUS.min(source.width * 0.5);
                 let left = source.left + if source.cap_left { radius } else { 0. };
                 let right = source.left + source.width - if source.cap_right { radius } else { 0. };
-                if !link.opens_tab {
-                    return Some((
-                        at.clamp(left, right.max(left)),
-                        y1,
-                        at.clamp(target.left, target.left + target.width),
-                        y2,
-                        None,
-                    ));
-                }
                 let x1 = at.min(target.left - 13.).clamp(left, right.max(left));
                 if x1 <= target.left - 7. {
-                    return Some((x1, y1, target.left, top_b + height_b / 2., Some(true)));
+                    return Some((x1, y1, target.left, top_b + height_b / 2., true));
                 }
                 let x2 = target.left + target.width / 2.;
                 let x1 = if (x2 - left).abs() >= (x2 - right).abs() {
@@ -1576,7 +1555,7 @@ impl Drawing<'_> {
                 } else {
                     x1
                 };
-                Some((x1, y1, x2, y2, Some(false)))
+                Some((x1, y1, x2, y2, false))
             })
             .collect();
         let ink = self.p.text_secondary;
@@ -1584,36 +1563,30 @@ impl Drawing<'_> {
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let pos = |x, y| bounds.origin + point(px(x), px(y));
-                let mut moves = gpui::PathBuilder::stroke(px(1.));
                 let mut branches = gpui::PathBuilder::stroke(px(1.25));
                 for &(x1, y1, x2, y2, vertical_first) in &segments {
                     let origin = pos(x1, y1);
-                    if let Some(vertical_first) = vertical_first {
-                        let dx = x2 - x1;
-                        let dy = y2 - y1;
-                        let bend = 5_f32.min(dx.abs() * 0.5).min(dy.abs() * 0.5);
-                        let rx = dx.signum() * bend;
-                        let ry = dy.signum() * bend;
-                        branches.move_to(origin);
-                        if vertical_first {
-                            branches.line_to(pos(x1, y2 - ry));
-                            branches.curve_to(pos(x1 + rx, y2), pos(x1, y2));
-                            branches.line_to(pos(x2, y2));
-                            branches.move_to(pos(x2 - 4., y2 - 3.));
-                            branches.line_to(pos(x2, y2));
-                            branches.line_to(pos(x2 - 4., y2 + 3.));
-                        } else {
-                            branches.line_to(pos(x2 - rx, y1));
-                            branches.curve_to(pos(x2, y1 + ry), pos(x2, y1));
-                            branches.line_to(pos(x2, y2));
-                            let arrow = dy.signum() * 4.;
-                            branches.move_to(pos(x2 - 3., y2 - arrow));
-                            branches.line_to(pos(x2, y2));
-                            branches.line_to(pos(x2 + 3., y2 - arrow));
-                        }
+                    let dx = x2 - x1;
+                    let dy = y2 - y1;
+                    let bend = 5_f32.min(dx.abs() * 0.5).min(dy.abs() * 0.5);
+                    let rx = dx.signum() * bend;
+                    let ry = dy.signum() * bend;
+                    branches.move_to(origin);
+                    if vertical_first {
+                        branches.line_to(pos(x1, y2 - ry));
+                        branches.curve_to(pos(x1 + rx, y2), pos(x1, y2));
+                        branches.line_to(pos(x2, y2));
+                        branches.move_to(pos(x2 - 4., y2 - 3.));
+                        branches.line_to(pos(x2, y2));
+                        branches.line_to(pos(x2 - 4., y2 + 3.));
                     } else {
-                        moves.move_to(origin);
-                        moves.line_to(pos(x2, y2));
+                        branches.line_to(pos(x2 - rx, y1));
+                        branches.curve_to(pos(x2, y1 + ry), pos(x2, y1));
+                        branches.line_to(pos(x2, y2));
+                        let arrow = dy.signum() * 4.;
+                        branches.move_to(pos(x2 - 3., y2 - arrow));
+                        branches.line_to(pos(x2, y2));
+                        branches.line_to(pos(x2 + 3., y2 - arrow));
                     }
                     window.paint_quad(
                         gpui::fill(
@@ -1622,9 +1595,6 @@ impl Drawing<'_> {
                         )
                         .corner_radii(px(1.5)),
                     );
-                }
-                if let Ok(path) = moves.build() {
-                    window.paint_path(path, ink.opacity(0.45));
                 }
                 if let Ok(path) = branches.build() {
                     window.paint_path(path, ink.opacity(0.72));
@@ -1907,7 +1877,7 @@ pub fn render(
     on_inspect: Inspect,
     resolve_icon: ResolveIcon<'_>,
     folder_icon: FolderIcon<'_>,
-    on_open: OpenVisit,
+    tab_preview: TabPreview,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1960,7 +1930,7 @@ pub fn render(
         day,
         layout: &layout,
         graph: graph.clone(),
-        on_open,
+        tab_preview,
         left: 0.,
         first_row: start_row.saturating_sub(1),
         last_row,
@@ -1968,6 +1938,12 @@ pub fn render(
         playhead,
         selected,
         selected_folder: graph.read(cx).selected_folder.clone(),
+        outline: graph.read(cx).outline.clone(),
+        outline_width: graph
+            .read(cx)
+            .outline
+            .as_ref()
+            .map_or(2., |outline| outline.width(cx.reduce_motion())),
         resolve_icon,
         folder_icon,
         icon_colors,

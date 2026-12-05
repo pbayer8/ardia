@@ -375,9 +375,7 @@ fn history_snapshot_keeps_a_side_panel_at_its_original_height(cx: &mut TestAppCo
 
     let browser = Browser::open_with(cx, |host| {
         host.dispatch(Action::UpdateSettings {
-            patch: SettingsPatch::new()
-                .set("historyTimeMachine", true)
-                .set("tabLayout", "top"),
+            patch: SettingsPatch::new().set("tabLayout", "top"),
             from_sync: false,
         });
     });
@@ -402,7 +400,7 @@ fn history_snapshot_keeps_a_side_panel_at_its_original_height(cx: &mut TestAppCo
         (bounds.top(), bounds.bottom())
     };
     let before = extent(cx);
-    browser.keys(cx, "cmd-y");
+    browser.keys(cx, "cmd-shift-y");
     assert!(browser.bounds(cx, "history-tab-snapshot").is_some());
     assert_eq!(extent(cx), before);
     browser.click(cx, "history-time-machine-exit");

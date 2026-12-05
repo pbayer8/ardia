@@ -18,7 +18,7 @@ use super::history_timeline_graph::{self, FolderKey, GraphState};
 use super::history_timeline_model::{
     DAY_MS, MAX_WINDOW, SearchHit, Timeline, TimelineSlice, Visit,
 };
-use super::links::{OpenMode, open_mode_for, open_url};
+use super::links::{open_mode_for, open_url};
 use crate::host::UiHost;
 use crate::look::{Look, Palette};
 use crate::primitives::a11y::{Accessible, Role};
@@ -56,6 +56,8 @@ struct TimelineUi {
     query: String,
     hits: Rc<Vec<SearchHit>>,
     search_scroll: ScrollHandle,
+    snapshot_scroll: ScrollHandle,
+    reveal_snapshot_lane: Option<String>,
     first_result_focus: gpui::FocusHandle,
     return_to_search: bool,
     snapshot_window: Option<String>,
@@ -102,6 +104,7 @@ impl TimelineUi {
             self.return_to_search = false;
             self.search_scroll = ScrollHandle::new();
             self.snapshot_window = None;
+            self.reveal_snapshot_lane = None;
             self.put_back_pulse = None;
             self.pending_restore = None;
         }
@@ -156,6 +159,7 @@ impl TimelineUi {
         }
         if self.playhead != center {
             self.context_card = None;
+            self.reveal_snapshot_lane = None;
         }
         self.playhead = center;
         if self.viewport != Some(visible) || self.slice.is_none() {
@@ -327,6 +331,8 @@ pub(crate) struct TimelineSession {
     ui: Entity<TimelineUi>,
     history_ui: Entity<super::history::HistoryUi>,
     tab: TabId,
+    pub(super) page_padding: gpui::Edges<f32>,
+    floating_address: Option<crate::window::layout::Rect>,
 }
 
 impl TimelineSession {
@@ -364,6 +370,8 @@ impl TimelineSession {
                     query: String::new(),
                     hits: Rc::default(),
                     search_scroll: ScrollHandle::new(),
+                    snapshot_scroll: ScrollHandle::new(),
+                    reveal_snapshot_lane: None,
                     first_result_focus: cx.focus_handle().tab_stop(true),
                     return_to_search: false,
                     snapshot_window: None,
@@ -392,6 +400,8 @@ impl TimelineSession {
             ui,
             history_ui: super::history::history_ui(p, tab, owner, window, cx),
             tab: tab.clone(),
+            page_padding: Default::default(),
+            floating_address: None,
         }
     }
 
@@ -542,7 +552,10 @@ pub(super) fn render(
         &|row, color, open| appearance.folder(&format!("timeline:{row}"), color, open),
         {
             let view = view.clone();
-            Rc::new(move |id, url, _| view.open_page(id, url))
+            let look = look.clone();
+            Rc::new(move |lane, visit, at, timing, cx| {
+                view.timeline_tab_card(&look, lane, visit, at, timing, cx)
+            })
         },
         window,
         cx,
@@ -686,30 +699,6 @@ impl TimelineView {
                 cx.notify();
             }
         });
-    }
-
-    fn open_page(&self, lane: &str, url: &str) {
-        if url.is_empty() || ardia_state::omnibox::url::is_javascript_url(url) {
-            return;
-        }
-        if let Some((id, generation)) = lane.strip_prefix("tab:").and_then(|s| s.rsplit_once(':')) {
-            let state = self.host.store().snapshot();
-            if let Some(tab) = state.tab(id)
-                && Some(tab.profile_generation) == generation.parse::<u64>().ok()
-                && tab.profile_id == self.profile
-                && tab.url == url
-            {
-                crate::switch_tab::switch_to_tab(self.host.as_ref(), tab.id.clone());
-                return;
-            }
-        }
-        open_url(
-            &self.host,
-            &self.window,
-            &self.tab,
-            url,
-            OpenMode::Foreground,
-        );
     }
 
     fn close_drawer(&self, cx: &mut App) {

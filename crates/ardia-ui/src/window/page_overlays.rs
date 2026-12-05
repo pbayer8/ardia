@@ -124,6 +124,7 @@ pub enum PaneOverlayMsg {
         mode: OpenMode,
     },
     ShowFullHistory,
+    ShowTimeMachine,
     Reload(TabId),
     Unresponsive {
         tab: TabId,
@@ -881,10 +882,11 @@ impl PaneOverlays {
                     self.history = None;
                 } else {
                     let items = history_items(&host.navigation_steps(&tab), direction, HISTORY_MAX);
-                    if !items.is_empty() {
+                    let show = direction == HistoryDirection::Back || !items.is_empty();
+                    if show {
                         ardia_telemetry::counts::count("history_menu_opens");
                     }
-                    self.history = (!items.is_empty()).then_some(HistoryMenu {
+                    self.history = show.then_some(HistoryMenu {
                         tab,
                         direction,
                         items,
@@ -909,6 +911,10 @@ impl PaneOverlays {
                     }
                     open_url(host, window, &menu.tab, &item.url, mode);
                 }
+            }
+            PaneOverlayMsg::ShowTimeMachine => {
+                self.history = None;
+                return Some("showTimeMachine");
             }
             PaneOverlayMsg::ShowFullHistory => {
                 self.history = None;
@@ -1491,6 +1497,19 @@ fn history_popover(c: &Chrome, menu: &HistoryMenu, left: f32, top: f32) -> AnyEl
             )
             .into_any_element()
     });
+    let footer = |id: &'static str, title: &'static str, glyph, message| {
+        MenuRow::new(id, title, &p)
+            .icon(glyph)
+            .when(c.look.glass, |row| {
+                row.glass_fill(stateful_glass(
+                    c.look,
+                    panel::ROW_RADIUS,
+                    GlassStates::ROW,
+                    GlassBacking::Surface,
+                ))
+            })
+            .on_click(c.emit.click(Msg::PaneOverlay(message)))
+    };
     div()
         .absolute()
         .left(px(left))
@@ -1500,23 +1519,21 @@ fn history_popover(c: &Chrome, menu: &HistoryMenu, left: f32, top: f32) -> AnyEl
             popover("history-menu", false, HISTORY_MENU_WIDTH, &p)
                 .debug_selector(|| "history-menu".into())
                 .children(rows)
-                .child(separator(&p))
-                .child(
-                    MenuRow::new("history-show-all", "Show Full History", &p)
-                        .icon(Icon::Clock)
-                        .when(c.look.glass, |row| {
-                            row.glass_fill(stateful_glass(
-                                c.look,
-                                panel::ROW_RADIUS,
-                                GlassStates::ROW,
-                                GlassBacking::Surface,
-                            ))
-                        })
-                        .on_click(
-                            c.emit
-                                .click(Msg::PaneOverlay(PaneOverlayMsg::ShowFullHistory)),
-                        ),
-                ),
+                .when(!menu.items.is_empty(), |menu| menu.child(separator(&p)))
+                .child(footer(
+                    "history-show-all",
+                    "Show Full History",
+                    Icon::Clock,
+                    PaneOverlayMsg::ShowFullHistory,
+                ))
+                .when(menu.direction == HistoryDirection::Back, |menu| {
+                    menu.child(footer(
+                        "history-show-time-machine",
+                        "Open Time Machine",
+                        Icon::History,
+                        PaneOverlayMsg::ShowTimeMachine,
+                    ))
+                }),
             crate::primitives::appear::Rise::popover(
                 crate::primitives::appear::OriginX::Left,
                 false,

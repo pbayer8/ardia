@@ -1,4 +1,5 @@
 pub(crate) mod journal;
+mod navigation_times;
 
 use crate::ids::{ProfileId, TabId, WindowId};
 use crate::json;
@@ -83,6 +84,8 @@ pub struct History {
 struct AttributedVisit {
     page: Arc<str>,
     visit: Arc<TabVisit>,
+    #[serde(skip)]
+    chromium_navigation_at: Option<Millis>,
     #[serde(default, alias = "live_pin_observation")]
     live_observation: bool,
 }
@@ -439,10 +442,6 @@ impl History {
         Arc::make_mut(&mut self.initialized).insert(profile);
     }
 
-    pub(crate) fn pause_recording(&mut self, at: Millis) {
-        self.interrupt_recording(at, |_| None);
-    }
-
     fn interrupt_recording(
         &mut self,
         at: Millis,
@@ -477,6 +476,7 @@ impl History {
     }
 
     pub fn merge_engine(&mut self, engine: Vec<HistoryEntry>) {
+        self.match_chromium_navigations(&engine);
         let kept: Vec<_> = self.entries().cloned().collect();
         let exact: Vec<_> = engine.iter().chain(&kept).map(|e| e.url.clone()).collect();
         let merged = Self::from_entries(merged_history(engine, &kept));
@@ -708,6 +708,7 @@ impl History {
         visits.push_back(AttributedVisit {
             page,
             visit: Arc::new(visit),
+            chromium_navigation_at: None,
             live_observation,
         });
     }

@@ -70,7 +70,7 @@ const PASSTHROUGH: [&str; 7] = [
     "view-source:",
 ];
 pub const APP_SCHEME: &str = "ardia";
-const APP_PAGES: [&str; 3] = ["history", "bookmarks", "downloads"];
+const APP_PAGES: [&str; 4] = ["time-machine", "history", "bookmarks", "downloads"];
 
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -531,12 +531,13 @@ pub enum AppRoute {
     Engine(String),
 }
 
-pub fn is_history_url(url: &str) -> bool {
-    const ADDRESS: &str = "ardia://history";
+pub const TIME_MACHINE_URL: &str = "ardia://time-machine";
+
+pub fn is_time_machine_url(url: &str) -> bool {
     url.trim()
-        .split_at_checked(ADDRESS.len())
+        .split_at_checked(TIME_MACHINE_URL.len())
         .is_some_and(|(host, tail)| {
-            host.eq_ignore_ascii_case(ADDRESS)
+            host.eq_ignore_ascii_case(TIME_MACHINE_URL)
                 && (tail.is_empty() || tail.starts_with(['/', '?', '#']))
         })
 }

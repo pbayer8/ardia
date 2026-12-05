@@ -211,11 +211,13 @@ pub(super) fn exit_field(
     let label = || {
         div()
             .absolute()
-            .inset_0()
+            .left(px(26.))
+            .right(px(26.))
+            .top_0()
+            .bottom_0()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(5.))
     };
     let view = view.clone();
     keyboard_only(div().id(id), &focus)
@@ -223,6 +225,18 @@ pub(super) fn exit_field(
         .a11y_button("Exit Time Machine")
         .map(|field| field_surface(field, c.look, radius, true))
         .h(px(height))
+        .child(
+            div()
+                .debug_selector(|| "history-time-machine-cross".into())
+                .absolute()
+                .left(px(10.))
+                .w(px(11.))
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .child(icon(Icon::XMark, 11., p.text_secondary)),
+        )
         .when(!focused, |s| {
             s.child(
                 label()
@@ -230,6 +244,9 @@ pub(super) fn exit_field(
                     .child(
                         div()
                             .debug_selector(|| "history-time-machine-label".into())
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
                             .child("Time Machine"),
                     ),
             )
@@ -240,10 +257,12 @@ pub(super) fn exit_field(
                     s.invisible()
                         .group_hover(GLASS_CONTROL_GROUP, |s| s.visible())
                 })
-                .child(icon(Icon::XMark, 11., p.text_secondary))
                 .child(
                     div()
                         .debug_selector(|| "history-time-machine-exit-label".into())
+                        .min_w_0()
+                        .max_w_full()
+                        .truncate()
                         .child("Exit Time Machine"),
                 ),
         )

@@ -263,7 +263,7 @@ impl BrowserStore {
             true,
             Some(Arc::clone(files.dir().fence())),
         );
-        if shared.state.read().settings.history_time_machine {
+        {
             let mut queue = shared.queue.lock();
             queue.dirty.timeline = true;
             queue.due = Some(Instant::now() + SAVE_DELAY);

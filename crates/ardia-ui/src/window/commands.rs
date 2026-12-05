@@ -1294,6 +1294,7 @@ impl BrowserWindowView {
                 window,
                 cx,
             ),
+            Command::ShowTimeMachine => self.open_internal(PageKind::TimeMachine, window, cx),
             Command::ShowHistory => {
                 self.open_internal(PageKind::History, window, cx);
                 crate::pages::history::request_search_focus(&self.window_id);

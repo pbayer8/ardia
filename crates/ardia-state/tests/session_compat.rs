@@ -34,17 +34,25 @@ fn launch_stamped(doc: &Value, state: &ardia_state::state::BrowserState) -> Valu
     }
     let mut out = doc.clone();
     if let Some(settings) = out.get_mut("settings").and_then(Value::as_object_mut) {
-        settings
-            .entry("historyTimeMachine")
-            .or_insert_with(|| json!(false));
+        settings.remove("historyTimeMachine");
         settings
             .entry("tabStripMode")
             .or_insert_with(|| json!("classic"));
     }
     let stamp = |row: &mut Value| {
         let listed = row.get("id").and_then(Value::as_str).map(str::to_owned);
-        if listed.is_some_and(|id| shown.contains(&id)) {
+        if listed.as_ref().is_some_and(|id| shown.contains(id)) {
             row["lastActiveAt"] = json!(NOW);
+        }
+        if let Some(tab) = listed.as_ref().and_then(|id| state.tab(id))
+            && !tab.is_incognito()
+            && row.get("historyProfileStart").is_none()
+        {
+            row["historyProfileStart"] = json!({
+                "profile": tab.profile_id,
+                "at": NOW,
+                "opened": false
+            });
         }
     };
     match &mut out["tabs"] {

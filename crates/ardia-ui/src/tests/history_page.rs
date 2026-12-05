@@ -49,6 +49,11 @@ fn open_history(browser: &Browser, cx: &mut TestAppContext) {
     browser.redraw(cx);
 }
 
+fn open_time_machine(browser: &Browser, cx: &mut TestAppContext) {
+    browser.keys(cx, "cmd-shift-y");
+    browser.redraw(cx);
+}
+
 fn time_machine(cx: &mut TestAppContext, layout: &str, side: &str, hidden: bool) -> Browser {
     use crate::UiHost;
     use ardia_state::settings::SettingsPatch;
@@ -56,7 +61,6 @@ fn time_machine(cx: &mut TestAppContext, layout: &str, side: &str, hidden: bool)
     let browser = Browser::open_with(cx, |host| {
         host.dispatch(Action::UpdateSettings {
             patch: SettingsPatch::new()
-                .set("historyTimeMachine", true)
                 .set("tabLayout", layout)
                 .set("sidebarSide", side)
                 .set("autoHideTabs", hidden)
@@ -88,7 +92,50 @@ fn shown(
 }
 
 #[gpui::test]
+fn hidden_history_bars_slide_into_the_page_and_back_out(cx: &mut TestAppContext) {
+    use crate::sidebar::motion_clock;
+    use std::time::Duration;
+
+    for (layout, side) in [("top", "left"), ("sidebar", "left"), ("sidebar", "right")] {
+        motion_clock::step_by_hand();
+        let browser = time_machine(cx, layout, side, true);
+        let live = browser.active();
+        let position = |cx: &mut TestAppContext| {
+            let bar = shown(&browser, cx, "history-tab-snapshot");
+            match (layout, side) {
+                ("top", _) => bar.top(),
+                (_, "right") => -bar.left(),
+                _ => bar.left(),
+            }
+        };
+        open_time_machine(&browser, cx);
+        motion_clock::advance(Duration::from_millis(35));
+        browser.redraw(cx);
+        let arriving = position(cx);
+        motion_clock::advance(Duration::from_millis(300));
+        browser.redraw(cx);
+        let open = position(cx);
+        assert!(arriving < open, "{layout} {side}: the hidden bar slides in");
+        browser.click(cx, "history-time-machine-exit");
+        assert_eq!(browser.active(), live);
+        assert_eq!(position(cx), open);
+        motion_clock::advance(Duration::from_millis(40));
+        browser.redraw(cx);
+        assert!(
+            position(cx) < open,
+            "{layout} {side}: the snapshot slides out"
+        );
+        motion_clock::advance(Duration::from_millis(350));
+        browser.redraw(cx);
+        assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
+        close_window(browser, cx);
+        motion_clock::run_freely();
+    }
+}
+
+#[gpui::test]
 fn history_uses_the_primary_sidebar_on_either_side(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     for (side, hidden) in [
         ("left", false),
         ("right", false),
@@ -98,7 +145,20 @@ fn history_uses_the_primary_sidebar_on_either_side(cx: &mut TestAppContext) {
         let browser = time_machine(cx, "sidebar", side, hidden);
         let tab = browser.active();
         let live = browser.bounds(cx, "sidebar");
-        open_history(&browser, cx);
+        let hovered = hidden.then(|| {
+            browser
+                .handle
+                .update(cx, |view, window, cx| {
+                    view.handle(crate::msg::Msg::EdgeHover(false), window, cx);
+                    view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
+                })
+                .expect("open");
+            browser.redraw(cx);
+            let hovered = shown(&browser, cx, "peek-sidebar");
+            cx.update(|cx| cx.set_reduce_motion(false));
+            hovered
+        });
+        open_time_machine(&browser, cx);
         let history = browser.active();
         let rail = shown(&browser, cx, "history-tab-snapshot");
         let page = shown(&browser, cx, "history-page");
@@ -110,7 +170,7 @@ fn history_uses_the_primary_sidebar_on_either_side(cx: &mut TestAppContext) {
         assert!(browser.bounds(cx, "peek-sidebar").is_none());
         assert!(browser.bounds(cx, "url-field").is_none());
         assert!(browser.bounds(cx, "arc-address").is_none());
-        assert_eq!(shown(&browser, cx, "history-timeline-content"), page);
+        let content = shown(&browser, cx, "history-timeline-content");
         assert!(rail.contains(&caption.center()) && rail.contains(&restore.center()));
         assert!(caption.bottom() <= exit.top() && exit.bottom() <= rows.top());
         assert!(rows.bottom() <= restore.top());
@@ -119,28 +179,40 @@ fn history_uses_the_primary_sidebar_on_either_side(cx: &mut TestAppContext) {
             (exit.left(), exit.right(), exit.size.height)
         );
         let gap = if side == "left" {
-            page.left() - rail.right()
+            content.left() - rail.right()
         } else {
-            rail.left() - page.right()
+            rail.left() - content.right()
         };
         assert!(gap >= gpui::Pixels::ZERO);
         if hidden {
             assert!(live.is_none());
-            assert!(gap > gpui::Pixels::ZERO && rail.top() > gpui::Pixels::ZERO);
+            assert!(gap > gpui::Pixels::ZERO);
+            assert_eq!(Some(rail), hovered);
+            assert!(rail.left() >= page.left() && rail.right() <= page.right());
+            assert!(rail.top() >= page.top() && rail.bottom() <= page.bottom());
         } else {
+            assert_eq!(content, page);
             assert_eq!(Some(rail), live);
         }
         hover(&browser, cx, "history-timeline-content");
         assert_eq!(shown(&browser, cx, "history-tab-snapshot"), rail);
-        shown(&browser, cx, "history-time-machine-label");
+        let label = shown(&browser, cx, "history-time-machine-label");
+        let cross = shown(&browser, cx, "history-time-machine-cross");
+        assert!(cross.left() > exit.left() && cross.right() <= label.left());
         assert!(
             browser
                 .bounds(cx, "history-time-machine-exit-label")
                 .is_none()
         );
         hover(&browser, cx, "history-time-machine-exit");
-        shown(&browser, cx, "history-time-machine-exit-label");
+        let label = shown(&browser, cx, "history-time-machine-exit-label");
+        assert_eq!(cross, shown(&browser, cx, "history-time-machine-cross"));
+        assert!(
+            cross.right() <= label.left(),
+            "{side} {hidden}: field {exit:?}, X {cross:?}, label {label:?}"
+        );
         assert!(browser.bounds(cx, "history-time-machine-label").is_none());
+        cx.update(|cx| cx.set_reduce_motion(true));
         browser.click(cx, "history-time-machine-exit");
         assert_eq!(browser.active(), tab);
         assert!(!browser.state().tabs.contains_key(&history));
@@ -154,12 +226,13 @@ fn history_uses_the_primary_sidebar_on_either_side(cx: &mut TestAppContext) {
 fn history_uses_the_top_strip_and_address_field_then_returns_to_live_chrome(
     cx: &mut TestAppContext,
 ) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     for hidden in [false, true] {
         let browser = time_machine(cx, "top", "left", hidden);
         let tab = browser.active();
         let live = browser.bounds(cx, "tab-strip");
         let toolbar = shown(&browser, cx, "toolbar");
-        open_history(&browser, cx);
+        open_time_machine(&browser, cx);
         let history = browser.active();
         let rail = shown(&browser, cx, "history-tab-snapshot");
         let strip = shown(&browser, cx, "history-snapshot-top-strip");
@@ -172,14 +245,26 @@ fn history_uses_the_top_strip_and_address_field_then_returns_to_live_chrome(
         assert!(rail.contains(&strip.center()) && rail.contains(&restore.center()));
         assert!(strip.right() <= restore.left());
         assert!(caption.right() <= exit.left() && caption.center().y == exit.center().y);
-        assert!(rail.bottom() <= exit.top() && exit.bottom() <= page.top());
+        let content = shown(&browser, cx, "history-timeline-content");
+        assert!(rail.bottom() <= exit.top() && exit.bottom() <= content.top());
         if hidden {
             assert!(live.is_none());
-            assert!(rail.left() > gpui::Pixels::ZERO && rail.top() > gpui::Pixels::ZERO);
+            assert!(rail.left() >= page.left() && rail.right() <= page.right());
+            assert!(rail.top() >= page.top() && rail.bottom() < page.bottom());
+            let viewport = browser.view(cx, |view| view.layout.unwrap().width);
+            use crate::sidebar::tab_strip::{PEEK_LEFT, PEEK_TOP};
+            assert_eq!(rail.left(), page.left().max(crate::scale::px(PEEK_LEFT)));
+            assert_eq!(
+                rail.right(),
+                page.right().min(crate::scale::px(viewport - PEEK_LEFT))
+            );
+            assert_eq!(rail.top(), page.top().max(crate::scale::px(PEEK_TOP)));
         } else {
             assert_eq!(Some(rail), live);
         }
         hover(&browser, cx, "history-timeline-content");
+        let cross = shown(&browser, cx, "history-time-machine-cross");
+        assert!(cross.right() <= shown(&browser, cx, "history-time-machine-label").left());
         assert_eq!(shown(&browser, cx, "history-tab-snapshot"), rail);
         let mut reached_exit = false;
         for _ in 0..20 {
@@ -196,6 +281,7 @@ fn history_uses_the_top_strip_and_address_field_then_returns_to_live_chrome(
             reached_exit,
             "the Time Machine field is reachable from the keyboard"
         );
+        assert_eq!(cross, shown(&browser, cx, "history-time-machine-cross"));
         press(cx, browser.handle.into(), "enter");
         assert_eq!(browser.active(), tab);
         assert!(!browser.state().tabs.contains_key(&history));
@@ -215,7 +301,7 @@ fn leaving_time_machine_with_no_other_tab_shows_a_new_tab_and_can_reopen_history
 ) {
     let browser = time_machine(cx, "sidebar", "left", false);
     let original = browser.active();
-    open_history(&browser, cx);
+    open_time_machine(&browser, cx);
     let history = browser.active();
     browser.act(
         cx,
@@ -230,7 +316,7 @@ fn leaving_time_machine_with_no_other_tab_shows_a_new_tab_and_can_reopen_history
     assert!(!browser.state().tabs.contains_key(&history));
     assert!(browser.state().tabs[&browser.active()].url.is_empty());
     assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
-    open_history(&browser, cx);
+    open_time_machine(&browser, cx);
     assert!(browser.bounds(cx, "history-tab-snapshot").is_some());
     assert_ne!(browser.active(), history);
 }
@@ -263,7 +349,10 @@ fn putting_back_a_snapshot_tab_keeps_the_page_and_snapshot_in_place(cx: &mut Tes
                 favicon: None,
             },
         );
-        open_history(&browser, cx);
+        motion_clock::step_by_hand();
+        open_time_machine(&browser, cx);
+        motion_clock::advance(Duration::from_millis(350));
+        browser.redraw(cx);
         let history = browser.active();
         let count = browser.tab_count();
         let source = shown(&browser, cx, source_selector);
@@ -273,7 +362,6 @@ fn putting_back_a_snapshot_tab_keeps_the_page_and_snapshot_in_place(cx: &mut Tes
                 ardia_theme::motion::HOVER_CARD_DELAY_MS + 1,
             ));
             browser.redraw(cx);
-            motion_clock::step_by_hand();
             browser.click(cx, "hover-card-put-back");
             motion_clock::advance(Duration::from_millis(50));
             cx.executor().advance_clock(Duration::from_millis(50));
@@ -296,8 +384,8 @@ fn putting_back_a_snapshot_tab_keeps_the_page_and_snapshot_in_place(cx: &mut Tes
             browser.redraw(cx);
             assert_eq!(shown(&browser, cx, source_selector), source);
             assert!(browser.bounds(cx, "history-put-back-check").is_none());
-            motion_clock::run_freely();
         }
+        motion_clock::run_freely();
         browser
             .handle
             .update(cx, |_, window, _| window.remove_window())

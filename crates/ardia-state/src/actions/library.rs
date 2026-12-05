@@ -112,9 +112,6 @@ impl Tx<'_> {
         else {
             return Ok(());
         };
-        if !self.s.settings.history_time_machine {
-            return self.record_visit(profile, url, title, favicon);
-        }
         let mut visit = timeline_visit(self.s, tab, self.now, engine, false);
         visit.title = title;
         visit.url = url.clone();
@@ -482,22 +479,6 @@ pub(super) fn timeline_tab_changes(
                 Arc::make_mut(tab).observe_profile(now);
             }
         }
-    }
-    if prev.settings.history_time_machine != next.settings.history_time_machine {
-        if next.settings.history_time_machine {
-            seed_timeline_tabs(next, now);
-        } else {
-            for history in Arc::make_mut(&mut next.history).values_mut() {
-                if history.has_tab_visits() {
-                    Arc::make_mut(history).pause_recording(now);
-                }
-            }
-        }
-        out.changes.note(Topics::HISTORY, false);
-        return;
-    }
-    if !next.settings.history_time_machine {
-        return;
     }
     let mut affected = HashSet::new();
     if !Arc::ptr_eq(&prev.groups, &next.groups) {

@@ -104,6 +104,7 @@ pub fn home(command: Command) -> CommandHome {
         | OpenSettings
         | ImportBrowserData
         | ShowHistory
+        | ShowTimeMachine
         | ClearBrowsingData
         | ManageBookmarks
         | ExportBookmarks

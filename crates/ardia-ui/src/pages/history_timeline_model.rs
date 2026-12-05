@@ -731,6 +731,13 @@ impl Timeline {
         }
         timeline.opened.sort_unstable();
         timeline.ended.sort_unstable();
+        if let Some(profile) = owner {
+            for (page, at) in history.chromium_navigation_times(profile, now) {
+                if !durations.contains_key(&(page.to_owned(), at)) {
+                    attributed.entry(page.to_owned()).or_default().insert(at);
+                }
+            }
+        }
         for (entry, page) in history.entries().enumerate() {
             let key = page_key(&page.url);
             let seen = attributed.get(&key);

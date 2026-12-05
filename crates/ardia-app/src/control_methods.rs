@@ -126,6 +126,7 @@ const AUTOMATION: &[(&str, Decision)] = &[
     ("openSettings", Decision::Run),
     ("importBrowserData", Decision::NeedsPerson),
     ("showHistory", Decision::Run),
+    ("showTimeMachine", Decision::Run),
     ("clearBrowsingData", Decision::NeedsPerson),
     ("manageBookmarks", Decision::Run),
     ("exportBookmarks", Decision::NeedsPerson),

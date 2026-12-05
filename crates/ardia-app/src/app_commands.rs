@@ -277,6 +277,7 @@ pub fn leaves_webkit_full_screen(command: Command) -> bool {
             | OpenSettings
             | ImportBrowserData
             | ShowHistory
+            | ShowTimeMachine
             | ClearBrowsingData
             | ManageBookmarks
             | Downloads

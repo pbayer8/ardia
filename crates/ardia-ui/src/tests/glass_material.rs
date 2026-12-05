@@ -7,7 +7,6 @@ use gpui::AppContext as _;
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::support::Browser;
-use crate::UiHost;
 use crate::msg::Msg;
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -81,12 +80,7 @@ fn opened_glass(before: &Frame, frame: &Frame) -> Vec<(u64, f32, f32)> {
 
 #[gpui::test]
 fn the_snapshot_restore_dialog_and_choices_follow_the_interface_material(cx: &mut TestAppContext) {
-    let browser = Browser::open_with(cx, |host| {
-        host.dispatch(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("historyTimeMachine", true),
-            from_sync: false,
-        });
-    });
+    let browser = Browser::open(cx);
     VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
     crate::look::note_liquid_glass_available(true);
     let tab = browser.active();
@@ -102,7 +96,7 @@ fn the_snapshot_restore_dialog_and_choices_follow_the_interface_material(cx: &mu
             favicon: None,
         },
     );
-    browser.keys(cx, "cmd-y");
+    browser.keys(cx, "cmd-shift-y");
     for style in ["glass", "classic"] {
         browser.act(
             cx,

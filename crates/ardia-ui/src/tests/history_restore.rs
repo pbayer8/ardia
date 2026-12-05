@@ -9,7 +9,6 @@ fn setup(cx: &mut TestAppContext, layout: &str) -> Browser {
     Browser::open_with(cx, |host| {
         host.dispatch(Action::UpdateSettings {
             patch: SettingsPatch::new()
-                .set("historyTimeMachine", true)
                 .set("tabLayout", layout)
                 .set("showTabHoverMenu", true),
             from_sync: false,
@@ -95,7 +94,7 @@ fn putting_back_a_collapsed_group_pulses_its_plate_with_its_heading(cx: &mut Tes
         let outside = browser.new_tab(cx, "https://outside.test/");
         record(&browser, cx, &member, "https://member.test/");
         record(&browser, cx, &outside, "https://outside.test/");
-        browser.keys(cx, "cmd-y");
+        browser.keys(cx, "cmd-shift-y");
         browser.redraw(cx);
         let heading: &'static str =
             Box::leak(format!("history-snapshot-group-face:{folder}").into_boxed_str());
@@ -144,7 +143,7 @@ fn putting_back_a_collapsed_group_pulses_its_plate_with_its_heading(cx: &mut Tes
                 );
             } else {
                 assert!(
-                    (1.02..1.04).contains(&(peak / rest)),
+                    (1.045..1.055).contains(&(peak / rest)),
                     "{layout}: {rest} to {peak}"
                 );
             }
@@ -184,7 +183,7 @@ fn snapshot_group_hover_reveals_a_nested_group_and_restores_its_members(cx: &mut
         ]) {
             record(&browser, cx, tab, url);
         }
-        browser.keys(cx, "cmd-y");
+        browser.keys(cx, "cmd-shift-y");
         browser.redraw(cx);
         let history = browser.active();
         let outer = Box::leak(format!("history-snapshot-group-face:{outer}").into_boxed_str());
@@ -230,7 +229,7 @@ fn restore_snapshot_freezes_its_selection_and_supports_both_modes_and_cancel(
         let changed = "https://changed-after-dialog-opened.test/";
         record(&browser, cx, &source, &present_url);
         record(&browser, cx, &second, recorded);
-        browser.keys(cx, "cmd-y");
+        browser.keys(cx, "cmd-shift-y");
         browser.redraw(cx);
         let history = browser.active();
         let count = browser.tab_count();
@@ -275,7 +274,7 @@ fn restore_snapshot_freezes_its_selection_and_supports_both_modes_and_cancel(
         let active_url = browser.state().tabs[&browser.active()].url.clone();
         assert!(active_url == recorded || active_url == present_url);
         assert!(!browser.state().tabs.contains_key(&history));
-        browser.keys(cx, "cmd-y");
+        browser.keys(cx, "cmd-shift-y");
         browser.redraw(cx);
         assert!(
             browser.bounds(cx, "history-tab-snapshot").is_some(),
@@ -298,7 +297,7 @@ fn an_incomplete_snapshot_can_restore_known_tabs_without_closing_others(cx: &mut
     let other = browser.new_tab(cx, "https://live.test/");
     record(&browser, cx, &unknown, "   ");
     record(&browser, cx, &other, "https://recorded.test/");
-    browser.keys(cx, "cmd-y");
+    browser.keys(cx, "cmd-shift-y");
     browser.redraw(cx);
     let history = browser.active();
     browser.click(cx, "history-restore-snapshot");
@@ -338,7 +337,7 @@ fn snapshot_context_actions_work_with_hover_disabled(cx: &mut TestAppContext) {
         record(&browser, cx, &standalone, "https://snapshot-tab.test/");
         record(&browser, cx, &member, "https://snapshot-member.test/");
         let generation = browser.state().tabs[&standalone].profile_generation;
-        browser.keys(cx, "cmd-y");
+        browser.keys(cx, "cmd-shift-y");
         browser.redraw(cx);
         let history = browser.active();
         let tab = Box::leak(
@@ -381,5 +380,122 @@ fn snapshot_context_actions_work_with_hover_disabled(cx: &mut TestAppContext) {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn timeline_hover_reveals_and_restores_a_closed_group_member(cx: &mut TestAppContext) {
+    use ardia_state::NewTab;
+
+    for layout in ["sidebar", "top"] {
+        let browser = setup(cx, layout);
+        let url = "https://timeline-member.test/";
+        let start = ardia_state::store::now_ms() - 3 * 60 * 60_000;
+        let dispatch = |action, at| browser.host.store().dispatch_at(action, at).unwrap();
+        let tab = dispatch(
+            Action::NewTab {
+                window: browser.window.clone(),
+                tab: NewTab {
+                    url: Some(url.into()),
+                    ..Default::default()
+                },
+            },
+            start,
+        )
+        .tab
+        .unwrap();
+        let generation = browser.state().tabs[&tab].profile_generation;
+        dispatch(
+            Action::GroupTabs {
+                tabs: vec![tab.clone()],
+                name: "Archive".into(),
+                pinned: false,
+            },
+            start,
+        );
+        dispatch(
+            Action::RecordTabVisit {
+                tab: tab.clone(),
+                profile: browser.state().tabs[&tab].profile_id.clone(),
+                engine: ardia_state::model::PageEngine::Chromium,
+                url: url.into(),
+                title: "Recorded member".into(),
+                favicon: None,
+            },
+            start,
+        );
+        for minute in (3..120).step_by(3) {
+            dispatch(
+                Action::RecordVisit {
+                    profile: browser.state().tabs[&tab].profile_id.clone(),
+                    url: "https://reading.test/".into(),
+                    title: "Reading".into(),
+                    favicon: None,
+                },
+                start + minute * 60_000,
+            );
+        }
+        dispatch(
+            Action::CloseTabs {
+                tabs: vec![tab.clone()],
+                last_closes_window: false,
+            },
+            start + 120 * 60_000,
+        );
+        browser.keys(cx, "cmd-shift-y");
+        browser.redraw(cx);
+        let history = browser.active();
+        let face =
+            Box::leak(format!("history-snapshot-tab-face:tab:{tab}:{generation}").into_boxed_str());
+        assert!(browser.bounds(cx, face).is_none());
+        let mark: &'static str =
+            Box::leak(format!("history-timeline-visit:tab:{tab}:{generation}:0").into_boxed_str());
+        let hover_mark = |cx: &mut TestAppContext, fraction: f32| {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            browser.redraw(cx);
+            let bounds = browser.bounds(cx, mark).expect("the recorded timeline bar");
+            let at = gpui::point(
+                bounds.left() + bounds.size.width * fraction,
+                bounds.center().y,
+            );
+            let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+            visual.simulate_mouse_move(at, None, Modifiers::none());
+            visual.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(
+                ardia_theme::motion::HOVER_CARD_DELAY_MS + 1,
+            ));
+            browser.redraw(cx);
+        };
+        hover_mark(cx, 0.5);
+        assert!(
+            browser.bounds(cx, "hover-card-put-back").is_some(),
+            "{layout}: mark {:?}, graph {:?}, snapshot {:?}, reveal {:?}",
+            browser.bounds(cx, mark),
+            browser.bounds(cx, "history-timeline-graph"),
+            browser.bounds(cx, "history-tab-snapshot"),
+            browser.bounds(cx, "hover-card-view-in-tab-bar"),
+        );
+        browser.click(cx, "hover-card-view-in-tab-bar");
+        browser.redraw(cx);
+        assert!(
+            browser.bounds(cx, face).is_some(),
+            "{layout}: the destination folder opens"
+        );
+        assert_eq!(url_count(&browser, url), 0);
+        let revealed = browser.bounds(cx, mark).unwrap();
+        hover_mark(cx, 0.33);
+        browser.click(cx, "hover-card-view-in-tab-bar");
+        browser.redraw(cx);
+        assert_eq!(
+            browser.bounds(cx, mark),
+            Some(revealed),
+            "{layout}: the playhead stayed put"
+        );
+        hover_mark(cx, 0.5);
+        browser.click(cx, "hover-card-put-back");
+        browser.redraw(cx);
+        assert_eq!(url_count(&browser, url), 1);
+        assert_eq!(browser.active(), history);
+        assert!(browser.bounds(cx, face).is_some());
     }
 }

@@ -255,7 +255,8 @@ fn parse_value<T: DeserializeOwned>(value: &Value, valid: fn(&T) -> bool) -> Opt
     T::deserialize(value).ok().filter(valid)
 }
 
-pub const RETIRED_SETTING_KEYS: [&str; 6] = [
+pub const RETIRED_SETTING_KEYS: [&str; 7] = [
+    "historyTimeMachine",
     "hideBookmarksBarImport",
     "profileSwitcherIcons",
     "batterySaver",
@@ -322,7 +323,6 @@ settings! {
     extension_search_engines: "extensionSearchEngines" => Vec<ExtensionSearchEngine> = Vec::new(), any, false;
     search_suggestions: "searchSuggestions" => bool = true, any, true;
     command_bar_history: "commandBarHistory" => bool = true, any, true;
-    history_time_machine: "historyTimeMachine" => bool = false, any, false;
     show_selection_search: "showSelectionSearch" => bool = true, any, true;
     tab_layout: "tabLayout" => TabLayout = TabLayout::Sidebar, any, true;
     sidebar_side: "sidebarSide" => SidebarSide = SidebarSide::Left, any, true;
@@ -816,7 +816,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS.len());
         assert_eq!(Settings::from_value(Some(&Value::Object(fields))), defaults);
-        assert_eq!(SETTINGS.len(), 142);
+        assert_eq!(SETTINGS.len(), 141);
         assert_eq!(SETTINGS.iter().filter(|s| !s.config_file).count(), 17);
     }
 

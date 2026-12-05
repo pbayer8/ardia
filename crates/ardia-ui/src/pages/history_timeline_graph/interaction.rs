@@ -86,8 +86,7 @@ impl GraphState {
         let x = points(event.position.x - self.scroll.bounds().left());
         let fraction = f64::from((x / chart.viewport).clamp(0., 1.));
         let factor = 1. / (1. + f64::from(event.delta)).max(0.1);
-        self.stop_focus();
-        self.range = Some(chart.zoom_at(fraction, factor));
+        self.zoom_at(&chart, fraction, factor);
         true
     }
 

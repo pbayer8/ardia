@@ -14,7 +14,7 @@ use crate::scale::px;
 use crate::sidebar::folders::plural_tabs;
 use ardia_state::actions::HistoryRestoreTab;
 use ardia_state::history::TabPlacement;
-use ardia_state::omnibox::url::is_history_url;
+use ardia_state::omnibox::url::is_time_machine_url;
 use ardia_state::{Action, ProfileId, TabId, WindowId};
 use gpui::{
     AnyElement, App, Entity, IntoElement, ParentElement, Window, deferred, div, prelude::*,
@@ -151,13 +151,13 @@ impl Destination {
         let next = state
             .view_tabs(self.window.as_str(), Some(&self.profile))
             .into_iter()
-            .filter(|tab| !tab.live.peek && !is_history_url(&tab.url))
+            .filter(|tab| !tab.live.peek && !is_time_machine_url(&tab.url))
             .max_by_key(|tab| (Some(&tab.id) == preferred, tab.last_active_at));
         let action = match next {
             Some(tab) => Action::ActivateTab {
                 tab: tab.id.clone(),
             },
-            None if !is_history_url(history.pin_home()) => Action::ReturnToPinnedUrl {
+            None if !is_time_machine_url(history.pin_home()) => Action::ReturnToPinnedUrl {
                 tab: self.history.clone(),
             },
             None => Action::NewTab {

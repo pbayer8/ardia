@@ -626,6 +626,25 @@ impl Tx<'_> {
         if url.is_empty() {
             return Err(ActionError::Invalid("there is nothing to open"));
         }
+        if crate::omnibox::url::is_time_machine_url(&url)
+            && !tab.is_incognito()
+            && !tab.url.is_empty()
+            && tab.url != "ardia://newtab"
+            && !crate::omnibox::url::is_time_machine_url(&tab.url)
+            && self
+                .s
+                .window(tab.window_id.as_str())
+                .is_some_and(|w| w.kind == WindowKind::Main && w.active_tab() == Some(id))
+        {
+            self.new_tab(
+                &tab.window_id,
+                NewTab {
+                    url: Some(url),
+                    ..NewTab::default()
+                },
+            )?;
+            return Ok(());
+        }
         if !tab.url.is_empty() {
             self.forget_openers(&tab.window_id, &tab.profile_id);
         }

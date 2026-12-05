@@ -1,6 +1,7 @@
 mod chrome;
 mod hover;
 mod restore;
+mod timeline_card;
 mod top;
 
 pub(super) use hover::{ContextCard, PutBackPulse};
@@ -146,6 +147,70 @@ pub(super) fn placement_label(meta: &Snapshot) -> Option<String> {
 }
 
 impl TimelineSession {
+    pub(crate) fn page_top_padding(&self) -> f32 {
+        self.page_padding.top
+    }
+
+    pub(crate) fn place_floating_bar(
+        &mut self,
+        layout: &mut crate::window::layout::ChromeLayout,
+        page: Rect,
+        compact: bool,
+        full_screen: bool,
+    ) {
+        if layout.layout == EffectiveLayout::TopStrip {
+            use crate::sidebar::tab_strip::{PEEK_HEIGHT, PEEK_LEFT, PEEK_TOP};
+            let left = page.x.max(PEEK_LEFT);
+            let right = page.right().min(layout.width - PEEK_LEFT);
+            let strip = Rect::new(
+                left,
+                page.y.max(PEEK_TOP),
+                (right - left).max(0.),
+                PEEK_HEIGHT,
+            );
+            let row = ardia_theme::layout::toolbar::row(compact);
+            let address = Rect::new(page.x, strip.bottom() + PEEK_TOP, page.w, row.height);
+            self.floating_address = Some(address);
+            self.page_padding.top = address.bottom() - page.y;
+            layout.strip = Some(strip);
+            layout.lights = (!full_screen).then(|| {
+                let [x, y] = ardia_theme::layout::lights::TOP_STRIP_CENTER;
+                [strip.x + x, strip.y + y]
+            });
+        } else if let Some(previous) = layout.peek {
+            let width = previous.w.min(page.w);
+            let x = previous.x.clamp(page.x, (page.right() - width).max(page.x));
+            let y = previous.y.max(page.y);
+            let panel = Rect::new(
+                x,
+                y,
+                width,
+                (previous.bottom().min(page.bottom()) - y).max(0.),
+            );
+            let gutter = layout.frame.peek.left;
+            if layout.trailing {
+                self.page_padding.right = (page.right() - panel.x + gutter).min(page.w);
+            } else {
+                self.page_padding.left = (panel.right() - page.x + gutter).min(page.w);
+            }
+            if let Some(lights) = &mut layout.lights {
+                lights[0] += panel.x - previous.x;
+                lights[1] += panel.y - previous.y;
+            }
+            if let Some(handle) = &mut layout.resize {
+                let edge = if layout.trailing {
+                    panel.x
+                } else {
+                    panel.right()
+                };
+                handle.x = edge - handle.w / 2.;
+                handle.y += panel.y - previous.y;
+                handle.h = (panel.bottom() - handle.y).max(0.);
+            }
+            layout.peek = Some(panel);
+        }
+    }
+
     pub(crate) fn tab_bar(
         &self,
         c: &Chrome,
@@ -157,7 +222,15 @@ impl TimelineSession {
         let view = self.view(c.host, &c.window.id, c.look, cx);
         let mut appearance = SnapshotAppearance::of(c);
         appearance.floating = floating;
-        render(&view, &appearance, c, rect, window, cx)
+        render(
+            &view,
+            &appearance,
+            c,
+            rect,
+            self.floating_address.unwrap_or(c.layout.card),
+            window,
+            cx,
+        )
     }
 }
 
@@ -166,6 +239,7 @@ fn render(
     appearance: &SnapshotAppearance,
     c: &Chrome,
     rect: Rect,
+    address: Rect,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -238,7 +312,7 @@ fn render(
     let top_toolbar = top.then(|| {
         crate::content::toolbar::plan(
             row,
-            c.layout.card.w,
+            address.w,
             c.layout.frame.radius,
             c.state.settings.show_sidebar_button,
             false,
@@ -308,12 +382,11 @@ fn render(
                     .justify_end()
                     .child(restore),
             );
-        let card = c.layout.card;
         let address_row = div()
             .absolute()
-            .left(px(card.x))
-            .top(px(card.y))
-            .w(px(card.w))
+            .left(px(address.x))
+            .top(px(address.y))
+            .w(px(address.w))
             .h(px(row.height))
             .px(px(sidebar::INSET))
             .flex()
@@ -349,6 +422,7 @@ fn render(
     let empty = rows.is_empty();
     let mut content = div()
         .id("history-snapshot-scroll")
+        .track_scroll(&view.ui.read(cx).snapshot_scroll)
         .debug_selector(|| "history-snapshot-scroll".into())
         .relative()
         .flex_1()

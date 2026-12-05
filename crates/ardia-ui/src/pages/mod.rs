@@ -25,6 +25,7 @@ pub const MAX_QUERY: usize = 512;
 pub enum InternalPage {
     NewTab,
     History { query: String },
+    TimeMachine,
     Bookmarks { query: String },
     Downloads,
 }
@@ -33,6 +34,7 @@ pub enum InternalPage {
 pub enum PageKind {
     NewTab,
     History,
+    TimeMachine,
     Bookmarks,
     Downloads,
 }
@@ -91,6 +93,7 @@ impl InternalPage {
         let text = |key: &str| clean(query_value(query, key).unwrap_or_default(), MAX_QUERY);
         Some(match host.as_str() {
             "newtab" => InternalPage::NewTab,
+            "time-machine" => InternalPage::TimeMachine,
             "history" => InternalPage::History { query: text("q") },
             "bookmarks" => InternalPage::Bookmarks { query: text("q") },
             "downloads" => InternalPage::Downloads,
@@ -101,6 +104,7 @@ impl InternalPage {
     pub fn kind(&self) -> PageKind {
         match self {
             InternalPage::NewTab => PageKind::NewTab,
+            InternalPage::TimeMachine => PageKind::TimeMachine,
             InternalPage::History { .. } => PageKind::History,
             InternalPage::Bookmarks { .. } => PageKind::Bookmarks,
             InternalPage::Downloads => PageKind::Downloads,
@@ -118,6 +122,7 @@ impl InternalPage {
     pub fn url(&self) -> String {
         match self {
             InternalPage::NewTab => "ardia://newtab".into(),
+            InternalPage::TimeMachine => ardia_state::omnibox::url::TIME_MACHINE_URL.into(),
             InternalPage::History { query } if query.is_empty() => "ardia://history".into(),
             InternalPage::History { query } => {
                 format!("ardia://history?q={}", encode_uri_component(query))
@@ -136,6 +141,7 @@ impl PageKind {
         match self {
             PageKind::NewTab => "New Tab",
             PageKind::History => "History",
+            PageKind::TimeMachine => "Time Machine",
             PageKind::Bookmarks => "Bookmarks",
             PageKind::Downloads => "Downloads",
         }
@@ -144,7 +150,7 @@ impl PageKind {
     pub fn icon(self) -> Icon {
         match self {
             PageKind::NewTab => Icon::ArdiaMark,
-            PageKind::History => Icon::History,
+            PageKind::History | PageKind::TimeMachine => Icon::History,
             PageKind::Bookmarks => Icon::Bookmark,
             PageKind::Downloads => Icon::ArrowDownCircle,
         }
@@ -153,6 +159,7 @@ impl PageKind {
     pub fn page(self) -> InternalPage {
         match self {
             PageKind::NewTab => InternalPage::NewTab,
+            PageKind::TimeMachine => InternalPage::TimeMachine,
             PageKind::History => InternalPage::History {
                 query: String::new(),
             },
@@ -210,6 +217,12 @@ pub(crate) fn internal_page(
 ) -> Option<AnyElement> {
     Some(match page {
         InternalPage::NewTab => return None,
+        InternalPage::TimeMachine if tab.is_incognito() => shell::empty_state(
+            Icon::History,
+            "Time Machine is unavailable in private windows",
+            c.p,
+        ),
+        InternalPage::TimeMachine => history::HistoryPage::new(c, tab, "", slot).into_any_element(),
         InternalPage::History { query } => {
             history::HistoryPage::new(c, tab, query, slot).into_any_element()
         }

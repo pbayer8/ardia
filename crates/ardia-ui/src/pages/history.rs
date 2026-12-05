@@ -472,7 +472,7 @@ impl HistoryPage {
             window: tab.window_id.clone(),
             profile: tab.profile_id.clone(),
             history: c.state.history_of(&tab.profile_id).cloned(),
-            timeline: (c.state.settings.history_time_machine && !tab.is_incognito()).then(|| {
+            timeline: c.state.shows_time_machine(tab).then(|| {
                 (
                     c.state.clone(),
                     super::history_timeline::SnapshotAppearance::of(c),
@@ -723,6 +723,7 @@ impl RenderOnce for HistoryPage {
                             .tooltip("Clear browsing data", &p)
                             .on_click(move |_, window, cx| clear.open_clear_dialog(window, cx)),
                     );
+            let padding = session.page_padding;
             let timeline = super::history_timeline::render(
                 session,
                 self.corners,
@@ -739,6 +740,10 @@ impl RenderOnce for HistoryPage {
                 .relative()
                 .size_full()
                 .overflow_hidden()
+                .pl(px(padding.left))
+                .pr(px(padding.right))
+                .pt(px(padding.top))
+                .bg(p.card)
                 .child(timeline)
                 .children(overlay)
                 .into_any_element();

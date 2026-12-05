@@ -308,6 +308,33 @@ fn internal_pages_never_reach_the_engine() {
 }
 
 #[test]
+fn time_machine_opens_from_the_menu_and_reuses_its_page() {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = Harness::new();
+    let window = h.window();
+    h.app.run_menu_command("showTimeMachine", None).unwrap();
+    h.pump();
+    let tab = h.state().active_tab(window.as_str()).unwrap().id.clone();
+    assert_eq!(h.url(&tab), "ardia://time-machine");
+    let count = h.state().tabs.len();
+    h.app.run_menu_command("showTimeMachine", None).unwrap();
+    h.pump();
+    assert_eq!(h.state().tabs.len(), count);
+    assert_eq!(h.state().active_tab(window.as_str()).unwrap().id, tab);
+    h.app
+        .dispatch_action(Action::CloseWindow { window })
+        .unwrap();
+    h.pump();
+    assert!(h.windows(WindowKind::Main).is_empty());
+    h.app.run_menu_command("showTimeMachine", None).unwrap();
+    h.pump();
+    assert_eq!(
+        h.state().active_tab(h.window().as_str()).unwrap().url,
+        "ardia://time-machine"
+    );
+}
+
+#[test]
 fn history_and_bookmarks_open_from_the_menu_without_duplicates() {
     let h = Harness::new();
     let window = h.window();

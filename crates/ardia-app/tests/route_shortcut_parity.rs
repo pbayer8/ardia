@@ -85,7 +85,7 @@ impl Harness {
 
 #[test]
 fn every_internal_route_and_settings_section_resolves_and_unsafe_app_urls_are_rejected() {
-    for page in ["history", "bookmarks", "downloads"] {
+    for page in ["history", "time-machine", "bookmarks", "downloads"] {
         let url = format!("ardia://{page}");
         assert_eq!(app_url_route(&url), Some(AppRoute::Page(page)));
         assert_eq!(admit_incoming_url(&url), Some(url));

@@ -111,6 +111,7 @@ pub struct BrowserWindowView {
     pub(crate) ui: ChromeUi,
     pub(crate) dock: Motion,
     pub(crate) peek: Motion,
+    snapshot_bar_motion: super::snapshot_bar::SnapshotBarMotion,
     pub(crate) peek_motion: crate::content::peek_motion::PeekDriver,
     pub(crate) capture: crate::window::capture::CaptureUi,
     pub(crate) sidebar_edge: crate::window::sidebar_peek::SidebarEdge,
@@ -390,6 +391,7 @@ impl BrowserWindowView {
             },
             dock: Motion::rest(if shown { 1.0 } else { 0.0 }),
             peek: Motion::rest(0.0),
+            snapshot_bar_motion: Default::default(),
             peek_motion: Default::default(),
             capture: crate::window::capture::CaptureUi::new(cx.focus_handle()),
             sidebar_edge,
@@ -742,7 +744,6 @@ impl BrowserWindowView {
         }
         let changed = !Arc::ptr_eq(&next, &self.state);
         if changed
-            && self.state.settings.history_time_machine
             && self
                 .active_tab()
                 .is_some_and(|tab| self.state.shows_time_machine(&tab))
@@ -3424,7 +3425,7 @@ impl BrowserWindowView {
             full_screen: self.window_full_screen(window),
             page_full_screen: self.full_screen_page().is_some(),
             has_sidebar: if layout == EffectiveLayout::TopStrip {
-                shown || takeover
+                shown
             } else {
                 self.has_sidebar()
             },
@@ -3432,32 +3433,8 @@ impl BrowserWindowView {
                 || ardia_theme::theme_look::hides("addressField")
                 || ardia_theme::theme_look::address_field_bottom(),
         });
-        if takeover {
-            if layout != EffectiveLayout::TopStrip {
-                computed.toolbar = 0.;
-                if let Some(bar) = computed.peek {
-                    let gap = computed.frame.peek.left;
-                    let right = computed.card.right();
-                    if computed.trailing {
-                        computed.card.w = (bar.x - gap - computed.card.x).max(0.);
-                    } else {
-                        computed.card.x = bar.right() + gap;
-                        computed.card.w = (right - computed.card.x).max(0.);
-                    }
-                }
-            } else if !shown {
-                use crate::sidebar::tab_strip::{PEEK_HEIGHT, PEEK_LEFT, PEEK_TOP};
-                let strip = Rect::new(
-                    PEEK_LEFT,
-                    PEEK_TOP,
-                    (width - 2. * PEEK_LEFT).max(0.),
-                    PEEK_HEIGHT,
-                );
-                let bottom = computed.card.bottom();
-                computed.card.y = strip.bottom() + PEEK_TOP;
-                computed.card.h = (bottom - computed.card.y).max(0.);
-                computed.strip = Some(strip);
-            }
+        if takeover && (!shown || layout != EffectiveLayout::TopStrip) {
+            computed.toolbar = 0.;
         }
         self.layout = Some(computed);
         computed
@@ -4117,7 +4094,7 @@ impl BrowserWindowView {
         self.sync_page_full_screen(window, cx);
         let window_full = self.window_full_screen(window);
         let page_full = self.full_screen_page().is_some();
-        let timeline = state
+        let mut timeline = state
             .active_tab(self.window_id.as_str())
             .filter(|tab| {
                 !page_full && browser.kind.shows_sidebar() && state.shows_time_machine(tab)
@@ -4143,10 +4120,7 @@ impl BrowserWindowView {
         if layout.layout != EffectiveLayout::TopStrip {
             crate::sidebar::strip_modes::forget(&self.window_id);
         }
-        let strip_peek = layout.shows_strip_peek(page_full);
-        if !strip_peek {
-            crate::sidebar::tab_strip::reset_peek(&self.window_id);
-        }
+        let strip_peek = !takeover && layout.shows_strip_peek(page_full);
         let developer_bar = !takeover
             && crate::content::developer_bar::shows(&state, &self.window_id, &layout, page_full);
         let plugin_page_bar =
@@ -4226,6 +4200,50 @@ impl BrowserWindowView {
         );
         let plugin_room = if page_full { 0.0 } else { plugin_room };
         layout.card.w = (layout.card.w - plugin_room).max(0.0);
+        let hidden_bar = !state.sidebar_shown(self.window_id.as_str()) && !page_full;
+        let floating = timeline
+            .as_mut()
+            .filter(|_| hidden_bar)
+            .and_then(|session| {
+                let tab = state.active_tab(self.window_id.as_str())?;
+                let pane = self.active_pane(layout.page(), &tab.id);
+                session.place_floating_bar(
+                    &mut layout,
+                    pane,
+                    state.settings.compact_toolbar,
+                    window_full,
+                );
+                Some(super::snapshot_bar::FloatingSnapshot {
+                    session: session.clone(),
+                    layout,
+                    pane,
+                    profile: browser.profile_id.clone(),
+                })
+            });
+        self.snapshot_bar_motion.update(
+            floating,
+            (&browser.profile_id, layout.layout),
+            || match layout.layout {
+                EffectiveLayout::TopStrip => {
+                    tab_strip::with_peek(&self.window_id, |peek| peek.value(now))
+                }
+                _ => self.peek.value(now),
+            },
+            cx.reduce_motion() || !hidden_bar,
+            now,
+        );
+        let floating_bar = self.snapshot_bar_motion.frame(now).is_some();
+        if let Some(frame) = self.snapshot_bar_motion.frame(now) {
+            layout.lights = frame.lights();
+            if self.snapshot_bar_motion.running(now) {
+                layout.resize = None;
+                window.request_animation_frame();
+            }
+            self.layout = Some(layout);
+        }
+        if !strip_peek || floating_bar {
+            tab_strip::reset_peek(&self.window_id);
+        }
         self.pager_tint(window, cx, now);
         let fading = self.sync_platform(&layout, window, cx, now);
         let sliding = self.profile_slide(now);
@@ -4331,7 +4349,7 @@ impl BrowserWindowView {
             window.request_animation_frame();
         }
         self.drive_peek(&layout, peek_page_of(layout.page(), peek_lift), window, cx);
-        let sidebar_edge = self.sync_sidebar_edge(&layout, takeover, window, cx);
+        let sidebar_edge = self.sync_sidebar_edge(&layout, takeover || floating_bar, window, cx);
         let natives = self.attach_natives(&layout, window, cx);
         self.sync_window_title(window);
         crate::content::pane_drag::forget_unless_shown(&self.shown_split_panes(), window, cx);
@@ -4593,16 +4611,14 @@ impl BrowserWindowView {
             chrome: &sidebar_chrome,
         };
         let pointer = crate::scale::logical_point(window.mouse_position());
-        let snapshot_bar = timeline.as_ref().and_then(|session| {
-            let rect = layout.sidebar.or(layout.peek).or(layout.strip)?;
-            Some(session.tab_bar(
-                &chrome,
-                rect,
-                !state.sidebar_shown(self.window_id.as_str()),
-                window,
-                cx,
-            ))
-        });
+        let snapshot_bar = if let Some(frame) = self.snapshot_bar_motion.frame(now) {
+            frame.render(&chrome, window, cx)
+        } else {
+            timeline.as_ref().and_then(|session| {
+                let rect = layout.sidebar.or(layout.strip)?;
+                Some(session.tab_bar(&chrome, rect, false, window, cx))
+            })
+        };
         let sidebar_view = layout.sidebar.filter(|_| !takeover).map(|rect| {
             self.sidebar_pane
                 .set_live(rect.contains(pointer.0, pointer.1));
@@ -4727,7 +4743,6 @@ impl BrowserWindowView {
             })
             .children(docked_resize.map(&resize_handle))
             .child(card_view)
-            .children(snapshot_bar)
             .child(crate::window::swipe_tracker::swipe_area(
                 Arc::clone(&self.host),
                 self.window_id.clone(),
@@ -4740,6 +4755,7 @@ impl BrowserWindowView {
                     timeline.as_ref(),
                 ),
             ))
+            .children(snapshot_bar)
             .children(
                 frozen_bridge.map(|picture| {
                     crate::window::frozen_page::bridge_layer(&chrome, page, picture)
@@ -4860,16 +4876,19 @@ impl BrowserWindowView {
                 this.child(peek_overlay(&chrome, tab, body, shown))
             })
             .children(sidebar_edge)
-            .when_some(layout.peek.filter(|_| !takeover), |this, rect| {
-                this.child(floating_sidebar(
-                    &chrome,
-                    rect,
-                    crate::window::looks_active_in(window, cx),
-                    self.holds_key_appearance(cx),
-                ))
-            })
+            .when_some(
+                layout.peek.filter(|_| !takeover && !floating_bar),
+                |this, rect| {
+                    this.child(floating_sidebar(
+                        &chrome,
+                        rect,
+                        crate::window::looks_active_in(window, cx),
+                        self.holds_key_appearance(cx),
+                    ))
+                },
+            )
             .children(floating_resize.map(&resize_handle))
-            .when(strip_peek, |this| {
+            .when(strip_peek && !floating_bar, |this| {
                 this.child(tab_strip::strip_peek(&chrome.ink(), layout.width))
             })
             .when(downloads_open || downloads_appear > 0.0, |this| {

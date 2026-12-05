@@ -131,18 +131,18 @@ fn the_hide_tabs_field_in_tabs_records_clears_and_counts_like_the_old_row(cx: &m
 
     click(cx, handle, "tabs-shortcut:toggleSidebar");
     assert_eq!(recording(cx, handle).as_deref(), Some("toggleSidebar"));
-    cx.simulate_keystrokes(handle.into(), "cmd-shift-y");
+    cx.simulate_keystrokes(handle.into(), "cmd-alt-shift-u");
     cx.run_until_parked();
     assert_eq!(
         hide_tabs_keys(&host),
-        Shortcut::parse_glyphs("⇧⌘Y"),
+        Shortcut::parse_glyphs("⌥⇧⌘U"),
         "the recorded keys hide tabs"
     );
     assert_eq!(recording(cx, handle), None);
     assert_eq!(taken(&sharing), (1, 0), "a new shortcut counts as changed");
 
     click(cx, handle, "tabs-shortcut:toggleSidebar");
-    cx.simulate_keystrokes(handle.into(), "cmd-shift-y");
+    cx.simulate_keystrokes(handle.into(), "cmd-alt-shift-u");
     cx.run_until_parked();
     assert_eq!(
         taken(&sharing),
@@ -180,7 +180,7 @@ fn the_hide_tabs_field_in_tabs_records_clears_and_counts_like_the_old_row(cx: &m
 #[gpui::test]
 fn the_auto_hide_row_warns_when_its_shortcut_is_taken(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
-    let taken = Shortcut::parse_glyphs("⇧⌘Y").expect("keys");
+    let taken = Shortcut::parse_glyphs("⌥⇧⌘U").expect("keys");
     for id in ["newTab", "toggleSidebar"] {
         host.dispatch(ardia_state::Action::SetShortcut {
             id: id.into(),

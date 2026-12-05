@@ -5,7 +5,6 @@ use super::{
 use crate::look::Look;
 use crate::primitives::controls::tooltip;
 use crate::primitives::favicon::Favicon;
-use crate::primitives::hover_fill::press_motion;
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::tokens::{Curve, duration, hover_fade, line_height, space, type_size};
 use crate::scale::px;
@@ -64,7 +63,7 @@ impl PutBackPulse {
 }
 
 fn put_back_scale(from: f32, elapsed: Duration) -> f32 {
-    let peak = 1. / press_motion::BOUNCE_CONTROL_SCALE;
+    let peak = 1.05;
     if elapsed < hover_fade::SHOW {
         let t = elapsed.as_secs_f32() / hover_fade::SHOW.as_secs_f32();
         from + (peak - from) * Curve::Enter.ease(t)
@@ -84,7 +83,8 @@ pub(super) fn attach(
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     attach_card(
-        face.debug_selector(|| format!("history-snapshot-tab-face:{}", row.lane.id))
+        super::timeline_card::reveal_face(face, view, &row.lane.id, cx)
+            .debug_selector(|| format!("history-snapshot-tab-face:{}", row.lane.id))
             .when(row.meta.inferred, |s| s.opacity(0.75)),
         view,
         style,
@@ -133,6 +133,24 @@ fn attach_card(
 ) -> gpui::Stateful<gpui::Div> {
     let state = view.host.store().snapshot();
     let ui = view.ui.read(cx);
+    let face = if let Target::Tab(lane) = &target
+        && let Some(width) =
+            ui.graph
+                .read(cx)
+                .snapshot_outline(lane, ui.playhead, cx.reduce_motion())
+    {
+        face.child(
+            div()
+                .debug_selector(|| "history-snapshot-reveal-outline".into())
+                .absolute()
+                .inset_0()
+                .rounded(px(crate::sidebar::row_look::chrome_radius()))
+                .border(px(width))
+                .border_color(style.look.p.form_accent),
+        )
+    } else {
+        face
+    };
     let face = face.when_some(
         ui.put_back_pulse
             .as_ref()
@@ -392,7 +410,7 @@ mod tests {
         let scale = |ms| put_back_scale(1., Duration::from_millis(ms));
         assert_eq!(scale(0), 1.);
         assert!(scale(16) > 1.);
-        assert!(scale(50) > scale(16) && scale(50) < 1.04);
+        assert!((scale(50) - 1.05).abs() < 0.001);
         assert!(scale(100) < scale(50) && scale(100) > 1.);
         assert!(scale(175) < 1. && scale(175) > 0.995);
         assert_eq!(scale(250), 1.);

@@ -5,23 +5,44 @@ use crate::pages::history_model::{day_start, next_day_start};
 
 use crate::pages::history_timeline_model::MAX_WINDOW;
 const MIN_WINDOW: i64 = MINUTE / 2;
-const FOLD_AFTER: i64 = 45 * MINUTE;
-const SHOULDER: i64 = 4 * MINUTE;
-const FOLDED: f64 = (3 * MINUTE) as f64;
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Folding {
+    threshold: i64,
+}
+
+impl Folding {
+    pub fn for_span(span: f64) -> Self {
+        let threshold = [5_000, 15_000, 30_000, MINUTE, 2 * MINUTE, 5 * MINUTE]
+            .into_iter()
+            .find(|&threshold| threshold as f64 >= span / 24.)
+            .unwrap_or(5 * MINUTE);
+        Self { threshold }
+    }
+
+    fn shoulder(self) -> i64 {
+        self.threshold / 10
+    }
+
+    fn width(self) -> f64 {
+        self.threshold as f64 / 12.
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Gap {
     pub start: i64,
     pub end: i64,
     before: f64,
+    width: f64,
 }
 
 impl Gap {
-    fn between(a: i64, b: i64, before: f64) -> Option<Self> {
-        (b.saturating_sub(a) >= FOLD_AFTER).then(|| Self {
-            start: a + SHOULDER,
-            end: b - SHOULDER,
+    fn between(a: i64, b: i64, before: f64, folding: Folding) -> Option<Self> {
+        (b.saturating_sub(a) >= folding.threshold).then(|| Self {
+            start: a + folding.shoulder(),
+            end: b - folding.shoulder(),
             before,
+            width: folding.width(),
         })
     }
 
@@ -29,9 +50,9 @@ impl Gap {
         if at < self.start {
             self.before - (self.start - at) as f64
         } else if at > self.end {
-            self.before + FOLDED + (at - self.end) as f64
+            self.before + self.width + (at - self.end) as f64
         } else {
-            self.before + (at - self.start) as f64 * FOLDED / (self.end - self.start) as f64
+            self.before + (at - self.start) as f64 * self.width / (self.end - self.start) as f64
         }
     }
 
@@ -39,36 +60,41 @@ impl Gap {
         if units < self.before {
             self.start
                 .saturating_add((units - self.before).round() as i64)
-        } else if units > self.before + FOLDED {
+        } else if units > self.before + self.width {
             self.end
-                .saturating_add((units - self.before - FOLDED).round() as i64)
+                .saturating_add((units - self.before - self.width).round() as i64)
         } else {
             self.start
-                + ((units - self.before) / FOLDED * (self.end - self.start) as f64).round() as i64
+                + ((units - self.before) / self.width * (self.end - self.start) as f64).round()
+                    as i64
         }
     }
 }
 
-#[derive(Default)]
 pub(super) struct Activity {
     pub points: Rc<Vec<i64>>,
     gaps: Vec<Gap>,
+    pub folding: Folding,
 }
 
 impl Activity {
-    pub fn new(points: Rc<Vec<i64>>) -> Self {
+    pub fn new(points: Rc<Vec<i64>>, folding: Folding) -> Self {
         let mut gaps = Vec::<Gap>::new();
         for pair in points.windows(2) {
-            if pair[1].saturating_sub(pair[0]) < FOLD_AFTER {
+            if pair[1].saturating_sub(pair[0]) < folding.threshold {
                 continue;
             }
-            let at = pair[0] + SHOULDER;
+            let at = pair[0] + folding.shoulder();
             let before = gaps.last().map_or(at as f64, |last| last.units(at));
-            if let Some(gap) = Gap::between(pair[0], pair[1], before) {
+            if let Some(gap) = Gap::between(pair[0], pair[1], before, folding) {
                 gaps.push(gap);
             }
         }
-        Self { points, gaps }
+        Self {
+            points,
+            gaps,
+            folding,
+        }
     }
 }
 
@@ -85,17 +111,22 @@ pub(super) struct Axis {
 
 impl Axis {
     pub fn new(activity: Rc<Activity>, first: i64, last: i64) -> Self {
-        let head = activity
-            .points
-            .first()
-            .and_then(|&at| Gap::between(first, at, (at - SHOULDER) as f64 - FOLDED));
+        let folding = activity.folding;
+        let head = activity.points.first().and_then(|&at| {
+            Gap::between(
+                first,
+                at,
+                (at - folding.shoulder()) as f64 - folding.width(),
+                folding,
+            )
+        });
         let tail = activity.points.last().and_then(|&at| {
-            let start = at.saturating_add(SHOULDER);
+            let start = at.saturating_add(folding.shoulder());
             let before = activity
                 .gaps
                 .last()
                 .map_or(start as f64, |g| g.units(start));
-            Gap::between(at, last, before)
+            Gap::between(at, last, before, folding)
         });
         let mut axis = Self {
             activity,
@@ -109,6 +140,15 @@ impl Axis {
         axis.first_units = axis.recorded_units(first);
         axis.last_units = axis.recorded_units(last);
         axis
+    }
+
+    pub fn for_span(self: &Rc<Self>, span: f64) -> Rc<Self> {
+        let folding = Folding::for_span(span);
+        if self.activity.folding == folding {
+            return self.clone();
+        }
+        let activity = Rc::new(Activity::new(self.activity.points.clone(), folding));
+        Rc::new(Self::new(activity, self.first, self.last))
     }
 
     pub fn units(&self, at: i64) -> f64 {
@@ -144,7 +184,7 @@ impl Axis {
                 .last
                 .saturating_add((units - self.last_units).round() as i64);
         }
-        if let Some(gap) = self.head.filter(|g| units < g.before + FOLDED) {
+        if let Some(gap) = self.head.filter(|g| units < g.before + g.width) {
             return gap.instant(units);
         }
         if let Some(gap) = self.tail.filter(|g| units >= g.before) {
@@ -303,26 +343,32 @@ impl Chart {
             .clamp(self.axis.first, self.axis.last)
     }
 
-    pub fn zoom_at(&self, fraction: f64, factor: f64) -> (i64, i64) {
-        let anchor = self.origin + self.units * fraction;
+    pub fn zoom_at(&self, fraction: f64, factor: f64) -> (Rc<Axis>, (i64, i64)) {
+        let span = self.end.abs_diff(self.start) as f64 * factor;
+        let axis = self
+            .axis
+            .for_span(span.clamp(MIN_WINDOW as f64, MAX_WINDOW as f64));
+        let current = Self::new(axis.clone(), (self.start, self.end), self.viewport);
+        let requested = (current.units * factor).clamp(1., MAX_WINDOW as f64);
+        let instant = self.axis.instant(self.origin + self.units * fraction);
+        let anchor = axis.units(instant);
         let range = |width: f64| {
-            let center = (anchor + (0.5 - fraction) * width)
-                .clamp(self.axis.first_units, self.axis.last_units);
+            let center =
+                (anchor + (0.5 - fraction) * width).clamp(axis.first_units, axis.last_units);
             (
-                self.axis.instant(center - width * 0.5),
-                self.axis.instant(center + width * 0.5),
+                axis.instant(center - width * 0.5),
+                axis.instant(center + width * 0.5),
             )
         };
-        let requested = (self.units * factor).clamp(1., MAX_WINDOW as f64);
         let (start, end) = range(requested);
         let span = end - start;
         if (MIN_WINDOW..=MAX_WINDOW).contains(&span) {
-            return (start, end);
+            return (axis, (start, end));
         }
         let (mut low, mut high, limit) = if span < MIN_WINDOW {
-            (requested, self.units.max(requested), MIN_WINDOW)
+            (requested, current.units.max(requested), MIN_WINDOW)
         } else {
-            (self.units.min(requested), requested, MAX_WINDOW)
+            (current.units.min(requested), requested, MAX_WINDOW)
         };
         let mut valid = (self.start, self.end);
         for _ in 0..32 {
@@ -338,7 +384,7 @@ impl Chart {
                 high = middle;
             }
         }
-        valid
+        (axis, valid)
     }
 
     pub fn local_days(&self) -> impl Iterator<Item = (i64, i64)> {

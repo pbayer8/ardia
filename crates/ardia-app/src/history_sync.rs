@@ -215,7 +215,8 @@ impl AppCoordinator {
             .values()
             .filter_map(|window| {
                 let tab = state.tabs.get(window.active_tab()?)?;
-                (tab.url.starts_with("ardia://history") && !tab.profile_id.is_incognito())
+                state
+                    .shows_time_machine(tab)
                     .then_some(tab.profile_id.clone())
             })
             .collect();
@@ -271,7 +272,6 @@ impl AppCoordinator {
                 };
                 if !snapshots.is_empty()
                     && valid_request
-                    && current.settings.history_time_machine
                     && current.profiles.contains_key(&profile)
                     && current.history_of(&profile).is_none_or(|h| {
                         h.can_import_layout(&profile) && h.deletion_version() == version
@@ -289,21 +289,14 @@ impl AppCoordinator {
 
     pub(crate) fn load_timeline_visits(&self) {
         let state = self.store.snapshot();
-        if !state.settings.history_time_machine {
-            let mut bridge = self.bridge.lock();
-            bridge.timeline_reads.clear();
-            bridge.timeline_layout_reads.clear();
-            return;
-        }
         self.load_timeline_layouts(&state);
         let inspecting: std::collections::HashSet<_> = state
             .windows
             .values()
             .filter_map(|window| {
                 let tab = state.tabs.get(window.active_tab()?)?;
-                (tab.url.starts_with("ardia://history")
-                    && state.exclusive_timeline_history(&tab.profile_id))
-                .then_some(&tab.profile_id)
+                (state.shows_time_machine(tab) && state.exclusive_timeline_history(&tab.profile_id))
+                    .then_some(&tab.profile_id)
             })
             .collect();
         self.bridge
@@ -361,8 +354,7 @@ impl AppCoordinator {
                 let result = receive.await;
                 let Some(me) = me.upgrade() else { return };
                 let current = me.store.snapshot();
-                let current_source = current.settings.history_time_machine
-                    && current.exclusive_timeline_history(&profile)
+                let current_source = current.exclusive_timeline_history(&profile)
                     && me.bridge.lock().profile_generation(&profile) == generation
                     && me.service_profile_dir(&profile).as_deref() == Some(folder.as_str());
                 let current_version = current
@@ -409,7 +401,7 @@ impl AppCoordinator {
                         w.active_tab()
                             .and_then(|id| state.tabs.get(id))
                             .is_some_and(|t| {
-                                &t.profile_id == profile && t.url.starts_with("ardia://history")
+                                &t.profile_id == profile && state.shows_time_machine(t)
                             })
                     })
                 {

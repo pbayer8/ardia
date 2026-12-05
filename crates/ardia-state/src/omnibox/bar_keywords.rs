@@ -123,6 +123,7 @@ pub const BAR_KEYWORDS: &[(&str, &[&str])] = &[
     ("addExtension", &["install extension"]),
     ("newLittleArdia", &["little arc", "mini window"]),
     ("showHistory", &["show history"]),
+    ("showTimeMachine", &["open time machine", "tab history"]),
     ("manageBookmarks", &["manage bookmarks", "show bookmarks"]),
     ("openSettings", &["preferences", "prefs", "options"]),
     (

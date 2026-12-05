@@ -2,7 +2,6 @@ use super::*;
 use crate::actions::{Action, NewTab};
 use crate::ids::IdGen;
 use crate::persistence::session::{LoadOptions, SESSION, SessionData};
-use crate::settings::SettingsPatch;
 use crate::store::load_state;
 use crate::windows::WindowKind;
 use serde_json::{Value, json};
@@ -41,22 +40,13 @@ fn fixture() -> (tempfile::TempDir, DataDir, ProfileId) {
             )
             .unwrap();
     }
-    state
-        .apply(
-            Action::UpdateSettings {
-                patch: SettingsPatch::new().set("historyTimeMachine", true),
-                from_sync: false,
-            },
-            40,
-            &ids,
-        )
-        .unwrap();
     let profile = state.windows[&window].profile_id.clone();
     dir.write_private_atomic(
         SESSION,
         &serde_json::to_vec(&state.to_session_value()).unwrap(),
     )
     .unwrap();
+    let (state, _, _) = load_state(&dir, LoadOptions::default(), 40);
     JournalFiles::default().save(&dir, &state, 100).unwrap();
     (tmp, dir, profile)
 }

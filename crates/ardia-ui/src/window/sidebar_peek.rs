@@ -64,6 +64,14 @@ impl SidebarEdge {
     }
 }
 
+pub(super) fn peek_transition(shown: bool, arc: bool) -> (Duration, Curve) {
+    if !shown && arc {
+        (Duration::from_millis(ARC_PEEK_OUT_MS), Curve::EaseInOut)
+    } else {
+        (Duration::from_millis(PEEK_IN_MS), Curve::EaseOut)
+    }
+}
+
 fn watches_edge(layout: &ChromeLayout) -> bool {
     layout.sidebar.is_none() && layout.strip.is_none()
 }
@@ -464,13 +472,7 @@ impl BrowserWindowView {
             let reduce = self.reduce_motion(cx);
             let arc =
                 self.state.effective_layout(self.window_id.as_str()) == EffectiveLayout::ArcSidebar;
-            let (duration, curve) = if wanted {
-                (Duration::from_millis(PEEK_IN_MS), Curve::EaseOut)
-            } else if arc {
-                (Duration::from_millis(ARC_PEEK_OUT_MS), Curve::EaseInOut)
-            } else {
-                (Duration::from_millis(PEEK_IN_MS), Curve::EaseOut)
-            };
+            let (duration, curve) = peek_transition(wanted, arc);
             if wanted {
                 self.sidebar_edge.empty.opened();
                 crate::window::hover_hold::note_peek_arrived(self.window_id.as_str(), now);

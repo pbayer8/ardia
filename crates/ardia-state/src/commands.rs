@@ -85,6 +85,7 @@ string_enum!(Command {
     OpenSettings = "openSettings",
     ImportBrowserData = "importBrowserData",
     ShowHistory = "showHistory",
+    ShowTimeMachine = "showTimeMachine",
     ClearBrowsingData = "clearBrowsingData",
     ManageBookmarks = "manageBookmarks",
     ExportBookmarks = "exportBookmarks",
@@ -655,6 +656,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         .bar("History")
         .symbol("clock")
         .keys(&["⌘Y"]),
+    spec(Command::ShowTimeMachine, "Open Time Machine")
+        .bar("Time Machine")
+        .symbol("clock.arrow.circlepath")
+        .keys(&["⇧⌘Y"])
+        .off_in_little(),
     spec(Command::ClearBrowsingData, "Clear Browsing Data…")
         .symbol("trash")
         .keys(&["⇧⌘⌫"]),

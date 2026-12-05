@@ -747,13 +747,13 @@ fn the_shortcut_recorder_rebinds_a_command(cx: &mut TestAppContext) {
             .as_deref(),
         Some("newTab")
     );
-    cx.simulate_keystrokes(handle.into(), "cmd-shift-y");
+    cx.simulate_keystrokes(handle.into(), "cmd-alt-shift-u");
     cx.run_until_parked();
     let state = host.store().snapshot();
     let map = state.shortcut_map(ardia_state::shortcuts::Platform::current());
     assert_eq!(
         map.primary("newTab").copied(),
-        ardia_state::shortcuts::Shortcut::parse_glyphs("⇧⌘Y")
+        ardia_state::shortcuts::Shortcut::parse_glyphs("⌥⇧⌘U")
     );
     assert!(
         handle
@@ -1052,7 +1052,7 @@ fn the_recorder_only_listens_to_its_own_window(cx: &mut TestAppContext) {
         })
         .expect("browser opens");
     cx.run_until_parked();
-    cx.simulate_keystrokes(browser, "cmd-shift-y");
+    cx.simulate_keystrokes(browser, "cmd-alt-shift-u");
     cx.run_until_parked();
     let state = host.store().snapshot();
     let map = state.shortcut_map(ardia_state::shortcuts::Platform::current());

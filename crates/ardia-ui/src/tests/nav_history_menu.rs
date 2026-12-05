@@ -114,7 +114,45 @@ fn right_clicking_back_opens_its_history_menu_in_every_layout(cx: &mut TestAppCo
             browser.bounds(cx, "history-item-0").is_some(),
             "{name}: the menu lists the pages behind"
         );
+        let history = browser.bounds(cx, "history-show-all").expect("History");
+        let machine = browser
+            .bounds(cx, "history-show-time-machine")
+            .expect("Time Machine");
+        assert!(machine.top() >= history.bottom());
+        browser.click(cx, "history-show-time-machine");
+        assert_eq!(
+            browser.state().tabs[&browser.active()].url,
+            "ardia://time-machine"
+        );
     }
+}
+
+#[gpui::test]
+fn forward_history_lists_full_history_without_the_back_menu_shortcut(cx: &mut TestAppContext) {
+    let browser = with_history(cx, &[]);
+    let tab = browser.active();
+    browser.host.stage(|staged| {
+        for step in staged.navigation.get_mut(&tab).unwrap() {
+            step.current = step.url == "https://b.example/";
+        }
+    });
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab,
+            update: PageUpdate {
+                can_go_forward: Some(true),
+                ..Default::default()
+            },
+        },
+    );
+    right_click(&browser, cx, "toolbar-forward");
+    assert!(browser.bounds(cx, "history-show-time-machine").is_none());
+    browser.click(cx, "history-show-all");
+    assert_eq!(
+        browser.state().tabs[&browser.active()].url,
+        "ardia://history"
+    );
 }
 
 #[gpui::test]
@@ -231,13 +269,17 @@ fn reload_and_stop_cross_fade_in_both_layouts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn disabled_sidebar_history_buttons_do_not_open_the_header_menu(cx: &mut TestAppContext) {
-    for button in ["arc-back", "arc-forward"] {
-        let browser = with_history(cx, &[("addressBar", "sidebar")]);
+fn disabled_navigation_keeps_back_history_available_in_every_layout(cx: &mut TestAppContext) {
+    for (_, layout, back) in LAYOUTS {
+        let browser = with_history(cx, layout);
+        let tab = browser.active();
+        browser.host.stage(|staged| {
+            staged.navigation.remove(&tab);
+        });
         browser.act(
             cx,
             Action::UpdatePage {
-                tab: browser.active(),
+                tab,
                 update: PageUpdate {
                     can_go_back: Some(false),
                     can_go_forward: Some(false),
@@ -245,12 +287,32 @@ fn disabled_sidebar_history_buttons_do_not_open_the_header_menu(cx: &mut TestApp
                 },
             },
         );
-        browser.redraw(cx);
-        right_click(&browser, cx, button);
+        browser.host.take_calls();
+        browser.click(cx, back);
         assert!(
-            browser.bounds(cx, "context-menu").is_none(),
-            "{button}: the sidebar header menu must stay closed"
+            !browser
+                .host
+                .take_calls()
+                .iter()
+                .any(|call| matches!(call, crate::mock::HostCall::Back(_)))
         );
         assert!(browser.bounds(cx, "history-menu").is_none());
+        let forward = if *back == "arc-back" {
+            "arc-forward"
+        } else {
+            "toolbar-forward"
+        };
+        right_click(&browser, cx, forward);
+        assert!(browser.bounds(cx, "history-menu").is_none());
+        assert!(browser.bounds(cx, "context-menu").is_none());
+        right_click(&browser, cx, back);
+        assert!(browser.bounds(cx, "context-menu").is_none());
+        assert!(browser.bounds(cx, "history-menu").is_some());
+        assert!(browser.bounds(cx, "history-item-0").is_none());
+        browser.click(cx, "history-show-time-machine");
+        assert_eq!(
+            browser.state().tabs[&browser.active()].url,
+            "ardia://time-machine"
+        );
     }
 }
