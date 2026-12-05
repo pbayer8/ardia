@@ -9,7 +9,7 @@ use gpui::{
 use smallvec::SmallVec;
 
 use crate::look::Palette;
-use crate::primitives::controls::{ClickHandler, material_layer};
+use crate::primitives::controls::{ClickHandler, glass_panel, material_layer};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::tokens::{
     Curve, HAIRLINE, ShadowLevel, SheetSize, Tween, capsule, duration, line_height, radius, shadow,
@@ -194,6 +194,7 @@ pub struct Dialog {
     width: SheetSize,
     pad: f32,
     animated: bool,
+    glass: bool,
     max_height: Option<gpui::Length>,
     backdrop_closes: bool,
     p: Palette,
@@ -209,6 +210,7 @@ impl Dialog {
             width,
             pad: space::XXL,
             animated: false,
+            glass: false,
             max_height: None,
             backdrop_closes: true,
             p: *p,
@@ -229,6 +231,11 @@ impl Dialog {
 
     pub fn animated(mut self, animated: bool) -> Self {
         self.animated = animated;
+        self
+    }
+
+    pub(crate) fn glass(mut self, glass: bool) -> Self {
+        self.glass = glass;
         self
     }
 
@@ -293,11 +300,14 @@ impl RenderOnce for Dialog {
         let key_dismiss = self.on_dismiss;
         let submit = self.on_submit;
         let key_focus = focus.clone();
-        let surface = panel_surface(&p, radius::sheet(), shadow::DIALOG)
-            .id(ElementId::NamedChild(
-                std::sync::Arc::new(self.id.clone()),
-                "surface".into(),
-            ))
+        let surface_id =
+            ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "surface".into());
+        let surface = if self.glass {
+            glass_panel(surface_id, true, radius::sheet(), &p)
+        } else {
+            panel_surface(&p, radius::sheet(), shadow::DIALOG).id(surface_id)
+        };
+        let surface = surface
             .occlude()
             .w(px(self.width.width()))
             .when_some(self.max_height, |this, max| this.max_h(max))

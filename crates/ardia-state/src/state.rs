@@ -362,6 +362,13 @@ impl BrowserState {
         self.tabs.get(id)
     }
 
+    pub fn shows_time_machine(&self, tab: &Tab) -> bool {
+        self.settings.history_time_machine
+            && !tab.is_incognito()
+            && !matches!(tab.page.kind, PageKind::Frozen { .. })
+            && crate::omnibox::url::is_history_url(&tab.url)
+    }
+
     pub fn window(&self, id: &str) -> Option<&Arc<BrowserWindow>> {
         self.windows.get(id)
     }

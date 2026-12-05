@@ -741,6 +741,18 @@ impl BrowserWindowView {
             return;
         }
         let changed = !Arc::ptr_eq(&next, &self.state);
+        if changed
+            && self.state.settings.history_time_machine
+            && self
+                .active_tab()
+                .is_some_and(|tab| self.state.shows_time_machine(&tab))
+            && next
+                .active_tab(self.window_id.as_str())
+                .is_some_and(|tab| !next.shows_time_machine(tab))
+            && !self.field_holds_focus(window, cx)
+        {
+            window.focus(&self.focus, cx);
+        }
         let shown_before = changed.then(|| self.shown_page_ids());
         self.state = next;
         self.applied_revision = self.applied_revision.max(revision);
@@ -4108,9 +4120,7 @@ impl BrowserWindowView {
         let timeline = state
             .active_tab(self.window_id.as_str())
             .filter(|tab| {
-                !page_full
-                    && browser.kind.shows_sidebar()
-                    && crate::pages::shows_timeline(&state, tab)
+                !page_full && browser.kind.shows_sidebar() && state.shows_time_machine(tab)
             })
             .map(|tab| {
                 crate::pages::TimelineSession::prepare(
@@ -4369,7 +4379,7 @@ impl BrowserWindowView {
             .plugins()
             .is_some_and(|plugins| plugins.popover(&self.window_id).is_some());
         let restore_dialog = timeline.as_ref().and_then(|session| {
-            session.restore_dialog(&self.host, &self.window_id, &self.look.surface().p, cx)
+            session.restore_dialog(&self.host, &self.window_id, self.look.surface(), cx)
         });
         let modal_occludes = restore_dialog.is_some()
             || self.confirm_close

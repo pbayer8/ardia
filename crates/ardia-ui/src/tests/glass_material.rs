@@ -7,6 +7,7 @@ use gpui::AppContext as _;
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::support::Browser;
+use crate::UiHost;
 use crate::msg::Msg;
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -76,6 +77,73 @@ fn opened_glass(before: &Frame, frame: &Frame) -> Vec<(u64, f32, f32)> {
         .filter(|(id, _, _)| before.glass.iter().all(|(was, _, _)| was != id))
         .copied()
         .collect()
+}
+
+#[gpui::test]
+fn the_snapshot_restore_dialog_and_choices_follow_the_interface_material(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| {
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("historyTimeMachine", true),
+            from_sync: false,
+        });
+    });
+    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_liquid_glass(true);
+    crate::look::note_liquid_glass_available(true);
+    let tab = browser.active();
+    let url = "https://snapshot.test/";
+    browser.act(
+        cx,
+        Action::RecordTabVisit {
+            tab: tab.clone(),
+            engine: ardia_state::model::PageEngine::Chromium,
+            profile: browser.state().tabs[&tab].profile_id.clone(),
+            url: url.into(),
+            title: url.into(),
+            favicon: None,
+        },
+    );
+    browser.keys(cx, "cmd-y");
+    for style in ["glass", "classic"] {
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set("interfaceStyle", style),
+                from_sync: false,
+            },
+        );
+        browser.redraw(cx);
+        browser.click(cx, "history-restore-snapshot");
+        let dialog = browser
+            .bounds(cx, "history-restore-dialog")
+            .expect("the restore dialog");
+        let choices = ["history-restore-tabs", "history-restore-and-close"]
+            .map(|selector| browser.bounds(cx, selector).expect("the restore choice"));
+        cx.update_window(browser.handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let regions = &window.rendered_scene().liquid_glass_regions;
+            let content = dialog.scale(scale);
+            assert_eq!(
+                regions.iter().any(|r| r.bounds.contains(&content.origin)
+                    && r.bounds.contains(&content.bottom_right())),
+                style == "glass",
+                "dialog in {style}"
+            );
+            for choice in choices {
+                let choice = choice.scale(scale);
+                assert_eq!(
+                    regions.iter().any(|r| r.bounds.contains(&choice.center())
+                        && (r.bounds.size.height.0 - choice.size.height.0).abs() < 2.
+                        && (r.bounds.size.width.0 - choice.size.width.0).abs() < 2.),
+                    style == "glass",
+                    "restore button in {style}"
+                );
+            }
+        })
+        .unwrap();
+        browser.click(cx, "history-restore-close");
+    }
 }
 
 #[gpui::test]

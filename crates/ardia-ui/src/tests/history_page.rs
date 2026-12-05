@@ -3,7 +3,7 @@ use ardia_state::downloads::{Download, DownloadState};
 use ardia_state::{Action, ProfileId};
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
-use super::support::Browser;
+use super::support::{Browser, press};
 use crate::mock::HostCall;
 
 fn profile(browser: &Browser) -> ProfileId {
@@ -99,6 +99,7 @@ fn history_uses_the_primary_sidebar_on_either_side(cx: &mut TestAppContext) {
         let tab = browser.active();
         let live = browser.bounds(cx, "sidebar");
         open_history(&browser, cx);
+        let history = browser.active();
         let rail = shown(&browser, cx, "history-tab-snapshot");
         let page = shown(&browser, cx, "history-page");
         let caption = shown(&browser, cx, "history-snapshot-caption");
@@ -142,6 +143,7 @@ fn history_uses_the_primary_sidebar_on_either_side(cx: &mut TestAppContext) {
         assert!(browser.bounds(cx, "history-time-machine-label").is_none());
         browser.click(cx, "history-time-machine-exit");
         assert_eq!(browser.active(), tab);
+        assert!(!browser.state().tabs.contains_key(&history));
         assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
         assert_eq!(browser.bounds(cx, "sidebar"), live);
         close_window(browser, cx);
@@ -158,6 +160,7 @@ fn history_uses_the_top_strip_and_address_field_then_returns_to_live_chrome(
         let live = browser.bounds(cx, "tab-strip");
         let toolbar = shown(&browser, cx, "toolbar");
         open_history(&browser, cx);
+        let history = browser.active();
         let rail = shown(&browser, cx, "history-tab-snapshot");
         let strip = shown(&browser, cx, "history-snapshot-top-strip");
         let caption = shown(&browser, cx, "history-snapshot-caption");
@@ -193,16 +196,9 @@ fn history_uses_the_top_strip_and_address_field_then_returns_to_live_chrome(
             reached_exit,
             "the Time Machine field is reachable from the keyboard"
         );
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-        let enter = gpui::Keystroke::parse("enter").unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: enter.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke: enter });
-        visual.run_until_parked();
+        press(cx, browser.handle.into(), "enter");
         assert_eq!(browser.active(), tab);
+        assert!(!browser.state().tabs.contains_key(&history));
         assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
         assert_eq!(live, browser.bounds(cx, "tab-strip"));
         assert_eq!(toolbar, shown(&browser, cx, "toolbar"));
@@ -214,7 +210,34 @@ fn history_uses_the_top_strip_and_address_field_then_returns_to_live_chrome(
 }
 
 #[gpui::test]
+fn leaving_time_machine_with_no_other_tab_shows_a_new_tab_and_can_reopen_history(
+    cx: &mut TestAppContext,
+) {
+    let browser = time_machine(cx, "sidebar", "left", false);
+    let original = browser.active();
+    open_history(&browser, cx);
+    let history = browser.active();
+    browser.act(
+        cx,
+        Action::CloseTabs {
+            tabs: vec![original],
+            last_closes_window: false,
+        },
+    );
+    browser.click(cx, "history-time-machine-exit");
+    browser.redraw(cx);
+    assert_eq!(browser.tab_count(), 1);
+    assert!(!browser.state().tabs.contains_key(&history));
+    assert!(browser.state().tabs[&browser.active()].url.is_empty());
+    assert!(browser.bounds(cx, "history-tab-snapshot").is_none());
+    open_history(&browser, cx);
+    assert!(browser.bounds(cx, "history-tab-snapshot").is_some());
+    assert_ne!(browser.active(), history);
+}
+
+#[gpui::test]
 fn putting_back_a_snapshot_tab_keeps_the_page_and_snapshot_in_place(cx: &mut TestAppContext) {
+    use crate::sidebar::motion_clock;
     use std::time::Duration;
 
     for (layout, hidden, reduce_motion) in [
@@ -250,20 +273,30 @@ fn putting_back_a_snapshot_tab_keeps_the_page_and_snapshot_in_place(cx: &mut Tes
                 ardia_theme::motion::HOVER_CARD_DELAY_MS + 1,
             ));
             browser.redraw(cx);
+            motion_clock::step_by_hand();
             browser.click(cx, "hover-card-put-back");
+            motion_clock::advance(Duration::from_millis(50));
+            cx.executor().advance_clock(Duration::from_millis(50));
             browser.redraw(cx);
             assert_eq!(browser.active(), history);
             assert_eq!(browser.tab_count(), count + 1);
             assert_eq!(shown(&browser, cx, source_selector), source);
+            assert_eq!(
+                browser.bounds(cx, "history-put-back-check").is_some(),
+                reduce_motion
+            );
             assert!(browser.bounds(cx, "history-put-back-flight").is_none());
             assert!(browser.bounds(cx, "history-put-back-highlight").is_none());
             let interior = shown(&browser, cx, "history-timeline-content").center();
             let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
             visual.simulate_mouse_move(interior, None, Modifiers::none());
             visual.run_until_parked();
+            motion_clock::advance(Duration::from_millis(1200));
             cx.executor().advance_clock(Duration::from_millis(1200));
             browser.redraw(cx);
             assert_eq!(shown(&browser, cx, source_selector), source);
+            assert!(browser.bounds(cx, "history-put-back-check").is_none());
+            motion_clock::run_freely();
         }
         browser
             .handle

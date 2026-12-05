@@ -5,18 +5,75 @@ use super::{
 use crate::look::Look;
 use crate::primitives::controls::tooltip;
 use crate::primitives::favicon::Favicon;
-use crate::primitives::icons::Icon;
-use crate::sidebar::hover_card;
-use ardia_theme::motion::HOVER_CARD_DELAY_MS;
+use crate::primitives::hover_fill::press_motion;
+use crate::primitives::icons::{Icon, icon};
+use crate::primitives::tokens::{Curve, duration, hover_fade};
+use crate::scale::px;
+use crate::sidebar::{hover_card, motion_clock};
+use ardia_theme::motion::{HOVER_CARD_DELAY_MS, Spring};
 use gpui::{
-    App, Context, IntoElement, ParentElement, Render, SharedString, Window, div, prelude::*,
+    AnchoredPositionMode, App, Context, FocusHandle, IntoElement, MouseButton, ParentElement,
+    Pixels, Point, Render, RenderOnce, SharedString, Window, anchored, deferred, div, prelude::*,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Target {
     Tab(String),
     Folder(FolderKey, SharedString),
+}
+
+pub(in crate::pages::history_timeline) struct PutBackPulse {
+    target: Target,
+    pub(super) at: i64,
+    started: Instant,
+    from: f32,
+    _expiry: gpui::Task<()>,
+}
+
+impl PutBackPulse {
+    fn start(card: &Card, cx: &mut App) {
+        card.view.ui.update(cx, |ui, cx| {
+            let started = motion_clock::now();
+            let from = ui
+                .put_back_pulse
+                .as_ref()
+                .filter(|pulse| pulse.target == card.target && pulse.at == ui.playhead)
+                .map_or(1., |pulse| pulse.scale(started));
+            let expiry = cx.spawn(async move |ui, cx| {
+                cx.background_executor().timer(duration::SLOW).await;
+                let _ = ui.update(cx, |ui, cx| {
+                    ui.put_back_pulse = None;
+                    cx.notify();
+                });
+            });
+            ui.put_back_pulse = Some(Self {
+                target: card.target.clone(),
+                at: ui.playhead,
+                started,
+                from,
+                _expiry: expiry,
+            });
+            cx.notify();
+        });
+    }
+
+    fn scale(&self, now: Instant) -> f32 {
+        put_back_scale(self.from, now.saturating_duration_since(self.started))
+    }
+}
+
+fn put_back_scale(from: f32, elapsed: Duration) -> f32 {
+    let peak = 1. / press_motion::BOUNCE_CONTROL_SCALE;
+    if elapsed < hover_fade::SHOW {
+        let t = elapsed.as_secs_f32() / hover_fade::SHOW.as_secs_f32();
+        from + (peak - from) * Curve::Enter.ease(t)
+    } else if elapsed < duration::SLOW {
+        let t = (elapsed - hover_fade::SHOW).as_secs_f64();
+        peak + (1. - peak) * Spring::HOVER_CARD_DISMISS.value(t, 0.) as f32
+    } else {
+        1.
+    }
 }
 
 pub(super) fn attach(
@@ -74,11 +131,54 @@ fn attach_card(
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     let state = view.host.store().snapshot();
-    let Some(selection) =
-        Selection::new(view, recorded_window, cx).filter(|_| state.settings.show_tab_hover_menu)
-    else {
+    let ui = view.ui.read(cx);
+    let face = face.when_some(
+        ui.put_back_pulse
+            .as_ref()
+            .filter(|pulse| pulse.target == target && pulse.at == ui.playhead),
+        |face, pulse| {
+            if cx.reduce_motion() {
+                face.child(
+                    div()
+                        .debug_selector(|| "history-put-back-check".into())
+                        .absolute()
+                        .top(px(1.))
+                        .right(px(2.))
+                        .child(icon(Icon::CheckCircleFill, 12., style.look.p.text)),
+                )
+            } else {
+                face.scale(pulse.scale(motion_clock::now()))
+            }
+        },
+    );
+    let Some(selection) = Selection::new(view, recorded_window, cx) else {
         return face.tooltip(tooltip(label, &style.look.p));
     };
+    let ui = view.ui.clone();
+    let clicked = target.clone();
+    let face = face.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+        let focus = cx.focus_handle();
+        let previous = window.focused(cx);
+        window.focus(&focus, cx);
+        window.prevent_default();
+        ui.update(cx, |ui, cx| {
+            ui.context_card = Some(ContextCard {
+                target: clicked.clone(),
+                position: event.position,
+                focus,
+                previous,
+            });
+            cx.notify();
+        });
+        cx.stop_propagation();
+    });
+    let open = view.ui.read(cx).context_card.as_ref();
+    if open.is_some_and(|open| open.target != target) {
+        return face;
+    }
+    if open.is_none() && !state.settings.show_tab_hover_menu {
+        return face.tooltip(tooltip(label, &style.look.p));
+    }
     let card = Card {
         view: view.clone(),
         look: style.look.surface().clone(),
@@ -87,8 +187,76 @@ fn attach_card(
         full_url: state.settings.show_full_url_in_tab_hover_menu,
         dismissed: false,
     };
+    if let Some(open) = open {
+        return face.child(ContextMenu {
+            open: open.clone(),
+            card,
+        });
+    }
     face.hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
         .tooltip_show_delay(Duration::from_millis(HOVER_CARD_DELAY_MS))
+}
+
+#[derive(Clone)]
+pub(in crate::pages::history_timeline) struct ContextCard {
+    target: Target,
+    position: Point<Pixels>,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+}
+
+impl ContextCard {
+    fn close(view: &TimelineView, window: &mut Window, cx: &mut App) {
+        let open = view.ui.update(cx, |ui, cx| {
+            let open = ui.context_card.take();
+            if open.is_some() {
+                cx.notify();
+            }
+            open
+        });
+        if let Some(open) = open
+            && open.focus.contains_focused(window, cx)
+            && let Some(previous) = open.previous
+        {
+            window.focus(&previous, cx);
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct ContextMenu {
+    open: ContextCard,
+    card: Card,
+}
+
+impl RenderOnce for ContextMenu {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let outside = self.card.view.clone();
+        let escape = outside.clone();
+        let body = window.use_state(cx, |_, _| self.card);
+        deferred(
+            anchored()
+                .position_mode(AnchoredPositionMode::Window)
+                .position(self.open.position)
+                .snap_to_window_with_margin(crate::scale::px(8.))
+                .child(
+                    div()
+                        .id("history-snapshot-context-card")
+                        .occlude()
+                        .track_focus(&self.open.focus)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(move |_, window, cx| {
+                            ContextCard::close(&outside, window, cx)
+                        })
+                        .on_action(move |_: &crate::keybindings::Dismiss, window, cx| {
+                            ContextCard::close(&escape, window, cx);
+                        })
+                        .child(body),
+                ),
+        )
+        .with_priority(2)
+    }
 }
 
 #[derive(Clone)]
@@ -138,6 +306,7 @@ impl Render for Card {
             false,
             cx.listener(|card, _, window, cx| {
                 card.dismissed = true;
+                ContextCard::close(&card.view, window, cx);
                 let (tabs, metric) = match &card.target {
                     Target::Tab(lane) => (
                         card.selection
@@ -153,14 +322,14 @@ impl Render for Card {
                         "history_time_machine_groups_put_back",
                     ),
                 };
-                if Destination::of(&card.view).restore(
+                if Destination::of(&card.view).put_back(
                     &card.view.ui,
                     card.view.host.as_ref(),
                     card.selection.at,
                     tabs,
-                    false,
                     cx,
                 ) {
+                    PutBackPulse::start(card, cx);
                     ardia_telemetry::counts::count(metric);
                 }
                 window.refresh();
@@ -174,8 +343,9 @@ impl Render for Card {
             Icon::History,
             "View in timeline",
             false,
-            cx.listener(|card, _, _, cx| {
+            cx.listener(|card, _, window, cx| {
                 card.dismissed = true;
+                ContextCard::close(&card.view, window, cx);
                 match &card.target {
                     Target::Tab(lane) => card.view.inspect_snapshot(lane.clone(), cx),
                     Target::Folder(folder, _) => {
@@ -199,5 +369,23 @@ impl Render for Card {
                 vec![inspect]
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_back_lifts_rebounds_once_and_settles_at_rest() {
+        let scale = |ms| put_back_scale(1., Duration::from_millis(ms));
+        assert_eq!(scale(0), 1.);
+        assert!(scale(16) > 1.);
+        assert!(scale(50) > scale(16) && scale(50) < 1.04);
+        assert!(scale(100) < scale(50) && scale(100) > 1.);
+        assert!(scale(175) < 1. && scale(175) > 0.995);
+        assert_eq!(scale(250), 1.);
+        assert_eq!(scale(400), 1.);
+        assert_eq!(put_back_scale(scale(100), Duration::ZERO), scale(100));
     }
 }

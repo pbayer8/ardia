@@ -57,7 +57,9 @@ struct TimelineUi {
     first_result_focus: gpui::FocusHandle,
     return_to_search: bool,
     snapshot_window: Option<String>,
+    put_back_pulse: Option<snapshot::PutBackPulse>,
     pending_restore: Option<snapshot::PendingRestore>,
+    context_card: Option<snapshot::ContextCard>,
     date_menu: Option<Point<Pixels>>,
     graph: Entity<GraphState>,
 }
@@ -78,6 +80,7 @@ impl TimelineUi {
         cx: &mut App,
     ) {
         let new_profile = &self.profile != profile;
+        self.context_card = None;
         self.history = state.history_of(profile).cloned();
         self.closed = state.closed.clone();
         self.profiles = state.profiles.clone();
@@ -97,6 +100,7 @@ impl TimelineUi {
             self.return_to_search = false;
             self.search_scroll = ScrollHandle::new();
             self.snapshot_window = None;
+            self.put_back_pulse = None;
             self.pending_restore = None;
         }
         let Some(&oldest) = self.dates.last() else {
@@ -147,6 +151,9 @@ impl TimelineUi {
                 self.clock_at,
                 self.clock_at,
             )));
+        }
+        if self.playhead != center {
+            self.context_card = None;
         }
         self.playhead = center;
         if self.viewport != Some(visible) || self.slice.is_none() {
@@ -358,7 +365,9 @@ impl TimelineSession {
                     first_result_focus: cx.focus_handle().tab_stop(true),
                     return_to_search: false,
                     snapshot_window: None,
+                    put_back_pulse: None,
                     pending_restore: None,
+                    context_card: None,
                     date_menu: None,
                     graph,
                 };
@@ -625,35 +634,6 @@ pub(super) fn render(
 }
 
 impl TimelineView {
-    fn exit_time_machine(&self, window: &mut Window, cx: &mut App) {
-        use ardia_state::actions::{Action, NewTab};
-        let state = self.host.store().snapshot();
-        let Some(owner) = state.window(self.window.as_str()) else {
-            return;
-        };
-        if owner.active_tab() != Some(&self.tab) || owner.profile_id != self.profile {
-            return;
-        }
-        let previous = owner
-            .tab_ids
-            .iter()
-            .filter_map(|id| state.tab(id.as_str()))
-            .filter(|tab| tab.profile_id == self.profile && !super::shows_timeline(&state, tab))
-            .max_by_key(|tab| tab.last_active_at);
-        let action = match previous {
-            Some(tab) => Action::ActivateTab {
-                tab: tab.id.clone(),
-            },
-            None => Action::NewTab {
-                window: self.window.clone(),
-                tab: NewTab::default(),
-            },
-        };
-        self.host.dispatch(action);
-        window.refresh();
-        cx.stop_propagation();
-    }
-
     fn folder_open(&self, key: &FolderKey, cx: &App) -> bool {
         self.ui.read(cx).graph.read(cx).folder_open(key)
     }

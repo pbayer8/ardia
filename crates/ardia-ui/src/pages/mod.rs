@@ -196,16 +196,6 @@ pub fn plan_open(state: &BrowserState, window: &WindowId, kind: PageKind) -> Ope
     }
 }
 
-pub(crate) fn shows_timeline(state: &BrowserState, tab: &ardia_state::tabs::Tab) -> bool {
-    state.settings.history_time_machine
-        && !tab.is_incognito()
-        && !crate::window::frozen_page::is_frozen(tab)
-        && matches!(
-            InternalPage::of(&tab.url),
-            Some(InternalPage::History { .. })
-        )
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct InternalSlot<'a> {
     pub corners: crate::content::web_slot::SlotCorners,

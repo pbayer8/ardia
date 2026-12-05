@@ -940,6 +940,7 @@ pub struct CloseButton {
     id: ElementId,
     look: CloseLook,
     tip: SharedString,
+    tab_stop: bool,
     p: Palette,
     on_click: Option<ClickHandler>,
 }
@@ -950,6 +951,7 @@ impl CloseButton {
             id: id.into(),
             look,
             tip: "Dismiss".into(),
+            tab_stop: false,
             p: *p,
             on_click: None,
         }
@@ -957,6 +959,11 @@ impl CloseButton {
 
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tip = text.into();
+        self
+    }
+
+    pub(crate) fn tab_stop(mut self) -> Self {
+        self.tab_stop = true;
         self
     }
 
@@ -973,6 +980,9 @@ impl RenderOnce for CloseButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.p;
         let look = self.look;
+        let focus = self
+            .tab_stop
+            .then(|| keyboard_focus(&self.id, true, window, cx));
         let (element, shown) = interactive(
             self.id,
             Some(ICON_PRESS_SCALE),
@@ -986,6 +996,11 @@ impl RenderOnce for CloseButton {
             matches!(look, CloseLook::Hud),
         );
         let element = clicks(element, self.on_click, Some(self.tip.clone()))
+            .when_some(focus, |element, focus| {
+                keyboard_only(element, &focus).when(focus.is_focused(window), |s| {
+                    s.child(focus_ring(p.form_accent, radius::control(), false))
+                })
+            })
             .relative()
             .flex_none()
             .flex()

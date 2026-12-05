@@ -531,6 +531,16 @@ pub enum AppRoute {
     Engine(String),
 }
 
+pub fn is_history_url(url: &str) -> bool {
+    const ADDRESS: &str = "ardia://history";
+    url.trim()
+        .split_at_checked(ADDRESS.len())
+        .is_some_and(|(host, tail)| {
+            host.eq_ignore_ascii_case(ADDRESS)
+                && (tail.is_empty() || tail.starts_with(['/', '?', '#']))
+        })
+}
+
 pub fn app_url_route(url: &str) -> Option<AppRoute> {
     let rest = url
         .strip_prefix("ardia://")

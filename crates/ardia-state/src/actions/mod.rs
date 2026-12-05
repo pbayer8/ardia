@@ -1058,6 +1058,7 @@ impl BrowserState {
     ) -> (BrowserState, Outcome) {
         let mut tx = Tx::new(&mut self, now, ids);
         tx.out = before;
+        tx.dismiss_departed_time_machines(prev);
         tx.settle_groups();
         tx.settle_windows();
         tx.settle_pin_homes(prev);

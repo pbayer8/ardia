@@ -4,24 +4,12 @@ use ardia_state::ProfileId;
 use ardia_state::windows::WindowKind;
 use gpui::{AnyWindowHandle, TestAppContext, VisualTestContext, WindowHandle};
 
-use super::support::Browser;
+use super::support::{Browser, press};
 use crate::mock::MockUiHost;
 use crate::msg::Msg;
 use crate::profiles::layer::PeopleMsg;
 use crate::settings::SettingsWindowView;
 use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
-    let keystroke = gpui::Keystroke::parse(key).expect("a key");
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.simulate_event(gpui::KeyDownEvent {
-        keystroke: keystroke.clone(),
-        is_held: false,
-        prefer_character_input: false,
-    });
-    visual.simulate_event(gpui::KeyUpEvent { keystroke });
-    visual.run_until_parked();
-}
 
 fn ring(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<gpui::Bounds<gpui::Pixels>> {
     let mut visual = VisualTestContext::from_window(window, cx);

@@ -1,6 +1,6 @@
 use super::*;
 use crate::history::{HistoryGroup, TabPlacement};
-use crate::omnibox::url::{AppRoute, address_key, app_url_route};
+use crate::omnibox::url::{address_key, is_history_url};
 use std::collections::VecDeque;
 
 const RESTORED_FROM: &str = "historyRestoredFrom";
@@ -14,6 +14,41 @@ fn recorded_group_id(group: &TabGroup) -> &str {
 }
 
 impl Tx<'_> {
+    pub(super) fn dismiss_departed_time_machines(&mut self, previous: &BrowserState) {
+        if !previous.settings.history_time_machine || !self.s.settings.history_time_machine {
+            return;
+        }
+        let departed: Vec<_> = self
+            .out
+            .changes
+            .windows
+            .iter()
+            .filter_map(|id| {
+                let before = previous.windows.get(id)?;
+                let after = self.s.windows.get(id)?;
+                let active = before.active_tab()?;
+                if before.kind != WindowKind::Main || after.active_tab() == Some(active) {
+                    return None;
+                }
+                let was = previous.tabs.get(active)?;
+                let tab = self.s.tabs.get(active)?;
+                (previous.shows_time_machine(was)
+                    && self.s.shows_time_machine(tab)
+                    && tab.live.navigation.as_deref().is_none_or(is_history_url)
+                    && tab.window_id == *id
+                    && tab.profile_id == before.profile_id)
+                    .then(|| active.clone())
+            })
+            .collect();
+        for id in departed {
+            if is_history_url(self.s.tabs[&id].pin_home()) {
+                self.remove_tabs(&[id], false);
+            } else {
+                let _ = self.return_to_pinned(&id);
+            }
+        }
+    }
+
     pub(super) fn restore_history_snapshot(
         &mut self,
         window: &WindowId,
@@ -26,9 +61,10 @@ impl Tx<'_> {
         if destination.kind != WindowKind::Main
             || &destination.profile_id != profile
             || profile.is_incognito()
-            || self.s.active_tab(window.as_str()).is_none_or(|tab| {
-                tab.id != *history || app_url_route(&tab.url) != Some(AppRoute::Page("history"))
-            })
+            || self
+                .s
+                .active_tab(window.as_str())
+                .is_none_or(|tab| tab.id != *history || !self.s.shows_time_machine(tab))
         {
             return Err(ActionError::Invalid("the history view is no longer active"));
         }
@@ -57,13 +93,21 @@ impl Tx<'_> {
             .collect();
         let matches = match_tabs(self.s, &tabs, &live);
         let mut restored = Vec::with_capacity(tabs.len());
+        let mut preferred = None;
         for (tab, existing) in tabs.into_iter().zip(matches) {
+            let active = tab.placement.active == Some(true);
             let order = tab.placement.order.or_else(|| {
                 existing
                     .as_ref()
                     .and_then(|id| self.s.profile_index(window, profile, id))
             });
             let id = self.restore_history_tab(window, profile, tab, existing);
+            if (active || preferred.is_none())
+                && !is_history_url(&self.s.tabs[&id].url)
+                && !self.s.tabs[&id].live.peek
+            {
+                preferred = Some(id.clone());
+            }
             restored.push((id, order));
         }
         if close_others {
@@ -79,7 +123,7 @@ impl Tx<'_> {
         self.order_history_tabs(window, profile, &restored);
         if let Some((id, _)) = restored.first() {
             self.reopened_into_emptied(id);
-            self.out.tab = Some(id.clone());
+            self.out.tab = Some(preferred.unwrap_or_else(|| id.clone()));
         }
         Ok(())
     }

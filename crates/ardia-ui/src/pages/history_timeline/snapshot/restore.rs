@@ -1,11 +1,11 @@
 use super::{FolderKey, Row, TimelineView};
 use crate::host::UiHost;
-use crate::look::Palette;
+use crate::look::Look;
 use crate::pages::history_timeline::{TimelineSession, TimelineUi, date_label};
 use crate::pages::history_timeline_model::TimelineSlice;
 use crate::primitives::a11y::{Accessible, Role};
 use crate::primitives::controls::{
-    ButtonKind, PushButton, focus_ring, keyboard_focus, keyboard_only,
+    ButtonKind, CloseButton, CloseLook, PushButton, focus_ring, keyboard_focus, keyboard_only,
 };
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::sheets::{Dialog, dialog_title};
@@ -14,6 +14,7 @@ use crate::scale::px;
 use crate::sidebar::folders::plural_tabs;
 use ardia_state::actions::HistoryRestoreTab;
 use ardia_state::history::TabPlacement;
+use ardia_state::omnibox::url::is_history_url;
 use ardia_state::{Action, ProfileId, TabId, WindowId};
 use gpui::{
     AnyElement, App, Entity, IntoElement, ParentElement, Window, deferred, div, prelude::*,
@@ -138,23 +139,59 @@ impl Destination {
         }
     }
 
-    pub(super) fn restore(
+    fn exit(&self, host: &dyn UiHost, preferred: Option<&TabId>) {
+        let state = host.store().snapshot();
+        let Some(history) = state.active_tab(self.window.as_str()).filter(|tab| {
+            tab.id == self.history
+                && tab.profile_id == self.profile
+                && state.shows_time_machine(tab)
+        }) else {
+            return;
+        };
+        let next = state
+            .view_tabs(self.window.as_str(), Some(&self.profile))
+            .into_iter()
+            .filter(|tab| !tab.live.peek && !is_history_url(&tab.url))
+            .max_by_key(|tab| (Some(&tab.id) == preferred, tab.last_active_at));
+        let action = match next {
+            Some(tab) => Action::ActivateTab {
+                tab: tab.id.clone(),
+            },
+            None if !is_history_url(history.pin_home()) => Action::ReturnToPinnedUrl {
+                tab: self.history.clone(),
+            },
+            None => Action::NewTab {
+                window: self.window.clone(),
+                tab: ardia_state::NewTab::default(),
+            },
+        };
+        host.dispatch(action);
+    }
+
+    fn restore(
         &self,
-        ui: &Entity<TimelineUi>,
         host: &dyn UiHost,
-        at: i64,
         tabs: Vec<HistoryRestoreTab>,
         close_others: bool,
-        cx: &mut App,
-    ) -> bool {
-        let restored = host.dispatch_for_tab(Action::RestoreHistorySnapshot {
+    ) -> Option<TabId> {
+        host.dispatch_for_tab(Action::RestoreHistorySnapshot {
             window: self.window.clone(),
             profile: self.profile.clone(),
             history_tab: self.history.clone(),
             tabs,
             close_others,
-        });
-        if restored.is_none() {
+        })
+    }
+
+    pub(super) fn put_back(
+        &self,
+        ui: &Entity<TimelineUi>,
+        host: &dyn UiHost,
+        at: i64,
+        tabs: Vec<HistoryRestoreTab>,
+        cx: &mut App,
+    ) -> bool {
+        if self.restore(host, tabs, false).is_none() {
             return false;
         }
         let state = host.store().snapshot();
@@ -180,10 +217,16 @@ pub(in crate::pages::history_timeline) struct PendingRestore {
 }
 
 impl TimelineView {
+    pub(super) fn exit_time_machine(&self, window: &mut Window, cx: &mut App) {
+        Destination::of(self).exit(self.host.as_ref(), None);
+        window.refresh();
+        cx.stop_propagation();
+    }
+
     pub(super) fn restore_snapshot_button(
         &self,
         rows: &[Row<'_>],
-        look: &crate::look::Look,
+        look: &Look,
         top: bool,
         window: &mut Window,
         cx: &mut App,
@@ -244,9 +287,10 @@ impl TimelineSession {
         &self,
         host: &Arc<dyn UiHost>,
         window_id: &WindowId,
-        p: &Palette,
+        look: &Look,
         cx: &App,
     ) -> Option<AnyElement> {
+        let p = &look.p;
         let pending = self
             .ui
             .read(cx)
@@ -271,14 +315,12 @@ impl TimelineSession {
                     ui.pending_restore.take()
                 });
                 if let (Some(pending), Some(close_others)) = (pending, close_others) {
-                    if pending.destination.restore(
-                        &ui,
+                    if let Some(tab) = pending.destination.restore(
                         host.as_ref(),
-                        pending.selection.at,
                         pending.selection.tabs(None),
                         close_others,
-                        cx,
                     ) {
+                        pending.destination.exit(host.as_ref(), Some(&tab));
                         ardia_telemetry::counts::count(if close_others {
                             "history_time_machine_snapshots_replaced"
                         } else {
@@ -299,9 +341,10 @@ impl TimelineSession {
             }
         };
         let dismiss = choose(None);
-        let button = |id: &'static str, label: &'static str, close_others, kind| {
-            let disabled = close_others == Some(true) && !pending.complete;
-            let choose = choose(close_others);
+        let close = choose(None);
+        let button = |id: &'static str, label: &'static str, close_others, kind, glyph| {
+            let disabled = close_others && !pending.complete;
+            let choose = choose(Some(close_others));
             div()
                 .debug_selector(move || id.into())
                 .flex()
@@ -310,6 +353,9 @@ impl TimelineSession {
                     PushButton::new(id, label, p)
                         .disabled(disabled)
                         .kind(kind)
+                        .height(36.)
+                        .icon(glyph)
+                        .when(look.glass, |button| button.glass(look))
                         .on_click(move |_, window, cx| choose(window, cx)),
                 )
         };
@@ -317,12 +363,32 @@ impl TimelineSession {
             .id("restore-snapshot-options")
             .a11y(Role::Dialog, "Restore Snapshot")
             .debug_selector(|| "history-restore-dialog".into())
-            .child(dialog_title(
-                "Restore Snapshot",
-                Some(description.into()),
-                None,
-                p,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(space::M))
+                    .child(
+                        dialog_title(
+                            "Restore Snapshot",
+                            Some(description.into()),
+                            Some(icon(Icon::History, 23., p.icon).into_any_element()),
+                            p,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "history-restore-close".into())
+                            .child(
+                                CloseButton::new("history-restore-close", CloseLook::Panel, p)
+                                    .tooltip("Close restore dialog")
+                                    .tab_stop()
+                                    .on_click(move |_, window, cx| close(window, cx)),
+                            ),
+                    ),
+            )
             .when(pending.failed, |dialog| {
                 dialog.child(
                     div()
@@ -341,20 +407,20 @@ impl TimelineSession {
                     .child(button(
                         "history-restore-tabs",
                         "Restore tabs",
-                        Some(false),
-                        ButtonKind::Primary,
+                        false,
+                        if look.glass {
+                            ButtonKind::Plain
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        Icon::Plus,
                     ))
                     .child(button(
                         "history-restore-and-close",
                         "Restore and close other tabs in this space",
-                        Some(true),
+                        true,
                         ButtonKind::Destructive,
-                    ))
-                    .child(button(
-                        "history-restore-cancel",
-                        "Cancel",
-                        None,
-                        ButtonKind::Plain,
+                        Icon::Tabs,
                     )),
             );
         Some(
@@ -369,6 +435,7 @@ impl TimelineSession {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         Dialog::new("history-restore-dialog", SheetSize::S, p)
+                            .glass(look.glass)
                             .on_dismiss(choose(None))
                             .on_submit(choose(Some(false)))
                             .child(content),

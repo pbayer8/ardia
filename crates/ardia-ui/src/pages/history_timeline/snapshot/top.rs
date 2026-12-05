@@ -297,6 +297,24 @@ pub(super) fn render(
                     appearance.folder_style,
                     &appearance.look,
                 );
+                let tray = face.tray(layout.width, hover_group.clone(), p);
+                let mut heading = face
+                    .header(key, hover_group, header, shown.is_some(), glyph, p)
+                    .a11y_button(face.name.clone())
+                    .aria_expanded(!collapsed)
+                    .track_focus(&focus)
+                    .cursor_pointer()
+                    .map(|heading| {
+                        super::hover::attach_group(
+                            heading,
+                            view,
+                            appearance,
+                            &rows[0].meta.window,
+                            FolderKey::Group(id.to_string()),
+                            face.name.clone(),
+                            cx,
+                        )
+                    });
                 let mut group = div()
                     .relative()
                     .flex_none()
@@ -304,25 +322,11 @@ pub(super) fn render(
                     .h(px(STRIP_HEIGHT))
                     .ml(px(GROUP_MARGIN_LEFT))
                     .mr(px(GROUP_MARGIN_RIGHT))
-                    .child(face.tray(layout.width, hover_group.clone(), p))
-                    .child(
-                        face.header(key, hover_group, header, shown.is_some(), glyph, p)
-                            .a11y_button(face.name.clone())
-                            .aria_expanded(!collapsed)
-                            .track_focus(&focus)
-                            .cursor_pointer()
-                            .map(|header| {
-                                super::hover::attach_group(
-                                    header,
-                                    view,
-                                    appearance,
-                                    &rows[0].meta.window,
-                                    FolderKey::Group(id.to_string()),
-                                    face.name.clone(),
-                                    cx,
-                                )
-                            }),
-                    );
+                    .when(collapsed && shown.is_none(), |frame| {
+                        super::scale_with_face(frame, &mut heading)
+                    })
+                    .child(tray)
+                    .child(heading);
                 for (i, member) in members.iter().enumerate() {
                     if collapsed && Some(i) != shown {
                         continue;
@@ -574,12 +578,13 @@ fn tab(
         )
     })
     .on_click(move |_, _, cx| choose.inspect_snapshot(target.clone(), cx));
-    let item = super::hover::attach(item, view, style, row, cx);
+    let mut item = super::hover::attach(item, view, style, row, cx);
     div()
         .relative()
         .flex_none()
         .w(px(width))
         .h(px(STRIP_HEIGHT))
+        .map(|frame| super::scale_with_face(frame, &mut item))
         .when(active, |s| {
             s.child(tab_strip::strip_selection(p, width, None, style.floating))
         })

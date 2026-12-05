@@ -2,13 +2,25 @@ use std::sync::Arc;
 
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, BrowserState, NewTab, TabId, WindowId};
-use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{AnyWindowHandle, Bounds, Pixels, TestAppContext, VisualTestContext, WindowHandle};
 
 use crate::mock::MockUiHost;
 use crate::window::browser_window::BrowserWindowView;
 use crate::{OpenWindowTarget, UiHost, bind_global_keybindings, open_browser_window};
 
 pub const CLICK_REACH: std::time::Duration = std::time::Duration::from_millis(200);
+
+pub(super) fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).expect("a key");
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    visual.run_until_parked();
+}
 
 pub struct Browser {
     pub host: Arc<MockUiHost>,

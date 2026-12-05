@@ -340,3 +340,128 @@ fn restoring_a_recorded_history_tab_reuses_the_control_tab() {
         check_invariants(&w.state);
     }
 }
+
+#[test]
+fn restoring_a_snapshot_returns_its_recorded_active_page_or_first_restored_page() {
+    let mut w = World::new();
+    let window = w.open();
+    let profile = w.default_profile();
+    enable_time_machine(&mut w);
+    let first = w.open_tab(&window, "https://first.example/");
+    let second = w.open_tab(&window, "https://second.example/");
+    let history = w.open_tab(&window, "ardia://history");
+    let rows = [&history, &first, &second].map(|tab| record_snapshot_tab(&mut w, tab));
+    for (active, expected) in [(Some(2), &second), (Some(0), &first), (None, &first)] {
+        let tabs = rows
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut row)| {
+                row.placement.order = Some(index);
+                row.placement.active = active.map(|selected| selected == index);
+                row
+            })
+            .collect();
+        let outcome = w.act(Action::RestoreHistorySnapshot {
+            window: window.clone(),
+            profile: profile.clone(),
+            history_tab: history.clone(),
+            tabs,
+            close_others: false,
+        });
+        assert_eq!(outcome.tab.as_ref(), Some(expected));
+        assert_eq!(w.active(&window), history);
+    }
+    check_invariants(&w.state);
+}
+
+#[test]
+fn switching_spaces_leaves_only_that_windows_time_machine_and_preserves_live_tabs() {
+    let mut w = World::new();
+    let home = w.default_profile();
+    let work = w
+        .act(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .profile
+        .unwrap();
+    enable_time_machine(&mut w);
+    let window = w.open();
+    let live = w.open_tab(&window, "https://live.example/");
+    let history = w.open_tab(&window, "ardia://history?q=old");
+    let other = w.open();
+    let other_history = w.open_tab(&other, "ardia://history");
+    assert!(w.state.tabs.contains_key(&history));
+    w.act(Action::SwitchProfile {
+        window: window.clone(),
+        profile: work,
+    });
+    assert!(!w.state.tabs.contains_key(&history));
+    assert!(w.state.tabs.contains_key(&live));
+    assert_eq!(w.active(&other), other_history);
+    assert!(
+        w.state
+            .closed
+            .tabs
+            .iter()
+            .all(|entry| entry.tab_id.as_ref() != Some(&history))
+    );
+    w.act(Action::SwitchProfile {
+        window: window.clone(),
+        profile: home,
+    });
+    assert_ne!(w.active_url(&window), "ardia://history?q=old");
+    check_invariants(&w.state);
+}
+
+#[test]
+fn ordinary_history_and_a_history_tab_navigating_to_a_page_remain_open_on_tab_switch() {
+    for navigating in [false, true] {
+        let mut w = World::new();
+        let window = w.open();
+        let live = w.active(&window);
+        if navigating {
+            enable_time_machine(&mut w);
+        }
+        let history = w.open_tab(&window, "ardia://history");
+        if navigating {
+            w.act(Action::Navigate {
+                tab: history.clone(),
+                input: "https://keep.example/".into(),
+            });
+        }
+        w.act(Action::ActivateTab { tab: live.clone() });
+        assert!(w.state.tabs.contains_key(&history));
+        assert_eq!(w.active(&window), live);
+        check_invariants(&w.state);
+    }
+}
+
+#[test]
+fn leaving_time_machine_on_a_pinned_site_preserves_its_home() {
+    let mut w = World::new();
+    let window = w.open();
+    let live = w.active(&window);
+    enable_time_machine(&mut w);
+    let url = "https://pinned.example/";
+    let pinned = w.open_tab(&window, url);
+    w.act(Action::SetPin {
+        tab: pinned.clone(),
+        pin: Some(TabPin::Row),
+    });
+    w.act(Action::UpdatePage {
+        tab: pinned.clone(),
+        update: ardia_state::actions::PageUpdate {
+            url: Some("ardia://history".into()),
+            ..Default::default()
+        },
+    });
+    assert!(w.state.shows_time_machine(&w.state.tabs[&pinned]));
+    w.act(Action::ActivateTab { tab: live.clone() });
+    assert_eq!(w.active(&window), live);
+    assert_eq!(w.state.tabs[&pinned].url, url);
+    assert!(w.state.tabs[&pinned].is_pinned());
+    check_invariants(&w.state);
+}

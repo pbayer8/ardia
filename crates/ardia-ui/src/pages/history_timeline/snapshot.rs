@@ -1,8 +1,10 @@
 mod chrome;
 mod hover;
 mod restore;
-pub(super) use restore::PendingRestore;
 mod top;
+
+pub(super) use hover::{ContextCard, PutBackPulse};
+pub(super) use restore::PendingRestore;
 
 use super::super::history_timeline_model::{Lane, Snapshot};
 use super::{FolderKey, TimelineSession, TimelineView, Visit};
@@ -168,6 +170,14 @@ fn render(
     cx: &mut App,
 ) -> AnyElement {
     let ui = view.ui.read(cx);
+    if !cx.reduce_motion()
+        && ui
+            .put_back_pulse
+            .as_ref()
+            .is_some_and(|pulse| pulse.at == ui.playhead)
+    {
+        window.request_animation_frame();
+    }
     let day = ui.slice.clone();
     let at = if day.is_some() {
         ui.playhead
@@ -415,6 +425,10 @@ struct Sidebar<'a> {
     width: f32,
 }
 
+fn scale_with_face<S: Styled + IntoElement>(frame: S, face: &mut gpui::Stateful<gpui::Div>) -> S {
+    frame.when_some(face.style().scale.take(), |frame, scale| frame.scale(scale))
+}
+
 impl Sidebar<'_> {
     fn list(
         &self,
@@ -457,7 +471,7 @@ impl Sidebar<'_> {
             };
             let title_ink =
                 group_list::group_title_color(style.look.dark, style.look.high_contrast);
-            let header = keyboard_only(group_list::group_header(id), &focus)
+            let mut header = keyboard_only(group_list::group_header(id), &focus)
                 .a11y_button(heading)
                 .aria_expanded(!collapsed)
                 .when(focus.is_focused(window), |s| {
@@ -521,6 +535,9 @@ impl Sidebar<'_> {
             )
             .flex_none()
             .min_w_0()
+            .when(collapsed && shown.is_empty(), |frame| {
+                scale_with_face(frame, &mut header)
+            })
             .when(at_rest, |node| {
                 node.child(group_list::group_box(fill, border, 1.))
             })
