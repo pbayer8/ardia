@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ardia_engine::{DownloadCommand, NativeViewHandle, PermissionResult};
 use ardia_state::new_tab_extensions::NewTabChoice;
-use ardia_state::{Action, BrowserStore, ProfileId, TabId, WindowId};
+use ardia_state::{Action, BrowserState, BrowserStore, ProfileId, TabId, WindowId};
 use ardia_theme::IconTheme;
 use gpui::{AnyWindowHandle, App, ExternalWindowHandle, Image};
 
@@ -32,6 +32,22 @@ pub struct OpenWindowTarget {
     pub window_id: WindowId,
     pub host_window: Option<ExternalWindowHandle>,
     pub background: bool,
+}
+
+pub trait TimeMachineTransition {
+    fn draw(&self, progress: f32, entering: bool) -> bool;
+}
+
+pub fn time_machine_mode(state: &BrowserState, id: &WindowId) -> Option<bool> {
+    let browser = state.window(id.as_str())?;
+    if !browser.kind.shows_sidebar() || browser.profile_id.is_incognito() {
+        return None;
+    }
+    Some(
+        state
+            .active_tab(id.as_str())
+            .is_some_and(|tab| state.shows_time_machine(tab)),
+    )
 }
 
 pub trait UiHost: Send + Sync + 'static {
@@ -323,6 +339,14 @@ pub trait UiHost: Send + Sync + 'static {
 
     fn tab_preview(&self, tab_id: &TabId) -> Option<Arc<Image>> {
         let _ = tab_id;
+        None
+    }
+
+    fn time_machine_transition(
+        &self,
+        _window: &gpui::Window,
+        _entering: bool,
+    ) -> Option<Box<dyn TimeMachineTransition>> {
         None
     }
 

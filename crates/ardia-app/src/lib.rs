@@ -188,6 +188,8 @@ pub mod telemetry_events;
 pub mod telemetry_snapshot;
 pub mod text_services;
 pub mod theme_preset_counts;
+#[cfg(target_os = "macos")]
+mod time_machine_transition;
 pub mod translate;
 pub mod typed_redirects;
 pub mod undo_reopen;

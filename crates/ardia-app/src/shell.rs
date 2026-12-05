@@ -692,6 +692,10 @@ impl Shell {
         self.coordinator
             .register_gpui_window(window.clone(), handle);
         #[cfg(target_os = "macos")]
+        let _ = handle.update(cx, |_, native_window, _| {
+            crate::time_machine_transition::register(window.clone(), native_window);
+        });
+        #[cfg(target_os = "macos")]
         if kind == WindowKind::LittleArdia {
             let _ = handle.update(cx, |_, native_window, _| {
                 if let Some(native) = crate::window_frames::utility_native(native_window) {

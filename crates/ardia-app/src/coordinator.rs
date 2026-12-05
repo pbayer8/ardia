@@ -1595,7 +1595,14 @@ impl AppCoordinator {
             Action::PromoteLittleArdia { window } => Some(window.clone()),
             _ => None,
         };
+        #[cfg(target_os = "macos")]
+        let before = (self.backend == EngineBackend::Mac && self.side.is_owner())
+            .then(|| self.store.snapshot());
         let outcome = self.store.dispatch(action)?;
+        #[cfg(target_os = "macos")]
+        if let Some(before) = before {
+            self.prepare_time_machine_frame(&before, &outcome.changes);
+        }
         if let Some(window) = promoting.as_ref() {
             crate::little_handoff::promoted(window);
         }
@@ -1621,6 +1628,41 @@ impl AppCoordinator {
             self.effect(ShellEffect::FocusWindow { window });
         }
         Ok(outcome)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_time_machine_frame(
+        &self,
+        before: &ardia_state::BrowserState,
+        changes: &ardia_state::actions::ChangeSet,
+    ) {
+        if !changes.topics.intersects(Topics::WINDOWS | Topics::TABS) || changes.page_details_only {
+            return;
+        }
+        let after = self.store.snapshot();
+        let windows = changes.windows.iter().chain(
+            changes
+                .tabs
+                .iter()
+                .filter_map(|id| after.tab(id.as_str()).map(|tab| &tab.window_id)),
+        );
+        let window = windows
+            .filter(|id| {
+                ardia_ui::host::time_machine_mode(before, id) == Some(false)
+                    && ardia_ui::host::time_machine_mode(&after, id) == Some(true)
+            })
+            .find(|id| self.gpui_window(id).is_some());
+        if let Some(frame) = window.and_then(crate::time_machine_transition::prepare_frame) {
+            let scheduled = self.later_under(
+                "ardia-time-machine-snapshot",
+                crate::counted::token(),
+                crate::time_machine_transition::SNAPSHOT_LIFETIME,
+                move |_| frame.expire(),
+            );
+            if !scheduled {
+                frame.expire();
+            }
+        }
     }
 
     fn follow_through(&self, intent: Intent, outcome: &Outcome) {
@@ -5524,6 +5566,10 @@ impl UiHost for AppCoordinator {
             .snapshot()
             .window(window_id.as_str())
             .map(|w| w.kind);
+        #[cfg(target_os = "macos")]
+        if self.backend == EngineBackend::Mac && kind.is_some_and(|k| k.shows_sidebar()) {
+            crate::time_machine_transition::warm_up();
+        }
         if kind.is_some_and(|k| k.has_tabs()) && !self.launch_actions_ran.load(Ordering::Acquire) {
             self.post(AppCoordinator::note_launch_window);
         }
@@ -5818,6 +5864,15 @@ impl UiHost for AppCoordinator {
         self.tab_preview_for(tab_id)
     }
 
+    #[cfg(target_os = "macos")]
+    fn time_machine_transition(
+        &self,
+        window: &gpui::Window,
+        entering: bool,
+    ) -> Option<Box<dyn ardia_ui::host::TimeMachineTransition>> {
+        crate::time_machine_transition::capture(window, entering)
+    }
+
     fn safari_access(&self) -> bool {
         cfg!(target_os = "macos")
             && std::env::var_os("HOME").is_some_and(|home| {
@@ -5916,6 +5971,10 @@ impl UiHost for AppCoordinator {
     }
 
     fn unregister_gpui_window(&self, window_id: WindowId) {
+        #[cfg(target_os = "macos")]
+        if self.side.is_owner() {
+            crate::time_machine_transition::unregister(&window_id);
+        }
         self.end_capture_in(&window_id);
         let removed = self.bridge.lock().gpui.remove(&window_id).is_some();
         if !removed || self.config.hosts_native_windows || self.is_shutting_down() {

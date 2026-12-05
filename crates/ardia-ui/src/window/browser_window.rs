@@ -112,6 +112,7 @@ pub struct BrowserWindowView {
     pub(crate) dock: Motion,
     pub(crate) peek: Motion,
     snapshot_bar_motion: super::snapshot_bar::SnapshotBarMotion,
+    time_machine_transition: super::time_machine_transition::Transition,
     pub(crate) peek_motion: crate::content::peek_motion::PeekDriver,
     pub(crate) capture: crate::window::capture::CaptureUi,
     pub(crate) sidebar_edge: crate::window::sidebar_peek::SidebarEdge,
@@ -392,6 +393,7 @@ impl BrowserWindowView {
             dock: Motion::rest(if shown { 1.0 } else { 0.0 }),
             peek: Motion::rest(0.0),
             snapshot_bar_motion: Default::default(),
+            time_machine_transition: Default::default(),
             peek_motion: Default::default(),
             capture: crate::window::capture::CaptureUi::new(cx.focus_handle()),
             sidebar_edge,
@@ -743,6 +745,17 @@ impl BrowserWindowView {
             return;
         }
         let changed = !Arc::ptr_eq(&next, &self.state);
+        if changed {
+            self.time_machine_transition.begin(
+                &self.state,
+                &next,
+                &self.window_id,
+                &self.host,
+                window,
+                self.layout.is_some() && !cx.reduce_motion(),
+            );
+            self.follow_time_machine_transition(window, cx);
+        }
         if changed
             && self
                 .active_tab()
@@ -942,11 +955,30 @@ impl BrowserWindowView {
         }
     }
 
+    fn follow_time_machine_transition(&mut self, window: &Window, cx: &Context<Self>) {
+        if !self.time_machine_transition.request_frame() {
+            return;
+        }
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.time_machine_transition.advance(
+                    crate::sidebar::motion_clock::now(),
+                    cx.reduce_motion(),
+                    view.host.as_ref(),
+                    window,
+                );
+                view.follow_time_machine_transition(window, cx);
+            });
+        });
+    }
+
     fn release(&mut self, cx: &mut App) {
         if self.removed {
             return;
         }
         self.removed = true;
+        self.time_machine_transition = Default::default();
         crate::window::forget::forget_window(&self.window_id, cx);
         self.focus_watch.clear();
         self.natives.release_all(self.gpui_window, cx);
@@ -4229,7 +4261,7 @@ impl BrowserWindowView {
                 }
                 _ => self.peek.value(now),
             },
-            cx.reduce_motion() || !hidden_bar,
+            cx.reduce_motion() || !hidden_bar || self.time_machine_transition.running(),
             now,
         );
         let floating_bar = self.snapshot_bar_motion.frame(now).is_some();
@@ -5161,7 +5193,7 @@ pub(crate) fn drop_tab_actions(
     }
 }
 
-fn shown_page_ids_in(state: &BrowserState, window_id: &WindowId) -> Vec<TabId> {
+pub(super) fn shown_page_ids_in(state: &BrowserState, window_id: &WindowId) -> Vec<TabId> {
     if let Some(full) = state.fullscreen_tab(window_id.as_str()) {
         return vec![full.id.clone()];
     }
