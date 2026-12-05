@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const effects = ["relay", "extrusion", "wave", "rewind", "dither", "shared", "unspool", "imprint", "lift", "parallax", "lens", "afterimage"];
+  const effects = ["relay", "extrusion", "wave", "rewind", "dither", "shared", "unspool", "imprint", "lift", "parallax", "lens", "afterimage", "window-lens"];
   const vertexSource = `
     attribute vec2 aPosition;
     varying vec2 vUV;
@@ -266,8 +266,58 @@
                  smoothstep(rank - .012, rank + .012, coverage));
     }
 
+    vec4 windowBlend(vec2 pos, float progress) {
+      vec4 frame = vec4(vec2(0.), uSize);
+      return mix(liveAt(pos, frame), historyAt(pos, frame), progress);
+    }
+
+    vec4 windowLens(vec2 pos) {
+      float t = ease(uTime);
+      float phase = sin(uTime * 3.14159);
+      float shortest = min(uSize.x, uSize.y);
+      float shoulder = clamp(shortest * .032, 10., 26.);
+      float radius = min(shortest * .35, clamp(shortest * .064, 12., 44.));
+      vec2 halfSize = uSize * mix(.475, .5, t);
+      vec2 v = pos - uSize * .5;
+      vec2 q = abs(v) - halfSize + radius;
+      vec2 corner = max(q, 0.);
+      float arc = length(corner);
+      float distance = arc + min(max(q.x, q.y), 0.) - radius;
+      vec2 normal = sign(v) * (arc > .001 ? corner / max(arc, .001)
+                               : (q.x > q.y ? vec2(1., 0.) : vec2(0., 1.)));
+      float z = distance / shoulder;
+      float glass = exp(-3.8 * z * z) * phase;
+      if (glass < .001) return windowBlend(pos, t);
+      float bend = glass * shoulder * .135;
+      if (uExtras.y > .5) {
+        float lag = dot(abs(normal), uSize * .025) / shoulder;
+        for (int i = 1; i <= 3; i++) {
+          float tier = float(i);
+          float prior = z + lag * .12 * tier;
+          bend += .24 * phase * exp(-7. * prior * prior) / tier;
+        }
+      }
+      vec2 warped = pos - normal * bend;
+      vec4 col = windowBlend(warped, t);
+      if (uExtras.x > .5 || uExtras.z > .5) {
+        vec2 fringe = normal * glass * (uExtras.x > .5 ? 1.65 : .88);
+        vec4 outer = windowBlend(warped + fringe, t);
+        vec4 inner = windowBlend(warped - fringe, t);
+        if (uExtras.x > .5) col.rb = vec2(outer.r, inner.b);
+        if (uExtras.z > .5) col = mix(col, (outer + inner) * .5, .34 * glass);
+      }
+      float light = .52 + .48 * dot(normal, vec2(-.64, -.77));
+      float glint = exp(-abs(distance + .12 * shoulder) / 1.7) * .055 * phase * light;
+      col.rgb = mix(col.rgb * (1. - .015 * glass), vec3(col.a), glint);
+      return col;
+    }
+
     void main() {
       vec2 pos = vUV * uSize;
+      if (uBarEffect == 12 || uContentEffect == 12) {
+        gl_FragColor = windowLens(pos);
+        return;
+      }
       float scale = clamp(min(uSize.x / 1170., uSize.y / 739.), .38, 1.8);
       vec2 boundary = uTop ? vec2(uSize.x, uSize.y * uBar) : vec2(uSize.x * uBar, uSize.y);
       vec4 rail = vec4(0., 0., boundary);
@@ -444,7 +494,121 @@
     return t * t * (3 - 2 * t);
   }
 
+  function canvasWindowLens(live, archive) {
+    const planes = [];
+    function plane(index, width, height) {
+      const surface = planes[index] || (planes[index] = document.createElement("canvas"));
+      if (surface.width !== width) surface.width = width;
+      if (surface.height !== height) surface.height = height;
+      return surface.getContext("2d");
+    }
+
+    function contour(path, x, y, w, h, radius) {
+      if (path.roundRect) path.roundRect(x, y, w, h, radius);
+      else {
+        const r = Math.min(radius, w / 2, h / 2);
+        path.moveTo(x + r, y);
+        path.arcTo(x + w, y, x + w, y + h, r);
+        path.arcTo(x + w, y + h, x, y + h, r);
+        path.arcTo(x, y + h, x, y, r);
+        path.arcTo(x, y, x + w, y, r);
+        path.closePath();
+      }
+    }
+
+    return (ctx, width, height, p, extras) => {
+      const t = ease(p), phase = Math.sin(p * Math.PI);
+      const bw = ctx.canvas.width, bh = ctx.canvas.height;
+      const picture = plane(0, bw, bh);
+      picture.clearRect(0, 0, bw, bh);
+      picture.drawImage(live, 0, 0, bw, bh);
+      picture.globalAlpha = t;
+      picture.drawImage(archive, 0, 0, bw, bh);
+      picture.globalAlpha = 1;
+      ctx.drawImage(picture.canvas, 0, 0, width, height);
+
+      const inks = ["#00ff00", "#ff0000", "#0000ff"];
+      if (extras.chromatic) {
+        for (let i = 0; i < 3; i++) {
+          const component = plane(i + 1, bw, bh);
+          component.globalCompositeOperation = "copy";
+          component.drawImage(picture.canvas, 0, 0);
+          component.globalCompositeOperation = "multiply";
+          component.fillStyle = inks[i];
+          component.fillRect(0, 0, bw, bh);
+          component.globalCompositeOperation = "destination-in";
+          component.drawImage(picture.canvas, 0, 0);
+        }
+      }
+      const shortest = Math.min(width, height);
+      const shoulder = clamp(shortest * .032, 10, 26);
+      const radius = Math.min(shortest * .35, clamp(shortest * .064, 12, 44));
+      const ix = width * .025 * (1 - t), iy = height * .025 * (1 - t);
+      const xs = [0, ix + radius, width - ix - radius, width];
+      const ys = [0, iy + radius, height - iy - radius, height];
+      function ringEdge(path, d) {
+        const w = width - 2 * ix + 2 * d, h = height - 2 * iy + 2 * d;
+        if (w > 0 && h > 0) contour(path, ix - d, iy - d, w, h, Math.max(0, radius + d));
+      }
+      const bands = 14;
+      for (let band = 0; band < bands; band++) {
+        const inner = shoulder * (2.6 * band / bands - 1.3);
+        const outer = inner + shoulder * 2.6 / bands;
+        const d = (inner + outer) / 2;
+        const z = d / shoulder;
+        const glass = Math.exp(-3.8 * z * z) * phase;
+        if (glass < .001) continue;
+        const shape = new Path2D();
+        ringEdge(shape, outer);
+        ringEdge(shape, inner);
+        ctx.save();
+        ctx.clip(shape, "evenodd");
+        for (let row = 0; row < 3; row++) {
+          for (let col = 0; col < 3; col++) {
+            if (row === 1 && col === 1) continue;
+            const length = Math.hypot(col - 1, row - 1);
+            const nx = (col - 1) / length, ny = (row - 1) / length;
+            let bend = glass * shoulder * .135;
+            if (extras.trails) {
+              const lag = (Math.abs(nx) * width + Math.abs(ny) * height) * .025 / shoulder;
+              for (let i = 1; i <= 3; i++) bend += .24 * phase * Math.exp(-7 * (z + lag * .12 * i) ** 2) / i;
+            }
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(xs[col], ys[row], xs[col + 1] - xs[col], ys[row + 1] - ys[row]);
+            ctx.clip();
+            if (extras.chromatic) {
+              const split = 1.65 * glass;
+              for (let i = 0; i < 3; i++) {
+                const offset = bend + [0, -split, split][i];
+                ctx.globalCompositeOperation = i ? "lighter" : "source-over";
+                ctx.drawImage(planes[i + 1], nx * offset, ny * offset, width, height);
+              }
+              ctx.globalCompositeOperation = "source-over";
+            } else {
+              ctx.drawImage(picture.canvas, nx * bend, ny * bend, width, height);
+            }
+            if (extras.focus) {
+              ctx.globalAlpha = .19 * glass;
+              ctx.drawImage(picture.canvas, nx * (bend + .88), ny * (bend + .88), width, height);
+              ctx.globalAlpha = 1;
+            }
+            ctx.fillStyle = `rgba(0,0,0,${.015 * glass})`;
+            ctx.fillRect(xs[col], ys[row], xs[col + 1] - xs[col], ys[row + 1] - ys[row]);
+            const light = .52 + .48 * (-.64 * nx - .77 * ny);
+            const glint = Math.exp(-Math.abs(d + .12 * shoulder) / 1.7) * .055 * phase * light;
+            ctx.fillStyle = `rgba(255,255,255,${glint})`;
+            ctx.fillRect(xs[col], ys[row], xs[col + 1] - xs[col], ys[row + 1] - ys[row]);
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+      }
+    };
+  }
+
   function canvasFallback(live, history, scene) {
+    const windowLens = canvasWindowLens(live, history);
     const mask = document.createElement("canvas");
     const tile = document.createElement("canvas");
     tile.width = tile.height = 16;
@@ -469,6 +633,10 @@
     }
 
     return function paint(ctx, width, height, t, bar, content, extras) {
+      if (bar === 12 || content === 12) {
+        windowLens(ctx, width, height, t, extras);
+        return;
+      }
       const progress = ease(t);
       const pulse = Math.sin(Math.PI * t);
       const scale = clamp(Math.min(width / 1170, height / 739), .38, 1.8);
@@ -772,15 +940,16 @@
     let disposed = false;
     return {
       get backend() { return gpu ? "webgl" : "canvas2d"; },
-      draw(progress = 0, barEffect = "relay", contentEffect = "relay", reducedMotion = false, extras = {}) {
+      draw(progress = 0, barEffect = "window-lens", contentEffect = "window-lens", reducedMotion = false, extras = {}) {
         if (disposed || !ctx || !canvas.width || !canvas.height) return;
         const p = Number.isFinite(progress) ? clamp(progress) : 0;
         const width = canvas.width;
         const height = canvas.height;
         const cw = canvas.clientWidth || width;
         const ch = canvas.clientHeight || height;
-        const bar = Math.max(0, effects.indexOf(barEffect));
-        const page = Math.max(0, effects.indexOf(contentEffect));
+        const whole = barEffect === "window-lens" || contentEffect === "window-lens";
+        const bar = whole ? 12 : Math.max(0, effects.indexOf(barEffect));
+        const page = whole ? 12 : Math.max(0, effects.indexOf(contentEffect));
         const archive = page === 5 && geometry.sharedHistory ? geometry.sharedHistory : historyImage;
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);

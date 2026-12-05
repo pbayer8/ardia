@@ -2,6 +2,7 @@
   "use strict";
 
   const treatments = [
+    { id: "window-lens", name: "Window lens", duration: 280, note: "One rounded glass rim expands to the frame as the page and tab bar change together." },
     { id: "extrusion", name: "Temporal extrusion", duration: 360, note: "The live page pulls back through a stack of earlier pages." },
     { id: "rewind", name: "Micro-rewind", duration: 300, note: "The page rolls backward with two faint impressions of earlier visits." },
     { id: "shared", name: "Present becomes past", duration: 420, note: "Follow the live page into its thumbnail as the surrounding timeline appears." },
@@ -20,16 +21,15 @@
   const items = [...picker.querySelectorAll(".proto-picker-item:not(.proto-picker-replay)")];
   const highlight = picker.querySelector(".proto-picker-highlight");
   const layers = [...document.querySelectorAll(".layers input")];
-  const bar = get("bar");
-  const content = get("content");
   const stage = get("stage");
   const scrub = get("progress");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const params = new URLSearchParams(location.search);
-  const effect = id => treatments.find(item => item.id === id);
   const imageCache = new Map();
-  let current = Math.min(treatments.length, Math.max(1, Number(params.get("v")) || 1)) - 1;
-  if (!Number.isInteger(current)) current = 0;
+  const legacyIndex = Number(params.get("v"));
+  const initialEffect = params.get("effect") || params.get("page") || treatments[legacyIndex]?.id;
+  let current = Math.max(0, treatments.findIndex(item => item.id === initialEffect));
+  let customLayers = params.has("layers");
   let layout = params.get("layout") === "top" ? "top" : "sidebar";
   let progress = 0;
   let direction = 1;
@@ -41,10 +41,6 @@
 
   if (window.self !== window.top || location.hash === "#embed") document.documentElement.classList.add("embedded");
   if (window.timeMachineTextures?.mark) document.documentElement.style.setProperty("--mark", 'url("' + window.timeMachineTextures.mark + '")');
-  for (const treatment of treatments) {
-    bar.add(new Option(treatment.name, treatment.id));
-    content.add(new Option(treatment.name, treatment.id));
-  }
   get("hidden").checked = params.get("hide") === "1";
   const startLayers = (params.get("layers") || "").split(",");
   for (const layer of layers) layer.checked = startLayers.includes(layer.value);
@@ -52,20 +48,18 @@
   if (["0.25", "0.5", "1"].includes(savedSpeed)) get("speed").value = savedSpeed;
 
   function options() {
-    return Object.fromEntries(layers.map(layer => [layer.value, layer.checked]));
+    return Object.fromEntries(layers.map(layer => [layer.value, layer.checked && !layer.disabled]));
   }
 
   function persist() {
     const url = new URL(location.href);
-    const preset = treatments[current].id;
+    for (const legacy of ["v", "bar", "page"]) url.searchParams.delete(legacy);
     const entries = {
-      v: current + 1,
+      effect: current ? treatments[current].id : "",
       layout: layout === "top" ? layout : "",
       hide: get("hidden").checked ? "1" : "",
-      bar: bar.value !== preset ? bar.value : "",
-      page: content.value !== preset ? content.value : "",
       speed: get("speed").value !== "1" ? get("speed").value : "",
-      layers: layers.filter(layer => layer.checked).map(layer => layer.value).join(",")
+      layers: customLayers ? layers.filter(layer => layer.checked).map(layer => layer.value).join(",") || "none" : ""
     };
     for (const [key, value] of Object.entries(entries)) {
       if (value) url.searchParams.set(key, value);
@@ -84,35 +78,26 @@
   function selectPreset(index, shouldPlay) {
     const selected = treatments[index];
     current = index;
-    bar.value = content.value = selected.id;
-    updateTreatment();
-    if (shouldPlay) moveHighlight(true);
-    if (shouldPlay) {
-      persist();
-      play(direction, true);
+    const windowLens = selected.id === "window-lens";
+    for (const layer of layers) {
+      if (!customLayers) layer.checked = windowLens && layer.value === "chromatic";
+      layer.disabled = windowLens && layer.value === "stationary";
+      layer.closest("label").hidden = layer.disabled;
     }
-  }
-
-  function duration() {
-    return Math.max(effect(bar.value).duration, effect(content.value).duration);
-  }
-
-  function updateTreatment() {
-    const page = effect(content.value);
-    const rail = effect(bar.value);
-    const mixed = bar.value !== content.value;
-    if (!mixed) current = treatments.indexOf(page);
     items.forEach((item, i) => {
-      const active = !mixed && i === current;
+      const active = i === current;
       item.toggleAttribute("data-active", active);
       if (active) item.setAttribute("aria-current", "true");
       else item.removeAttribute("aria-current");
     });
-    highlight.hidden = mixed;
-    moveHighlight();
-    get("effect-name").textContent = mixed ? "Custom mix" : page.name;
-    get("description").textContent = mixed ? rail.name + " on the tab bar. " + page.note : page.note;
-    get("duration").textContent = duration() + " ms";
+    moveHighlight(shouldPlay);
+    get("effect-name").textContent = selected.name;
+    get("description").textContent = selected.note;
+    get("duration").textContent = selected.duration + " ms";
+    if (shouldPlay) {
+      persist();
+      play(direction, true);
+    }
   }
 
   function draw() {
@@ -127,7 +112,8 @@
       canvas.height = height;
     }
     const extras = options();
-    renderer.draw(progress, bar.value, content.value, reduced.matches, extras);
+    const effect = treatments[current].id;
+    renderer.draw(progress, effect, effect, reduced.matches, extras);
     const pct = Math.round(progress * 100);
     const label = progress <= 0 ? "Live" : progress >= 1 ? "Time Machine" : pct + "%";
     scrub.value = Math.round(progress * 1000);
@@ -175,7 +161,7 @@
     if (!renderer) return;
     const target = next > 0 ? 1 : 0;
     if (replay || Math.abs(progress - target) < 0.0001) progress = 1 - target;
-    const time = (reduced.matches ? 120 : duration()) / Number(get("speed").value);
+    const time = (reduced.matches ? 120 : treatments[current].duration) / Number(get("speed").value);
     run = {
       from: progress, to: target, start: performance.now(),
       duration: Math.max(30, Math.abs(target - progress) * time),
@@ -271,12 +257,11 @@
     get(id).addEventListener("click", () => { layout = id; persist(); changeScene(); });
   }
   get("hidden").addEventListener("change", () => { persist(); changeScene(); });
-  for (const field of [bar, content]) field.addEventListener("change", () => {
-    updateTreatment();
+  for (const layer of layers) layer.addEventListener("change", () => {
+    customLayers = true;
     persist();
     play(direction, true);
   });
-  for (const layer of layers) layer.addEventListener("change", () => { persist(); play(direction, true); });
   get("speed").addEventListener("change", () => { persist(); play(direction, true); });
   scrub.addEventListener("input", () => { stop(); progress = Number(scrub.value) / 1000; draw(); });
   document.addEventListener("keydown", event => {
@@ -293,9 +278,6 @@
   new ResizeObserver(() => { moveHighlight(); draw(); }).observe(stage);
   reduced.addEventListener("change", draw);
   selectPreset(current, false);
-  if (effect(params.get("bar"))) bar.value = params.get("bar");
-  if (effect(params.get("page"))) content.value = params.get("page");
-  updateTreatment();
   changeScene();
   requestAnimationFrame(() => requestAnimationFrame(() => picker.setAttribute("data-ready", "")));
 })();

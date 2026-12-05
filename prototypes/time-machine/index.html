@@ -51,15 +51,11 @@
       </section>
       <aside class="inspector" aria-label="Transition settings">
         <div class="treatment"><div class="treatment-meta"><span>Transition</span><span id="duration"></span></div>
-          <h2 id="effect-name">Temporal extrusion</h2>
-          <p id="description">The live page pulls back through a stack of earlier pages.</p>
-        </div>
-        <div class="mix">
-          <label>Tab bar <select id="bar"></select></label>
-          <label>Page content <select id="content"></select></label>
+          <h2 id="effect-name">Window lens</h2>
+          <p id="description">One rounded glass rim expands to the frame as the page and tab bar change together.</p>
         </div>
         <fieldset class="layers"><legend>Supporting effects</legend>
-          <label title="Separate the red and blue channels by one or two pixels during motion."><input type="checkbox" value="chromatic">Chromatic aberration</label>
+          <label title="Separate the red and blue channels by one or two pixels during motion."><input type="checkbox" value="chromatic" checked>Chromatic aberration</label>
           <label title="Leave faint impressions in the opposite direction of travel."><input type="checkbox" value="trails">Reversed motion trails</label>
           <label title="Shift focus from the live page to the snapshot."><input type="checkbox" value="focus">Focus pull</label>
           <label title="Count backward from the live time to the snapshot."><input type="checkbox" value="timestamp">Timestamp rewind</label>
@@ -71,7 +67,8 @@
     </div>
     <nav class="proto-picker" aria-label="Transition presets">
       <span class="proto-picker-highlight" aria-hidden="true"></span>
-      <button class="proto-picker-item" type="button" data-active aria-current="true" aria-label="Temporal extrusion">Stack</button>
+      <button class="proto-picker-item" type="button" data-active aria-current="true" aria-label="Window lens">Window lens</button>
+      <button class="proto-picker-item" type="button" aria-label="Temporal extrusion">Stack</button>
       <button class="proto-picker-item" type="button" aria-label="Micro-rewind">Rewind</button>
       <button class="proto-picker-item" type="button" aria-label="Present becomes past">Match</button>
       <button class="proto-picker-item" type="button" aria-label="Temporal wave">Wave</button>
@@ -91,6 +88,7 @@
       <table>
         <thead><tr><th>Transition</th><th>What it emphasizes</th><th>Tradeoff</th></tr></thead>
         <tbody>
+          <tr><th>Window lens</th><td>A single glass rim ties the page and tab bar together.</td><td>The color fringe is easier to see where text or a detailed image meets the rim.</td></tr>
           <tr><th>Temporal extrusion</th><td>Depth makes older pages visible behind the present.</td><td>Several pages compete for attention.</td></tr>
           <tr><th>Micro-rewind</th><td>A short vertical rewind gives time a direction.</td><td>It can feel like scrolling.</td></tr>
           <tr><th>Present becomes past</th><td>The page lands on its own timeline entry.</td><td>It needs a visible destination thumbnail.</td></tr>

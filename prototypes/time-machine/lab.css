@@ -59,17 +59,15 @@ select { background: var(--panel); border: 1px solid var(--line); border-radius:
 .treatment-meta { font-weight: 550; }
 h2 { margin: 8px 0; font-size: 24px; line-height: 1.08; letter-spacing: -.045em; font-weight: 600; }
 .treatment p { font-size: 14px; line-height: 1.45; color: var(--dim); }
-.mix { border-block: 1px solid var(--line); padding: 17px 0; margin: 18px 0; display: grid; gap: 11px; }
-.mix label { display: grid; gap: 5px; font-size: 12px; font-weight: 550; }
-.mix select { width: 100%; min-width: 0; font-size: 13px; font-weight: 420; }
+.treatment { border-bottom: 1px solid var(--line); margin-bottom: 18px; padding-bottom: 18px; }
 .layers { border: 0; margin: 0; padding: 0; display: grid; gap: 9px; }
 .layers legend { font-size: 13px; font-weight: 600; margin-bottom: 12px; padding: 0; }
 .layers label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 @media (max-width: 850px) {
   .workbench { grid-template-columns: minmax(0, 1fr); gap: 22px; }
   .inspector { display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; border-top: 1px solid var(--line); padding-top: 18px; }
-  .mix { border: 0; margin: 0; padding: 0; grid-template-columns: 1fr 1fr; align-content: start; }
-  .layers { grid-column: 1/-1; margin-top: 16px; grid-template-columns: repeat(3, 1fr); }
+  .treatment { border: 0; padding: 0; margin: 0; }
+  .layers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 580px) {
   main { padding: 20px 12px 87px; }
@@ -80,8 +78,7 @@ h2 { margin: 8px 0; font-size: 24px; line-height: 1.08; letter-spacing: -.045em;
   .scrubber { order: 3; flex-basis: 100%; }
   .speed { margin-left: auto; }
   .inspector { grid-template-columns: 1fr; }
-  .mix { margin-top: 14px; }
-  .layers { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .layers { margin-top: 16px; }
 }
 .proto-picker {
   position: fixed;
