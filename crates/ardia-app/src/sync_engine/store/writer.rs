@@ -8,11 +8,14 @@ use ardia_telemetry::Consent;
 use ardia_telemetry::counts;
 
 use super::codec::{
-    self, Body, CURRENT, Decoded, FORMAT, FrameBody, FrameHeader, LOCK, SNAPSHOT, SnapshotBody,
-    SnapshotBodyRef, SnapshotHeader, decode, encode, encoded_len, frame_name, gen_dir, hash_hex,
-    open_body,
+    self, Body, CURRENT, Decoded, FORMAT, FrameBody, FrameHeader, LOCK, MAX_CURRENT_BYTES,
+    SNAPSHOT, SnapshotBody, SnapshotBodyRef, SnapshotHeader, decode, encode, encoded_len,
+    frame_name, gen_dir, hash_hex, open_body,
 };
-use super::durable::{Barrier, Durable, MAX_WRITE, WriteFailure, flush_dir_barrier, write_visible};
+use super::durable::{
+    Barrier, Durable, MAX_LOADED_STATE, MAX_WRITE, WriteFailure, flush_dir_barrier, too_large,
+    write_visible,
+};
 use super::effects::{Outside, run_listed, survives_new_setup};
 use super::fold::{Folding, chunk_counts};
 use super::invariants;
@@ -34,6 +37,8 @@ pub const FOREIGN_ENTRIES: &str = "sync_store_foreign_entries";
 pub const UBIQUITOUS_DIR: &str = "sync_store_ubiquitous_dir";
 pub const DAMAGED: &str = "sync_store_damaged";
 pub const OVERSIZED_WRITES: &str = "sync_store_oversized_writes";
+pub const OVERSIZED_OPENS: &str = "sync_store_oversized_opens";
+pub const COMPACTED_TO_FIT: &str = "sync_store_compacted_to_fit";
 
 #[derive(Default)]
 struct Dirty {
@@ -54,6 +59,7 @@ struct ReadSnapshot {
     header_text: String,
     sealed: Option<String>,
     hash: String,
+    len: u64,
 }
 
 pub struct SyncStore {
@@ -64,6 +70,7 @@ pub struct SyncStore {
     head: Head,
     initialized: bool,
     last_hash: String,
+    snapshot_bytes: u64,
     bytes: u64,
     compacted_at: i64,
     dirty: HashMap<String, Dirty>,
@@ -102,6 +109,27 @@ pub fn one_link_per_sync_id(doc: &SyncDoc) -> Result<(), String> {
     Ok(())
 }
 
+pub fn loaded_state_cap(fs: &dyn Durable) -> u64 {
+    fs.read_cap().min(MAX_WRITE).min(MAX_LOADED_STATE)
+}
+
+fn oversized_or_io(problem: std::io::Error) -> OpenError {
+    if !too_large(&problem) {
+        return OpenError::Io(problem.to_string());
+    }
+    OpenError::Oversized(problem.to_string())
+}
+
+fn chain_too_large(cap: u64) -> OpenError {
+    OpenError::Oversized(format!(
+        "its snapshot and saved steps go past the {cap} bytes Ardia loads"
+    ))
+}
+
+pub fn current_bytes(fs: &dyn Durable, root: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    fs.read_up_to(&root.join(CURRENT), MAX_CURRENT_BYTES)
+}
+
 fn read_snapshot(
     fs: &dyn Durable,
     root: &Path,
@@ -109,8 +137,8 @@ fn read_snapshot(
 ) -> Result<ReadSnapshot, OpenError> {
     let path = root.join(gen_dir(generation)).join(SNAPSHOT);
     let bytes = fs
-        .read(&path)
-        .map_err(|e| OpenError::Io(e.to_string()))?
+        .read_up_to(&path, loaded_state_cap(fs))
+        .map_err(oversized_or_io)?
         .ok_or_else(|| OpenError::Damaged(format!("{} is missing", gen_dir(generation))))?;
     let Decoded {
         header,
@@ -133,25 +161,33 @@ fn read_snapshot(
         header_text,
         sealed,
         hash: hash_hex(&bytes),
+        len: bytes.len() as u64,
     })
 }
 
 fn read_frames(
     fs: &dyn Durable,
     root: &Path,
-    generation: u64,
-    first_prev: &str,
+    snapshot: &ReadSnapshot,
 ) -> Result<Vec<ReadFrame>, OpenError> {
+    let generation = snapshot.header.generation;
     let dir = root.join(gen_dir(generation));
     let mut frames = Vec::new();
-    let mut prev = first_prev.to_owned();
+    let mut prev = snapshot.hash.clone();
     let mut n = 1;
+    let cap = loaded_state_cap(fs);
+    let mut loaded = snapshot.len;
     loop {
-        let bytes = match fs.read(&dir.join(frame_name(n))) {
+        let left = cap.saturating_sub(loaded);
+        let bytes = match fs.read_up_to(&dir.join(frame_name(n)), left) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => break,
-            Err(problem) => return Err(OpenError::Io(problem.to_string())),
+            Err(problem) if too_large(&problem) => {
+                return Err(chain_too_large(cap));
+            }
+            Err(problem) => return Err(oversized_or_io(problem)),
         };
+        loaded += bytes.len() as u64;
         let decoded = decode::<FrameHeader>(&bytes);
         if let Some(read) = &decoded
             && read.header.v > FORMAT
@@ -167,9 +203,9 @@ fn read_frames(
                 && read.header.kind == "frame"
         });
         if !fits {
-            match fs.read(&dir.join(frame_name(n + 1))) {
-                Ok(None) => break,
-                Ok(Some(_)) => {
+            match fs.present(&dir.join(frame_name(n + 1))) {
+                Ok(false) => break,
+                Ok(true) => {
                     return Err(OpenError::Damaged(format!(
                         "saved step {n} is unreadable but later steps exist"
                     )));
@@ -256,19 +292,19 @@ fn fold_read(
 }
 
 fn read_current(fs: &dyn Durable, root: &Path) -> Result<Option<u64>, OpenError> {
-    match fs.read(&root.join(CURRENT)) {
+    match current_bytes(fs, root) {
         Ok(None) => Ok(None),
         Ok(Some(bytes)) => codec::decode_current(&bytes)
             .map(Some)
             .ok_or_else(|| OpenError::Damaged("CURRENT doesn't parse".into())),
-        Err(problem) => Err(OpenError::Io(problem.to_string())),
+        Err(problem) => Err(oversized_or_io(problem)),
     }
 }
 
 fn read_doc_once(fs: &dyn Durable, root: &Path, generation: u64) -> Result<SyncDoc, OpenError> {
     let snapshot = read_snapshot(fs, root, generation)?;
     let mut doc = snapshot.header.doc.clone();
-    for frame in read_frames(fs, root, generation, &snapshot.hash)? {
+    for frame in read_frames(fs, root, &snapshot)? {
         if let Some(next) = frame.header.doc {
             doc = next;
         }
@@ -292,6 +328,45 @@ pub fn read_head_doc(fs: &dyn Durable, data_dir: &Path) -> Result<Option<SyncDoc
     Err(OpenError::Io(
         "sync's state kept changing while it was read, so try again".into(),
     ))
+}
+
+fn step_header(
+    txn: &Txn,
+    generation: u64,
+    n: u64,
+    prev: String,
+    acks: Vec<EffectId>,
+) -> FrameHeader {
+    FrameHeader {
+        v: FORMAT,
+        kind: "frame".into(),
+        generation,
+        n,
+        prev,
+        doc: txn.doc.as_ref().map(codec::doc_value),
+        effects: txn
+            .effects
+            .iter()
+            .enumerate()
+            .map(|(i, effect)| Listed {
+                id: format!("g{generation}.f{n}.{i}"),
+                effect: effect.clone(),
+            })
+            .collect(),
+        acks,
+    }
+}
+
+fn refused_open(consent: Option<&Consent>, problem: OpenError) -> OpenError {
+    match &problem {
+        OpenError::Damaged(_) => counts::add_for(consent, DAMAGED, 1),
+        OpenError::Oversized(why) => {
+            counts::add_for(consent, OVERSIZED_OPENS, 1);
+            log::error!("[sync] refused to load an oversized saved state: {why}");
+        }
+        _ => {}
+    }
+    problem
 }
 
 impl SyncStore {
@@ -319,6 +394,7 @@ impl SyncStore {
             head: Head::default(),
             initialized: false,
             last_hash: String::new(),
+            snapshot_bytes: 0,
             bytes: 0,
             compacted_at: now_ms(),
             dirty: HashMap::new(),
@@ -336,12 +412,7 @@ impl SyncStore {
         };
         let current = match read_current(fs.as_ref(), &root) {
             Ok(current) => current,
-            Err(problem) => {
-                if matches!(problem, OpenError::Damaged(_)) {
-                    counts::add_for(consent.as_ref(), DAMAGED, 1);
-                }
-                return Err(problem);
-            }
+            Err(problem) => return Err(refused_open(consent.as_ref(), problem)),
         };
         let Some(generation) = current else {
             store.unsynced = vec![data_dir.to_path_buf()];
@@ -351,17 +422,12 @@ impl SyncStore {
             return Ok(store);
         };
         let read = read_snapshot(fs.as_ref(), &root, generation).and_then(|snapshot| {
-            let frames = read_frames(fs.as_ref(), &root, generation, &snapshot.hash)?;
+            let frames = read_frames(fs.as_ref(), &root, &snapshot)?;
             Ok((snapshot, frames))
         });
         let (snapshot, frames) = match read {
             Ok(read) => read,
-            Err(problem) => {
-                if matches!(problem, OpenError::Damaged(_)) {
-                    counts::add_for(consent.as_ref(), DAMAGED, 1);
-                }
-                return Err(problem);
-            }
+            Err(problem) => return Err(refused_open(consent.as_ref(), problem)),
         };
         store.initialized = true;
         store.pending_read = Some((snapshot, frames));
@@ -440,6 +506,7 @@ impl SyncStore {
         }
         self.head = read.folding.head();
         self.last_hash = read.last_hash;
+        self.snapshot_bytes = snapshot.len;
         self.bytes = read.bytes;
     }
 
@@ -626,7 +693,7 @@ impl SyncStore {
         what: &str,
         len: Option<u64>,
     ) -> Result<(), CommitError> {
-        let cap = self.fs.read_cap().min(MAX_WRITE);
+        let cap = loaded_state_cap(self.fs.as_ref());
         let Some(len) = len else {
             return Err(CommitError::Io(format!("{what} couldn't be measured")));
         };
@@ -678,38 +745,27 @@ impl SyncStore {
         Ok(())
     }
 
-    pub fn commit(&mut self, base: HeadId, txn: Txn) -> Result<HeadId, CommitError> {
+    pub fn commit(&mut self, base: HeadId, mut txn: Txn) -> Result<HeadId, CommitError> {
         let consent = counts::consent_in_scope();
         self.writable(base)?;
         if txn.is_empty() && self.acks_queued.is_empty() {
             self.owed_on_confirm.extend(txn.owed);
             return self.finish(None);
         }
+        let acks_only = txn.is_empty();
         self.check_entries(&txn)?;
         if let Some(doc) = &txn.doc {
             one_link_per_sync_id(doc).map_err(CommitError::Invalid)?;
         }
         let n = self.head.id.n + 1;
         let generation = self.head.id.generation;
-        let effects: Vec<Listed> = txn
-            .effects
-            .iter()
-            .enumerate()
-            .map(|(i, effect)| Listed {
-                id: format!("g{generation}.f{n}.{i}"),
-                effect: effect.clone(),
-            })
-            .collect();
-        let header = FrameHeader {
-            v: FORMAT,
-            kind: "frame".into(),
+        let header = step_header(
+            &txn,
             generation,
             n,
-            prev: self.last_hash.clone(),
-            doc: txn.doc.as_ref().map(codec::doc_value),
-            effects,
-            acks: self.acks_queued.clone(),
-        };
+            self.last_hash.clone(),
+            self.acks_queued.clone(),
+        );
         let clock = if self.head.locked {
             None
         } else {
@@ -717,15 +773,44 @@ impl SyncStore {
         };
         let body = (!txn.entries.is_empty() || clock.is_some()).then(|| FrameBody {
             clock,
-            entries: txn.entries,
+            entries: std::mem::take(&mut txn.entries),
         });
-        let sealing = match (&body, &self.keys) {
-            (Some(body), Some(keys)) => Some((body, keys.as_ref())),
-            (Some(_), None) => return Err(CommitError::Locked),
-            (None, _) => None,
+        if body.is_some() && self.keys.is_none() {
+            return Err(CommitError::Locked);
+        }
+        let measured = encoded_len(&header, body.as_ref());
+        let loaded = measured.map(|len| self.snapshot_bytes + self.bytes + len);
+        let cap = loaded_state_cap(self.fs.as_ref());
+        let over = loaded.is_some_and(|len| len > cap);
+        let fits_after_compaction = || {
+            let (_, compacted) = self.measured_compaction();
+            let step = if acks_only {
+                Some(0)
+            } else {
+                let next = step_header(&txn, generation + 1, 1, hash_hex(b""), Vec::new());
+                encoded_len(&next, body.as_ref())
+            };
+            compacted
+                .zip(step)
+                .is_some_and(|(snapshot, step)| snapshot.saturating_add(step) <= cap)
         };
-        let measured = encoded_len(&header, sealing.map(|(body, _)| body));
-        self.readable_back(consent.as_ref(), "this step", measured)?;
+        if over && self.head.id.n > 0 && fits_after_compaction() {
+            let compacted = match self.compact(base) {
+                Ok(id) => Some(id),
+                Err(CommitError::Unsynced(_)) => Some(self.head.id),
+                Err(CommitError::Io(problem)) => return Err(CommitError::Io(problem)),
+                Err(_) => None,
+            };
+            if let Some(id) = compacted {
+                counts::add_for(consent.as_ref(), COMPACTED_TO_FIT, 1);
+                if let Some(body) = body {
+                    txn.entries = body.entries;
+                }
+                return self.commit(id, txn);
+            }
+        }
+        self.readable_back(consent.as_ref(), "the saved state with this step", loaded)?;
+        let sealing = body.as_ref().zip(self.keys.as_deref());
         let encoded = encode(&header, generation, n, sealing)
             .ok_or_else(|| CommitError::Io("the step couldn't be sealed".into()))?;
         debug_assert_eq!(Some(encoded.bytes.len() as u64), measured);
@@ -904,6 +989,7 @@ impl SyncStore {
         self.keys = keys;
         self.initialized = true;
         self.last_hash = hash_hex(&encoded.bytes);
+        self.snapshot_bytes = encoded.bytes.len() as u64;
         self.bytes = 0;
         self.compacted_at = now_ms();
         self.acks_queued.clear();
@@ -1010,6 +1096,17 @@ impl SyncStore {
                     device: device.clone(),
                 });
             }
+            if let Some(account) = self
+                .head
+                .doc
+                .folder
+                .as_deref()
+                .and_then(ardia_ui::sync_api::google_drive_account)
+            {
+                effects.push(Effect::ForgetDrive {
+                    account: account.to_owned(),
+                });
+            }
             let data_dir = self.root.parent().unwrap_or(&self.root).to_path_buf();
             if migrate::sealed_legacy_left(self.fs.as_ref(), &data_dir) {
                 self.writable(base)?;
@@ -1048,18 +1145,10 @@ impl SyncStore {
             || (self.head.id.n > 0 && now - self.compacted_at >= COMPACT_EVERY_MS)
     }
 
-    pub fn compact(&mut self, base: HeadId) -> Result<HeadId, CommitError> {
-        self.writable(base)?;
-        if self.head.locked {
-            return Err(CommitError::Locked);
-        }
-        if self.head.setup.is_some() && self.keys.is_none() {
-            return Err(CommitError::Locked);
-        }
-        let head = self.head.clone();
-        let generation = head.id.generation + 1;
+    fn measured_compaction(&self) -> (SnapshotHeader, Option<u64>) {
+        let head = &self.head;
         let header = snapshot_header(
-            generation,
+            head.id.generation + 1,
             head.setup.as_ref(),
             head.device.as_ref(),
             &head.doc,
@@ -1072,6 +1161,20 @@ impl SyncStore {
             &head.sgens,
             head.clock.as_deref(),
         );
+        (header, measured)
+    }
+
+    pub fn compact(&mut self, base: HeadId) -> Result<HeadId, CommitError> {
+        self.writable(base)?;
+        if self.head.locked {
+            return Err(CommitError::Locked);
+        }
+        if self.head.setup.is_some() && self.keys.is_none() {
+            return Err(CommitError::Locked);
+        }
+        let head = self.head.clone();
+        let generation = head.id.generation + 1;
+        let (header, measured) = self.measured_compaction();
         let consent = counts::consent_in_scope();
         self.readable_back(consent.as_ref(), "the new state", measured)?;
         one_link_per_sync_id(&head.doc).map_err(CommitError::Invalid)?;
@@ -1105,6 +1208,18 @@ impl SyncStore {
                 let _ = self.fs.remove_dir_all(&self.root.join(&name));
             }
         }
+    }
+
+    pub fn pending_drive_cleanup(&self) -> Option<&str> {
+        self.head
+            .effects
+            .iter()
+            .find_map(|item| match &item.effect {
+                Effect::ForgetDrive { account } if !self.acks_queued.contains(&item.id) => {
+                    Some(account.as_str())
+                }
+                _ => None,
+            })
     }
 
     pub fn run_effects(&mut self, outside: &dyn Outside, at_launch: bool) -> usize {

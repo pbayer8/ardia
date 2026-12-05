@@ -320,6 +320,21 @@ fn switched_later(state: &ScopeState, on: bool, flag: Option<&str>) -> bool {
     })
 }
 
+pub fn cleaned_up_here(s: &BrowserState, profile: &ProfileId) -> HashSet<String> {
+    s.closed
+        .cleaned_tabs
+        .iter()
+        .filter(|c| c.tab.profile_id == *profile)
+        .filter_map(cleaned_key)
+        .collect()
+}
+
+fn cleaned_key(c: &ardia_state::closed::ClosedTab) -> Option<String> {
+    c.pin_key
+        .clone()
+        .or_else(|| c.tab_id.as_ref().map(|id| id.as_str().to_owned()))
+}
+
 fn orphans(
     s: &BrowserState,
     profile: &ProfileId,
@@ -356,7 +371,7 @@ fn adopted_tabs(
 ) -> Option<BrowserState> {
     let local = local_open_tabs(s, profile);
     let mut waiting: HashMap<String, Vec<String>> = HashMap::new();
-    for (key, value) in missing {
+    for (key, value) in missing.iter().filter(|(key, _)| !local.held.contains(key)) {
         waiting
             .entry(value.u.clone())
             .or_default()
@@ -457,11 +472,17 @@ pub fn prepare(cx: &CycleContext, profile: &ProfileId, state: &mut ScopeState) {
                 return;
             }
             adopt_matching_tabs(cx, profile, state, &missing);
-            ardia_telemetry::counts::count("sync_open_tabs_wakes");
-            let keys: Vec<String> = orphans(&cx.host.state(), profile, state, &closed)
+            let after = cx.host.state();
+            let mut away = closed;
+            away.extend(cleaned_up_here(&after, profile));
+            let keys: Vec<String> = orphans(&after, profile, state, &away)
                 .into_iter()
                 .map(|(k, _)| format!("{OPEN_TAB}{k}"))
                 .collect();
+            if keys.is_empty() {
+                return;
+            }
+            ardia_telemetry::counts::count("sync_open_tabs_wakes");
             for k in keys {
                 if !state.unapplied.contains(&k) {
                     state.unapplied.push(k);
@@ -885,6 +906,7 @@ pub fn open_tabs_state(
     seen: &mut HashMap<String, String>,
 ) -> Option<(BrowserState, Vec<TabId>)> {
     let home = home_window(s, profile)?;
+    let cleaned_up = cleaned_up_here(s, profile);
     let mut tab_values: IndexMap<String, OpenTabValue> = IndexMap::new();
     let mut group_values: IndexMap<String, OpenGroupValue> = IndexMap::new();
     for (k, v) in visible {
@@ -923,7 +945,7 @@ pub fn open_tabs_state(
             }
             continue;
         }
-        if local.held.contains(key) || closed.contains(key) {
+        if local.held.contains(key) || closed.contains(key) || cleaned_up.contains(key) {
             continue;
         }
         let id = if next.tabs.contains_key(key.as_str()) {
@@ -995,7 +1017,9 @@ fn apply_open_tabs(
     super::note_folds(cx, profile, folds);
     with_pages(cx, profile, |pages| pages.seen = seen);
     if !gone.is_empty() {
-        let _ = cx.host.dispatch(Action::CloseSyncedTabs { tabs: gone });
+        let _ = cx
+            .host
+            .dispatch(Action::CloseTabsClosedElsewhere { tabs: gone });
     }
     true
 }
@@ -1188,6 +1212,8 @@ pub fn closed_open_tabs(
         return Vec::new();
     }
     let members = pinned_members(prev);
+    let cleaned_up = newly_cleaned_up(prev, next);
+    let mut kept_local = 0u64;
     let families: HashSet<(ProfileId, String)> = next
         .tabs
         .values()
@@ -1223,6 +1249,10 @@ pub fn closed_open_tabs(
         if families.contains(&(was.profile_id.clone(), key.clone())) {
             continue;
         }
+        if now.is_none() && cleaned_up.contains(&(was.profile_id.clone(), key.clone())) {
+            kept_local += 1;
+            continue;
+        }
         if now.is_some()
             || next.windows.contains_key(&was.window_id)
             || holds_open_tabs(next, &was.profile_id)
@@ -1230,5 +1260,24 @@ pub fn closed_open_tabs(
             out.push((was.profile_id.clone(), key));
         }
     }
+    ardia_telemetry::counts::add("sync_open_tabs_clean_ups_kept_local", kept_local);
     out
+}
+
+fn newly_cleaned_up(prev: &BrowserState, next: &BrowserState) -> HashSet<(ProfileId, String)> {
+    if Arc::ptr_eq(&prev.closed, &next.closed) {
+        return HashSet::new();
+    }
+    let before: HashSet<&str> = prev
+        .closed
+        .cleaned_tabs
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    next.closed
+        .cleaned_tabs
+        .iter()
+        .filter(|c| !before.contains(c.id.as_str()))
+        .filter_map(|c| Some((c.tab.profile_id.clone(), cleaned_key(c)?)))
+        .collect()
 }

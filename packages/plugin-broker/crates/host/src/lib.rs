@@ -5,6 +5,7 @@ pub mod entry;
 pub mod exit;
 pub mod governor;
 pub mod host;
+pub mod platform;
 pub mod sandbox;
 pub mod stderr;
 pub mod timers;

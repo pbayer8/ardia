@@ -8,7 +8,7 @@ internal object PageMediaServiceControl {
     private const val TAG = "ArdiaMedia"
 
     fun order(context: Context, order: PageMediaServiceOrder) {
-        if (order == PageMediaServiceOrder.Promote) {
+        if (order == PageMediaServiceOrder.Promote || order == PageMediaServiceOrder.Demote) {
             PageMediaSessionHub.promoteService()
             return
         }

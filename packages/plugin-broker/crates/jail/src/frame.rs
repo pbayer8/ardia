@@ -40,6 +40,7 @@ pub struct Frame {
     pub mount_checks: Vec<MountCheck>,
     pub expected_mounts: Vec<PathBuf>,
     pub private_mounts: bool,
+    pub network: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +223,7 @@ impl Frame {
         }
         out.paths(&self.expected_mounts);
         out.u8(u8::from(self.private_mounts));
+        out.u8(u8::from(self.network));
         out.0
     }
 
@@ -298,6 +300,14 @@ impl Frame {
             1 => true,
             _ => return Err(invalid("the private-mounts flag is wrong")),
         };
+        let network = match input.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("the network flag is wrong")),
+        };
+        if network && kind != RunKind::Sidecar {
+            return Err(invalid("only a sidecar can request network access"));
+        }
         if private_mounts != (level == Level::Full) {
             return Err(invalid(
                 "a full sandbox always makes its mounts private, and only a full sandbox can",
@@ -353,6 +363,7 @@ impl Frame {
             mount_checks,
             expected_mounts,
             private_mounts,
+            network,
         })
     }
 }
@@ -404,6 +415,7 @@ mod tests {
             ],
             expected_mounts: vec!["/run/ardia/program/bin/x".into()],
             private_mounts: true,
+            network: false,
         }
     }
 
@@ -411,6 +423,9 @@ mod tests {
     fn frames_round_trip() {
         let frame = sample();
         assert_eq!(Frame::decode(&frame.encode()).unwrap(), frame);
+        let mut online = sample();
+        online.network = true;
+        assert_eq!(Frame::decode(&online.encode()).unwrap(), online);
     }
 
     #[test]
@@ -429,5 +444,10 @@ mod tests {
         reduced_sidecar.level = Level::HostReduced;
         reduced_sidecar.baseline = vec![0; 8];
         assert!(Frame::decode(&reduced_sidecar.encode()).is_err());
+        let mut online_host = sample();
+        online_host.kind = RunKind::Host;
+        online_host.env.clear();
+        online_host.network = true;
+        assert!(Frame::decode(&online_host.encode()).is_err());
     }
 }

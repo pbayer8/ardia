@@ -8,7 +8,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 object ResearchAddressPolicy {
     private val localSuffixes = listOf("localhost", "local", "internal", "lan", "home", "home.arpa", "localdomain", "intranet", "corp", "private")
 
-    fun allowsUrl(url: String): Boolean = url.toHttpUrlOrNull()?.let(::allowsUrl) ?: false
+    fun allowsUrl(url: String): Boolean = runCatching { url.toHttpUrlOrNull() }.getOrNull()?.let(::allowsUrl) ?: false
 
     fun allowsUrl(url: HttpUrl): Boolean {
         if (url.scheme != "http" && url.scheme != "https") return false
@@ -18,9 +18,10 @@ object ResearchAddressPolicy {
     }
 
     fun allowsHost(rawHost: String): Boolean {
-        val host = rawHost.lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]").trimEnd('.')
+        val exact = rawHost.lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]")
+        val host = exact.trimEnd('.')
         if (host.isEmpty()) return false
-        literalAddress(host)?.let { return isPublic(it) }
+        literalAddress(host)?.let { return isPublic(it) && (host.contains(':') || isDottedDecimal(exact)) }
         if (host.contains(':') || host.contains('%') || endsInNumber(host)) return false
         if (!host.contains('.')) return false
         return localSuffixes.none { host == it || host.endsWith(".$it") }
@@ -42,6 +43,11 @@ object ResearchAddressPolicy {
         4 -> isPublicV4(address)
         16 -> isPublicV6(address)
         else -> false
+    }
+
+    private fun isDottedDecimal(host: String): Boolean {
+        val parts = host.split('.')
+        return parts.size == 4 && parts.all { part -> part.length in 1..3 && part.all { it in '0'..'9' } && (part == "0" || !part.startsWith("0")) }
     }
 
     private fun endsInNumber(host: String): Boolean {

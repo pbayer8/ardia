@@ -95,9 +95,11 @@ export function swapPinPage(s: BrowserState, id: string): { state: BrowserState;
   tabs[a] = { ...holder, windowId: to, profileId: copy.profileId, page: withNavigationAt(holder) };
   tabs[b] = { ...copy, ...shownFields(holder), windowId: from, profileId: holder.profileId, page: frozenOn(copy, a) };
   for (const t of Object.values(s.tabs)) {
-    if (t.id === a || t.id === b || !t.openerId) continue;
-    if (holderSide(t) && t.openerId === a) tabs[t.id] = { ...t, openerId: b };
-    else if (copySide(t) && t.openerId === b) tabs[t.id] = { ...t, openerId: a };
+    if (t.id === a || t.id === b) continue;
+    const swapped = (id: string | null | undefined) => (holderSide(t) && id === a ? b : copySide(t) && id === b ? a : undefined);
+    const openerId = swapped(t.openerId);
+    const closeReturnTo = swapped(t.closeReturnTo);
+    if (openerId || closeReturnTo) tabs[t.id] = { ...t, ...(openerId ? { openerId } : {}), ...(closeReturnTo ? { closeReturnTo } : {}) };
   }
   let groups = s.groups;
   for (const g of Object.values(s.groups)) {

@@ -44,7 +44,15 @@ impl PluginService {
             },
         )));
         watcher.watch(watched_roots(&self.folders.user_root()));
-        let before = self.state.lock().folder_watch.replace(watcher);
+        let before = {
+            let mut state = self.state.lock();
+            if state.stopped {
+                drop(state);
+                watcher.stop();
+                return;
+            }
+            state.folder_watch.replace(watcher)
+        };
         drop(before);
     }
 

@@ -138,7 +138,12 @@ expected=$(rpm -qp --qf "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}" /pkg/new.rpm 2>/
 echo "ok   $older upgrades to $expected"
 rpm --verify ardia >/tmp/verify.log 2>&1 || { cat /tmp/verify.log; fail "rpm --verify ardia"; }
 echo "ok   rpm --verify"
-missing=$(ldd /usr/lib/ardia/chrome /usr/lib/ardia/chrome_crashpad_handler | grep "not found" || true)
+test -f /usr/lib/ardia/libardia_app.so || fail "no libardia_app.so"
+test ! -e /usr/lib/ardia/ardia-ui || fail "retired ardia-ui folder is present"
+check_bins=(/usr/lib/ardia/chrome /usr/lib/ardia/chrome_crashpad_handler /usr/lib/ardia/libardia_app.so)
+if [ -x /usr/lib/ardia/ardia-plugin-host ]; then check_bins+=(/usr/lib/ardia/ardia-plugin-host); fi
+linked=$(LD_LIBRARY_PATH=/usr/lib/ardia ldd "${check_bins[@]}" 2>&1) || fail "ldd could not inspect ${check_bins[*]}: $linked"
+missing=$(grep "not found" <<<"$linked" || true)
 [ -z "$missing" ] || fail "unresolved libraries: $missing"
 echo "ok   libraries resolve"
 [ "$(stat -c "%a %U" /usr/lib/ardia/chrome-sandbox)" = "4755 root" ] || fail "chrome-sandbox is not setuid root"

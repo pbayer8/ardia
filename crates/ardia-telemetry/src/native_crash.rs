@@ -112,8 +112,8 @@ pattern!(
 pattern!(path_like, r"\S*/\S*");
 pattern!(quoted, r#""[^"]*""#);
 pattern!(version, r"^\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?$");
-pattern!(build, r"^[\w.-]{1,32}$");
-pattern!(engine_version, r"^\d+(?:\.\d+){1,3}$");
+pattern!(build, r"^[A-Za-z0-9_.-]{1,32}$");
+pattern!(engine_version, r"^[0-9]+(?:\.[0-9]+){1,3}$");
 pattern!(exact_image_name, r"^[A-Za-z0-9][A-Za-z0-9_ .+%-]{0,63}$");
 pattern!(
     posted_from_line,

@@ -479,8 +479,42 @@ class SyncEndToEndTest {
             val empty = java.io.File(j.sandbox.root, "Empty").apply { mkdirs() }
             assertEquals(ConnectResult.NoSyncData, j.service.changeFolder(SyncFolderPick.Folder(empty)))
             assertEquals("Ardia Sync", j.service.folderName)
-            j.service.stopSyncing()
+            val origin = "https://bank.example"
+            val sealed = j.mac.keys.sealPassword("test-password", origin, "luke")
+            val login = org.json.JSONObject().put("o", origin).put("u", "luke").put("s", sealed)
+            j.mac.put(SCOPE, "pws:$origin\nluke", login.toString())
+            j.mac.sync(listOf(SCOPE))
+            j.service.syncNow()
+            assertEquals(1, j.service.snapshot.logins.orEmpty().sumOf { it.logins.size })
+            val second = java.io.File(j.sandbox.root, "Second/Ardia Sync").apply { mkdirs() }
+            FakeMac(second, j.entropy).use { fresh ->
+                fresh.put("app", "dev:${fresh.device}", """{"n":"MacBook Pro"}""")
+                fresh.put("app", "prof:$PROFILE", """{"n":"Personal","c":"blue","i":null,"d":true}""")
+                fresh.sync(listOf("app"))
+                assertEquals(ConnectResult.Connected, j.service.changeFolder(SyncFolderPick.Folder(second)))
+                val snapshot = SyncFiles(j.sandbox.state).snapshotFile
+                assertTrue(snapshot.delete())
+                assertTrue(snapshot.mkdir())
+                j.service.syncNow()
+                assertTrue(j.service.phase is SyncPhase.Stalled)
+                assertTrue(snapshot.delete())
+                j.service.syncNow()
+                assertEquals(SyncPhase.Updated, j.service.phase)
+                assertEquals(0, j.service.snapshot.logins.orEmpty().sumOf { it.logins.size })
+                j.service.close()
+                val relaunched = service(j.sandbox, j.source, j.clock)
+                try {
+                    relaunched.start()
+                    relaunched.syncNow()
+                    assertEquals(SyncPhase.Updated, relaunched.phase)
+                    assertEquals(0, relaunched.snapshot.logins.orEmpty().sumOf { it.logins.size })
+                    relaunched.stopSyncing()
+                } finally {
+                    relaunched.close()
+                }
+            }
         } finally {
+            j.service.close()
             j.done()
         }
     }

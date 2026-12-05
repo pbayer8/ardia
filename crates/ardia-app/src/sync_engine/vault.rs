@@ -1,3 +1,4 @@
+use super::drive::{Credentials, Drive, MEDIA_LIMIT};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,9 +14,6 @@ use crate::posix::clear_errno;
 pub const ICLOUD_SUFFIX: &str = ".icloud";
 pub const LEGACY_FOLDER_NAME: &str = "Netnyahoo Sync";
 pub const FOLDER_NAME: &str = "Ardia Sync";
-#[cfg(not(unix))]
-const NEW_FOLDER_UNSUPPORTED: &str =
-    "Making a new sync folder needs Ardia on macOS or Linux for now.";
 pub const MAX_SEALED_FILE_BYTES: usize = (1 << 30) + 4096;
 
 pub fn icloud_drive(home: &Path) -> PathBuf {
@@ -147,6 +145,7 @@ impl Drop for OpenFolder {
     }
 }
 
+#[cfg(unix)]
 fn replacement_folder(parent: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -207,12 +206,6 @@ fn rename_exclusive(from: &Path, to: &Path) -> Result<(), i32> {
     }
 }
 
-#[cfg(not(unix))]
-fn rename_exclusive(from: &Path, to: &Path) -> Result<(), i32> {
-    let _ = (from, to);
-    Err(libc::ENOTSUP)
-}
-
 #[cfg(test)]
 pub type BeforePlace = Box<dyn Fn(&Path)>;
 
@@ -249,11 +242,18 @@ impl Ubiquity for PlainFolders {
     fn start_download(&self, _path: &Path) {}
 }
 
+enum DriveRead {
+    Opened(String),
+    Deferred,
+    Damaged,
+}
+
 pub struct Vault {
     folder: PathBuf,
     keys: Arc<SyncKeys>,
     ubiquity: Arc<dyn Ubiquity>,
     sealed_limit: usize,
+    drive: Option<Drive>,
 }
 
 impl Vault {
@@ -263,7 +263,24 @@ impl Vault {
             keys,
             ubiquity,
             sealed_limit: MAX_SEALED_FILE_BYTES,
+            drive: None,
         }
+    }
+
+    pub(super) fn google_drive(keys: Arc<SyncKeys>, credentials: Arc<Credentials>) -> Self {
+        Self {
+            folder: PathBuf::new(),
+            keys,
+            ubiquity: Arc::new(PlainFolders),
+            sealed_limit: MEDIA_LIMIT,
+            drive: Some(Drive::new(credentials)),
+        }
+    }
+
+    pub(super) fn drive_chain_exists(&self) -> Option<Result<bool, super::drive::Problem>> {
+        self.drive
+            .as_ref()
+            .map(|drive| drive.state(self.keys.chain_tag()))
     }
 
     #[cfg(test)]
@@ -281,23 +298,72 @@ impl Vault {
     }
 
     pub fn chain_exists(&self) -> bool {
-        is_dir(&self.chain_path())
-    }
-
-    pub fn create_chain(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(self.chain_path())
-    }
-
-    pub fn status(&self) -> ChainStatus {
-        if !is_dir(&self.folder) {
-            ChainStatus::Unavailable
-        } else if self.chain_exists() {
-            ChainStatus::Ok
-        } else {
-            ChainStatus::Missing
+        if let Some(exists) = self.drive_chain_exists() {
+            return exists.unwrap_or(false);
+        }
+        match self.local_chain_state() {
+            Ok(exists) => exists,
+            Err(problem) => !missing(&problem),
         }
     }
 
+    pub fn local_chain_state(&self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            if !is_dir(&self.folder) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            Ok(is_dir(&self.chain_path()))
+        }
+        #[cfg(windows)]
+        {
+            let root = crate::plugins::beneath::Folder::open_read_only(&self.folder)?;
+            match root.folder_at(self.keys.chain_tag()) {
+                Ok(_) => Ok(true),
+                Err(problem) if missing(&problem) => Ok(false),
+                Err(problem) => Err(problem),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_chain(&self) -> std::io::Result<crate::plugins::beneath::Folder> {
+        crate::plugins::beneath::Folder::open_read_only(&self.folder)?
+            .folder_at(self.keys.chain_tag())
+    }
+
+    pub fn create_chain(&self) -> std::io::Result<()> {
+        if let Some(drive) = &self.drive {
+            return drive
+                .create_chain(self.keys.chain_tag())
+                .map_err(Into::into);
+        }
+        #[cfg(unix)]
+        return std::fs::create_dir_all(self.chain_path());
+        #[cfg(windows)]
+        return crate::plugins::beneath::Folder::open_read_only(&self.folder)?
+            .create_folder(self.keys.chain_tag());
+    }
+
+    pub fn status(&self) -> ChainStatus {
+        if let Some(exists) = self.drive_chain_exists() {
+            return match exists {
+                Ok(true) => ChainStatus::Ok,
+                Ok(false) => ChainStatus::Missing,
+                Err(_) => ChainStatus::Unavailable,
+            };
+        }
+        if !is_dir(&self.folder) {
+            return ChainStatus::Unavailable;
+        }
+        match self.local_chain_state() {
+            Ok(true) => ChainStatus::Ok,
+            Ok(false) => ChainStatus::Missing,
+            Err(_) => ChainStatus::Unavailable,
+        }
+    }
+
+    #[cfg(unix)]
     pub fn create_chain_in_new_folder(&self) -> Result<(), NewFolderError> {
         let parent = self
             .folder
@@ -339,9 +405,44 @@ impl Vault {
         self.create_chain_in_place()
     }
 
-    #[cfg(not(unix))]
-    fn create_chain_in_place(&self) -> Result<(), NewFolderError> {
-        Err(NewFolderError::Failed(NEW_FOLDER_UNSUPPORTED.to_owned()))
+    #[cfg(windows)]
+    pub fn create_chain_in_new_folder(&self) -> Result<(), NewFolderError> {
+        use crate::plugins::beneath::Folder;
+        use std::io::ErrorKind;
+        let failed = |e: std::io::Error| NewFolderError::Failed(e.to_string());
+        let Some((parent, name)) = self
+            .folder
+            .parent()
+            .zip(self.folder.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(NewFolderError::Failed("the sync folder has no name".into()));
+        };
+        std::fs::create_dir_all(parent).map_err(failed)?;
+        let parent = Folder::open_read_only(parent).map_err(failed)?;
+        let staging = format!(".ardia-vault-{}", uuid::Uuid::new_v4().simple());
+        let temp = parent.create_folder_new(&staging).map_err(failed)?;
+        let id = temp.identity().map_err(failed)?;
+        let tag = self.keys.chain_tag();
+        let made = temp.create_folder_new(tag).map(drop);
+        drop(temp);
+        let placed = made.and_then(|()| parent.move_entry(&staging, &parent, name, false));
+        if placed.is_err() {
+            if let Ok(temp) = parent.folder_at(&staging)
+                && temp.identity().ok() == Some(id)
+            {
+                let _ = temp.remove_folder(tag);
+            }
+            let _ = parent.remove_folder_if(&staging, |file| {
+                crate::plugins::beneath::file_identity(file).ok() == Some(id)
+            });
+        }
+        placed.map_err(|e| {
+            if e.kind() == ErrorKind::AlreadyExists {
+                NewFolderError::Exists
+            } else {
+                failed(e)
+            }
+        })
     }
 
     #[cfg(unix)]
@@ -390,7 +491,13 @@ impl Vault {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub fn delete_chain(&self) -> std::io::Result<()> {
+        if let Some(drive) = &self.drive {
+            return drive
+                .delete_chain(self.keys.chain_tag())
+                .map_err(Into::into);
+        }
         if !self.chain_exists() {
             return Ok(());
         }
@@ -401,6 +508,52 @@ impl Vault {
         .map_err(|problem| std::io::Error::other(problem.to_string()))?
     }
 
+    #[cfg(windows)]
+    pub fn delete_chain(&self) -> std::io::Result<()> {
+        use crate::plugins::beneath::{Folder, file_identity, is_staged_write};
+        if let Some(drive) = &self.drive {
+            return drive
+                .delete_chain(self.keys.chain_tag())
+                .map_err(Into::into);
+        }
+        let root = Folder::open_read_only(&self.folder)?;
+        let tag = self.keys.chain_tag();
+        let chain = match root.folder_at(tag) {
+            Ok(chain) => chain,
+            Err(error) if missing(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let identity = chain.identity()?;
+        for scope in chain.limited_names(20_001)? {
+            if !is_tag(&scope) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let folder = chain.folder_at(&scope)?;
+            let id = folder.identity()?;
+            for name in folder.limited_names(20_001)? {
+                let suffix = format!(".{}", vault::FILE_EXTENSION);
+                if is_staged_write(&name) {
+                    folder.delete_regular(&name)?;
+                    continue;
+                }
+                if !name.strip_suffix(&suffix).is_some_and(is_tag) {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                folder.delete_regular(&name)?;
+            }
+            drop(folder);
+            if !chain.remove_folder_if(&scope, |file| file_identity(file).ok() == Some(id))? {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+        drop(chain);
+        if !root.remove_folder_if(tag, |file| file_identity(file).ok() == Some(identity))? {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     pub fn write_with_id(
         &self,
         scope: &str,
@@ -413,6 +566,9 @@ impl Vault {
             .keys
             .seal(payload, &scope_tag, id)
             .map_err(|e| failed(e.code().to_owned()))?;
+        if let Some(drive) = &self.drive {
+            return self.write_to_drive(drive, &scope_tag, id, &sealed);
+        }
         let directory = self.scope_path(scope);
         if !self.chain_exists() {
             return Err(TransportError::ChainMissing);
@@ -462,11 +618,46 @@ impl Vault {
         }
     }
 
+    #[cfg(windows)]
+    pub fn write_with_id(
+        &self,
+        scope: &str,
+        payload: &[u8],
+        id: &str,
+    ) -> Result<(), TransportError> {
+        if !is_tag(id) {
+            return Err(TransportError::Failed("invalid vault record id".into()));
+        }
+        let tag = self.keys.scope_tag(scope);
+        let sealed = self
+            .keys
+            .seal(payload, &tag, id)
+            .map_err(|e| TransportError::Failed(e.code().into()))?;
+        if let Some(drive) = &self.drive {
+            return self.write_to_drive(drive, &tag, id, &sealed);
+        }
+        let chain = self.open_chain().map_err(|e| {
+            if missing(&e) {
+                TransportError::ChainMissing
+            } else {
+                TransportError::Failed(e.to_string())
+            }
+        })?;
+        chain
+            .create_folder(&tag)
+            .and_then(|_| chain.folder_at(&tag))
+            .and_then(|folder| folder.replace(&vault::file_name(id), &sealed))
+            .map_err(|e| TransportError::Failed(e.to_string()))
+    }
+
     pub fn read_scope(
         &self,
         scope: &str,
         known: &HashSet<String>,
     ) -> Result<Listing, TransportError> {
+        if let Some(drive) = &self.drive {
+            return self.read_drive(drive, scope, known);
+        }
         let mut listing = Listing::default();
         let directory = self.scope_path(scope);
         let opened = self.open_scope(scope).and_then(|folder| {
@@ -553,10 +744,83 @@ impl Vault {
         self.chain_checked(listing)
     }
 
+    fn read_drive(
+        &self,
+        drive: &Drive,
+        scope: &str,
+        known: &HashSet<String>,
+    ) -> Result<Listing, TransportError> {
+        let chain = self.keys.chain_tag();
+        if !drive.state(chain)? {
+            return Err(TransportError::ChainMissing);
+        }
+        let scope = self.keys.scope_tag(scope);
+        let mut listing = Listing::default();
+        let scope_key = format!("{chain}.{scope}");
+        drive.begin_read();
+        for (id, candidates) in drive.prioritize(&scope_key, drive.scope(chain, &scope)?) {
+            listing.present.push(id.clone());
+            if known.contains(&id) {
+                continue;
+            }
+            let age = candidates.iter().map(|row| row.age()).min().unwrap_or(0);
+            let result = if candidates.iter().all(|row| drive.rejected(row)) {
+                DriveRead::Damaged
+            } else {
+                match self.open_drive_copies(drive, &scope_key, candidates, &scope, &id)? {
+                    DriveRead::Damaged if drive.has_read_time() => self.open_drive_copies(
+                        drive,
+                        &scope_key,
+                        drive.candidates(chain, &scope, &id)?,
+                        &scope,
+                        &id,
+                    )?,
+                    result => result,
+                }
+            };
+            match result {
+                DriveRead::Opened(payload) => listing.files.push((id, payload)),
+                DriveRead::Deferred => listing.pending.push(id),
+                DriveRead::Damaged => listing.damaged.push((id, age)),
+            }
+        }
+        drive.finish_read(&scope_key);
+        Ok(listing)
+    }
+
+    fn open_drive_copies(
+        &self,
+        drive: &Drive,
+        scope_key: &str,
+        candidates: Vec<super::drive::Entry>,
+        scope: &str,
+        id: &str,
+    ) -> Result<DriveRead, TransportError> {
+        for row in candidates {
+            if drive.rejected(&row) {
+                continue;
+            }
+            if !drive.admit_read(scope_key, id, row.size) {
+                return Ok(DriveRead::Deferred);
+            }
+            if let Some(sealed) = drive.download(&row)?
+                && let Ok(payload) = self.keys.open(&sealed, scope, id)
+                && let Some(payload) = hide_legacy_passwords(&payload, &self.keys)
+            {
+                return Ok(DriveRead::Opened(payload));
+            }
+            drive.reject_copy(row);
+        }
+        Ok(DriveRead::Damaged)
+    }
+
     fn open_scope(&self, scope: &str) -> std::io::Result<crate::plugins::beneath::Folder> {
-        crate::plugins::beneath::Folder::open_chosen(&self.folder)?
-            .folder_at(self.keys.chain_tag())?
-            .folder_at(&self.keys.scope_tag(scope))
+        #[cfg(unix)]
+        let chain = crate::plugins::beneath::Folder::open_chosen(&self.folder)?
+            .folder_at(self.keys.chain_tag())?;
+        #[cfg(windows)]
+        let chain = self.open_chain()?;
+        chain.folder_at(&self.keys.scope_tag(scope))
     }
 
     fn chain_checked(&self, listing: Listing) -> Result<Listing, TransportError> {
@@ -567,7 +831,46 @@ impl Vault {
         }
     }
 
+    fn write_to_drive(
+        &self,
+        drive: &Drive,
+        scope_tag: &str,
+        id: &str,
+        sealed: &[u8],
+    ) -> Result<(), TransportError> {
+        let chain = self.keys.chain_tag();
+        if !drive.state(chain)? {
+            return Err(TransportError::ChainMissing);
+        }
+        drive
+            .write(chain, scope_tag, id, sealed)
+            .map_err(Into::into)
+    }
+
+    fn remove_from_drive(
+        &self,
+        drive: &Drive,
+        scope: &str,
+        ids: &[String],
+    ) -> Result<(), TransportError> {
+        let chain = self.keys.chain_tag();
+        let scope = self.keys.scope_tag(scope);
+        let covered: HashSet<_> = ids.iter().map(String::as_str).collect();
+        for (id, copies) in drive.scope(chain, &scope)? {
+            if covered.contains(id.as_str()) {
+                for row in copies {
+                    drive.delete(&row)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     pub fn remove_files(&self, scope: &str, ids: &[String]) -> Result<(), TransportError> {
+        if let Some(drive) = &self.drive {
+            return self.remove_from_drive(drive, scope, ids);
+        }
         let directory = self.scope_path(scope);
         let mut first: Option<String> = None;
         for id in ids {
@@ -597,9 +900,34 @@ impl Vault {
         }
         first.map_or(Ok(()), |problem| Err(TransportError::Failed(problem)))
     }
+    #[cfg(windows)]
+    pub fn remove_files(&self, scope: &str, ids: &[String]) -> Result<(), TransportError> {
+        if let Some(drive) = &self.drive {
+            return self.remove_from_drive(drive, scope, ids);
+        }
+        let folder = match self.open_scope(scope) {
+            Ok(folder) => folder,
+            Err(e) if missing(&e) => return Ok(()),
+            Err(e) => return Err(TransportError::Failed(e.to_string())),
+        };
+        for id in ids.iter().filter(|id| is_tag(id)) {
+            folder
+                .delete_regular(&vault::file_name(id))
+                .map_err(|e| TransportError::Failed(e.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 impl Transport for Vault {
+    fn max_payload_bytes(&self) -> Option<usize> {
+        self.drive.as_ref().map(|_| MEDIA_LIMIT - 4096)
+    }
+
+    fn count_oversized(&self, count: u64) {
+        ardia_telemetry::counts::add("sync_drive_oversized_records", count);
+    }
+
     fn write(&self, scope: &str, payload: &str) -> Result<String, TransportError> {
         let id = ardia_state::sync_engine::sync_core::new_file_id()
             .map_err(|e| TransportError::Failed(e.code().to_owned()))?;
@@ -832,4 +1160,35 @@ pub fn file_age_ms(path: &Path) -> i64 {
 
 pub fn clock_now() -> i64 {
     now_ms()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn desktop_folder_creates_and_uses_a_vault_without_replacing_an_existing_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Vault");
+    let vault = Vault::new(
+        &path,
+        Arc::new(SyncKeys::new(&[9; 32])),
+        Arc::new(PlainFolders),
+    );
+    vault.create_chain_in_new_folder().unwrap();
+    assert!(matches!(
+        vault.create_chain_in_new_folder(),
+        Err(NewFolderError::Exists)
+    ));
+    let id = ardia_state::sync_engine::sync_core::new_file_id().unwrap();
+    vault
+        .write_with_id("personal", br#"{"records":[]}"#, &id)
+        .unwrap();
+    assert!(
+        vault
+            .write_with_id("personal", b"{}", "../outside")
+            .is_err()
+    );
+    let listing = vault.read_scope("personal", &HashSet::new()).unwrap();
+    assert_eq!(listing.files.len(), 1);
+    assert_eq!(listing.files[0].0, id);
+    vault.delete_chain().unwrap();
+    assert!(!vault.chain_exists());
 }

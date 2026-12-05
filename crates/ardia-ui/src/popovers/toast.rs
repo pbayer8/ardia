@@ -1,27 +1,45 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::scale::px;
-use ardia_state::windows::{Toast, ToastKind};
+use ardia_state::windows::{BrowserWindow, Toast, ToastKind};
+use ardia_state::{BrowserState, TabId};
+use ardia_theme::layout::panel;
 use gpui::{
-    AnyElement, App, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*,
+    AnyElement, App, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, canvas, div,
+    prelude::*,
 };
-
-use std::time::Duration;
-
-use gpui::{Animation, AnimationExt};
 
 use crate::msg::Msg;
-use crate::primitives::icons::Icon;
+use crate::popovers::toast_motion::{self, IconMotion, Pose};
+use crate::primitives::a11y::Accessible;
+use crate::primitives::icons::{Icon, IconElement, symbol_icon};
 use crate::primitives::sheets::{
-    TOAST_FADE_IN, TOAST_FADE_OUT, chip_button, chip_button_focusable,
-    toast_card_lines as sheet_toast,
+    TOAST_ICON, TOAST_ICON_BOX, chip_button, chip_button_focusable, toast_capsule,
+    toast_card_lines as sheet_toast, toast_glyph,
 };
+use crate::primitives::tokens::{Curve, duration, toast_layout};
+use crate::sidebar::motion_clock;
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
+use crate::window::page_overlays::window_colors;
 
 pub const TOAST_MS: i64 = 2_600;
 pub const TOAST_ACTION_MS: i64 = 4_000;
-pub const BOTTOM: f32 = 24.0;
+pub const NEW_TAB_ACTION: &str = ardia_state::windows::NEW_TAB_TOAST_ACTION;
+pub const NEW_TAB_TITLE: &str = "New Tab Created";
+pub const NEW_TAB_LABEL: &str = "New tab opened. Go to the new tab.";
+pub const NEW_TAB_ICON: &str = "plus.square.on.square";
+pub const NEW_TAB_MS: i64 = 3_500;
+pub const COPIED_ICON: &str = "checkmark.circle.fill";
+pub const PRESSED_OPACITY: f32 = 0.7;
+pub const STACK_SLIDE: Duration = duration::BASE;
+pub const CAPSULE_MAX_CHARS: usize = 44;
+pub const CAPSULE_CHAR_WIDTH: f32 = 8.45;
+pub const TOAST_PRESS_GROUP: &str = crate::primitives::sheets::TOAST_PRESS_GROUP;
 pub const REVEAL_ACTION: &str = "reveal:";
 pub const SHOW_SYNCED_TAB: &str = "showSyncedTab:";
 pub const OPEN_SETTINGS_ACTION: &str = "openSettings";
@@ -96,7 +114,7 @@ fn action_title(toast: &Toast, action: &str) -> &'static str {
 
 static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
 
-pub const UNDO_CLEAR_ACTION: &str = "undoClearTabs";
+pub const UNDO_CLEAR_ACTION: &str = ardia_state::windows::UNDO_CLEAR_TOAST_ACTION;
 
 pub const CONFIG_PROBLEMS_ACTION: &str = "configProblems.dismiss";
 
@@ -125,25 +143,108 @@ pub fn undo_still_possible(
     true
 }
 
+pub fn forget_withdrawn(state: &BrowserState) {
+    forget_withdrawn_unless(|id| {
+        state
+            .windows
+            .values()
+            .any(|window| window.chrome.toasts.iter().any(|toast| toast.id == id))
+    });
+}
+
+fn forget_withdrawn_unless(queued: impl Fn(u64) -> bool) {
+    WITHDRAWN.with(|withdrawn| withdrawn.borrow_mut().retain(|id| queued(*id)));
+}
+
 pub fn still_shown(
     state: &ardia_state::BrowserState,
     window: &ardia_state::WindowId,
     toast: &Toast,
 ) -> bool {
-    if toast.kind != ToastKind::Undo {
+    let opened = opened_tab(toast);
+    if toast.kind != ToastKind::Undo && opened.is_none() {
         return true;
     }
     if WITHDRAWN.with(|w| w.borrow().contains(&toast.id)) {
         return false;
     }
-    let possible = toast
-        .action
-        .as_deref()
-        .is_none_or(|action| undo_still_possible(state, window, action));
+    let possible = match opened {
+        Some(tab) => tab_still_behind(state, window, tab),
+        None => toast
+            .action
+            .as_deref()
+            .is_none_or(|action| undo_still_possible(state, window, action)),
+    };
     if !possible {
         WITHDRAWN.with(|w| w.borrow_mut().insert(toast.id));
     }
     possible
+}
+
+fn tab_still_behind(state: &BrowserState, window: &ardia_state::WindowId, tab: &str) -> bool {
+    state.tab(tab).is_some_and(|t| &t.window_id == window)
+        && state
+            .active_tab(window.as_str())
+            .is_none_or(|active| active.id.as_str() != tab)
+}
+
+pub fn shown_toasts<'a>(
+    state: &'a BrowserState,
+    window: &'a BrowserWindow,
+) -> impl Iterator<Item = &'a Toast> + 'a {
+    window
+        .chrome
+        .toasts
+        .iter()
+        .filter(move |toast| still_shown(state, &window.id, toast))
+}
+
+pub fn note_stacked_arrivals(live: &[u64], seen: &mut std::collections::HashSet<u64>) -> usize {
+    let mut showing = live.iter().any(|id| seen.contains(id));
+    let mut stacked = 0;
+    for id in live {
+        if seen.insert(*id) && showing {
+            stacked += 1;
+        }
+        showing = true;
+    }
+    stacked
+}
+
+pub fn opened_tab(toast: &Toast) -> Option<&str> {
+    toast
+        .action
+        .as_deref()?
+        .strip_prefix(NEW_TAB_ACTION)
+        .filter(|tab| !tab.is_empty())
+}
+
+pub fn new_tab_toast(tab: &TabId, now: i64) -> Toast {
+    let mut shown = toast(
+        NEW_TAB_TITLE,
+        ToastKind::Info,
+        Some(&format!("{NEW_TAB_ACTION}{tab}")),
+        now,
+    );
+    shown.icon = Some(NEW_TAB_ICON.to_owned());
+    shown.expires_at = Some(now + NEW_TAB_MS);
+    shown
+}
+
+pub fn copied(message: impl Into<String>, now: i64) -> Toast {
+    let mut shown = toast(message, ToastKind::Info, None, now);
+    shown.icon = Some(COPIED_ICON.to_owned());
+    shown
+}
+
+pub fn icon_motion(toast: &Toast) -> Option<IconMotion> {
+    if opened_tab(toast).is_some() {
+        Some(IconMotion::NewTab)
+    } else if toast.icon.as_deref() == Some(COPIED_ICON) {
+        Some(IconMotion::Copied)
+    } else {
+        None
+    }
 }
 
 pub fn next_toast_id() -> u64 {
@@ -168,15 +269,17 @@ pub fn toast(message: impl Into<String>, kind: ToastKind, action: Option<&str>, 
     }
 }
 
-fn toast_icon(toast: &Toast) -> Option<Icon> {
+fn toast_icon(toast: &Toast) -> Option<(SharedString, Icon)> {
     if let Some(symbol) = toast.icon.as_deref() {
-        return Icon::from_symbol(symbol);
+        return Icon::from_symbol(symbol)
+            .map(|glyph| (SharedString::from(symbol.to_owned()), glyph));
     }
-    match toast.kind {
-        ToastKind::Undo => Some(Icon::Download),
-        ToastKind::Error => Some(Icon::Warning),
-        _ => None,
-    }
+    let glyph = match toast.kind {
+        ToastKind::Undo => Icon::Download,
+        ToastKind::Error => Icon::Warning,
+        ToastKind::Info => return None,
+    };
+    Some((SharedString::from(glyph.symbol_name()), glyph))
 }
 
 const BUSY_TAB_TITLE_LINES: usize = 2;
@@ -185,7 +288,7 @@ const BUSY_TAB_TITLE_LINES: usize = 2;
 pub struct ToastHold {
     pub hovered: Option<u64>,
     pub focused: Option<u64>,
-    pub restarted: Option<(u64, i64)>,
+    restarts: [Option<(u64, i64)>; ardia_state::windows::MAX_TOASTS],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,18 +307,48 @@ impl ToastHold {
     }
 
     pub fn deadline(&self, toast: &Toast) -> Option<i64> {
-        let expires = toast.expires_at?;
+        self.deadline_late(toast, 0)
+    }
+
+    pub fn deadline_late(&self, toast: &Toast, late: i64) -> Option<i64> {
+        let expires = toast.expires_at? + late;
         if self.holds(toast) {
             return None;
         }
-        match self.restarted {
-            Some((id, at)) if id == toast.id => Some(at + (expires - toast.created_at).max(0)),
-            _ => Some(expires),
+        match self.restarted(toast.id) {
+            Some(at) => Some(at + (expires - toast.created_at - late).max(0)),
+            None => Some(expires),
+        }
+    }
+
+    pub fn restarted(&self, id: u64) -> Option<i64> {
+        self.restarts
+            .iter()
+            .flatten()
+            .find(|(restarted, _)| *restarted == id)
+            .map(|(_, at)| *at)
+    }
+
+    fn restart(&mut self, id: u64, at: i64) {
+        let slot = self
+            .restarts
+            .iter()
+            .position(|slot| slot.is_some_and(|(restarted, _)| restarted == id))
+            .or_else(|| self.restarts.iter().position(Option::is_none))
+            .or_else(|| {
+                self.restarts
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.map_or(i64::MIN, |(_, at)| at))
+                    .map(|(index, _)| index)
+            });
+        if let Some(slot) = slot {
+            self.restarts[slot] = Some((id, at));
         }
     }
 
     pub fn press(&mut self, id: u64, by: HoldBy, held: bool, now: i64) {
-        let was = self.holds_id(id);
+        let before = [self.hovered, self.focused];
         let slot = match by {
             HoldBy::Pointer => &mut self.hovered,
             HoldBy::Focus => &mut self.focused,
@@ -225,8 +358,10 @@ impl ToastHold {
         } else if *slot == Some(id) {
             *slot = None;
         }
-        if was && !self.holds_id(id) {
-            self.restarted = Some((id, now));
+        for released in before.into_iter().flatten() {
+            if !self.holds_id(released) {
+                self.restart(released, now);
+            }
         }
     }
 
@@ -237,14 +372,37 @@ impl ToastHold {
         if self.focused.is_some_and(|id| !alive(id)) {
             self.focused = None;
         }
+        for slot in &mut self.restarts {
+            if slot.is_some_and(|(id, _)| !alive(id)) {
+                *slot = None;
+            }
+        }
     }
 }
 
-pub fn holds_on_hover(toast: &Toast) -> bool {
+pub fn focus_owner<'a>(
+    shown: impl IntoIterator<Item = &'a Toast>,
+    hold: &ToastHold,
+) -> Option<u64> {
+    let two_buttons: Vec<u64> = shown
+        .into_iter()
+        .filter(|toast| has_two_buttons(toast))
+        .map(|toast| toast.id)
+        .collect();
+    hold.focused
+        .filter(|focused| two_buttons.contains(focused))
+        .or_else(|| two_buttons.last().copied())
+}
+
+pub fn has_two_buttons(toast: &Toast) -> bool {
     toast
         .action
         .as_deref()
         .is_some_and(|action| toast_buttons(action).len() > 1)
+}
+
+pub fn holds_on_hover(toast: &Toast) -> bool {
+    has_two_buttons(toast) || opened_tab(toast).is_some()
 }
 
 pub fn title_lines(toast: &Toast) -> Option<usize> {
@@ -258,39 +416,77 @@ pub fn title_lines(toast: &Toast) -> Option<usize> {
     }
 }
 
-pub fn toast_opacity_now(toast: &Toast, hold: &ToastHold, now: i64, entered: bool) -> f32 {
-    let fade_in = TOAST_FADE_IN.0.as_secs_f32() * 1000.0;
-    let fade_out = fade_out_ms();
-    let since = (now - toast.created_at).max(0) as f32;
-    let entering = if entered {
-        1.0
+pub fn toast_pose_now(
+    toast: &Toast,
+    hold: &ToastHold,
+    now: i64,
+    still: bool,
+    leave_start: Option<i64>,
+) -> Pose {
+    toast_pose_late(toast, 0, hold, now, still, leave_start)
+}
+
+pub fn toast_pose_late(
+    toast: &Toast,
+    late: i64,
+    hold: &ToastHold,
+    now: i64,
+    still: bool,
+    leave_start: Option<i64>,
+) -> Pose {
+    let age = (now - toast.created_at - late).max(0) as f32;
+    let arriving = if still {
+        Pose::REST
     } else {
-        TOAST_FADE_IN.1.ease(since / fade_in)
+        toast_motion::arrive(age)
     };
-    let leaving = match hold.deadline(toast) {
-        Some(deadline) => 1.0 - TOAST_FADE_OUT.1.ease((now - deadline) as f32 / fade_out),
-        None => 1.0,
+    let gone = Pose {
+        opacity: 0.0,
+        dy: 0.0,
     };
-    entering.min(leaving).clamp(0.0, 1.0)
+    let leaving = match (leave_start, hold.deadline_late(toast, late)) {
+        (_, Some(deadline)) if still && now >= deadline => gone,
+        (Some(_), _) if still => gone,
+        (Some(start), _) => toast_motion::leave((now - start) as f32),
+        _ => Pose::REST,
+    };
+    Pose {
+        opacity: arriving.opacity.min(leaving.opacity).clamp(0.0, 1.0),
+        dy: arriving.dy + leaving.dy,
+    }
 }
 
-pub fn fade_out_ms() -> f32 {
-    TOAST_FADE_OUT.0.as_secs_f32() * 1000.0
+pub fn toast_opacity_now(
+    toast: &Toast,
+    hold: &ToastHold,
+    now: i64,
+    leave_start: Option<i64>,
+) -> f32 {
+    toast_pose_now(toast, hold, now, false, leave_start).opacity
 }
 
-pub fn toast_opacity(elapsed_ms: f32, total_ms: f32) -> f32 {
-    let fade_in = TOAST_FADE_IN.0.as_secs_f32() * 1000.0;
-    let fade_out = TOAST_FADE_OUT.0.as_secs_f32() * 1000.0;
-    let entering = TOAST_FADE_IN.1.ease(elapsed_ms / fade_in);
-    let leaving = 1.0 - TOAST_FADE_OUT.1.ease((elapsed_ms - total_ms) / fade_out);
-    entering.min(leaving).clamp(0.0, 1.0)
+pub fn toast_moving(toast: &Toast, now: i64, leave_start: Option<i64>) -> bool {
+    toast_moving_late(toast, 0, now, leave_start)
 }
 
-fn toast_card(c: &Chrome, toast: &Toast, room: f32) -> AnyElement {
+pub fn toast_moving_late(toast: &Toast, late: i64, now: i64, leave_start: Option<i64>) -> bool {
+    let age = (now - toast.created_at - late) as f32;
+    age < toast_motion::ARRIVE_MS
+        || icon_motion(toast).is_some_and(|motion| motion.running(age))
+        || leave_start.is_some_and(|start| now < start + toast_motion::LEAVE_MS)
+}
+
+pub fn motion_span_ms(toast: &Toast) -> i64 {
+    let arrive = toast_motion::ARRIVE_MS as i64;
+    icon_motion(toast).map_or(arrive, |motion| (motion.settled_ms() as i64).max(arrive))
+}
+
+fn chips(c: &Chrome, toast: &Toast, focusable: bool) -> Vec<AnyElement> {
     let p = *c.p;
     let buttons: Vec<(&'static str, String)> = toast
         .action
         .clone()
+        .filter(|_| opened_tab(toast).is_none())
         .map(|action| {
             let pair = toast_buttons(&action);
             if pair.is_empty() {
@@ -301,7 +497,7 @@ fn toast_card(c: &Chrome, toast: &Toast, room: f32) -> AnyElement {
         })
         .unwrap_or_default();
     let two_buttons = buttons.len() > 1;
-    let actions: Vec<AnyElement> = buttons
+    buttons
         .into_iter()
         .enumerate()
         .map(|(index, (title, action))| {
@@ -325,7 +521,7 @@ fn toast_card(c: &Chrome, toast: &Toast, room: f32) -> AnyElement {
             };
             let focus = c
                 .toast_focus
-                .filter(|_| two_buttons)
+                .filter(|_| two_buttons && focusable)
                 .and_then(|f| f.get(index));
             let chip = match focus {
                 Some(handle) => chip_button_focusable(
@@ -350,21 +546,167 @@ fn toast_card(c: &Chrome, toast: &Toast, room: f32) -> AnyElement {
                 .child(chip)
                 .into_any_element()
         })
-        .collect();
+        .collect()
+}
+
+pub fn icon_age(toast: &Toast, now: i64) -> Duration {
+    Duration::from_millis((now - toast.created_at).max(0) as u64)
+}
+
+pub fn capsule_chars(room: Option<f32>) -> usize {
+    let text = crate::primitives::sheets::toast_width(room, false)
+        - toast_layout::CAPSULE_ICON_INSET
+        - TOAST_ICON_BOX
+        - toast_layout::CAPSULE_GAP
+        - toast_layout::CAPSULE_PAD;
+    ((text / CAPSULE_CHAR_WIDTH).floor().max(0.0) as usize).min(CAPSULE_MAX_CHARS)
+}
+
+pub fn fits_capsule(toast: &Toast, room: Option<f32>) -> bool {
+    toast.kind != ToastKind::Error
+        && !toast.message.contains('\n')
+        && toast.message.chars().count() <= capsule_chars(room)
+        && toast
+            .action
+            .as_deref()
+            .is_none_or(|_| opened_tab(toast).is_some())
+}
+
+fn toast_glyph_of(
+    c: &Chrome,
+    toast: &Toast,
+    late: i64,
+    still: bool,
+    now: i64,
+) -> Option<AnyElement> {
+    let (symbol, fallback) = toast_icon(toast)?;
+    let color = c.p.icon;
+    let age = (now - toast.created_at - late).max(0) as f32;
+    let motion = icon_motion(toast).filter(|motion| !still && motion.running(age));
+    Some(toast_icon_frame(
+        symbol,
+        fallback,
+        color,
+        motion.map(|motion| (motion, age)),
+    ))
+}
+
+pub fn toast_icon_frame(
+    symbol: SharedString,
+    fallback: Icon,
+    color: Hsla,
+    motion: Option<(IconMotion, f32)>,
+) -> AnyElement {
+    let Some((motion, age)) = motion else {
+        return glyph_layer(symbol, fallback, color).into_any_element();
+    };
+    let layers = match motion {
+        IconMotion::Copied => copied_layers(symbol, fallback, color, age),
+        IconMotion::NewTab => new_tab_layers(symbol, fallback, color, age),
+    };
+    div()
+        .relative()
+        .flex_none()
+        .size(px(TOAST_ICON_BOX))
+        .children(layers)
+        .into_any_element()
+}
+
+fn glyph_layer(symbol: SharedString, fallback: Icon, color: Hsla) -> gpui::Div {
+    toast_glyph(symbol_icon(symbol, fallback, TOAST_ICON, color))
+}
+
+fn layer(glyph: IconElement) -> AnyElement {
+    toast_glyph(glyph)
+        .absolute()
+        .left_0()
+        .top_0()
+        .into_any_element()
+}
+
+fn burst(paint: impl Fn(&mut Window, &toast_motion::Canvas) + 'static) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint(
+                window,
+                &toast_motion::Canvas::new(bounds, TOAST_ICON, TOAST_ICON_BOX),
+            )
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+fn copied_layers(symbol: SharedString, fallback: Icon, color: Hsla, age: f32) -> Vec<AnyElement> {
+    let frame = toast_motion::copied_frame(age);
+    let glyph = symbol_icon(symbol, fallback, TOAST_ICON, color);
+    let glyph = if frame.check >= 1.0 {
+        glyph
+    } else {
+        glyph
+            .over_glyph(toast_motion::COPIED_DISC)
+            .in_pieces(Rc::new(move |placed| {
+                toast_motion::copied_pieces(placed, frame)
+            }))
+    };
+    vec![
+        layer(glyph),
+        burst(move |window, drawn| toast_motion::paint_copied_dots(window, drawn, age, color)),
+    ]
+}
+
+fn new_tab_layers(symbol: SharedString, fallback: Icon, color: Hsla, age: f32) -> Vec<AnyElement> {
+    let frame = toast_motion::new_tab_frame(age);
+    let glyph = symbol_icon(symbol, fallback, TOAST_ICON, color);
+    let glyph = if frame.badge >= 1.0 {
+        glyph
+    } else {
+        glyph.in_pieces(Rc::new(move |placed| {
+            toast_motion::new_tab_pieces(placed, frame)
+        }))
+    };
+    vec![
+        layer(glyph),
+        burst(move |window, drawn| {
+            toast_motion::paint_new_tab_sparkles(
+                window,
+                drawn,
+                age,
+                color,
+                toast_motion::NEW_TAB_SPARKLE_AT,
+            )
+        }),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardMotion {
+    late: i64,
+    now: i64,
+    still: bool,
+    leave_start: Option<i64>,
+}
+
+fn toast_card(
+    c: &Chrome,
+    toast: &Toast,
+    room: f32,
+    focusable: bool,
+    motion: CardMotion,
+) -> AnyElement {
+    let CardMotion {
+        late,
+        now,
+        still,
+        leave_start,
+    } = motion;
+    let p = *c.p;
+    let actions = chips(c, toast, focusable);
     let hold = c.ui.toast_hold;
-    let now = ardia_state::store::now_ms();
-    let end = hold
-        .deadline(toast)
-        .map_or(now + TOAST_ACTION_MS, |deadline| {
-            deadline + fade_out_ms() as i64
-        });
-    let remaining = (end - now).max(1) as f32;
-    let restart = hold
-        .restarted
-        .filter(|(id, _)| *id == toast.id)
-        .map_or(0, |(_, at)| at);
-    let held = hold.holds(toast);
-    let hoverable = holds_on_hover(toast);
+    let pose = toast_pose_late(toast, late, &hold, now, still, leave_start);
+    let hoverable = holds_on_hover(toast) && leave_start.is_none();
     let lines = title_lines(toast);
     let (title, detail) = match toast.message.split_once('\n') {
         Some((title, detail)) => (
@@ -374,52 +716,317 @@ fn toast_card(c: &Chrome, toast: &Toast, room: f32) -> AnyElement {
         None => (toast.message.clone(), None),
     };
     let id = toast.id;
+    let glyph = toast_glyph_of(c, toast, late, still, now);
+    let opened = opened_tab(toast).map(str::to_owned);
+    let pressed_hover = window_colors(c.look.dark).notice_hover;
+    let card = if fits_capsule(toast, Some(room)) {
+        toast_capsule(
+            &p,
+            SharedString::from(title),
+            glyph,
+            Some(room),
+            opened.as_ref().map(|_| pressed_hover),
+        )
+    } else {
+        sheet_toast(
+            &p,
+            SharedString::from(title),
+            detail,
+            glyph,
+            Some(room),
+            actions,
+            lines,
+        )
+    };
     let emit = c.emit.clone();
-    let shown = toast.clone();
-    sheet_toast(
-        &p,
-        SharedString::from(title),
-        detail,
-        toast_icon(toast),
-        Some(room),
-        actions,
-        lines,
-    )
-    .id(SharedString::from(format!("toast:{id}")))
-    .debug_selector(|| "toast".into())
-    .occlude()
-    .when(hoverable, |card| {
-        card.on_hover(move |hovered, window, cx| {
-            emit.send(
-                Msg::ToastHeld {
-                    id,
-                    by: HoldBy::Pointer,
-                    held: *hovered,
-                },
-                window,
-                cx,
-            )
+    card.id(SharedString::from(format!("toast:{id}")))
+        .debug_selector(|| "toast".into())
+        .occlude()
+        .when(hoverable, |card| {
+            card.on_hover(move |hovered, window, cx| {
+                emit.send(
+                    Msg::ToastHeld {
+                        id,
+                        by: HoldBy::Pointer,
+                        held: *hovered,
+                    },
+                    window,
+                    cx,
+                )
+            })
         })
-    })
-    .with_animation(
-        SharedString::from(format!("toast-fade:{id}:{restart}:{held}")),
-        Animation::new(Duration::from_secs_f32(remaining / 1000.0)),
-        move |card, delta| {
-            let now = ardia_state::store::now_ms();
-            let entered = delta >= 1.0 && now < end - fade_out_ms() as i64;
-            card.opacity(toast_opacity_now(&shown, &hold, now, entered))
-        },
-    )
-    .into_any_element()
+        .when_some(opened, |card, tab| {
+            let command = SharedString::from(format!("{NEW_TAB_ACTION}{tab}"));
+            card.a11y_button(NEW_TAB_LABEL)
+                .debug_selector(|| "new-tab-toast".into())
+                .cursor_pointer()
+                .group(TOAST_PRESS_GROUP)
+                .active(|style| style.opacity(PRESSED_OPACITY))
+                .on_click(c.emit.click(Msg::ToastAction { id, command }))
+        })
+        .opacity(pose.opacity)
+        .top(px(pose.dy))
+        .into_any_element()
 }
 
-pub fn toasts(c: &Chrome, page: Rect) -> Option<AnyElement> {
-    let shown = c
-        .window
-        .chrome
-        .toasts
-        .back()
-        .filter(|toast| still_shown(c.state, &c.window.id, toast))?;
+thread_local! {
+    static HEIGHTS: RefCell<HashMap<u64, f32>> = RefCell::new(HashMap::new());
+}
+
+fn measured_height(id: u64) -> Option<f32> {
+    HEIGHTS.with(|heights| heights.borrow().get(&id).copied())
+}
+
+fn measure(id: u64) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            let height = crate::scale::points(bounds.size.height);
+            HEIGHTS.with(|heights| {
+                heights.borrow_mut().insert(id, height);
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shift {
+    from: f32,
+    at: Instant,
+}
+
+impl Shift {
+    fn offset(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.at).as_secs_f32() / STACK_SLIDE.as_secs_f32();
+        self.from * (1.0 - Curve::Enter.ease(t))
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        now < self.at + STACK_SLIDE
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ToastStack {
+    shown: Vec<u64>,
+    shifts: HashMap<u64, Shift>,
+    clocks: HashMap<u64, MotionClock>,
+    leaving: HashMap<u64, Leave>,
+    frame_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Leave {
+    started: i64,
+    created_at: i64,
+    deadline: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MotionClock {
+    created_at: i64,
+    painted_at: i64,
+    age: i64,
+}
+
+pub const MAX_FRAME_STEP_MS: i64 = 34;
+
+impl ToastStack {
+    pub fn note_painted(&mut self, shown: &[&Toast], now_ms: i64, still: bool) -> Vec<u64> {
+        self.frame_ms = now_ms;
+        self.clocks.retain(|id, clock| {
+            shown
+                .iter()
+                .any(|toast| toast.id == *id && toast.created_at == clock.created_at)
+        });
+        self.leaving.retain(|id, leave| {
+            shown
+                .iter()
+                .any(|toast| toast.id == *id && toast.created_at == leave.created_at)
+        });
+        let mut fresh = Vec::new();
+        for toast in shown {
+            match self.clocks.get_mut(&toast.id) {
+                Some(clock) => {
+                    let step = (now_ms - clock.painted_at).max(0);
+                    let paced = !still && clock.age < motion_span_ms(toast);
+                    clock.age += if paced {
+                        step.min(MAX_FRAME_STEP_MS)
+                    } else {
+                        step
+                    };
+                    clock.painted_at = now_ms;
+                }
+                None => {
+                    self.clocks.insert(
+                        toast.id,
+                        MotionClock {
+                            created_at: toast.created_at,
+                            painted_at: now_ms,
+                            age: 0,
+                        },
+                    );
+                    fresh.push(toast.id);
+                }
+            }
+        }
+        fresh
+    }
+
+    pub fn frame_ms(&self) -> i64 {
+        self.frame_ms
+    }
+
+    pub fn start_leaving(&mut self, toast: &Toast, deadline: i64, now_ms: i64) {
+        self.leaving.insert(
+            toast.id,
+            Leave {
+                started: now_ms,
+                created_at: toast.created_at,
+                deadline,
+            },
+        );
+    }
+
+    pub fn painted(&self, toast: &Toast) -> bool {
+        self.clocks
+            .get(&toast.id)
+            .is_some_and(|clock| clock.created_at == toast.created_at)
+    }
+
+    pub fn stop_leaving(&mut self, id: u64) {
+        self.leaving.remove(&id);
+    }
+
+    pub fn leaving_since(&self, id: u64) -> Option<i64> {
+        self.leaving.get(&id).map(|leave| leave.started)
+    }
+
+    pub fn lateness(&self, toast: &Toast) -> i64 {
+        self.clocks
+            .get(&toast.id)
+            .filter(|clock| clock.created_at == toast.created_at)
+            .map_or(0, |clock| {
+                (clock.painted_at - clock.age - toast.created_at).max(0)
+            })
+    }
+
+    pub fn leaving_still_matches(&self, toast: &Toast, deadline: Option<i64>) -> bool {
+        self.leaving.get(&toast.id).is_some_and(|leave| {
+            leave.created_at == toast.created_at && Some(leave.deadline) == deadline
+        })
+    }
+
+    pub fn leave_still_due(&self, toast: &Toast, hold: &ToastHold) -> bool {
+        self.leaving_still_matches(toast, hold.deadline(&self.as_shown(toast)))
+    }
+
+    pub fn leave_start_for(&self, toast: &Toast, hold: &ToastHold) -> Option<i64> {
+        self.leaving_since(toast.id)
+            .filter(|_| self.leave_still_due(toast, hold))
+    }
+
+    pub fn finished_leaving(&self, shown: &[&Toast], hold: &ToastHold, now_ms: i64) -> Vec<u64> {
+        shown
+            .iter()
+            .filter(|toast| {
+                self.leave_still_due(toast, hold)
+                    && self
+                        .leaving_since(toast.id)
+                        .is_some_and(|start| now_ms >= start + toast_motion::LEAVE_MS)
+            })
+            .map(|toast| toast.id)
+            .collect()
+    }
+
+    pub fn as_shown(&self, toast: &Toast) -> Toast {
+        let late = self.lateness(toast);
+        Toast {
+            created_at: toast.created_at + late,
+            expires_at: toast.expires_at.map(|expires| expires + late),
+            ..toast.clone()
+        }
+    }
+
+    pub fn moving(&self, shown: &[&Toast], now_ms: i64, still: bool, sliding: bool) -> bool {
+        !still
+            && (sliding
+                || shown.iter().any(|toast| {
+                    toast_moving_late(
+                        toast,
+                        self.lateness(toast),
+                        now_ms,
+                        self.leaving_since(toast.id),
+                    )
+                }))
+    }
+
+    pub fn sync(&mut self, ids: &[u64], still: bool, now: Instant) -> bool {
+        let moving = self.sync_with(ids, still, now, measured_height);
+        HEIGHTS.with(|heights| heights.borrow_mut().retain(|id, _| ids.contains(id)));
+        moving
+    }
+
+    pub fn sync_with(
+        &mut self,
+        ids: &[u64],
+        still: bool,
+        now: Instant,
+        height: impl Fn(u64) -> Option<f32>,
+    ) -> bool {
+        if ids != self.shown.as_slice() {
+            let mut lift = 0.0;
+            let mut lifts = Vec::new();
+            for id in &self.shown {
+                if ids.contains(id) {
+                    if lift > 0.0 {
+                        lifts.push((*id, lift));
+                    }
+                } else {
+                    lift += height(*id).map_or(0.0, |h| h + toast_layout::STACK_GAP);
+                }
+            }
+            if !still {
+                for (id, lift) in lifts {
+                    let from = self.offset(id, now) + lift;
+                    self.shifts.insert(id, Shift { from, at: now });
+                }
+                let sliding = ids
+                    .iter()
+                    .rev()
+                    .find(|id| self.shown.contains(id))
+                    .and_then(|id| self.shifts.get(id))
+                    .filter(|shift| shift.running(now))
+                    .copied();
+                if let Some(shift) = sliding {
+                    for id in ids.iter().filter(|id| !self.shown.contains(id)) {
+                        self.shifts.insert(*id, shift);
+                    }
+                }
+            }
+            self.shown = ids.to_vec();
+        }
+        self.shifts
+            .retain(|id, shift| ids.contains(id) && shift.running(now) && !still);
+        !self.shifts.is_empty()
+    }
+
+    pub fn offset(&self, id: u64, now: Instant) -> f32 {
+        self.shifts.get(&id).map_or(0.0, |shift| shift.offset(now))
+    }
+}
+
+pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<AnyElement> {
+    let shown: Vec<&Toast> = shown_toasts(c.state, c.window).collect();
+    if shown.is_empty() {
+        return None;
+    }
+    let focus_owner = focus_owner(shown.iter().copied(), &c.ui.toast_hold);
+    let still = motion_clock::still();
+    let now = motion_clock::now();
+    let now_ms = stack.frame_ms();
     Some(
         div()
             .id("toasts")
@@ -427,11 +1034,32 @@ pub fn toasts(c: &Chrome, page: Rect) -> Option<AnyElement> {
             .absolute()
             .left(px(page.x))
             .w(px(page.w))
-            .bottom(px(c.layout.height - page.bottom() + BOTTOM))
+            .top(px(page.y + panel::POPOVER_MARGIN))
             .flex()
             .flex_col()
             .items_center()
-            .child(toast_card(c, shown, page.w))
+            .gap(px(toast_layout::STACK_GAP))
+            .children(shown.into_iter().enumerate().map(|(index, toast)| {
+                let late = stack.lateness(toast);
+                div()
+                    .debug_selector(move || format!("toast-slot:{index}"))
+                    .relative()
+                    .top(px(stack.offset(toast.id, now)))
+                    .child(toast_card(
+                        c,
+                        toast,
+                        page.w,
+                        focus_owner == Some(toast.id),
+                        CardMotion {
+                            late,
+                            now: now_ms,
+                            still,
+                            leave_start: stack.leave_start_for(toast, &c.ui.toast_hold),
+                        },
+                    ))
+                    .child(measure(toast.id))
+                    .into_any_element()
+            }))
             .into_any_element(),
     )
 }
@@ -439,16 +1067,6 @@ pub fn toasts(c: &Chrome, page: Rect) -> Option<AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn toasts_fade_in_fast_and_out_slow() {
-        assert_eq!(toast_opacity(0.0, 2_600.0), 0.0);
-        assert!(toast_opacity(75.0, 2_600.0) > 0.5);
-        assert_eq!(toast_opacity(1_000.0, 2_600.0), 1.0);
-        assert_eq!(toast_opacity(2_600.0, 2_600.0), 1.0);
-        assert!(toast_opacity(2_725.0, 2_600.0) < 1.0);
-        assert_eq!(toast_opacity(2_850.0, 2_600.0), 0.0);
-    }
 
     fn timed(id: u64, created_at: i64, expires_at: i64, action: Option<&str>) -> Toast {
         Toast {
@@ -463,17 +1081,92 @@ mod tests {
     }
 
     #[test]
+    fn a_toast_whose_deadline_moved_while_it_rose_out_is_not_ended_by_the_render() {
+        let toast = timed(9, 1_000, 3_600, None);
+        let mut stack = ToastStack::default();
+        let hold = ToastHold::default();
+        stack.note_painted(&[&toast], 1_000, false);
+        let deadline = hold.deadline(&stack.as_shown(&toast)).expect("a deadline");
+        stack.start_leaving(&toast, deadline, deadline);
+        let end = deadline + toast_motion::LEAVE_MS;
+        assert_eq!(stack.finished_leaving(&[&toast], &hold, end), vec![9]);
+        let moved = Toast {
+            expires_at: Some(6_000),
+            ..toast.clone()
+        };
+        assert!(
+            stack.finished_leaving(&[&moved], &hold, end).is_empty(),
+            "a deadline that moved during the rise-out keeps the toast, as the leave timer does"
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_toast_is_forgotten_once_it_has_left_the_queue() {
+        WITHDRAWN.with(|withdrawn| withdrawn.borrow_mut().extend([31, 32]));
+        forget_withdrawn_unless(|id| id == 31);
+        assert!(
+            WITHDRAWN.with(|withdrawn| withdrawn.borrow().contains(&31)),
+            "kept while it is still queued or leaving, so nothing brings it back"
+        );
+        assert!(!WITHDRAWN.with(|withdrawn| withdrawn.borrow().contains(&32)));
+    }
+
+    #[test]
+    fn a_card_stops_rising_out_once_its_deadline_moves_on_the_next_paint() {
+        let toast = timed(12, 1_000, 3_600, None);
+        let mut stack = ToastStack::default();
+        let hold = ToastHold::default();
+        stack.note_painted(&[&toast], 1_000, false);
+        let deadline = hold.deadline(&stack.as_shown(&toast)).expect("a deadline");
+        stack.start_leaving(&toast, deadline, deadline);
+        assert_eq!(stack.leave_start_for(&toast, &hold), Some(deadline));
+        stack.note_painted(&[&toast], deadline + 2_000, false);
+        assert_ne!(
+            hold.deadline(&stack.as_shown(&toast)),
+            Some(deadline),
+            "painting again after a stall moves the deadline"
+        );
+        assert_eq!(
+            stack.leaving_since(toast.id),
+            Some(deadline),
+            "the stale leave stays recorded until the leave timer clears it"
+        );
+        assert_eq!(
+            stack.leave_start_for(&toast, &hold),
+            None,
+            "so the card no longer fades or rises from the old start"
+        );
+    }
+
+    #[test]
+    fn toasts_arriving_together_count_as_stacked_after_the_first() {
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            note_stacked_arrivals(&[1, 2], &mut seen),
+            1,
+            "the second of two toasts arriving at once joins the first"
+        );
+        assert_eq!(note_stacked_arrivals(&[1, 2, 3], &mut seen), 1);
+        let mut fresh = std::collections::HashSet::new();
+        assert_eq!(note_stacked_arrivals(&[4], &mut fresh), 0);
+    }
+
+    #[test]
     fn hovering_a_two_button_toast_holds_it_and_leaving_restarts_the_full_hold() {
         let busy = timed(7, 1_000, 21_000, Some("busyTab:7"));
         let mut hold = ToastHold::default();
         assert_eq!(hold.deadline(&busy), Some(21_000));
         hold.press(7, HoldBy::Pointer, true, 5_000);
         assert_eq!(hold.deadline(&busy), None);
-        assert_eq!(toast_opacity_now(&busy, &hold, 60_000, false), 1.0);
+        assert_eq!(toast_opacity_now(&busy, &hold, 60_000, None), 1.0);
         hold.press(7, HoldBy::Pointer, false, 60_000);
         assert_eq!(hold.deadline(&busy), Some(80_000));
-        assert_eq!(toast_opacity_now(&busy, &hold, 79_000, false), 1.0);
-        assert_eq!(toast_opacity_now(&busy, &hold, 80_000 + 400, false), 0.0);
+        assert_eq!(hold.restarted(7), Some(60_000));
+        assert_eq!(toast_opacity_now(&busy, &hold, 79_000, None), 1.0);
+        assert_eq!(
+            toast_opacity_now(&busy, &hold, 80_000 + 400, Some(80_000)),
+            0.0
+        );
         assert!(holds_on_hover(&busy));
         assert!(!holds_on_hover(&timed(8, 0, 4_000, Some("undoClearTabs"))));
         assert_eq!(title_lines(&busy), Some(2));
@@ -489,24 +1182,471 @@ mod tests {
         hold.press(7, HoldBy::Pointer, true, 3_000);
         hold.press(7, HoldBy::Focus, false, 4_000);
         assert_eq!(hold.deadline(&busy), None, "the pointer still holds it");
-        assert_eq!(hold.restarted, None);
+        assert_eq!(hold.restarted(7), None);
         hold.press(7, HoldBy::Pointer, false, 9_000);
         assert_eq!(hold.deadline(&busy), Some(29_000));
         hold.press(7, HoldBy::Focus, true, 10_000);
         hold.forget(|id| id != 7);
-        assert_eq!(hold.deadline(&busy), Some(29_000));
+        assert_eq!(
+            hold.deadline(&busy),
+            Some(21_000),
+            "a toast that left drops its focus hold and its restart"
+        );
     }
 
     #[test]
     fn a_toast_drawn_late_shows_the_opacity_for_its_age() {
         let toast = timed(9, 0, 2_600, None);
         let hold = ToastHold::default();
-        assert_eq!(toast_opacity_now(&toast, &hold, 0, false), 0.0);
-        assert_eq!(toast_opacity_now(&toast, &hold, 0, true), 1.0);
-        assert_eq!(toast_opacity_now(&toast, &hold, 1_300, false), 1.0);
-        assert_eq!(toast_opacity_now(&toast, &hold, 2_600, false), 1.0);
-        assert!(toast_opacity_now(&toast, &hold, 2_725, false) < 1.0);
-        assert_eq!(toast_opacity_now(&toast, &hold, 2_900, false), 0.0);
+        assert_eq!(toast_opacity_now(&toast, &hold, 0, None), 0.0);
+        assert_eq!(toast_opacity_now(&toast, &hold, 1_300, None), 1.0);
+        assert_eq!(toast_opacity_now(&toast, &hold, 2_600, None), 1.0);
+        assert_eq!(
+            toast_opacity_now(&toast, &hold, 2_725, None),
+            1.0,
+            "it stays until its rise-out has started"
+        );
+        assert!(toast_opacity_now(&toast, &hold, 2_650, Some(2_600)) < 1.0);
+        assert_eq!(toast_opacity_now(&toast, &hold, 2_900, Some(2_600)), 0.0);
+    }
+
+    #[test]
+    fn a_toast_that_leaves_lets_the_ones_below_slide_up_into_its_place() {
+        let start = Instant::now();
+        let mut stack = ToastStack::default();
+        let height = |_| Some(32.0);
+        assert!(!stack.sync_with(&[1, 2, 3], false, start, height));
+        assert_eq!(stack.offset(3, start), 0.0, "arrivals never move the stack");
+        assert!(stack.sync_with(&[1, 3], false, start, height));
+        assert_eq!(stack.offset(1, start), 0.0, "the one above stays put");
+        assert_eq!(stack.offset(3, start), 32.0 + toast_layout::STACK_GAP);
+        let mid = start + STACK_SLIDE / 2;
+        assert!(stack.offset(3, mid) > 0.0 && stack.offset(3, mid) < 38.0);
+        assert!(!stack.sync_with(&[1, 3], false, start + STACK_SLIDE, height));
+        assert_eq!(stack.offset(3, start + STACK_SLIDE), 0.0);
+    }
+
+    #[test]
+    fn a_fourth_toast_pushing_the_oldest_out_keeps_the_slide_offsets_a_slot_apart() {
+        let start = Instant::now();
+        let mut stack = ToastStack::default();
+        let height = |id| Some(if id == 1 { 52.0 } else { 32.0 });
+        stack.sync_with(&[1, 2, 3], false, start, height);
+        assert!(stack.sync_with(&[2, 3, 4], false, start, height));
+        let lift = 52.0 + toast_layout::STACK_GAP;
+        for id in [2, 3, 4] {
+            assert_eq!(stack.offset(id, start), lift);
+        }
+        let slot = 32.0 + toast_layout::STACK_GAP;
+        for step in 0..=10 {
+            let at = start + STACK_SLIDE * step / 10;
+            let top = |index: f32, id: u64| index * slot + stack.offset(id, at);
+            assert!(
+                top(2.0, 4) - top(1.0, 3) >= slot - 0.01,
+                "the stack's slide offsets keep the newcomer a slot below the toast above at step {step} (its own drop-in is not checked here)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_toast_arriving_while_the_last_one_still_slides_slides_with_it() {
+        let start = Instant::now();
+        let mut stack = ToastStack::default();
+        let height = |_| Some(32.0);
+        stack.sync_with(&[1, 2], false, start, height);
+        assert!(stack.sync_with(&[2], false, start, height));
+        let mid = start + STACK_SLIDE / 3;
+        assert!(stack.sync_with(&[2, 3], false, mid, height));
+        let slot = 32.0 + toast_layout::STACK_GAP;
+        for step in 0..=10 {
+            let at = mid + STACK_SLIDE * step / 10;
+            let gap = slot + stack.offset(3, at) - stack.offset(2, at);
+            assert!(
+                (gap - slot).abs() < 0.01,
+                "the newcomer keeps one slot under the one sliding up at step {step}"
+            );
+        }
+        let later = start + STACK_SLIDE * 2;
+        assert!(!stack.sync_with(&[2, 3], false, later, height));
+        assert!(!stack.sync_with(&[2, 3, 4], false, later, height));
+        assert_eq!(
+            stack.offset(4, later),
+            0.0,
+            "once the slide ends, arrivals land in place"
+        );
+    }
+
+    fn paint_frames(stack: &mut ToastStack, toast: &Toast, from: i64, to: i64, still: bool) {
+        let mut at = from;
+        while at <= to {
+            stack.note_painted(&[toast], at, still);
+            at += 16;
+        }
+    }
+
+    #[test]
+    fn a_toast_first_painted_late_still_plays_its_whole_drop_in_and_keeps_its_time() {
+        let toast = timed(4, 1_000, 4_500, None);
+        let mut stack = ToastStack::default();
+        let hold = ToastHold::default();
+        assert_eq!(stack.note_painted(&[&toast], 1_200, false), vec![4]);
+        let shown = stack.as_shown(&toast);
+        assert_eq!((shown.created_at, shown.expires_at), (1_200, Some(4_700)));
+        let first = toast_pose_now(&shown, &hold, 1_200, false, None);
+        assert_eq!(
+            (first.dy, first.opacity),
+            (-toast_motion::ARRIVE_DROP, 0.0),
+            "painted 200 ms late, it still starts 22 pt up and transparent"
+        );
+        assert_eq!(
+            hold.deadline(&shown),
+            Some(4_700),
+            "and keeps its full 3.5 s"
+        );
+        assert!(
+            stack.note_painted(&[&toast], 1_216, false).is_empty(),
+            "a redraw or hover never restarts it"
+        );
+        assert_eq!(stack.as_shown(&toast).created_at, 1_200);
+        stack.note_painted(&[&toast], 1_366, false);
+        let after_stall = stack.as_shown(&toast);
+        assert_eq!(
+            1_366 - after_stall.created_at,
+            16 + MAX_FRAME_STEP_MS,
+            "a 150 ms stall while the window opens the tab moves the drop-in on by two frames, not 150 ms"
+        );
+        let updated = Toast {
+            message: "Translating to English…\n80%".into(),
+            ..toast.clone()
+        };
+        assert_eq!(
+            stack.as_shown(&updated).created_at,
+            after_stall.created_at,
+            "nor does an update in place"
+        );
+        let pushed_again = Toast {
+            created_at: 9_000,
+            expires_at: Some(12_500),
+            ..toast.clone()
+        };
+        assert_eq!(
+            stack.note_painted(&[&pushed_again], 9_000, false),
+            vec![4],
+            "a toast pushed again under the same id starts a clock of its own"
+        );
+        stack.note_painted(&[], 13_000, false);
+        assert_eq!(
+            stack.as_shown(&toast).created_at,
+            1_000,
+            "a toast that left is forgotten"
+        );
+    }
+
+    #[test]
+    fn after_a_stall_the_stack_keeps_asking_for_frames_through_the_rise_out() {
+        let toast = timed(5, 1_000, 3_600, None);
+        let mut stack = ToastStack::default();
+        let hold = ToastHold::default();
+        paint_frames(&mut stack, &toast, 1_000, 1_064, false);
+        stack.note_painted(&[&toast], 1_214, false);
+        let deadline = hold
+            .deadline(&stack.as_shown(&toast))
+            .expect("a timed toast");
+        assert!(deadline > 3_600, "the stall moved its deadline: {deadline}");
+        paint_frames(&mut stack, &toast, 1_230, deadline - 20, false);
+        assert!(
+            !stack.moving(&[&toast], stack.frame_ms(), false, false),
+            "at rest before its deadline it costs no frames"
+        );
+        let woke = deadline + 175;
+        stack.start_leaving(&toast, deadline, woke);
+        paint_frames(&mut stack, &toast, woke, woke + 50, false);
+        let now = stack.frame_ms();
+        assert!(
+            stack.moving(&[&toast], now, false, false),
+            "a wake 175 ms late still asks for the frames of the whole rise-out"
+        );
+        let opacity = toast_opacity_now(
+            &stack.as_shown(&toast),
+            &hold,
+            now,
+            stack.leaving_since(toast.id),
+        );
+        assert!(
+            opacity > 0.0 && opacity < 1.0,
+            "half way through its rise-out it is half faded: {opacity}"
+        );
+        assert!(!stack.moving(&[&toast], woke + toast_motion::LEAVE_MS, false, false));
+    }
+
+    #[test]
+    fn a_held_toasts_icon_keeps_drawing_until_its_handoff_and_a_settled_stack_rests() {
+        let copy = copied("Copied Current URL", 1_000);
+        let mut stack = ToastStack::default();
+        let mut hold = ToastHold::default();
+        hold.press(copy.id, HoldBy::Pointer, true, 1_050);
+        assert_eq!(hold.deadline(&copy), None);
+        paint_frames(&mut stack, &copy, 1_000, 1_400, false);
+        assert!(
+            stack.moving(&[&copy], stack.frame_ms(), false, false),
+            "held, its icon still draws on"
+        );
+        paint_frames(
+            &mut stack,
+            &copy,
+            1_416,
+            1_000 + toast_motion::COPIED_SETTLED as i64 + 16,
+            false,
+        );
+        assert!(
+            !stack.moving(&[&copy], stack.frame_ms(), false, false),
+            "once its icon has handed off, a held toast asks for no frames"
+        );
+        let plain = timed(6, 1_000, 3_600, None);
+        let mut stack = ToastStack::default();
+        paint_frames(&mut stack, &plain, 1_000, 1_300, false);
+        assert!(
+            !stack.moving(&[&plain], stack.frame_ms(), false, false),
+            "a plain toast at rest before its deadline costs no frames"
+        );
+        assert!(
+            stack.moving(&[&plain], stack.frame_ms(), false, true),
+            "unless one is sliding"
+        );
+        assert!(
+            !stack.moving(&[&plain], 1_010, true, true),
+            "and nothing moves with Reduce Motion"
+        );
+    }
+
+    #[test]
+    fn with_reduce_motion_sparse_redraws_never_push_a_toast_out() {
+        let toast = timed(7, 1_000, 3_600, None);
+        let mut stack = ToastStack::default();
+        let hold = ToastHold::default();
+        stack.note_painted(&[&toast], 1_200, true);
+        for at in [2_200, 3_200, 4_200] {
+            stack.note_painted(&[&toast], at, true);
+            assert_eq!(
+                hold.deadline(&stack.as_shown(&toast)),
+                Some(3_800),
+                "only the late first paint moves it, never the redraws a second apart"
+            );
+        }
+        assert_eq!(
+            toast_pose_now(&stack.as_shown(&toast), &hold, 3_800, true, None).opacity,
+            0.0
+        );
+    }
+
+    #[test]
+    fn a_copy_replacing_its_twin_at_the_bottom_appears_where_it_lands() {
+        let start = Instant::now();
+        let mut stack = ToastStack::default();
+        let height = |_| Some(32.0);
+        stack.sync_with(&[1, 2], false, start, height);
+        assert!(!stack.sync_with(&[1, 3], false, start, height));
+        assert_eq!(stack.offset(3, start), 0.0);
+        stack.sync_with(&[3, 4], false, start, height);
+        assert!(stack.sync_with(&[4, 5], false, start, height));
+        assert_eq!(
+            stack.offset(5, start),
+            stack.offset(4, start),
+            "a twin pushed to the bottom from the top slides with the one that moves up"
+        );
+    }
+
+    #[test]
+    fn with_reduce_motion_the_stack_closes_its_gap_at_once() {
+        let start = Instant::now();
+        let mut stack = ToastStack::default();
+        stack.sync_with(&[1, 2], true, start, |_| Some(32.0));
+        assert!(!stack.sync_with(&[2], true, start, |_| Some(32.0)));
+        assert_eq!(stack.offset(2, start), 0.0);
+    }
+
+    #[test]
+    fn copied_and_new_tab_toasts_celebrate_and_the_new_tab_toast_is_pressed_whole() {
+        let tab = TabId::new("tab-9");
+        let opened = new_tab_toast(&tab, 1_000);
+        assert_eq!(opened.message, NEW_TAB_TITLE);
+        assert_eq!(opened_tab(&opened), Some("tab-9"));
+        assert_eq!(opened.expires_at, Some(1_000 + NEW_TAB_MS));
+        assert_eq!(icon_motion(&opened), Some(IconMotion::NewTab));
+        assert!(holds_on_hover(&opened) && !has_two_buttons(&opened));
+        let copy = copied("Copied Current URL", 1_000);
+        assert_eq!(icon_motion(&copy), Some(IconMotion::Copied));
+        assert!(!holds_on_hover(&copy));
+        assert_eq!(
+            toast_icon(&copy).map(|(symbol, fallback)| (symbol.to_string(), fallback)),
+            Some((COPIED_ICON.to_owned(), Icon::CheckCircleFill))
+        );
+        assert_eq!(icon_motion(&toast("Saved", ToastKind::Info, None, 0)), None);
+    }
+
+    #[test]
+    fn a_toast_drops_in_rises_out_and_shows_still_with_reduce_motion() {
+        let toast = timed(9, 1_000, 3_600, None);
+        let hold = ToastHold::default();
+        let arriving = toast_pose_now(&toast, &hold, 1_000, false, None);
+        assert_eq!(arriving.opacity, 0.0);
+        assert_eq!(arriving.dy, -toast_motion::ARRIVE_DROP);
+        assert_eq!(
+            toast_pose_now(&toast, &hold, 1_500, false, None),
+            Pose::REST
+        );
+        let leaving = toast_pose_now(&toast, &hold, 3_650, false, Some(3_600));
+        assert!(
+            leaving.dy < 0.0 && leaving.opacity < 1.0,
+            "it rises as it fades"
+        );
+        assert_eq!(
+            toast_pose_now(
+                &toast,
+                &hold,
+                3_600 + toast_motion::LEAVE_MS,
+                false,
+                Some(3_600)
+            )
+            .opacity,
+            0.0
+        );
+        assert_eq!(toast_pose_now(&toast, &hold, 1_000, true, None), Pose::REST);
+        assert_eq!(
+            toast_pose_now(&toast, &hold, 3_650, true, None),
+            Pose {
+                opacity: 0.0,
+                dy: 0.0
+            },
+            "with Reduce Motion it goes at once, without moving"
+        );
+        let copy = copied("Copied Current URL", 1_000);
+        assert_eq!(icon_motion(&copy), Some(IconMotion::Copied));
+        assert!(IconMotion::Copied.running(400.0));
+        assert!(!IconMotion::Copied.running(toast_motion::COPIED_SETTLED));
+    }
+
+    #[test]
+    fn only_short_plain_toasts_become_capsules() {
+        assert!(fits_capsule(&copied("Copied Current URL", 0), None));
+        assert!(fits_capsule(&new_tab_toast(&TabId::new("t"), 0), None));
+        assert!(!fits_capsule(
+            &toast(
+                "Translation error (the page is already in English)",
+                ToastKind::Info,
+                None,
+                0
+            ),
+            None
+        ));
+        assert!(!fits_capsule(
+            &toast("Couldn't add the extension", ToastKind::Error, None, 0),
+            None
+        ));
+        assert!(!fits_capsule(
+            &toast(
+                "Copied Current URL\nShare a link directly to this text instead?",
+                ToastKind::Info,
+                None,
+                0
+            ),
+            None
+        ));
+        assert!(!fits_capsule(
+            &toast(
+                "Cleared 3 Tabs",
+                ToastKind::Undo,
+                Some(UNDO_CLEAR_ACTION),
+                0
+            ),
+            None
+        ));
+        assert!(fits_capsule(
+            &toast("x".repeat(CAPSULE_MAX_CHARS), ToastKind::Info, None, 0),
+            None
+        ));
+        assert!(!fits_capsule(
+            &toast("x".repeat(CAPSULE_MAX_CHARS + 1), ToastKind::Info, None, 0),
+            None
+        ));
+    }
+
+    #[test]
+    fn a_page_too_narrow_for_a_full_capsule_gets_the_wrapping_card() {
+        assert_eq!(capsule_chars(None), CAPSULE_MAX_CHARS);
+        assert_eq!(capsule_chars(Some(2_000.0)), CAPSULE_MAX_CHARS);
+        let copy = copied("Copied a clean link without trackers", 0);
+        assert!(fits_capsule(&copy, Some(1_000.0)));
+        assert!(
+            !fits_capsule(&copy, Some(320.0)),
+            "{} characters don't fit a capsule in a 320 pt page",
+            copy.message.chars().count()
+        );
+        assert!(fits_capsule(&copied("Copied", 0), Some(320.0)));
+        assert_eq!(capsule_chars(Some(10.0)), 0);
+    }
+
+    #[test]
+    fn the_focused_two_button_toast_keeps_the_keyboard_when_another_arrives() {
+        let older = timed(1, 0, 20_000, Some("busyTab:1"));
+        let newer = timed(2, 0, 20_000, Some("busyTab:2"));
+        let plain = timed(3, 0, 4_000, None);
+        let shown = [older, newer.clone(), plain.clone()];
+        let mut hold = ToastHold::default();
+        assert_eq!(
+            focus_owner(shown.iter(), &hold),
+            Some(2),
+            "nothing focused: the newest"
+        );
+        hold.press(1, HoldBy::Focus, true, 1_000);
+        assert_eq!(
+            focus_owner(shown.iter(), &hold),
+            Some(1),
+            "a newer two-button toast doesn't take the focused buttons"
+        );
+        assert_eq!(
+            focus_owner([newer, plain].iter(), &hold),
+            Some(2),
+            "once the focused one is gone, the newest takes them"
+        );
+        hold.press(3, HoldBy::Focus, true, 2_000);
+        assert_eq!(focus_owner(shown.iter(), &hold), Some(2));
+    }
+
+    #[test]
+    fn letting_go_of_one_toast_keeps_the_restart_of_another() {
+        let a = timed(1, 0, 4_000, None);
+        let b = timed(2, 0, 4_000, None);
+        let mut hold = ToastHold::default();
+        hold.press(1, HoldBy::Pointer, true, 1_000);
+        hold.press(1, HoldBy::Pointer, false, 2_000);
+        hold.press(2, HoldBy::Focus, true, 2_500);
+        hold.press(2, HoldBy::Focus, false, 3_000);
+        assert_eq!(hold.deadline(&a), Some(6_000), "A keeps its own full hold");
+        assert_eq!(hold.deadline(&b), Some(7_000));
+        hold.forget(|id| id == 2);
+        assert_eq!(
+            hold.restarted(1),
+            None,
+            "a toast that left forgets its restart"
+        );
+        assert_eq!(hold.restarted(2), Some(3_000));
+    }
+
+    #[test]
+    fn a_pointer_that_jumps_to_the_next_toast_restarts_the_one_it_left() {
+        let a = timed(1, 0, 4_000, None);
+        let b = timed(2, 0, 4_000, None);
+        let mut hold = ToastHold::default();
+        hold.press(1, HoldBy::Pointer, true, 1_000);
+        hold.press(2, HoldBy::Pointer, true, 5_000);
+        hold.press(1, HoldBy::Pointer, false, 5_000);
+        assert_eq!(
+            hold.deadline(&a),
+            Some(9_000),
+            "A got a fresh hold when B took the pointer"
+        );
+        assert_eq!(hold.deadline(&b), None, "B is held");
     }
 
     #[test]

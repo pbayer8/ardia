@@ -21,6 +21,7 @@
 #include "third_party/blink/public/mojom/loader/resource_load_info.mojom.h"
 #include "ardia/core/ac_browser_internal.h"
 #include "ardia/core/ac_discard_veto.h"
+#include "ardia/core/ac_external_apps.h"
 #include "ardia/core/ac_hooks.h"
 #import "ardia/core/ardiacore_internal.h"
 
@@ -163,6 +164,7 @@ void TabBridge::DidFinishNavigation(content::NavigationHandle* handle) {
   if (handle->IsInPrimaryMainFrame() && handle->HasCommitted() &&
       !handle->IsSameDocument()) {
     ForgetLeaveAsk();
+    DropExternalAppRequestsForTab(web_contents());
   }
   if (made_ahead_ && handle->IsInPrimaryMainFrame() && handle->HasCommitted() &&
       !handle->GetURL().IsAboutBlank()) {

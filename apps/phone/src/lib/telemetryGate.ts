@@ -3,6 +3,7 @@ import {
   buildRecord,
   counted,
   parseDaily,
+  passwordsUsageProps,
   recordProblems,
   resourceFor,
   rollOver,
@@ -85,7 +86,7 @@ export function createGate(deps: GateDeps) {
   }
 
   function emitDue(due: DailyCounts | null) {
-    if (due) capture("usage_counts", { ...usageProps(due), ...deps.dailyFacts?.() });
+    if (due) capture("usage_counts", { ...usageProps(due), ...passwordsUsageProps(due), ...deps.dailyFacts?.() });
   }
 
   function count(field: Counted) {

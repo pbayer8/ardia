@@ -1,7 +1,9 @@
 use crate::exit::Exit;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,12 +31,11 @@ impl Default for Limits {
 }
 
 pub static TERMINATE: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 pub static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 pub fn thread_cpu_ns() -> u64 {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
-    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+    crate::platform::thread_cpu_ns()
 }
 
 pub struct Heap {
@@ -70,9 +71,18 @@ pub struct Governor {
 impl Governor {
     pub fn new(limits: Limits) -> Governor {
         Governor {
-            heap: Heap { limit: limits.memory_bytes, used: Cell::new(0), peak: Cell::new(0), exhausted: Cell::new(false) },
+            heap: Heap {
+                limit: limits.memory_bytes,
+                used: Cell::new(0),
+                peak: Cell::new(0),
+                exhausted: Cell::new(false),
+            },
             limits,
-            watch: Arc::new(Watch { epoch: Instant::now(), turn_started_ms: AtomicU64::new(0), stop_deadline_ms: AtomicU64::new(0) }),
+            watch: Arc::new(Watch {
+                epoch: Instant::now(),
+                turn_started_ms: AtomicU64::new(0),
+                stop_deadline_ms: AtomicU64::new(0),
+            }),
             reason: Cell::new(None),
             in_turn: Cell::new(false),
             turn_start_cpu: Cell::new(0),
@@ -96,7 +106,9 @@ impl Governor {
         self.prune(Instant::now());
         self.turn_start_cpu.set(thread_cpu_ns());
         self.in_turn.set(true);
-        self.watch.turn_started_ms.store(self.watch.now_ms(), Ordering::Relaxed);
+        self.watch
+            .turn_started_ms
+            .store(self.watch.now_ms(), Ordering::Relaxed);
     }
 
     pub fn end_turn(&self) {
@@ -130,7 +142,9 @@ impl Governor {
             return false;
         }
         let turn = thread_cpu_ns().saturating_sub(self.turn_start_cpu.get());
-        if turn > self.limits.turn_cpu.as_nanos() as u64 || self.window_sum.get() + turn > self.limits.minute_cpu.as_nanos() as u64 {
+        if turn > self.limits.turn_cpu.as_nanos() as u64
+            || self.window_sum.get() + turn > self.limits.minute_cpu.as_nanos() as u64
+        {
             self.reason.set(Some(Exit::CpuBudget));
             return true;
         }
@@ -156,12 +170,17 @@ impl Governor {
 
 pub fn spawn_watchdog(watch: Arc<Watch>, turn_wall: Duration) -> std::io::Result<()> {
     let (started, running) = std::sync::mpsc::sync_channel::<()>(0);
-    std::thread::Builder::new().name("watchdog".into()).stack_size(64 << 10).spawn(move || {
-        let _ = started.send(());
-        drop(started);
-        watchdog(&watch, turn_wall)
-    })?;
-    running.recv().map_err(|_| std::io::Error::other("the watchdog thread didn't start"))
+    std::thread::Builder::new()
+        .name("watchdog".into())
+        .stack_size(64 << 10)
+        .spawn(move || {
+            let _ = started.send(());
+            drop(started);
+            watchdog(&watch, turn_wall)
+        })?;
+    running
+        .recv()
+        .map_err(|_| std::io::Error::other("the watchdog thread didn't start"))
 }
 
 fn watchdog(watch: &Watch, turn_wall: Duration) -> ! {
@@ -170,11 +189,17 @@ fn watchdog(watch: &Watch, turn_wall: Duration) -> ! {
         let now = watch.now_ms();
         let started = watch.turn_started_ms.load(Ordering::Relaxed);
         if started != 0 && now.saturating_sub(started) > turn_wall.as_millis() as u64 {
-            crate::host::hard_exit(Exit::TurnWatchdog, "a turn ran past its wall-clock limit, so the plugin stopped");
+            crate::host::hard_exit(
+                Exit::TurnWatchdog,
+                "a turn ran past its wall-clock limit, so the plugin stopped",
+            );
         }
         let stop = watch.stop_deadline_ms.load(Ordering::Relaxed);
         if stop != 0 && now > stop {
-            crate::host::hard_exit(Exit::ShutdownDeadline, "the plugin overstayed its stop grace, so it was ended");
+            crate::host::hard_exit(
+                Exit::ShutdownDeadline,
+                "the plugin overstayed its stop grace, so it was ended",
+            );
         }
     }
 }
@@ -185,7 +210,10 @@ mod tests {
 
     #[test]
     fn a_turn_over_its_cpu_budget_is_interrupted() {
-        let governor = Governor::new(Limits { turn_cpu: Duration::from_millis(30), ..Limits::default() });
+        let governor = Governor::new(Limits {
+            turn_cpu: Duration::from_millis(30),
+            ..Limits::default()
+        });
         governor.begin_turn();
         assert!(!governor.should_interrupt());
         let start = Instant::now();
@@ -197,7 +225,11 @@ mod tests {
 
     #[test]
     fn short_turns_add_up_against_the_minute_budget() {
-        let governor = Governor::new(Limits { turn_cpu: Duration::from_secs(5), minute_cpu: Duration::from_millis(60), ..Limits::default() });
+        let governor = Governor::new(Limits {
+            turn_cpu: Duration::from_secs(5),
+            minute_cpu: Duration::from_millis(60),
+            ..Limits::default()
+        });
         let start = Instant::now();
         let mut interrupted = false;
         while start.elapsed() < Duration::from_secs(5) && !interrupted {
@@ -218,7 +250,10 @@ mod tests {
 
     #[test]
     fn idle_time_never_counts() {
-        let governor = Governor::new(Limits { turn_cpu: Duration::from_millis(5), ..Limits::default() });
+        let governor = Governor::new(Limits {
+            turn_cpu: Duration::from_millis(5),
+            ..Limits::default()
+        });
         governor.begin_turn();
         governor.end_turn();
         std::thread::sleep(Duration::from_millis(20));

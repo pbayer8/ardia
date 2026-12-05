@@ -20,7 +20,9 @@ public enum PageMediaScript {
   static let body: String = {
     guard let url = SharedResources.bundle.url(forResource: "ardia-page-media", withExtension: "js", subdirectory: "Scripts/PageMedia"),
           let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-    return text
+    guard let controlsURL = SharedResources.bundle.url(forResource: "ardia-page-media-controls", withExtension: "js", subdirectory: "Scripts/PageMedia"),
+          let controls = try? String(contentsOf: controlsURL, encoding: .utf8) else { return "" }
+    return text.replacingOccurrences(of: "__ARDIA_MEDIA_CONTROLS__", with: controls)
   }()
 
   static let transport = #"""

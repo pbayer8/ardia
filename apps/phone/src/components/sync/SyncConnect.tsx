@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, BackHandler, Platform, StyleSheet, Text, TextInput, View, type ViewInstance } from "react-native";
-import { canPickSyncFolderFirst, checkPhrase, connectSync, syncConnectSession } from "../../state/sync/actions";
+import { canPickSyncFolderFirst, checkPhrase, connectSync, offersGoogleDrive, syncConnectSession, useGoogleDrive } from "../../state/sync/actions";
 import { IDLE_CONNECT, type ConnectState } from "../../state/sync/connectSession";
 import { haptics } from "../../state/app/haptics";
 import { chooseFolderTitle, setupStepLabel, connectMessage, MAC_HINT, phraseFooter } from "../../state/sync/syncRules";
@@ -22,6 +22,7 @@ export function SyncConnect({ onClose, onConnected, closes }: FlowProps) {
   const [entering, setEntering] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scans] = useState(canScanCodes);
+  const [offersDrive] = useState(offersGoogleDrive);
   const scanCodeButton = useRef<ViewInstance>(null);
   const [connecting, setConnecting] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -60,11 +61,11 @@ export function SyncConnect({ onClose, onConnected, closes }: FlowProps) {
     return () => back.remove();
   }, [busy, entering, scanning, onClose]);
 
-  const connect = async () => {
-    if (!hasPhrase || connecting) return;
+  const connect = async (drive = false) => {
+    if (!hasPhrase || busy) return;
     setConnecting(true);
     setFailure(null);
-    const result = await connectSync(phrase);
+    const result = await (drive ? useGoogleDrive(phrase) : connectSync(phrase));
     setConnecting(false);
     setLastResult(result.result);
     if (result.result === "connected") {
@@ -131,7 +132,7 @@ export function SyncConnect({ onClose, onConnected, closes }: FlowProps) {
                 </Animated.View>
               )}
             </Step>
-            <Step number={2} title="Choose the Ardia Sync folder" detail={copy().chooseFolderDetail} done={false} current={hasPhrase}>
+            <Step number={2} title={offersDrive ? "Choose where your Mac syncs" : "Choose the Ardia Sync folder"} detail={offersDrive ? "Use the same Google account or folder as your Mac." : copy().chooseFolderDetail} done={false} current={hasPhrase}>
               {session ? (
                 <>
                   {picked.folder && !picked.connecting ? (
@@ -144,7 +145,7 @@ export function SyncConnect({ onClose, onConnected, closes }: FlowProps) {
                       <Connecting />
                     </Animated.View>
                   ) : (
-                    <ActionButton title={picked.folder ? "Choose Another Folder…" : "Choose Folder…"} variant="filled" tone="neutral" size="compact" stretch onPress={() => void session.pickFolder(phrase).then(finished)} />
+                    <ActionButton title={picked.folder ? "Choose Another Folder…" : "Choose Folder…"} variant="filled" tone="neutral" size="compact" stretch disabled={busy} onPress={() => void session.pickFolder(phrase).then(finished)} />
                   )}
                   {picked.failure && connectMessage(picked.failure) ? <Problem text={connectMessage(picked.failure)!} /> : null}
                 </>
@@ -157,9 +158,10 @@ export function SyncConnect({ onClose, onConnected, closes }: FlowProps) {
                   ) : (
                     <ActionButton title={chooseFolderTitle(lastResult)} variant="filled" tone="neutral" size="compact" stretch disabled={!hasPhrase} onPress={() => void connect()} />
                   )}
-                  {failure ? <Problem text={failure} /> : null}
                 </>
               )}
+              {offersDrive ? <ActionButton title="Use Google Drive…" variant="filled" tone="neutral" size="compact" stretch disabled={!hasPhrase || busy} onPress={() => void connect(true)} /> : null}
+              {failure ? <Problem text={failure} /> : null}
             </Step>
           </Group>
         </SettingsPage>

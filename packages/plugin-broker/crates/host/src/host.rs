@@ -2,12 +2,17 @@ use crate::channel::{Channel, ReadOutcome};
 use crate::engine::{Engine, Thrown};
 use crate::entry;
 use crate::exit::Exit;
-use crate::governor::{spawn_watchdog, Governor, Limits, TERMINATE, WAKE_FD};
+use crate::governor::{spawn_watchdog, Governor, Limits, TERMINATE};
+use crate::platform::{self, RawHandle, Wake};
 use crate::sandbox::{ConfinePoint, Sandbox};
 use crate::stderr;
+#[cfg(unix)]
 use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+pub use crate::platform::{cloexec_nonblocking, close_pipe, wake_pipe_with};
 
 pub const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.js"));
 
@@ -16,17 +21,22 @@ pub const USAGE: &str = "usage: ardia-plugin-host host --entry <path inside the 
 #[derive(Debug, Clone)]
 pub struct Options {
     pub entry: String,
+    pub entry_sha256: Option<String>,
+    #[cfg(unix)]
     pub entry_fd: Option<RawFd>,
     pub limits: Limits,
 }
 
 pub fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut entry = None;
+    let mut entry_sha256 = None;
     let mut limits = Limits::default();
     let mut at = 0;
     while at < args.len() {
         let flag = args[at].as_str();
-        let value = args.get(at + 1).ok_or_else(|| format!("{flag} needs a value"))?;
+        let value = args
+            .get(at + 1)
+            .ok_or_else(|| format!("{flag} needs a value"))?;
         let number = || {
             value
                 .parse::<u64>()
@@ -35,6 +45,15 @@ pub fn parse_options(args: &[String]) -> Result<Options, String> {
         match flag {
             "--entry" if entry.is_some() => return Err("--entry is given more than once".into()),
             "--entry" => entry = Some(value.clone()),
+            "--entry-sha256" if entry_sha256.is_some() => {
+                return Err("--entry-sha256 is given more than once".into())
+            }
+            "--entry-sha256"
+                if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                entry_sha256 = Some(value.to_ascii_lowercase())
+            }
+            "--entry-sha256" => return Err("--entry-sha256 takes 64 hex digits".into()),
             "--memory-mb" => limits.memory_bytes = (number()? as usize) << 20,
             "--stack-kb" => limits.stack_bytes = (number()? as usize) << 10,
             "--turn-cpu-ms" => limits.turn_cpu = Duration::from_millis(number()?),
@@ -47,6 +66,8 @@ pub fn parse_options(args: &[String]) -> Result<Options, String> {
     }
     Ok(Options {
         entry: entry.ok_or("--entry is required")?,
+        entry_sha256,
+        #[cfg(unix)]
         entry_fd: None,
         limits,
     })
@@ -56,89 +77,20 @@ pub fn hard_exit(exit: Exit, message: &'static str) -> ! {
     if !message.is_empty() {
         stderr::last_words(message);
     }
-    unsafe { libc::_exit(exit.code()) }
+    platform::hard_exit(exit.code())
 }
 
-extern "C" fn on_terminate(_signal: i32) {
-    TERMINATE.store(true, Ordering::Relaxed);
-    let fd = WAKE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = 1u8;
-        unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
-    }
-}
-
-pub fn close_pipe(pipe: &[RawFd; 2]) {
-    for &fd in pipe {
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
-    }
-}
-
-pub fn cloexec_nonblocking(fd: RawFd) -> bool {
-    unsafe {
-        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
-            return false;
-        }
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-    }
-}
-
-pub fn wake_pipe_with(configure: impl Fn(RawFd) -> bool) -> Option<[RawFd; 2]> {
-    let mut pipe: [RawFd; 2] = [-1; 2];
-    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    if pipe.iter().all(|&fd| configure(fd)) {
-        Some(pipe)
-    } else {
-        close_pipe(&pipe);
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn wake_pipe() -> Option<[RawFd; 2]> {
-    wake_pipe_with(cloexec_nonblocking)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn wake_pipe() -> Option<[RawFd; 2]> {
-    let mut pipe: [RawFd; 2] = [-1; 2];
-    (unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0).then_some(pipe)
-}
-
-fn install_signals() -> Result<RawFd, String> {
-    let pipe = wake_pipe().ok_or("the plugin host couldn't make its wake pipe")?;
-    WAKE_FD.store(pipe[1], Ordering::Relaxed);
-    let handled = unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_terminate as *const () as usize;
-        action.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) == 0
+fn verified_entry(source: String, expected: Option<&str>) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let Some(expected) = expected else {
+        return Ok(source);
     };
-    if !handled {
-        WAKE_FD.store(-1, Ordering::Relaxed);
-        close_pipe(&pipe);
-        return Err("the plugin host couldn't handle SIGTERM".into());
+    let digest = Sha256::digest(source.as_bytes());
+    let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    if actual != expected {
+        return Err("the entry doesn't match the download Ardia verified".into());
     }
-    Ok(pipe[0])
-}
-
-fn channel_fd() -> Result<RawFd, String> {
-    let fd = std::env::var("ARDIA_PLUGIN_FD")
-        .ok()
-        .and_then(|text| text.parse::<RawFd>().ok())
-        .unwrap_or(3);
-    let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut info) } != 0 {
-        return Err(format!("ARDIA_PLUGIN_FD {fd} isn't open"));
-    }
-    Ok(fd)
+    Ok(source)
 }
 
 fn entry_filename(entry: &str) -> String {
@@ -165,36 +117,43 @@ pub struct Prepared {
     source: String,
     entry: String,
     filename: String,
-    wake: RawFd,
+    wake: Wake,
 }
 
 pub struct Confined(Prepared);
 
 pub fn prepare(options: &Options) -> Result<Prepared, Exit> {
     stderr::make_nonblocking();
+    #[cfg(unix)]
     let handed = options.entry_fd.map(|fd| {
         let read = entry::read_open(fd, &options.entry);
-        unsafe { libc::close(fd) };
+        platform::close_handle(fd);
         read
     });
-    let fd = channel_fd().map_err(|problem| {
+    let handle: RawHandle = platform::channel_handle().map_err(|problem| {
         stderr::note(&format!("[ardia] {problem}"));
         Exit::Usage
     })?;
+    #[cfg(unix)]
     let read = handed.unwrap_or_else(|| entry::read(&options.entry));
-    let source = read.map_err(|problem| {
-        stderr::note(&format!("[ardia] {problem}"));
-        Exit::LoadFailed
-    })?;
+    #[cfg(not(unix))]
+    let read = entry::read(&options.entry);
+    let source = read
+        .and_then(|source| verified_entry(source, options.entry_sha256.as_deref()))
+        .map_err(|problem| {
+            stderr::note(&format!("[ardia] {problem}"));
+            Exit::LoadFailed
+        })?;
     let filename = entry_filename(&options.entry);
-    let wake = install_signals().map_err(|problem| {
+    let wake = Wake::install().map_err(|problem| {
         stderr::note(&format!("[ardia] {problem}"));
         Exit::SandboxSetup
     })?;
-    let mut engine = Engine::new(Governor::new(options.limits.clone()), Channel::new(fd)).map_err(|problem| {
-        stderr::note(&format!("[ardia] {problem}"));
-        Exit::LoadFailed
-    })?;
+    let mut engine = Engine::new(Governor::new(options.limits.clone()), Channel::new(handle))
+        .map_err(|problem| {
+            stderr::note(&format!("[ardia] {problem}"));
+            Exit::LoadFailed
+        })?;
     engine.update_stack_top();
     if let Err(thrown) = engine.install_prelude(PRELUDE) {
         stderr::note(&thrown.description);
@@ -206,7 +165,9 @@ pub fn prepare(options: &Options) -> Result<Prepared, Exit> {
         return Err(Exit::LoadFailed);
     }
     engine.host().channel.open().map_err(|error| {
-        stderr::note(&format!("[ardia] the channel to Ardia couldn't be set up: {error}"));
+        stderr::note(&format!(
+            "[ardia] the channel to Ardia couldn't be set up: {error}"
+        ));
         Exit::SandboxSetup
     })?;
     spawn_watchdog(engine.governor().watch.clone(), options.limits.turn_wall).map_err(|error| {
@@ -224,17 +185,34 @@ pub fn prepare(options: &Options) -> Result<Prepared, Exit> {
 
 impl Prepared {
     pub fn confine<S: Sandbox + ?Sized>(mut self, sandbox: &mut S) -> Result<Confined, Exit> {
-        let channel_fd = self.engine.host().channel.fd();
-        let kept = [0, 1, 2, channel_fd, self.wake, WAKE_FD.load(Ordering::Relaxed)];
-        let point = ConfinePoint {
-            channel_fd,
-            kept_fds: &kept,
-            threads: 2,
+        let channel = self.engine.host().channel.raw_handle();
+        #[cfg(unix)]
+        let point = {
+            let [wake_r, wake_w] = self.wake.kept_handles();
+            let kept = [0, 1, 2, channel, wake_r, wake_w];
+            sandbox.confine(&ConfinePoint {
+                channel_fd: channel,
+                kept_fds: &kept,
+                threads: 2,
+            })
         };
-        sandbox.confine(&point).map_err(|problem| {
-            stderr::note(&format!("[ardia] the sandbox couldn't be set up: {problem}"));
+        #[cfg(not(unix))]
+        let point = {
+            let [wake_handle] = self.wake.kept_handles();
+            let kept = [channel, wake_handle];
+            sandbox.confine(&ConfinePoint {
+                channel_handle: channel,
+                kept_handles: &kept,
+                threads: 2,
+            })
+        };
+        point.map_err(|problem| {
+            stderr::note(&format!(
+                "[ardia] the sandbox couldn't be set up: {problem}"
+            ));
             Exit::SandboxSetup
         })?;
+        self.wake.keep_until_exit();
         Ok(Confined(self))
     }
 }
@@ -280,10 +258,19 @@ impl Confined {
             return finish(&mut engine, exit);
         }
         if let Some((_, stack_overflow)) = failed_at_start {
-            stderr::note(&format!("[ardia] {entry} threw while it loaded, so the plugin stopped"));
-            return finish(&mut engine, if stack_overflow { Exit::Stack } else { Exit::LoadFailed });
+            stderr::note(&format!(
+                "[ardia] {entry} threw while it loaded, so the plugin stopped"
+            ));
+            return finish(
+                &mut engine,
+                if stack_overflow {
+                    Exit::Stack
+                } else {
+                    Exit::LoadFailed
+                },
+            );
         }
-        event_loop(&mut engine, wake)
+        event_loop(&mut engine, &wake)
     }
 }
 
@@ -296,7 +283,10 @@ fn finish(engine: &mut Engine, exit: Exit) -> Exit {
     exit
 }
 
-fn turn<F: FnOnce(&mut Engine) -> Result<(), Thrown>>(engine: &mut Engine, work: F) -> Option<Exit> {
+fn turn<F: FnOnce(&mut Engine) -> Result<(), Thrown>>(
+    engine: &mut Engine,
+    work: F,
+) -> Option<Exit> {
     engine.governor().begin_turn();
     let outcome = work(engine);
     let failures = engine.drain_jobs();
@@ -305,7 +295,7 @@ fn turn<F: FnOnce(&mut Engine) -> Result<(), Thrown>>(engine: &mut Engine, work:
     stopped
 }
 
-fn poll_timeout(engine: &mut Engine, now: Instant) -> i32 {
+fn next_wait(engine: &mut Engine, now: Instant) -> Option<Duration> {
     let mut wait: Option<Duration> = engine
         .host()
         .timers
@@ -314,57 +304,32 @@ fn poll_timeout(engine: &mut Engine, now: Instant) -> i32 {
     if let Some(stop) = engine.governor().stop_deadline_in() {
         wait = Some(wait.map_or(stop, |w| w.min(stop)));
     }
-    match wait {
-        None => -1,
-        Some(wait) => {
-            let ms = wait.as_micros().div_ceil(1000);
-            ms.min(i32::MAX as u128) as i32
-        }
-    }
+    wait
 }
 
-fn event_loop(engine: &mut Engine, wake: RawFd) -> Exit {
+fn event_loop(engine: &mut Engine, wake: &Wake) -> Exit {
     let mut lines = Vec::new();
     loop {
         if let Some(exit) = engine.governor().reason() {
             return finish(engine, exit);
         }
-        let channel_fd = engine.host().channel.fd();
-        let mut events = libc::POLLIN;
-        if engine.host().channel.wants_write() {
-            events |= libc::POLLOUT;
-        }
-        let mut fds = [
-            libc::pollfd {
-                fd: channel_fd,
-                events,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
         let timeout = if engine.host().channel.has_buffered_input() {
-            0
+            Some(Duration::ZERO)
         } else {
-            poll_timeout(engine, Instant::now())
+            next_wait(engine, Instant::now())
         };
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
-        if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        let ready = engine.host().channel.wait(wake, timeout);
+        if ready.error {
             return finish(engine, Exit::ChannelClosed);
         }
-        if TERMINATE.load(Ordering::Relaxed) {
+        if TERMINATE.load(Ordering::Relaxed) || ready.woken {
             return finish(engine, Exit::Normal);
         }
-        if fds[0].revents & libc::POLLOUT != 0 {
+        if ready.writable {
             engine.host().channel.flush();
         }
         let mut outcome = ReadOutcome::Open;
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-            || engine.host().channel.has_buffered_input()
-        {
+        if ready.readable || engine.host().channel.has_buffered_input() {
             outcome = engine.host().channel.read_lines(&mut lines);
             for line in lines.drain(..) {
                 if is_stopping_line(&line) {
@@ -436,7 +401,12 @@ pub fn run_host<S: Sandbox + ?Sized>(args: &[String], sandbox: &mut S) -> Exit {
     }
 }
 
-pub fn run_host_with_entry<S: Sandbox + ?Sized>(args: &[String], entry: OwnedFd, sandbox: &mut S) -> Exit {
+#[cfg(unix)]
+pub fn run_host_with_entry<S: Sandbox + ?Sized>(
+    args: &[String],
+    entry: OwnedFd,
+    sandbox: &mut S,
+) -> Exit {
     let mut options = match parse_options(args) {
         Ok(options) => options,
         Err(problem) => {
@@ -500,8 +470,47 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_runs_only_when_its_bytes_match_the_verified_digest() {
+        let digest = "6c9fe6c9b1b1e1d3f8b1f1d9a1e7a6d48e5d1f7c0b7c3b4e9b2c1a5f0d8e7c6b";
+        let source = "ok()".to_string();
+        let real = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(source.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(verified_entry(source.clone(), Some(&real)).unwrap(), source);
+        assert!(verified_entry(source.clone(), Some(digest))
+            .unwrap_err()
+            .contains("doesn't match"));
+        assert_eq!(verified_entry(source.clone(), None).unwrap(), source);
+        let options = parse_options(&strings(&[
+            "--entry",
+            "dist/index.js",
+            "--entry-sha256",
+            &real.to_ascii_uppercase(),
+        ]))
+        .unwrap();
+        assert_eq!(options.entry_sha256.as_deref(), Some(real.as_str()));
+        assert!(parse_options(&strings(&["--entry", "a", "--entry-sha256", "abc"])).is_err());
+        assert!(parse_options(&strings(&[
+            "--entry",
+            "a",
+            "--entry-sha256",
+            &real,
+            "--entry-sha256",
+            &real
+        ]))
+        .unwrap_err()
+        .contains("more than once"));
+    }
+
+    #[test]
     fn spots_the_stopping_event() {
-        assert!(is_stopping_line(r#"{"event":"plugin.stopping","time":1,"data":{}}"#));
+        assert!(is_stopping_line(
+            r#"{"event":"plugin.stopping","time":1,"data":{}}"#
+        ));
         assert!(is_stopping_line(r#"{ "event" : "plugin.stopping" }"#));
         assert!(!is_stopping_line(r#"{"id":1,"result":"plugin.stopping"}"#));
         assert!(!is_stopping_line("plugin.stopping"));
@@ -511,17 +520,17 @@ mod tests {
     fn the_prelude_is_the_swift_hosts_text() {
         assert!(PRELUDE.starts_with("(function (native) {\n  \"use strict\";"));
         assert!(PRELUDE.ends_with("})"));
-        let implemented: Vec<&str> = crate::engine::NATIVES.iter().map(|(name, _, _)| *name).collect();
+        let implemented: Vec<&str> = crate::engine::NATIVES
+            .iter()
+            .map(|(name, _, _)| *name)
+            .collect();
         let mut called: Vec<&str> = crate::engine::PRELUDE_HOOKS.to_vec();
         called.sort_unstable();
         let mut sorted = implemented.clone();
         sorted.sort_unstable();
         assert_eq!(called, sorted);
         assert_eq!(called.len(), 11);
-        let swift = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/HostPrelude.swift"
-        ));
+        let swift = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/HostPrelude.swift"));
         assert!(swift.contains(PRELUDE));
     }
 }

@@ -17,6 +17,7 @@ pub mod engines;
 pub mod extension_rules;
 pub mod group_names;
 pub mod group_panel;
+pub mod group_unload;
 pub mod groups;
 pub mod history;
 pub mod ids;

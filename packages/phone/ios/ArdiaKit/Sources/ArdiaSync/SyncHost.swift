@@ -139,7 +139,7 @@ final class SyncHost {
     next.prune(saved: seqs)
     if next != journal {
       if next.entries.isEmpty {
-        try? FileManager.default.removeItem(at: files.journalURL)
+        files.removeJournal()
       } else {
         try? files.writeSealed(JSONEncoder().encode(next), to: files.journalURL, keys: keys, fileId: SyncFiles.journalFile)
       }

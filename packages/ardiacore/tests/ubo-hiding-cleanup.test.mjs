@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import vm from "node:vm";
+
+import { dumpDom, dumpEnd, QUIET_CHROME_FLAGS } from "./headless-dom.mjs";
 
 const script = readFileSync(new URL("../scripts/ubo.sh", import.meta.url), "utf8");
 const cleanup = /^hiding_cleanup = r'''\n([\s\S]*?)^'''$/m.exec(script)?.[1];
@@ -30,8 +31,9 @@ const NO_CHROMIUM = !chromium && "no Chromium to run the cleanup in (set ARDIA_T
 
 const toBase64 = (value) => Buffer.from(JSON.stringify(value), "utf8").toString("base64");
 
-function cleanInChromium(texts) {
+async function cleanInChromium(texts) {
   const dir = mkdtempSync(join(tmpdir(), "ubo-hiding-cleanup-"));
+  const end = dumpEnd();
   try {
     const page = join(dir, "run.html");
     writeFileSync(
@@ -47,12 +49,13 @@ const results = texts.map((text) => {
   return { ...first, again: µb.ardiaCleanHidingRules(first.text).text };
 });
 document.getElementById("out").textContent = encode(results);
+${end.script}
 </script>`,
     );
-    const dom = execFileSync(
+    const dom = await dumpDom(
       chromium,
-      ["--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(dir, "profile")}`, "--dump-dom", `file://${page}`],
-      { encoding: "utf8", timeout: 60000, stdio: ["ignore", "pipe", "ignore"] },
+      ["--headless", "--disable-gpu", ...QUIET_CHROME_FLAGS, `--user-data-dir=${join(dir, "profile")}`, "--dump-dom", `file://${page}`],
+      { marker: end.marker, profile: join(dir, "profile") },
     );
     const b64 = /<pre id="out">([A-Za-z0-9+/=]*)<\/pre>/.exec(dom)?.[1];
     assert.ok(b64, "the cleanup page produced no result");
@@ -264,9 +267,9 @@ const FIXTURES = [
   },
 ];
 
-test("Hide Element cleanup comments out only what Hide Element could not have written, and deletes nothing", { skip: NO_CHROMIUM }, () => {
+test("Hide Element cleanup comments out only what Hide Element could not have written, and deletes nothing", { skip: NO_CHROMIUM }, async () => {
   assert.ok(cleanup, "ubo.sh has no hiding_cleanup block");
-  const results = cleanInChromium(FIXTURES.map((f) => f.text));
+  const results = await cleanInChromium(FIXTURES.map((f) => f.text));
   FIXTURES.forEach((fixture, i) => {
     const got = results[i];
     assert.equal(JSON.stringify(got.text), JSON.stringify(fixture.want), fixture.name);

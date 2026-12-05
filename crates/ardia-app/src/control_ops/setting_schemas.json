@@ -1395,6 +1395,15 @@
   "synced": true
  },
  {
+  "key": "mouseGestures",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": true
+ },
+ {
   "key": "openLinksInLittleArdia",
   "schema": {
    "type": "boolean"

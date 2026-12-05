@@ -93,7 +93,7 @@ pub fn open_browser_window(
         background: target.background,
         host_window: target.host_window,
         resizable: true,
-        deep_color: true,
+        deep_color: false,
     });
     let id = target.window_id.clone();
     let view_host = Arc::clone(&host);
@@ -149,7 +149,7 @@ pub fn open_little_ardia_window(
         background: target.background,
         host_window: target.host_window,
         resizable: true,
-        deep_color: true,
+        deep_color: false,
     });
     let id = target.window_id.clone();
     let view_host = Arc::clone(&host);

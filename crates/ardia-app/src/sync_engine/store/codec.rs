@@ -39,6 +39,8 @@ struct Current {
     generation: u64,
 }
 
+pub const MAX_CURRENT_BYTES: u64 = 1024;
+
 pub fn encode_current(generation: u64) -> Vec<u8> {
     serde_json::to_vec(&Current {
         v: FORMAT,

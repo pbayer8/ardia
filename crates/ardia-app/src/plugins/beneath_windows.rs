@@ -1,0 +1,1057 @@
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::SystemTime;
+
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem as nt;
+use windows_sys::Win32::Foundation as win;
+use windows_sys::Win32::Storage::FileSystem as fs;
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+const READ_DIRECTORY: u32 = fs::FILE_LIST_DIRECTORY | fs::FILE_TRAVERSE | fs::FILE_READ_ATTRIBUTES;
+const SHARING: u32 = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
+const MAX_NAME: usize = 255;
+const STAGED_WRITE_PREFIX: &str = ".replace-";
+
+pub(crate) fn is_staged_write(name: &str) -> bool {
+    name.strip_prefix(STAGED_WRITE_PREFIX).is_some_and(|rest| {
+        rest.len() == 32
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+pub struct Folder {
+    file: File,
+    listing: parking_lot::Mutex<()>,
+}
+
+fn name_utf16(name: &str) -> io::Result<Vec<u16>> {
+    let units: Vec<_> = name.encode_utf16().collect();
+    if units.is_empty()
+        || units.len() > MAX_NAME
+        || name.ends_with(['.', ' '])
+        || name
+            .chars()
+            .any(|c| c.is_ascii_control() || r#"/\:<>"|?*"#.contains(c))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain file name",
+        ));
+    }
+    Ok(units)
+}
+
+fn nt_status(status: win::NTSTATUS) -> io::Result<()> {
+    if status < 0 {
+        Err(io::Error::from_raw_os_error(
+            unsafe { win::RtlNtStatusToDosError(status) } as i32,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn absent<T>(outcome: io::Result<T>) -> io::Result<Option<T>> {
+    match outcome {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn contents(mut file: File, limit: usize) -> io::Result<Vec<u8>> {
+    if file.metadata()?.len() > limit as u64 {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let mut data = Vec::new();
+    (&mut file)
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(data)
+}
+
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const CLOUD_TAG_VARIANT_BITS: u32 = 0x0000_F000;
+
+fn is_cloud_placeholder_tag(tag: u32) -> bool {
+    tag & !CLOUD_TAG_VARIANT_BITS == IO_REPARSE_TAG_CLOUD
+}
+
+fn reparse_tag(file: &File) -> io::Result<Option<u32>> {
+    let mut info = fs::FILE_ATTRIBUTE_TAG_INFO::default();
+    if unsafe {
+        fs::GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            fs::FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<fs::FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.FileAttributes & fs::FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info.ReparseTag))
+}
+
+fn checked_file(file: File) -> io::Result<File> {
+    let refused = || io::Error::new(io::ErrorKind::InvalidData, "not a real disk entry");
+    if unsafe { fs::GetFileType(file.as_raw_handle()) } != fs::FILE_TYPE_DISK {
+        return Err(refused());
+    }
+    match reparse_tag(&file)? {
+        None => Ok(file),
+        Some(tag) if is_cloud_placeholder_tag(tag) => Ok(file),
+        Some(_) => Err(refused()),
+    }
+}
+
+fn ours(file: &File) -> bool {
+    use crate::ipc::socket::identity::{current_default_owner, current_user};
+    let accepted: Vec<Vec<u8>> = [current_user(), current_default_owner()]
+        .into_iter()
+        .flatten()
+        .collect();
+    owned_by_any(file, &accepted)
+}
+
+fn owned_by_any(file: &File, accepted: &[Vec<u8>]) -> bool {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{EqualSid, OWNER_SECURITY_INFORMATION};
+    if accepted.is_empty() {
+        return false;
+    }
+    let mut owner = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let same = status == 0
+        && !owner.is_null()
+        && accepted
+            .iter()
+            .any(|sid| unsafe { EqualSid(owner, sid.as_ptr().cast_mut().cast()) } != 0);
+    if !descriptor.is_null() {
+        unsafe { win::LocalFree(descriptor) };
+    }
+    same
+}
+
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u128)> {
+    let mut info = fs::FILE_ID_INFO::default();
+    if unsafe {
+        fs::GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            fs::FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<fs::FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
+pub(crate) fn file_path(file: &File) -> io::Result<PathBuf> {
+    let mut path = vec![0u16; 32768];
+    let len = unsafe {
+        fs::GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            0,
+        )
+    } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= path.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..len])))
+}
+
+impl Folder {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            listing: parking_lot::Mutex::new(()),
+        }
+    }
+
+    fn open_root(path: &Path, chosen: bool, owner: bool) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let flags = fs::FILE_FLAG_BACKUP_SEMANTICS
+            | if chosen {
+                0
+            } else {
+                fs::FILE_FLAG_OPEN_REPARSE_POINT
+            };
+        let file = checked_file(
+            OpenOptions::new()
+                .access_mode(READ_DIRECTORY | if owner { fs::READ_CONTROL } else { 0 })
+                .share_mode(SHARING)
+                .custom_flags(flags)
+                .open(path)?,
+        )?;
+        if !file.metadata()?.is_dir() || (owner && !ours(&file)) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self::new(file))
+    }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_root(path, false, true)
+    }
+
+    pub fn open_read_only(path: &Path) -> io::Result<Self> {
+        Self::open_root(path, false, false)
+    }
+
+    pub fn open_chosen(path: &Path) -> io::Result<Self> {
+        Self::open_root(path, true, false)
+    }
+
+    pub(crate) fn path(&self) -> io::Result<PathBuf> {
+        file_path(&self.file)
+    }
+
+    pub(crate) fn identity(&self) -> io::Result<(u64, u128)> {
+        file_identity(&self.file)
+    }
+
+    pub fn pinned(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+
+    pub fn id(&self) -> io::Result<String> {
+        let (volume, id) = self.identity()?;
+        Ok(format!("{volume}:{id}"))
+    }
+
+    fn entry(&self, name: &str, access: u32, disposition: u32, kind: u32) -> io::Result<File> {
+        let file = self.open_entry(name, access, disposition, kind)?;
+        if disposition != nt::FILE_OPEN
+            || file.metadata()?.is_dir()
+            || !reparse_tag(&file)?.is_some_and(is_cloud_placeholder_tag)
+        {
+            return Ok(file);
+        }
+        let placeholder = file_identity(&file)?;
+        let reopened = unsafe {
+            fs::ReOpenFile(
+                file.as_raw_handle(),
+                access | fs::SYNCHRONIZE | fs::FILE_READ_ATTRIBUTES,
+                SHARING,
+                0,
+            )
+        };
+        if reopened.is_null() || reopened == win::INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let hydrating = unsafe { File::from_raw_handle(reopened) };
+        if file_identity(&hydrating)? != placeholder {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the entry changed while it was opened",
+            ));
+        }
+        Ok(hydrating)
+    }
+
+    fn open_entry(&self, name: &str, access: u32, disposition: u32, kind: u32) -> io::Result<File> {
+        let mut name = name_utf16(name)?;
+        let byte_len = (2 * name.len()) as u16;
+        let name = win::UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: byte_len,
+            Buffer: name.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: self.file.as_raw_handle(),
+            ObjectName: &name,
+            Attributes: win::OBJ_CASE_INSENSITIVE | win::OBJ_DONT_REPARSE,
+            ..Default::default()
+        };
+        let mut handle = null_mut();
+        let mut result = IO_STATUS_BLOCK::default();
+        nt_status(unsafe {
+            nt::NtCreateFile(
+                &mut handle,
+                access | fs::SYNCHRONIZE | fs::FILE_READ_ATTRIBUTES,
+                &attributes,
+                &mut result,
+                null(),
+                fs::FILE_ATTRIBUTE_NORMAL,
+                SHARING,
+                disposition,
+                nt::FILE_SYNCHRONOUS_IO_NONALERT | nt::FILE_OPEN_REPARSE_POINT | kind,
+                null(),
+                0,
+            )
+        })?;
+        checked_file(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub fn folder_at(&self, name: &str) -> io::Result<Self> {
+        self.entry(name, READ_DIRECTORY, nt::FILE_OPEN, nt::FILE_DIRECTORY_FILE)
+            .map(Self::new)
+    }
+
+    pub(crate) fn owned_folder_at(&self, name: &str) -> io::Result<Self> {
+        let file = self.entry(
+            name,
+            READ_DIRECTORY | fs::READ_CONTROL,
+            nt::FILE_OPEN,
+            nt::FILE_DIRECTORY_FILE,
+        )?;
+        if !file.metadata()?.is_dir() || !ours(&file) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self::new(file))
+    }
+
+    fn open_unfollowed(&self, name: &str, access: u32) -> io::Result<Option<File>> {
+        let mut name = name_utf16(name)?;
+        let byte_len = (2 * name.len()) as u16;
+        let name = win::UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: byte_len,
+            Buffer: name.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: self.file.as_raw_handle(),
+            ObjectName: &name,
+            Attributes: win::OBJ_CASE_INSENSITIVE | win::OBJ_DONT_REPARSE,
+            ..Default::default()
+        };
+        let mut handle = null_mut();
+        let mut result = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            nt::NtCreateFile(
+                &mut handle,
+                access | fs::SYNCHRONIZE | fs::FILE_READ_ATTRIBUTES,
+                &attributes,
+                &mut result,
+                null(),
+                fs::FILE_ATTRIBUTE_NORMAL,
+                SHARING,
+                nt::FILE_OPEN,
+                nt::FILE_SYNCHRONOUS_IO_NONALERT | nt::FILE_OPEN_REPARSE_POINT,
+                null(),
+                0,
+            )
+        };
+        absent(nt_status(status).map(|()| unsafe { File::from_raw_handle(handle) }))
+    }
+
+    pub(crate) fn remove_reparse_point(&self, name: &str) -> io::Result<bool> {
+        let Some(file) = self.open_unfollowed(name, fs::DELETE)? else {
+            return Ok(false);
+        };
+        if file.metadata()?.file_attributes() & fs::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok(false);
+        }
+        dispose(file)?;
+        Ok(true)
+    }
+
+    pub(crate) fn rename_link(&self, from: &str, to: &str) -> io::Result<()> {
+        let Some(file) = self.open_unfollowed(from, fs::DELETE)? else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let meta = file.metadata()?;
+        let link = meta.file_attributes() & fs::FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        if !link && !meta.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        rename_entry(&file, None, &name_utf16(to)?, false)
+    }
+
+    pub fn create_folder(&self, name: &str) -> io::Result<()> {
+        self.entry(
+            name,
+            READ_DIRECTORY,
+            nt::FILE_OPEN_IF,
+            nt::FILE_DIRECTORY_FILE,
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn create_folder_new(&self, name: &str) -> io::Result<Self> {
+        self.entry(
+            name,
+            READ_DIRECTORY,
+            nt::FILE_CREATE,
+            nt::FILE_DIRECTORY_FILE,
+        )
+        .map(Self::new)
+    }
+
+    pub fn open_regular(&self, name: &str) -> io::Result<File> {
+        self.entry(
+            name,
+            fs::FILE_GENERIC_READ,
+            nt::FILE_OPEN,
+            nt::FILE_NON_DIRECTORY_FILE,
+        )
+    }
+
+    pub(crate) fn create_regular(&self, name: &str) -> io::Result<File> {
+        self.entry(
+            name,
+            fs::FILE_GENERIC_WRITE,
+            nt::FILE_CREATE,
+            nt::FILE_NON_DIRECTORY_FILE,
+        )
+    }
+
+    pub fn append(&self, name: &str) -> io::Result<File> {
+        self.entry(
+            name,
+            fs::FILE_APPEND_DATA,
+            nt::FILE_OPEN_IF,
+            nt::FILE_NON_DIRECTORY_FILE,
+        )
+    }
+
+    pub(crate) fn open_owned_lock(&self, name: &str) -> io::Result<File> {
+        let file = self.entry(
+            name,
+            fs::FILE_GENERIC_READ | fs::FILE_GENERIC_WRITE | fs::READ_CONTROL,
+            nt::FILE_OPEN_IF,
+            nt::FILE_NON_DIRECTORY_FILE,
+        )?;
+        if !file.metadata()?.is_file() || !ours(&file) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    }
+
+    pub fn read_bounded(&self, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        absent(self.open_regular(name))?
+            .map(|file| contents(file, limit))
+            .transpose()
+    }
+
+    pub fn read_path_bounded(&self, relative: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut parts = relative.rsplitn(2, '/');
+        let name = parts.next().unwrap_or_default();
+        let mut folder = None;
+        if let Some(parent) = parts.next() {
+            for part in parent.split('/') {
+                let Some(next) = absent(folder.as_ref().unwrap_or(self).folder_at(part))? else {
+                    return Ok(None);
+                };
+                folder = Some(next);
+            }
+        }
+        folder.as_ref().unwrap_or(self).read_bounded(name, limit)
+    }
+
+    pub(crate) fn metadata_at(&self, name: &str) -> io::Result<Option<std::fs::Metadata>> {
+        absent(self.entry(name, fs::FILE_READ_ATTRIBUTES, nt::FILE_OPEN, 0))?
+            .map(|file| file.metadata())
+            .transpose()
+    }
+
+    pub fn regular_size(&self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self
+            .metadata_at(name)?
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len()))
+    }
+
+    pub fn regular_modified(&self, name: &str) -> io::Result<Option<SystemTime>> {
+        self.metadata_at(name)?
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.modified())
+            .transpose()
+    }
+
+    fn query_names(&self, strict: bool, limit: usize) -> io::Result<Vec<String>> {
+        let _listing = self.listing.lock();
+        let mut names = Vec::new();
+        let mut restart = true;
+        let mut buffer = vec![0u64; 8192];
+        loop {
+            let mut status = IO_STATUS_BLOCK::default();
+            let result = unsafe {
+                nt::NtQueryDirectoryFile(
+                    self.file.as_raw_handle(),
+                    null_mut(),
+                    None,
+                    null(),
+                    &mut status,
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(buffer.as_slice()) as u32,
+                    nt::FileNamesInformation,
+                    false,
+                    null(),
+                    restart,
+                )
+            };
+            if result == win::STATUS_NO_MORE_FILES || result == win::STATUS_NO_SUCH_FILE {
+                return Ok(names);
+            }
+            nt_status(result)?;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    buffer.as_ptr().cast::<u8>(),
+                    size_of_val(buffer.as_slice()),
+                )
+            };
+            let Some(data) = bytes.get(..status.Information) else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            read_names(data, strict, &mut names)?;
+            if names.len() >= limit {
+                names.truncate(limit);
+                return Ok(names);
+            }
+            restart = false;
+        }
+    }
+
+    pub fn names(&self) -> io::Result<Vec<String>> {
+        self.query_names(false, usize::MAX)
+    }
+
+    pub(crate) fn limited_names(&self, limit: usize) -> io::Result<Vec<String>> {
+        self.query_names(true, limit)
+    }
+
+    pub fn all_names(&self) -> io::Result<Vec<String>> {
+        self.query_names(true, usize::MAX)
+    }
+
+    pub(crate) fn move_entry(
+        &self,
+        from: &str,
+        dest: &Folder,
+        to: &str,
+        replace: bool,
+    ) -> io::Result<()> {
+        let same_folder = std::ptr::eq(self, dest);
+        let from = self.entry(from, fs::DELETE, nt::FILE_OPEN, 0)?;
+        let to = name_utf16(to)?;
+        rename_entry(
+            &from,
+            if same_folder { None } else { Some(dest) },
+            &to,
+            replace,
+        )
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.move_entry(from, self, to, true)
+    }
+
+    fn remove_entry(&self, name: &str, kind: u32) -> io::Result<()> {
+        let Some(file) = absent(self.entry(name, fs::DELETE, nt::FILE_OPEN, kind))? else {
+            return Ok(());
+        };
+        dispose(file)
+    }
+
+    pub(crate) fn remove_folder_if(
+        &self,
+        name: &str,
+        approve: impl FnOnce(&File) -> bool,
+    ) -> io::Result<bool> {
+        let Some(file) =
+            absent(self.entry(name, fs::DELETE, nt::FILE_OPEN, nt::FILE_DIRECTORY_FILE))?
+        else {
+            return Ok(false);
+        };
+        if !approve(&file) {
+            return Ok(false);
+        }
+        dispose(file)?;
+        Ok(true)
+    }
+
+    pub fn remove(&self, name: &str) {
+        let _ = self.delete_regular(name);
+    }
+
+    pub(crate) fn delete_regular(&self, name: &str) -> io::Result<()> {
+        self.remove_entry(name, nt::FILE_NON_DIRECTORY_FILE)
+    }
+
+    pub(crate) fn delete_sealed(&self, name: &str) -> io::Result<()> {
+        let file = self.entry(
+            name,
+            fs::DELETE | fs::FILE_WRITE_ATTRIBUTES,
+            nt::FILE_OPEN,
+            nt::FILE_NON_DIRECTORY_FILE,
+        )?;
+        crate::fs_modes::set_file_mode(&file, 0o600)?;
+        dispose(file)
+    }
+
+    pub fn remove_folder(&self, name: &str) -> io::Result<()> {
+        self.remove_entry(name, nt::FILE_DIRECTORY_FILE)
+    }
+
+    pub fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_atomic(name, bytes, true)
+    }
+
+    pub(crate) fn write_atomic(&self, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
+        if self.metadata_at(name)?.is_some_and(|meta| !meta.is_file()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let staged = format!("{STAGED_WRITE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let mut file = self.entry(
+            &staged,
+            fs::FILE_GENERIC_WRITE | fs::DELETE,
+            nt::FILE_CREATE,
+            nt::FILE_NON_DIRECTORY_FILE,
+        )?;
+        let result = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| rename_entry(&file, None, &name_utf16(name)?, replace));
+        if result.is_err() {
+            let _ = dispose(file);
+        }
+        result
+    }
+}
+
+fn dispose(file: File) -> io::Result<()> {
+    let disposition = fs::FILE_DISPOSITION_INFO { DeleteFile: true };
+    if unsafe {
+        fs::SetFileInformationByHandle(
+            file.as_raw_handle(),
+            fs::FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of_val(&disposition) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn rename_entry(
+    file: &File,
+    folder: Option<&Folder>,
+    name: &[u16],
+    replace: bool,
+) -> io::Result<()> {
+    let header = std::mem::offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
+    let length = name.len() * 2;
+    let bytes = (header + length).max(size_of::<nt::FILE_RENAME_INFORMATION>());
+    let mut buffer = vec![0u64; bytes.div_ceil(8)];
+    let base = buffer.as_mut_ptr().cast::<u8>();
+    let info = base.cast::<nt::FILE_RENAME_INFORMATION>();
+    unsafe {
+        std::ptr::addr_of_mut!((*info).Anonymous)
+            .cast::<u32>()
+            .write(u32::from(replace));
+        std::ptr::addr_of_mut!((*info).RootDirectory)
+            .write(folder.map_or(null_mut(), |folder| folder.file.as_raw_handle()));
+        std::ptr::addr_of_mut!((*info).FileNameLength).write(length as u32);
+        std::ptr::copy_nonoverlapping(name.as_ptr().cast::<u8>(), base.add(header), length);
+    }
+    let mut status = IO_STATUS_BLOCK::default();
+    nt_status(unsafe {
+        nt::NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            buffer.as_ptr().cast(),
+            bytes as u32,
+            nt::FileRenameInformation,
+        )
+    })
+}
+
+fn read_names(mut data: &[u8], strict: bool, names: &mut Vec<String>) -> io::Result<()> {
+    loop {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let word = |offset| -> io::Result<usize> {
+            let bytes = data.get(offset..offset + 4).ok_or_else(invalid)?;
+            Ok(u32::from_ne_bytes(bytes.try_into().map_err(|_| invalid())?) as usize)
+        };
+        let next = word(0)?;
+        let length = word(8)?;
+        if !length.is_multiple_of(2) || length > MAX_NAME * 2 {
+            return Err(invalid());
+        }
+        let bytes = data.get(12..12 + length).ok_or_else(invalid)?;
+        let parts: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_ne_bytes(*pair))
+            .collect();
+        match String::from_utf16(&parts) {
+            Ok(name) if name != "." && name != ".." => names.push(name),
+            Err(_) if strict => return Err(invalid()),
+            _ => {}
+        }
+        if next == 0 {
+            return Ok(());
+        }
+        if next < 12 + length {
+            return Err(invalid());
+        }
+        data = data.get(next..).ok_or_else(invalid)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_staged_write_is_removed_through_its_own_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("existing"), b"kept").unwrap();
+        let folder = Folder::open(dir.path()).unwrap();
+        let error = folder
+            .write_atomic("existing", b"replacement", false)
+            .expect_err("renaming onto an existing file without replace fails");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.path().join("existing")).unwrap(), b"kept");
+        let leftovers: Vec<String> = folder
+            .names()
+            .unwrap()
+            .into_iter()
+            .filter(|name| is_staged_write(name))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn only_the_exact_staged_write_names_count_as_leftovers() {
+        let staged = format!("{STAGED_WRITE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        assert!(is_staged_write(&staged));
+        assert!(!is_staged_write(".replace-"));
+        assert!(!is_staged_write(
+            ".replace-0123456789abcdef0123456789ABCDEF"
+        ));
+        assert!(!is_staged_write(
+            ".replace-0123456789abcdef0123456789abcdef.nns"
+        ));
+        assert!(!is_staged_write("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn folders_this_process_creates_count_as_ours_even_when_elevated() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made-here");
+        std::fs::create_dir(&made).unwrap();
+        let file = OpenOptions::new()
+            .access_mode(READ_DIRECTORY | fs::READ_CONTROL)
+            .share_mode(SHARING)
+            .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&made)
+            .unwrap();
+        assert!(ours(&file));
+        assert!(!owned_by_any(&file, &[]));
+        let everyone = vec![1u8, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert!(!owned_by_any(&file, &[everyone]));
+        Folder::open(&made).unwrap();
+    }
+
+    const PLACEHOLDER_BYTES: &[u8] = b"bytes the cloud provider hands over on first read";
+
+    unsafe extern "system" fn hand_over_placeholder_bytes(
+        info: *const windows_sys::Win32::Storage::CloudFilters::CF_CALLBACK_INFO,
+        parameters: *const windows_sys::Win32::Storage::CloudFilters::CF_CALLBACK_PARAMETERS,
+    ) {
+        use windows_sys::Win32::Storage::CloudFilters as cf;
+        let info = unsafe { &*info };
+        let wanted = unsafe { (*parameters).Anonymous.FetchData };
+        let start = usize::try_from(wanted.RequiredFileOffset)
+            .unwrap_or(0)
+            .min(PLACEHOLDER_BYTES.len());
+        let operation = cf::CF_OPERATION_INFO {
+            StructSize: size_of::<cf::CF_OPERATION_INFO>() as u32,
+            Type: cf::CF_OPERATION_TYPE_TRANSFER_DATA,
+            ConnectionKey: info.ConnectionKey,
+            TransferKey: info.TransferKey,
+            CorrelationVector: info.CorrelationVector,
+            SyncStatus: null(),
+            RequestKey: info.RequestKey,
+        };
+        let mut transfer = cf::CF_OPERATION_PARAMETERS {
+            ParamSize: (std::mem::offset_of!(cf::CF_OPERATION_PARAMETERS, Anonymous)
+                + size_of::<cf::CF_OPERATION_PARAMETERS_0_0>()) as u32,
+            Anonymous: cf::CF_OPERATION_PARAMETERS_0 {
+                TransferData: cf::CF_OPERATION_PARAMETERS_0_0 {
+                    Flags: cf::CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+                    CompletionStatus: 0,
+                    Buffer: PLACEHOLDER_BYTES[start..].as_ptr().cast(),
+                    Offset: start as i64,
+                    Length: (PLACEHOLDER_BYTES.len() - start) as i64,
+                },
+            },
+        };
+        unsafe { cf::CfExecute(&operation, &mut transfer) };
+    }
+
+    #[test]
+    fn a_dehydrated_cloud_placeholder_reads_its_bytes_through_read_bounded() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::CloudFilters as cf;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sync-root");
+        std::fs::create_dir(&root).unwrap();
+        let root_wide: Vec<u16> = root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let name: Vec<u16> = "Ardia test provider"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let version: Vec<u16> = "1".encode_utf16().chain(std::iter::once(0)).collect();
+        let identity = b"ardia-sync-root";
+        let registration = cf::CF_SYNC_REGISTRATION {
+            StructSize: size_of::<cf::CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: name.as_ptr(),
+            ProviderVersion: version.as_ptr(),
+            SyncRootIdentity: identity.as_ptr().cast(),
+            SyncRootIdentityLength: identity.len() as u32,
+            FileIdentity: null(),
+            FileIdentityLength: 0,
+            ProviderId: windows_sys::core::GUID::from_u128(0x6c1f7a3e_52b4_4c8e_9d2a_a7d1a0c10d01),
+        };
+        let policies = cf::CF_SYNC_POLICIES {
+            StructSize: size_of::<cf::CF_SYNC_POLICIES>() as u32,
+            Hydration: cf::CF_HYDRATION_POLICY {
+                Primary: cf::CF_HYDRATION_POLICY_FULL,
+                Modifier: 0,
+            },
+            Population: cf::CF_POPULATION_POLICY {
+                Primary: cf::CF_POPULATION_POLICY_ALWAYS_FULL,
+                Modifier: 0,
+            },
+            InSync: cf::CF_INSYNC_POLICY_NONE,
+            HardLink: cf::CF_HARDLINK_POLICY_NONE,
+            PlaceholderManagement: cf::CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+        };
+        let registered = unsafe {
+            cf::CfRegisterSyncRoot(
+                root_wide.as_ptr(),
+                &registration,
+                &policies,
+                cf::CF_REGISTER_FLAG_NONE,
+            )
+        };
+        assert!(
+            registered >= 0,
+            "CfRegisterSyncRoot failed with {registered:#x}"
+        );
+        let callbacks = [
+            cf::CF_CALLBACK_REGISTRATION {
+                Type: cf::CF_CALLBACK_TYPE_FETCH_DATA,
+                Callback: Some(hand_over_placeholder_bytes),
+            },
+            cf::CF_CALLBACK_REGISTRATION {
+                Type: cf::CF_CALLBACK_TYPE_NONE,
+                Callback: None,
+            },
+        ];
+        let mut key: cf::CF_CONNECTION_KEY = 0;
+        let connected = unsafe {
+            cf::CfConnectSyncRoot(
+                root_wide.as_ptr(),
+                callbacks.as_ptr(),
+                null(),
+                cf::CF_CONNECT_FLAG_NONE,
+                &mut key,
+            )
+        };
+        assert!(
+            connected >= 0,
+            "CfConnectSyncRoot failed with {connected:#x}"
+        );
+        let file_name: Vec<u16> = "notes.txt"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let file_identity = b"notes";
+        let mut placeholder = cf::CF_PLACEHOLDER_CREATE_INFO {
+            RelativeFileName: file_name.as_ptr(),
+            FsMetadata: cf::CF_FS_METADATA {
+                BasicInfo: fs::FILE_BASIC_INFO {
+                    FileAttributes: fs::FILE_ATTRIBUTE_NORMAL,
+                    ..Default::default()
+                },
+                FileSize: PLACEHOLDER_BYTES.len() as i64,
+            },
+            FileIdentity: file_identity.as_ptr().cast(),
+            FileIdentityLength: file_identity.len() as u32,
+            Flags: cf::CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+            Result: 0,
+            CreateUsn: 0,
+        };
+        let mut processed = 0u32;
+        let created = unsafe {
+            cf::CfCreatePlaceholders(
+                root_wide.as_ptr(),
+                &mut placeholder,
+                1,
+                cf::CF_CREATE_FLAG_NONE,
+                &mut processed,
+            )
+        };
+        let read = Folder::open(&root).and_then(|folder| {
+            let tagged = folder
+                .open_entry(
+                    "notes.txt",
+                    fs::FILE_GENERIC_READ,
+                    nt::FILE_OPEN,
+                    nt::FILE_NON_DIRECTORY_FILE,
+                )
+                .and_then(|file| reparse_tag(&file))?;
+            Ok((tagged, folder.read_bounded("notes.txt", 4096)?))
+        });
+        unsafe { cf::CfDisconnectSyncRoot(key) };
+        unsafe { cf::CfUnregisterSyncRoot(root_wide.as_ptr()) };
+        assert!(
+            created >= 0 && processed == 1,
+            "CfCreatePlaceholders failed with {created:#x}"
+        );
+        let (tag, bytes) = read.unwrap();
+        assert!(tag.is_some_and(is_cloud_placeholder_tag), "{tag:?}");
+        assert_eq!(bytes.as_deref(), Some(PLACEHOLDER_BYTES));
+    }
+
+    #[test]
+    fn cloud_placeholders_pass_and_every_redirecting_reparse_tag_is_refused() {
+        for cloud in [0x9000_001A, 0x9000_101A, 0x9000_201A, 0x9000_F01A] {
+            assert!(is_cloud_placeholder_tag(cloud), "{cloud:#x}");
+        }
+        for other in [
+            0xA000_000C,
+            0xA000_0003,
+            0x8000_001B,
+            0x8000_0018,
+            0x8000_0013,
+            0x8000_0017,
+            0xA000_001D,
+            0x9000_001C,
+            0x9000_001B,
+        ] {
+            assert!(!is_cloud_placeholder_tag(other), "{other:#x}");
+        }
+    }
+
+    #[test]
+    fn desktop_folder_handles_refuse_non_relative_names_at_the_sink() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = Folder::open(root.path()).unwrap();
+        folder.replace("entry", b"safe").unwrap();
+        for name in [
+            "",
+            ".",
+            "..",
+            "../entry",
+            r"..\entry",
+            r"C:\entry",
+            r"\?\C:\entry",
+            "entry:hidden",
+            "entry.",
+            "entry ",
+            "entry\0",
+            "entry\n",
+        ] {
+            assert_eq!(
+                folder.replace(name, b"bad").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            folder.read_bounded("entry", 4).unwrap().as_deref(),
+            Some(b"safe".as_slice())
+        );
+        assert!(folder.read_bounded("entry", 3).is_err());
+        assert!(folder.read_bounded("absent", 10).unwrap().is_none());
+    }
+
+    #[test]
+    fn desktop_folder_handles_open_list_replace_and_move_relative_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = Folder::open(root.path()).unwrap();
+        let inner = folder.create_folder_new("inside").unwrap();
+        inner.replace("file", b"one").unwrap();
+        inner.replace("file", b"two").unwrap();
+        assert_eq!(folder.names().unwrap(), ["inside"]);
+        assert_eq!(folder.names().unwrap(), ["inside"]);
+        assert_eq!(
+            folder
+                .read_path_bounded("inside/file", 10)
+                .unwrap()
+                .as_deref(),
+            Some(b"two".as_slice())
+        );
+        assert!(inner.write_atomic("file", b"lose", false).is_err());
+        inner.move_entry("file", &folder, "moved", false).unwrap();
+        assert!(inner.read_bounded("file", 10).unwrap().is_none());
+        assert_eq!(
+            folder.read_bounded("moved", 10).unwrap().as_deref(),
+            Some(b"two".as_slice())
+        );
+        folder.delete_regular("moved").unwrap();
+        drop(inner);
+        folder.remove_folder("inside").unwrap();
+        assert!(folder.names().unwrap().is_empty());
+    }
+
+    #[test]
+    fn desktop_folder_handles_reject_reparse_points() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file"), "outside").unwrap();
+        let link = root.path().join("redirect");
+        if let Err(problem) = std::os::windows::fs::symlink_dir(outside.path(), &link) {
+            assert_eq!(problem.raw_os_error(), Some(1314));
+            return;
+        }
+        let folder = Folder::open(root.path()).unwrap();
+        assert!(folder.folder_at("redirect").is_err());
+        assert!(folder.read_path_bounded("redirect/file", 100).is_err());
+        assert!(folder.remove_folder("redirect").is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("file")).unwrap(),
+            "outside"
+        );
+    }
+}

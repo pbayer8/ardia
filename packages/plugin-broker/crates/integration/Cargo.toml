@@ -21,3 +21,8 @@ libc = "0.2"
 
 [dev-dependencies]
 serde_json = "1"
+
+[[bin]]
+name = "ardia-plugin-launcher"
+path = "src/launcher.rs"
+test = false

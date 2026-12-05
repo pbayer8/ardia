@@ -218,6 +218,12 @@ fn mask(
     rendered
 }
 
+pub fn cached_symbol_mask(raster: &SymbolRaster<'_>, fit: f32) -> Option<Arc<SymbolMask>> {
+    let renderer = *RENDERER.get()?;
+    let key = MaskKey::fitted(raster, fit)?;
+    mask(&key, raster, fit, renderer)
+}
+
 pub fn tinted_pixels(mask: &SymbolMask, rgba: u32) -> Vec<u8> {
     let [red, green, blue, alpha] = rgba.to_be_bytes();
     let mut pixels = Vec::with_capacity(mask.alpha.len() * 4);
@@ -226,6 +232,110 @@ pub fn tinted_pixels(mask: &SymbolMask, rgba: u32) -> Vec<u8> {
         pixels.extend_from_slice(&[blue, green, red, ink as u8]);
     }
     pixels
+}
+
+pub fn ink_gained(cover: &SymbolMask, under: &SymbolMask) -> Option<Vec<u8>> {
+    if cover.pixels_wide != under.pixels_wide
+        || cover.pixels_high != under.pixels_high
+        || cover.alpha.len() != under.alpha.len()
+    {
+        return None;
+    }
+    Some(
+        cover
+            .alpha
+            .iter()
+            .zip(&under.alpha)
+            .map(|(&kept, &more)| {
+                let room = 255 - u32::from(kept);
+                let gained = u32::from(more.saturating_sub(kept));
+                (gained * 255 + room / 2)
+                    .checked_div(room)
+                    .map_or(0, |share| share.min(255) as u8)
+            })
+            .collect(),
+    )
+}
+
+pub struct InkGained {
+    pub image: Arc<RenderImage>,
+    alpha: Vec<u8>,
+    wide: usize,
+}
+
+impl InkGained {
+    pub fn any_in_columns(&self, from: usize, to: usize) -> bool {
+        let to = to.min(self.wide);
+        from < to
+            && self
+                .alpha
+                .chunks(self.wide.max(1))
+                .any(|row| row[from..to].iter().any(|&alpha| alpha > 0))
+    }
+
+    pub fn ink_columns(&self) -> Option<(usize, usize)> {
+        let inked = |column: usize| self.any_in_columns(column, column + 1);
+        let first = (0..self.wide).find(|&column| inked(column))?;
+        let last = (0..self.wide).rev().find(|&column| inked(column))?;
+        Some((first, last))
+    }
+}
+
+pub struct KeyedCache<K, V> {
+    entries: HashMap<K, V>,
+    limit: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> KeyedCache<K, V> {
+    pub fn new(limit: usize) -> Self {
+        KeyedCache {
+            entries: HashMap::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    pub fn get(&self, key: &K) -> Option<V> {
+        self.entries.get(key).cloned()
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        if self.entries.len() >= self.limit && !self.entries.contains_key(&key) {
+            self.entries.clear();
+        }
+        self.entries.insert(key, value);
+    }
+}
+
+type GainedCache = KeyedCache<(MaskKey, MaskKey), Option<Arc<InkGained>>>;
+
+pub fn ink_gained_for(
+    cover: &SymbolRaster<'_>,
+    under: &SymbolRaster<'_>,
+    fit: f32,
+) -> Option<Arc<InkGained>> {
+    static GAINED: OnceLock<Mutex<GainedCache>> = OnceLock::new();
+    let cache = GAINED.get_or_init(|| Mutex::new(KeyedCache::new(MASK_LIMIT)));
+    let key = (MaskKey::fitted(cover, fit)?, MaskKey::fitted(under, fit)?);
+    if let Some(found) = cache.lock().get(&key) {
+        return found;
+    }
+    let cover_mask = cached_symbol_mask(cover, fit)?;
+    let under_mask = cached_symbol_mask(under, fit)?;
+    let gained = ink_gained(&cover_mask, &under_mask).and_then(|alpha| {
+        let mask = SymbolMask {
+            alpha: alpha.clone(),
+            ..(*cover_mask).clone()
+        };
+        tinted(&mask, packed_rgba(gpui::white())).map(|glyph| {
+            Arc::new(InkGained {
+                image: glyph.image,
+                alpha,
+                wide: cover_mask.pixels_wide as usize,
+            })
+        })
+    });
+    cache.lock().insert(key, gained.clone());
+    gained
 }
 
 fn tinted(mask: &SymbolMask, rgba: u32) -> Option<SymbolGlyph> {
@@ -450,6 +560,72 @@ pub fn ink_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_keyed_cache_starts_over_and_never_answers_for_another_key() {
+        let raster = |name: &'static str, scale: f32| SymbolRaster {
+            name,
+            point_size: 15.0,
+            weight: SymbolWeight::Regular,
+            scale,
+        };
+        let key = |name: &'static str, scale: f32| {
+            MaskKey::fitted(&raster(name, scale), 1.0).expect("a key")
+        };
+        let mut cache = KeyedCache::new(2);
+        cache.insert(key("circle.fill", 1.0), "circle at 1x");
+        cache.insert(key("circle.fill", 2.0), "circle at 2x");
+        assert_eq!(cache.get(&key("circle.fill", 1.0)), Some("circle at 1x"));
+        cache.insert(key("checkmark.circle.fill", 1.0), "check at 1x");
+        assert_eq!(cache.get(&key("circle.fill", 1.0)), None, "it started over");
+        assert_eq!(cache.get(&key("circle.fill", 2.0)), None);
+        assert_eq!(
+            cache.get(&key("checkmark.circle.fill", 1.0)),
+            Some("check at 1x")
+        );
+        cache.insert(key("circle.fill", 2.0), "circle at 2x again");
+        assert_eq!(
+            cache.get(&key("circle.fill", 2.0)),
+            Some("circle at 2x again")
+        );
+        cache.insert(key("circle.fill", 2.0), "replaced in place");
+        assert_eq!(
+            cache.get(&key("checkmark.circle.fill", 1.0)),
+            Some("check at 1x")
+        );
+        assert_eq!(
+            cache.get(&key("circle.fill", 2.0)),
+            Some("replaced in place")
+        );
+    }
+
+    #[test]
+    fn the_columns_holding_gained_ink_are_found() {
+        let gained = InkGained {
+            image: Arc::new(RenderImage::new([Frame::new(RgbaImage::new(1, 1))])),
+            alpha: vec![0, 0, 5, 0, 9, 0, 0, 0, 0, 0, 0, 0],
+            wide: 6,
+        };
+        assert_eq!(gained.ink_columns(), Some((2, 4)));
+        assert!(gained.any_in_columns(4, 5));
+        assert!(!gained.any_in_columns(5, 6));
+    }
+
+    #[test]
+    fn the_ink_one_glyph_gains_over_another_fills_only_what_it_lacks() {
+        let mask = |alpha: Vec<u8>| SymbolMask {
+            pixels_wide: alpha.len() as u32,
+            pixels_high: 1,
+            alpha,
+            width: 4.0,
+            height: 1.0,
+            ink_offset: (0.0, 0.0),
+        };
+        let cover = mask(vec![255, 0, 100, 100]);
+        let under = mask(vec![255, 200, 100, 200]);
+        assert_eq!(ink_gained(&cover, &under), Some(vec![0, 200, 0, 165]));
+        assert_eq!(ink_gained(&cover, &mask(vec![1, 2])), None);
+    }
 
     fn raster(name: &str) -> SymbolRaster<'_> {
         SymbolRaster {

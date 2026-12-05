@@ -21,6 +21,7 @@ on:
       - "scripts/linux/update-helper-test.sh"
       - "scripts/linux/package.py"
       - "scripts/linux/linux_formats.py"
+      - "scripts/linux/linux_formats_test.py"
       - "scripts/linux/runtime_files.py"
       - "scripts/linux/install.sh"
       - "scripts/linux/sign-update.mjs"
@@ -286,6 +287,8 @@ jobs:
           key: apt-v1-ubuntu-24.04-x86_64-rust-update-helper-${{ steps.apt.outputs.week }}
       - name: Install, upgrade and refuse in fresh containers
         run: scripts/linux/update-helper-test.sh
+      - name: Linux package dependencies
+        run: python3 -I scripts/linux/linux_formats_test.py
 
   plugin-broker:
     needs: gate

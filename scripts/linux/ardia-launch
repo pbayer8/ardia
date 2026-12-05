@@ -63,13 +63,23 @@ setuid_ready() {
 
 if [[ -z "${BREAKPAD_DUMP_LOCATION:-}" ]]; then
   for argument in "$@"; do
+    [[ "$argument" == -- ]] && break
     if [[ "$argument" == --user-data-dir=?* ]]; then
       export BREAKPAD_DUMP_LOCATION="${argument#--user-data-dir=}/Crash Reports"
     fi
   done
 fi
 
+if [[ -f "$here/libardia_app.so" ]]; then
+  platform_chosen=""
+  for argument in "$@"; do
+    [[ "$argument" == -- ]] && break
+    [[ "$argument" == --ozone-platform=* ]] && platform_chosen=1
+  done
+  [[ -n "$platform_chosen" ]] || set -- --ozone-platform=x11 "$@"
+fi
 for argument in "$@"; do
+  [[ "$argument" == -- ]] && break
   if [[ "$argument" == --no-sandbox ]]; then
     exec "$chrome" "--ardia-sandbox-decision=Ardia was started with --no-sandbox" "$@"
   fi

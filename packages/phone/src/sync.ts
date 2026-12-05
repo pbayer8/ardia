@@ -17,6 +17,8 @@ export type SyncStatus = {
   pendingDownloads: number;
   lastSynced: number | null;
   folderName: string | null;
+  usesGoogleDrive?: boolean;
+  hasOversized?: boolean;
   deviceName: string;
   selectedProfileId: string | null;
   showsResetNotice: boolean;
@@ -31,6 +33,7 @@ export type ConnectResult =
   | { result: "mismatch" }
   | { result: "noSyncData" }
   | { result: "folderUnavailable" }
+  | { result: "driveUnavailable"; problem: string }
   | { result: "keyStoreFailed" }
   | { result: "busy" }
   | { result: "cancelled" };
@@ -112,7 +115,9 @@ type SyncNative = {
   connectWithFolder?(phrase: string, folder: string): Promise<ConnectResult>;
   forgetFolder?(folder: string): Promise<void>;
   changeFolder(): Promise<ConnectResult>;
-  stopSyncing(): Promise<void>;
+  offersGoogleDrive?(): boolean;
+  useGoogleDrive?(phrase: string | null): Promise<ConnectResult>;
+  stopSyncing(): Promise<boolean | void>;
   acknowledgeReset(): Promise<void>;
   syncNow(): Promise<void>;
   isCycleRunning?(): Promise<boolean>;
@@ -144,6 +149,9 @@ export const sync = {
     await native().forgetFolder?.(folder.folder);
   },
   changeFolder: () => native().changeFolder(),
+  offersGoogleDrive: (): boolean => native().offersGoogleDrive?.() ?? false,
+  useGoogleDrive: (phrase: string | null): Promise<ConnectResult> =>
+    native().useGoogleDrive?.(phrase) ?? Promise.resolve({ result: "folderUnavailable" }),
   stopSyncing: () => native().stopSyncing(),
   acknowledgeReset: () => native().acknowledgeReset(),
   syncNow: () => native().syncNow(),

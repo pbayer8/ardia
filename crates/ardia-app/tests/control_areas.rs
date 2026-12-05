@@ -34,6 +34,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::configured(false)
+    }
+
+    fn configured(background: bool) -> Self {
         let scope = ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let engine = Arc::new(MockBrowserEngine::started());
@@ -47,6 +51,7 @@ impl Rig {
         ));
         let config = CoordinatorConfig {
             data_dir: Some(dir.path().to_path_buf()),
+            background,
             ..CoordinatorConfig::default()
         };
         let app = AppCoordinator::new(store, shared, config);
@@ -106,8 +111,14 @@ impl Rig {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.app.pump();
+            self.app.poll_parked();
             if let Ok(reply) = self.lines.try_recv() {
-                let reply = reply.expect("a reply line");
+                let reply = reply.unwrap_or_else(|| {
+                    panic!(
+                        "the socket closed while {method} waited for its reply (cliControl {})",
+                        self.app.store().snapshot().settings.cli_control
+                    )
+                });
                 assert_eq!(reply["id"], json!(self.next_id));
                 return reply;
             }
@@ -124,6 +135,47 @@ impl Rig {
             reply["error"]
         );
         reply["result"].clone()
+    }
+
+    fn until<T>(&mut self, what: &str, mut ready: impl FnMut(&mut Self) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.app.pump();
+            self.app.poll_parked();
+            if let Some(found) = ready(self) {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn reply_answering(&mut self, method: &str, params: Value, yes: bool) -> Value {
+        self.app.hold_confirmations();
+        self.next_id += 1;
+        let line = json!({ "id": self.next_id, "method": method, "params": params });
+        writeln!(self.writer, "{line}").expect("write");
+        self.until("the question", |rig| {
+            (rig.app.held_confirmations() == 1).then_some(())
+        });
+        self.app.answer_held_confirmations(yes);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.app.pump();
+            self.app.poll_parked();
+            if let Ok(reply) = self.lines.try_recv() {
+                let reply = reply.unwrap_or_else(|| {
+                    panic!(
+                        "the socket closed while {method} waited for its reply (cliControl {})",
+                        self.app.store().snapshot().settings.cli_control
+                    )
+                });
+                assert_eq!(reply["id"], json!(self.next_id));
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "no reply to {method}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn error(&mut self, method: &str, params: Value) -> (String, String) {
@@ -396,6 +448,32 @@ fn settings_answer_like_the_old_socket() {
             "settings.set: newTabUrl: a New Tab page is an http or https address, about:blank, an extension page or an Ardia page"
         )
     );
+}
+
+#[test]
+fn setting_the_current_tab_layout_moves_a_window_with_its_own_layout() {
+    use ardia_state::model::TabLayout;
+    let mut rig = Rig::new();
+    let window = rig.window();
+    rig.app
+        .dispatch_action(Action::SetTabLayout {
+            window: Some(window.clone()),
+            layout: TabLayout::Top,
+        })
+        .expect("own layout");
+    let set = rig.result(
+        "settings.set",
+        json!({ "values": { "tabLayout": "sidebar" } }),
+    );
+    assert_eq!(set["changed"], json!(["tabLayout"]));
+    let state = rig.app.store().snapshot();
+    assert_eq!(state.windows[&window].tab_layout, None);
+    assert_eq!(state.tab_layout(window.as_str()), TabLayout::Sidebar);
+    let again = rig.result(
+        "settings.set",
+        json!({ "values": { "tabLayout": "sidebar" } }),
+    );
+    assert_eq!(again["changed"], json!([]));
 }
 
 #[test]
@@ -672,6 +750,170 @@ fn sync_refuses_like_the_old_socket_while_it_is_off() {
             || message == "Sync is off; turn it on in Settings › General before listing devices.",
         "{message}"
     );
+}
+
+#[test]
+fn a_synced_profile_from_another_device_is_added_and_removed_through_the_socket() {
+    use ardia_app::sync_engine::ui_bridge;
+    use ardia_ui::sync_api::{SyncAction, SyncAnswer};
+    let mut rig = Rig::new();
+    let folder = tempfile::tempdir().expect("sync folder");
+    let mut turned = ui_bridge::action(
+        &rig.app,
+        SyncAction::TurnOn {
+            folder: folder.path().join("Ardia Sync").display().to_string(),
+        },
+    );
+    let answer = rig.until("sync to turn on", |_| turned.try_recv().ok().flatten());
+    assert!(matches!(answer, SyncAnswer::Done), "{answer:?}");
+    rig.until("sync to be running", |rig| {
+        let status = rig.result("sync.status", json!({}));
+        (status["enabled"] == true && status["status"] == "updated").then_some(())
+    });
+    let cycle = |rig: &mut Rig| {
+        let before = rig.result("sync.status", json!({}))["lastSyncedAt"].as_f64();
+        let mut ran = ui_bridge::action(&rig.app, SyncAction::SyncNow);
+        rig.until("a sync cycle to be asked for", |_| {
+            ran.try_recv().ok().flatten()
+        });
+        rig.until("a sync cycle to finish", |rig| {
+            let after = rig.result("sync.status", json!({}))["lastSyncedAt"].as_f64();
+            (after.is_some() && after > before).then_some(())
+        });
+    };
+    let made = rig.result("profiles.create", json!({ "name": "Work" }));
+    let work = made["id"].as_str().expect("a profile id").to_owned();
+    cycle(&mut rig);
+    cycle(&mut rig);
+    let offered = |rig: &mut Rig| -> Option<String> {
+        rig.result("sync.status", json!({}))["remoteProfiles"]
+            .as_array()?
+            .iter()
+            .find(|p| p["name"] == "Work")
+            .and_then(|p| p["syncId"].as_str().map(str::to_owned))
+    };
+    let delete = |rig: &mut Rig, id: &str| {
+        rig.app
+            .dispatch_action(Action::DeleteProfile {
+                profile: ardia_state::ProfileId::from(id),
+            })
+            .expect("delete");
+        cycle(rig);
+        cycle(rig);
+    };
+    delete(&mut rig, &work);
+    let sync_id = rig.until("Work to be offered", offered);
+
+    let added = rig.result("sync.addRemoteProfile", json!({ "syncId": sync_id }));
+    let profile = added["profile"]
+        .as_str()
+        .expect("the new profile's id")
+        .to_owned();
+    assert!(
+        added["profiles"].get(&profile).is_some(),
+        "the reply lists the new profile: {added}"
+    );
+    let listed = rig.result("profiles.list", json!({}));
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == profile.as_str() && p["name"] == "Work"),
+        "{listed}"
+    );
+    assert_eq!(offered(&mut rig), None, "Work isn't offered once it's here");
+    assert_eq!(
+        rig.error("sync.addRemoteProfile", json!({ "syncId": "nope" }))
+            .0,
+        "no_window"
+    );
+
+    delete(&mut rig, &profile);
+    let sync_id = rig.until("Work to be offered again", offered);
+    let kept = rig.reply_answering(
+        "sync.removeRemoteProfile",
+        json!({ "syncId": sync_id }),
+        false,
+    );
+    assert_eq!(kept["result"]["removed"], false, "{kept}");
+    assert_eq!(
+        offered(&mut rig).as_deref(),
+        Some(sync_id.as_str()),
+        "Cancel keeps it"
+    );
+    let removed = rig.reply_answering(
+        "sync.removeRemoteProfile",
+        json!({ "syncId": sync_id }),
+        true,
+    );
+    assert_eq!(removed["result"]["removed"], true, "{removed}");
+    cycle(&mut rig);
+    assert_eq!(offered(&mut rig), None, "Remove takes it off the list");
+    assert_eq!(
+        rig.error("sync.removeRemoteProfile", json!({ "syncId": sync_id }))
+            .0,
+        "no_window"
+    );
+}
+
+#[test]
+fn a_question_nobody_can_see_is_refused_rather_than_read_as_cancel() {
+    let mut rig = Rig::configured(true);
+    let made = rig.result("profiles.create", json!({ "name": "Work" }));
+    let id = made["id"].as_str().expect("a profile id").to_owned();
+    let (code, message) = rig.error("profiles.delete", json!({ "profile": id }));
+    assert_eq!(code, "refused", "{message}");
+    assert!(
+        message.contains("nobody can see that question"),
+        "{message}"
+    );
+    assert!(
+        rig.app
+            .store()
+            .snapshot()
+            .profiles
+            .contains_key(&ardia_state::ProfileId::from(id.as_str())),
+        "the profile is still there"
+    );
+}
+
+#[test]
+fn adding_and_removing_a_profile_from_other_devices_take_a_sync_id_and_refuse_while_sync_is_off() {
+    let mut rig = Rig::new();
+    let methods = rig.result("methods", json!({}));
+    for name in ["sync.addRemoteProfile", "sync.removeRemoteProfile"] {
+        let method = methods
+            .as_array()
+            .and_then(|all| all.iter().find(|m| m["name"] == name))
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        assert_eq!(method["mutates"], true, "{name}");
+        assert_eq!(method["params"]["required"], json!(["syncId"]), "{name}");
+        assert_eq!(method["params"]["additionalProperties"], false, "{name}");
+        assert_eq!(rig.error(name, json!({})).0, "bad_request", "{name}");
+        assert_eq!(
+            rig.error(name, json!({ "syncId": "x", "profile": "default" }))
+                .0,
+            "bad_request",
+            "{name} takes nothing it doesn't list"
+        );
+    }
+    for (name, doing) in [
+        (
+            "sync.addRemoteProfile",
+            "adding a profile from your other devices",
+        ),
+        ("sync.removeRemoteProfile", "removing a profile from sync"),
+    ] {
+        let (code, message) = rig.error(name, json!({ "syncId": "work" }));
+        assert_eq!(code, "refused", "{name}");
+        assert!(
+            message == "Sync isn't available in this build of Ardia."
+                || message
+                    == format!("Sync is off; turn it on in Settings › General before {doing}."),
+            "{name}: {message}"
+        );
+    }
 }
 
 #[test]

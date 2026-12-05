@@ -98,7 +98,7 @@ if [ -d "$out" ]; then
 fi
 
 export RUSTUP_TOOLCHAIN="$rust"
-rustup toolchain install "$rust" --profile minimal >/dev/null 2>&1 || die "could not install Rust $rust"
+rustup toolchain install "$rust" --profile minimal --component rust-src >/dev/null 2>&1 || die "could not install Rust $rust and rust-src"
 targets=()
 for abi in arm64-v8a x86_64; do targets+=("$(triple "$abi")"); done
 rustup target add --toolchain "$rust" "${targets[@]}" >/dev/null 2>&1 || die "could not add the Android targets to Rust $rust"
@@ -141,13 +141,18 @@ mkdir -p "$stage/assets/phonon"
 metadata="$stage/metadata.json"
 cargo metadata --quiet --locked --format-version 1 --manifest-path "$src/Cargo.toml" >"$metadata" || die "cargo metadata failed"
 trees=()
+archives=()
 for t in "${targets[@]}"; do
   tree="$stage/tree-$t.txt"
   cargo tree --quiet --locked --manifest-path "$src/Cargo.toml" -p ptts-ffi --target "$t" -e normal --prefix none --format "{p}" >"$tree" \
     || die "cargo tree failed for $t"
   trees+=("$tree")
 done
-python3 -I "$here/phonon-notices.py" --root "$src" --metadata "$metadata" --out "$stage/assets/phonon/THIRD_PARTY_NOTICES.txt" "${trees[@]}" >&2 \
+for abi in "${requested[@]}"; do
+  t="$(triple "$abi")"
+  archives+=(--archive "$t" "$cache/target/$t/release/libptts_ffi.a")
+done
+python3 -I "$here/phonon-notices.py" --ar "$bin/llvm-ar" --root "$src" --metadata "$metadata" --out "$stage/assets/phonon/THIRD_PARTY_NOTICES.txt" "${archives[@]}" "${trees[@]}" >&2 \
   || die "the third-party notices could not be written"
 rm -f "$metadata" "${trees[@]}"
 check record "$stage" || die "the hashes could not be recorded"

@@ -176,6 +176,11 @@ android {
       }
     }
     buildConfigField "boolean", "ARDIA_LAB", (findProperty('ardiaLab') == 'true').toString()
+    def driveClientId = providers.environmentVariable("ARDIA_GOOGLE_DRIVE_ANDROID_CLIENT_ID").orElse("").get()
+    if (driveClientId && !(driveClientId ==~ /[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com/)) {
+      throw new GradleException("ARDIA_GOOGLE_DRIVE_ANDROID_CLIENT_ID must be a Google OAuth client ID")
+    }
+    buildConfigField "String", "ARDIA_GOOGLE_DRIVE_ANDROID_CLIENT_ID", groovy.json.JsonOutput.toJson(driveClientId)
     testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
   }
   buildFeatures {
@@ -237,6 +242,7 @@ dependencies {
   implementation "androidx.media3:media3-common:1.9.1"
   implementation "androidx.work:work-runtime-ktx:2.10.5"
   implementation "com.squareup.okhttp3:okhttp:4.12.0"
+  implementation "com.google.android.gms:play-services-auth:21.5.1"
   implementation "androidx.browser:browser:1.10.0"
   implementation "com.google.mlkit:genai-prompt:1.0.0-beta4"
   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
@@ -256,6 +262,7 @@ dependencies {
   implementation "androidx.compose.ui:ui-text:1.7.8"
   compileOnly "com.google.guava:guava:33.3.1-android"
   testImplementation "junit:junit:4.13.2"
+  testImplementation "com.squareup.okhttp3:mockwebserver:4.12.0"
   testImplementation "org.json:json:20240303"
   testImplementation "org.xerial:sqlite-jdbc:3.41.2.2"
   testImplementation "org.robolectric:robolectric:4.17"

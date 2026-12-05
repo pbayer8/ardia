@@ -2050,6 +2050,7 @@ impl<'a> Runner<'a> {
             group: g.id.clone(),
             profile: profile.clone(),
             background: true,
+            place: None,
         })
         .and_then(|o| o.group)
         .filter(|id| self.s().group(id.as_str()).is_some())

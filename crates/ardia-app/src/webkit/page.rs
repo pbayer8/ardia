@@ -2,6 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(not(target_os = "macos"))]
 use ardia_engine::NativeViewHandle;
+use ardia_engine::Rgba;
 use ardia_state::TabId;
 use sha2::{Digest, Sha256};
 
@@ -28,6 +29,8 @@ pub struct PageSpec {
     pub zoom: f64,
     pub muted: bool,
     pub inspectable: bool,
+    pub hidden_until_painted: bool,
+    pub backdrop: Option<Rgba>,
     pub generation: u64,
     pub sink: WebKitSink,
 }
@@ -194,21 +197,53 @@ pub fn popup_blocked(disposition: Disposition, user_initiated: bool) -> bool {
     !user_initiated && matches!(disposition, Disposition::Popup | Disposition::Foreground)
 }
 
-pub fn page_message(text: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    if value.get("kind")?.as_str()? != "icons" {
-        return None;
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageTheme {
+    pub color: String,
+    pub sampled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PageNote {
+    Icons(Vec<String>),
+    Theme(Option<PageTheme>),
+}
+
+fn page_theme(data: &serde_json::Value) -> Option<PageTheme> {
+    let color = data.get("color")?.as_str()?;
+    let sampled = match data.get("source")?.as_str()? {
+        "meta" => false,
+        "header" | "background" => true,
+        _ => return None,
+    };
+    let digits = color.strip_prefix('#')?;
+    let hex = digits.len() == 6
+        && digits
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    hex.then(|| PageTheme {
+        color: color.to_owned(),
+        sampled,
+    })
+}
+
+pub fn page_message(value: &serde_json::Value) -> Option<PageNote> {
+    match value.get("kind")?.as_str()? {
+        "theme" => Some(PageNote::Theme(value.get("data").and_then(page_theme))),
+        "icons" => {
+            let icons = value.get("data")?.get("icons")?.as_array()?;
+            Some(PageNote::Icons(
+                icons
+                    .iter()
+                    .filter_map(|icon| icon.as_str())
+                    .filter(|icon| icon.starts_with("https://") || icon.starts_with("http://"))
+                    .take(16)
+                    .map(str::to_owned)
+                    .collect(),
+            ))
+        }
+        _ => None,
     }
-    let icons = value.get("data")?.get("icons")?.as_array()?;
-    Some(
-        icons
-            .iter()
-            .filter_map(|icon| icon.as_str())
-            .filter(|icon| icon.starts_with("https://") || icon.starts_with("http://"))
-            .take(16)
-            .map(str::to_owned)
-            .collect(),
-    )
 }
 
 pub const PAGE_SCRIPT: &str = r#"(() => {
@@ -355,6 +390,9 @@ mod mac {
         committed_document: Cell<i32>,
         committed_origin: RefCell<Option<String>>,
         held_decisions: RefCell<Vec<HeldDecision>>,
+        reported_theme: RefCell<Option<String>>,
+        sampled_tint_counted: Cell<bool>,
+        error_document: Cell<bool>,
     }
 
     type DecisionHandler = RcBlock<dyn Fn(WKNavigationActionPolicy, NonNull<WKWebpagePreferences>)>;
@@ -406,6 +444,9 @@ mod mac {
                 committed_document: Cell::new(0),
                 committed_origin: RefCell::new(None),
                 held_decisions: RefCell::new(Vec::new()),
+                reported_theme: RefCell::new(None),
+                sampled_tint_counted: Cell::new(false),
+                error_document: Cell::new(false),
             }
         }
     }
@@ -745,6 +786,9 @@ mod mac {
                 self.ivars().queued.set(false);
                 if let Some(web) = self.web() {
                     let mut nav = snapshot(&web);
+                    if let Some(color) = self.ivars().reported_theme.borrow().clone() {
+                        nav.theme_color = Some(color);
+                    }
                     adjust_snapshot(self, &mut nav);
                     self.emit(WebKitEvent::Navigation(nav));
                 }
@@ -861,6 +905,19 @@ mod mac {
             }
         }
 
+        fn note_theme(&self, theme: Option<PageTheme>) {
+            let theme = theme.filter(|_| !self.ivars().error_document.get());
+            if theme.as_ref().is_some_and(|theme| theme.sampled)
+                && !self.ivars().sampled_tint_counted.replace(true)
+            {
+                crate::webkit::telemetry::note_webkit_count("sampledTint");
+            }
+            self.ivars()
+                .reported_theme
+                .replace(theme.map(|theme| theme.color));
+            self.queue_navigation();
+        }
+
         fn queue_navigation(&self) {
             if self.ivars().queued.replace(true) {
                 return;
@@ -962,7 +1019,7 @@ mod mac {
         }
 
         fn reveal_after_first_paint(&self, web: &WKWebView) {
-            if web.alphaValue() != 0.0 {
+            if web.alphaValue() != 0.0 && !has_backdrop(web) {
                 return;
             }
             if !responds(web, sel!(_doAfterNextPresentationUpdate:)) {
@@ -1004,10 +1061,16 @@ mod mac {
                 }
             }
             self.ivars().find.borrow_mut().active = 0;
+            self.ivars().reported_theme.replace(None);
+            self.ivars().sampled_tint_counted.set(false);
+            self.ivars()
+                .error_document
+                .set(known_safety(self, |s| s.showing_error).unwrap_or(false));
             let next = self.ivars().committed_document.get().saturating_add(1);
             self.ivars().committed_document.set(next);
             *self.ivars().committed_origin.borrow_mut() =
                 crate::webkit::site_settings::origin_of(&url);
+            forget_external_asks_for_delegate(self);
             if let Some(tab) = self.ivars().tab.borrow().as_ref() {
                 crate::webkit::services::forget_frames(tab);
                 drop_capture_requests(tab);
@@ -1894,13 +1957,9 @@ mod mac {
             return;
         }
         let body = unsafe { message.body() };
-        let Some(text) = body.downcast_ref::<NSString>().map(|s| s.to_string()) else {
-            return;
-        };
-        if text.len() > 64 << 10 {
-            return;
-        }
-        let Some(icons) = page_message(&text) else {
+        let Some(note) =
+            crate::webkit::services::message_json(&body).and_then(|value| page_message(&value))
+        else {
             return;
         };
         let pointer = Retained::as_ptr(&web);
@@ -1911,8 +1970,12 @@ mod mac {
                 .find(|p| std::ptr::eq(Retained::as_ptr(&p.web), pointer))
                 .map(|p| p.delegate.clone())
         });
-        if let Some(delegate) = delegate {
-            delegate.emit(WebKitEvent::Icons(icons));
+        let Some(delegate) = delegate else {
+            return;
+        };
+        match note {
+            PageNote::Icons(icons) => delegate.emit(WebKitEvent::Icons(icons)),
+            PageNote::Theme(theme) => delegate.note_theme(theme),
         }
     }
 
@@ -1990,8 +2053,113 @@ mod mac {
     }
 
     fn reveal_initial_page(web: &WKWebView) {
+        show_hidden(web);
+        lift_backdrop(web);
+    }
+
+    fn show_hidden(web: &WKWebView) {
         if web.alphaValue() == 0.0 {
             web.setAlphaValue(1.0);
+        }
+    }
+
+    const BACKDROP_LAYER: &str = "ardia.unpaintedBackdrop";
+    const LAYER_FILLS_WIDTH_AND_HEIGHT: u32 = 2 | 16;
+
+    fn paint_backdrop(backdrop: &AnyObject, wanted: Rgba) {
+        if backdrop_color(backdrop).is_some_and(|shown| {
+            [shown.r - wanted.r, shown.g - wanted.g, shown.b - wanted.b]
+                .iter()
+                .all(|gap| gap.abs() < 1e-3)
+        }) {
+            return;
+        }
+        unsafe {
+            let color: Retained<AnyObject> = msg_send![
+                objc2::class!(NSColor),
+                colorWithSRGBRed: wanted.r,
+                green: wanted.g,
+                blue: wanted.b,
+                alpha: 1.0f64
+            ];
+            let cg: *const objc2_core_graphics::CGColor = msg_send![&*color, CGColor];
+            let _: () = msg_send![backdrop, setBackgroundColor: cg];
+        }
+    }
+
+    fn backdrop_color(backdrop: &AnyObject) -> Option<Rgba> {
+        unsafe {
+            let cg: *const objc2_core_graphics::CGColor = msg_send![backdrop, backgroundColor];
+            if cg.is_null() {
+                return None;
+            }
+            let color: Option<Retained<AnyObject>> =
+                msg_send![objc2::class!(NSColor), colorWithCGColor: cg];
+            let color: Option<Retained<AnyObject>> =
+                msg_send![&*color?, colorUsingColorSpace: &*srgb()];
+            let color = color?;
+            Some(Rgba {
+                r: msg_send![&*color, redComponent],
+                g: msg_send![&*color, greenComponent],
+                b: msg_send![&*color, blueComponent],
+                a: msg_send![&*color, alphaComponent],
+            })
+        }
+    }
+
+    fn srgb() -> Retained<AnyObject> {
+        unsafe { msg_send![objc2::class!(NSColorSpace), sRGBColorSpace] }
+    }
+
+    fn lay_backdrop(web: &WKWebView, color: Rgba) {
+        let layer: Option<Retained<AnyObject>> = unsafe {
+            let _: () = msg_send![web, setWantsLayer: true];
+            msg_send![web, layer]
+        };
+        let Some(layer) = layer else {
+            return;
+        };
+        unsafe {
+            let backdrop: Retained<AnyObject> = msg_send![objc2::class!(CALayer), layer];
+            let _: () = msg_send![&*backdrop, setName: &*NSString::from_str(BACKDROP_LAYER)];
+            paint_backdrop(&backdrop, color);
+            let bounds: NSRect = msg_send![&*layer, bounds];
+            let _: () = msg_send![&*backdrop, setFrame: bounds];
+            let _: () = msg_send![&*backdrop, setAutoresizingMask: LAYER_FILLS_WIDTH_AND_HEIGHT];
+            let _: () = msg_send![&*layer, insertSublayer: &*backdrop, atIndex: 0u32];
+        }
+    }
+
+    fn backdrops(web: &WKWebView) -> Vec<Retained<AnyObject>> {
+        let layer: Option<Retained<AnyObject>> = unsafe { msg_send![web, layer] };
+        let Some(layer) = layer else {
+            return Vec::new();
+        };
+        unsafe {
+            let sublayers: Option<Retained<AnyObject>> = msg_send![&*layer, sublayers];
+            let Some(sublayers) = sublayers else {
+                return Vec::new();
+            };
+            let count: usize = msg_send![&*sublayers, count];
+            (0..count)
+                .filter_map(|index| {
+                    let sublayer: Retained<AnyObject> =
+                        msg_send![&*sublayers, objectAtIndex: index];
+                    let name: Option<Retained<NSString>> = msg_send![&*sublayer, name];
+                    name.is_some_and(|name| name.to_string() == BACKDROP_LAYER)
+                        .then_some(sublayer)
+                })
+                .collect()
+        }
+    }
+
+    fn has_backdrop(web: &WKWebView) -> bool {
+        !backdrops(web).is_empty()
+    }
+
+    fn lift_backdrop(web: &WKWebView) {
+        for backdrop in backdrops(web) {
+            let _: () = unsafe { msg_send![&*backdrop, removeFromSuperlayer] };
         }
     }
 
@@ -2036,7 +2204,10 @@ mod mac {
         let mtm = MainThreadMarker::new()?;
         let config = configuration(mtm, &spec.profile, spec.private);
         let web = make_view(mtm, &config);
-        if !spec.url.is_empty() {
+        if let Some(color) = spec.backdrop.filter(|_| !spec.url.is_empty()) {
+            lay_backdrop(&web, color);
+        }
+        if spec.hidden_until_painted && !spec.url.is_empty() {
             web.setAlphaValue(0.0);
             ardia_telemetry::counts::count("tab_loading_backdrops_applied");
         }
@@ -2178,6 +2349,7 @@ mod mac {
         cancel_history_save(&page.delegate);
         save_history_now(&page.delegate);
         forget_safety(&page.delegate);
+        forget_external_asks_for_delegate(&page.delegate);
         ardia_ui::window::native_views::set_held_elsewhere(handle_of(&page.web), false);
         ardia_ui::window::native_views::page_retired(handle_of(&page.web));
         if let Some(tab) = page.delegate.ivars().tab.borrow().as_ref() {
@@ -2516,6 +2688,7 @@ mod mac {
 
     pub fn hold_retiring(tab: &TabId) -> Option<NativeViewHandle> {
         let page = PAGES.with(|pages| pages.borrow_mut().remove(tab))?;
+        forget_external_asks_for_delegate(&page.delegate);
         *page.delegate.ivars().sink.borrow_mut() = None;
         let handle = handle_of(&page.web);
         if let Some(old) = RETIRING.with(|r| r.borrow_mut().insert(tab.clone(), page)) {
@@ -2528,10 +2701,28 @@ mod mac {
         RETIRING.with(|r| r.borrow().get(tab).map(|page| handle_of(&page.web)))
     }
 
+    pub fn retiring_tabs() -> Vec<TabId> {
+        RETIRING.with(|r| r.borrow().keys().cloned().collect())
+    }
+
     pub fn release_retiring(tab: &TabId) {
         if let Some(page) = RETIRING.with(|r| r.borrow_mut().remove(tab)) {
             retire(page);
         }
+    }
+
+    pub fn show_unpainted(tab: &TabId) {
+        with_page(tab, |page| show_hidden(&page.web));
+    }
+
+    pub fn recolor_backdrop(tab: &TabId, color: Rgba) {
+        let recolor = |page: &Page| {
+            for backdrop in backdrops(&page.web) {
+                paint_backdrop(&backdrop, color);
+            }
+        };
+        RETIRING.with(|retiring| retiring.borrow().get(tab).map(&recolor));
+        with_page(tab, recolor);
     }
 
     pub fn load(tab: &TabId, url: &str) {
@@ -2575,6 +2766,9 @@ mod mac {
 
     pub fn zoom_step(tab: &TabId, direction: i32) {
         with_page(tab, |page| {
+            if direction == 0 {
+                let _: () = unsafe { msg_send![&*page.web, setMagnification: 1.0f64] };
+            }
             let next = next_zoom(unsafe { page.web.pageZoom() }, direction);
             apply_zoom(page, next);
         });
@@ -3015,7 +3209,10 @@ pub use mac::{
     web_of,
 };
 #[cfg(target_os = "macos")]
-pub use mac::{clear_browsing_data, hold_retiring, release_retiring, retiring_view};
+pub use mac::{
+    clear_browsing_data, hold_retiring, recolor_backdrop, release_retiring, retiring_tabs,
+    retiring_view, show_unpainted,
+};
 #[cfg(target_os = "macos")]
 pub use mac::{
     committed_document, document_count, exit_fullscreen, focus_fullscreen_window,
@@ -3047,8 +3244,20 @@ mod stub {
         None
     }
 
+    pub fn retiring_tabs() -> Vec<TabId> {
+        Vec::new()
+    }
+
     pub fn release_retiring(tab: &TabId) {
         let _ = tab;
+    }
+
+    pub fn show_unpainted(tab: &TabId) {
+        let _ = tab;
+    }
+
+    pub fn recolor_backdrop(tab: &TabId, color: Rgba) {
+        let _ = (tab, color);
     }
 
     pub fn drop_held(held: &str) {
@@ -3238,8 +3447,13 @@ pub use stub::*;
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    capture_history, close_main_pump, flush_history, history_saved_by, open_blocked,
-    resolve_external, set_history_dir,
+    capture_history, close_main_pump, copy_history, flush_history, forget_external_asks,
+    history_saved_by, keep_copied_history, open_blocked, resolve_external, set_history_dir,
+};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use mac::{
+    has_external_grant_for_test, has_pending_external_for_test, seed_external_ask_for_test,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -3251,6 +3465,9 @@ pub fn open_blocked(_: &TabId, _: &str, _: bool) -> bool {
 pub fn resolve_external(_: &str, _: bool, _: bool) {}
 
 #[cfg(not(target_os = "macos"))]
+pub fn forget_external_asks(_: &TabId) {}
+
+#[cfg(not(target_os = "macos"))]
 pub fn set_history_dir(_: Option<PathBuf>) {}
 
 #[cfg(not(target_os = "macos"))]
@@ -3258,6 +3475,12 @@ pub fn flush_history() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn capture_history() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn copy_history(_: &TabId, _: &TabId, _: &str) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn keep_copied_history(_: impl Fn(&TabId) -> bool) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn close_main_pump() {}
@@ -3406,11 +3629,41 @@ mod tests {
             evaluate_body("post(\"result\", \"1\")")
                 .contains("setTimeout(() => resolve(null), 3000)")
         );
+        let note = |text: &str| page_message(&serde_json::from_str(text).unwrap());
         assert_eq!(
-            page_message(r#"{"kind":"icons","data":{"icons":["https://a/x.ico","javascript:1"]}}"#),
-            Some(vec!["https://a/x.ico".to_owned()])
+            note(r#"{"kind":"icons","data":{"icons":["https://a/x.ico","javascript:1"]}}"#),
+            Some(PageNote::Icons(vec!["https://a/x.ico".to_owned()]))
         );
-        assert_eq!(page_message(r#"{"kind":"other"}"#), None);
+        assert_eq!(note(r#"{"kind":"other"}"#), None);
+        assert_eq!(
+            note(r##"{"kind":"theme","data":{"color":"#1A2B3C","source":"header"}}"##),
+            Some(PageNote::Theme(Some(PageTheme {
+                color: "#1A2B3C".to_owned(),
+                sampled: true
+            })))
+        );
+        assert_eq!(
+            note(r##"{"kind":"theme","data":{"color":"#FFFFFF","source":"meta"}}"##),
+            Some(PageNote::Theme(Some(PageTheme {
+                color: "#FFFFFF".to_owned(),
+                sampled: false
+            })))
+        );
+        assert_eq!(
+            note(r##"{"kind":"theme","data":{"color":"#1E5A3C","source":"background"}}"##),
+            Some(PageNote::Theme(Some(PageTheme {
+                color: "#1E5A3C".to_owned(),
+                sampled: true
+            })))
+        );
+        for bad in [
+            r##"{"kind":"theme","data":{"color":"red","source":"header"}}"##,
+            r##"{"kind":"theme","data":{"color":"#1a2b3c","source":"header"}}"##,
+            r##"{"kind":"theme","data":{"color":"#1A2B3C","source":"page"}}"##,
+            r##"{"kind":"theme","data":{"color":null,"source":"meta"}}"##,
+        ] {
+            assert_eq!(note(bad), Some(PageNote::Theme(None)));
+        }
         assert!(count_script("a\"b").contains("\"a\\\"b\""));
     }
 

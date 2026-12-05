@@ -927,6 +927,7 @@ mod tests {
             group: group.clone(),
             profile: work,
             background: false,
+            place: None,
         };
         assert!(may_warn(&moving));
         let asked = w.warning(&moving).expect("a separate profile warns");
@@ -942,6 +943,7 @@ mod tests {
                 group,
                 profile: home,
                 background: false,
+                place: None,
             }),
             None,
             "its own profile doesn't ask"

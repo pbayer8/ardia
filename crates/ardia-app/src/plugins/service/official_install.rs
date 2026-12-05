@@ -380,6 +380,9 @@ impl PluginService {
             let mut state = self.state.lock();
             if state.consent.as_ref().is_some_and(|c| c.name == name) {
                 state.consent = None;
+                drop(state);
+                self.retry_later(std::time::Duration::ZERO);
+                state = self.state.lock();
             }
             state.candidates.remove(name);
             if !state.installs.get(name).is_some_and(|run| run.asking) {

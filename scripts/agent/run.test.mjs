@@ -107,7 +107,7 @@ test("on battery the command goes to CI: a snapshot of the working tree is pushe
   assert.equal(git("rev-parse", "HEAD"), head, "HEAD and the index are untouched");
   assert.equal(execFileSync("git", ["-C", origin, "branch", "--list", "agent-check/*"], { encoding: "utf8" }).trim(), "", "the scratch branch is deleted");
   const record = readFileSync(join(git("rev-parse", "--path-format=absolute", "--git-dir"), "gpui-checks-ci"), "utf8");
-  assert.match(record, /^run 5150$/m);
+  assert.match(record, new RegExp(`^run 5150 base ${git("merge-base", "origin/main", "HEAD")}$`, "m"));
   assert.doesNotMatch(readFileSync(ghLog, "utf8"), /actions\/runs\/5150 --jq \.status/, "the wait read the shared CI status cache, not GitHub");
 });
 

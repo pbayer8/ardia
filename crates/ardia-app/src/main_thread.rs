@@ -21,6 +21,10 @@ impl<T> MainThread<T> {
         thread::current().id() == self.owner
     }
 
+    pub fn owner(&self) -> ThreadId {
+        self.owner
+    }
+
     pub fn get(&self) -> Option<&T> {
         self.is_owner().then(|| &*self.value)
     }

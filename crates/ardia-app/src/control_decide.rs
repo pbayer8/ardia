@@ -1036,6 +1036,10 @@ pub fn forget_permission(request_id: &str) {
     }
 }
 
+pub fn permission_being_decided(request_id: &str) -> bool {
+    PERMISSIONS.with(|asked| asked.contains_key(request_id))
+}
+
 fn permission_still_asked(request_id: &str, id: &str) -> bool {
     PERMISSIONS.with(|asked| {
         if asked.get(request_id).map(String::as_str) == Some(id) {

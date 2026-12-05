@@ -1,10 +1,12 @@
 use std::time::{Duration, Instant};
 
-use ardia_state::{Action, NewTab, TabId};
+use ardia_state::{Action, GroupId, NewTab, TabId};
 use gpui::{Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, creep, release};
 use crate::UiHost;
+use crate::sidebar::drag::{DropSpot, with_drag};
+use crate::sidebar::drag_motion::group_row_key;
 use crate::sidebar::tab_row::rows_built;
 
 const DRAG_FRAMES: usize = 20;
@@ -172,4 +174,65 @@ fn a_dragged_row_still_lands_where_it_was_let_go_in_a_long_list(cx: &mut TestApp
     assert!(at(&tabs[2]) < at(&tabs[1]), "{:?}", &order[..6]);
     assert!(at(&tabs[3]) < at(&tabs[1]), "{:?}", &order[..6]);
     assert!(at(&tabs[1]) < at(&tabs[6]), "{:?}", &order[..8]);
+}
+
+fn group_of_tabs(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    tabs: &[TabId],
+    name: &str,
+) -> GroupId {
+    browser.act(
+        cx,
+        Action::GroupTabs {
+            tabs: tabs.to_vec(),
+            name: name.into(),
+            pinned: false,
+        },
+    );
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    browser
+        .state()
+        .group_of(tabs[0].as_str())
+        .map(|g| g.id.clone())
+        .expect("the group")
+}
+
+#[gpui::test]
+fn a_row_let_go_on_the_upper_half_of_the_second_groups_header_lands_between_the_groups(
+    cx: &mut TestAppContext,
+) {
+    let (browser, tabs) = with_tabs(cx, 6);
+    group_of_tabs(&browser, cx, &tabs[1..3], "One");
+    let two = group_of_tabs(&browser, cx, &tabs[3..5], "Two");
+    let row = |cx: &mut TestAppContext, tab: &TabId| {
+        browser
+            .bounds(cx, selector("tab-row", tab))
+            .expect("the row is on screen")
+    };
+    let from = row(cx, &tabs[5]).center();
+    let one_ends = row(cx, &tabs[2]).bottom();
+    let two_starts = row(cx, &tabs[3]).top();
+    let header = point(from.x, two_starts - (two_starts - one_ends) * 0.6);
+    let window = browser.window.as_str().to_owned();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    creep(&mut visual, from, header);
+    let aimed = with_drag(&window, |s| s.spot.clone());
+    release(&mut visual, header);
+    assert_eq!(
+        aimed,
+        Some(DropSpot::BeforeRow(group_row_key(&two))),
+        "the upper half of Two's header aims a slot outside both groups"
+    );
+    let state = browser.state();
+    assert!(
+        state.group_of(tabs[5].as_str()).is_none(),
+        "the row joined a group"
+    );
+    let order = order(&browser);
+    let at = |t: &TabId| order.iter().position(|x| x == t).expect("listed");
+    assert_eq!(at(&tabs[5]), at(&tabs[2]) + 1, "{order:?}");
+    assert_eq!(at(&tabs[3]), at(&tabs[5]) + 1, "{order:?}");
 }

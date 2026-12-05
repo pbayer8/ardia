@@ -4,6 +4,8 @@
 <dict>
 	<key>ArdiaDefaultBrowser</key>
 	<string>$(ARDIA_DEFAULT_BROWSER)</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Ardia uses Face ID before filling a password saved on your Mac.</string>
 	<key>ArdiaReleaseVersion</key>
 	<string>$(ARDIA_RELEASE_VERSION)</string>
 	<key>ArdiaTestBuild</key>

@@ -103,6 +103,7 @@ pub mod menu_marks;
 pub mod menu_swatch;
 pub mod menu_test;
 pub mod menu_tracking;
+pub mod mouse_gestures;
 pub mod mouse_shortcuts;
 #[cfg(unix)]
 pub mod native_messaging;
@@ -192,6 +193,8 @@ pub mod typed_redirects;
 pub mod undo_reopen;
 pub mod webkit;
 pub mod webui_pages;
+#[cfg(test)]
+mod webui_pages_tests;
 
 pub use boot::run;
 pub use coordinator::{
@@ -199,7 +202,9 @@ pub use coordinator::{
 };
 pub mod synthetic_input;
 pub mod update_cadence;
+pub mod update_prewarm;
 pub mod updater;
+pub mod user_scripts;
 pub mod window_frames;
 pub mod window_occlusion;
 pub mod window_roles;

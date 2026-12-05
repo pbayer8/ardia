@@ -1,5 +1,5 @@
 {
-  "inputs": "8a0783a504e1ed84499c16f1a86e76195863e5ab81ac0029ba57016a0f8f98dd",
+  "inputs": "119b703183c8cff92f0d2ef6a0326a79054b64a71ea61c8b30fe7ded51cd1e62",
   "packages": [
     {
       "name": "@babel/runtime",
@@ -265,6 +265,14 @@
       ],
       "license": "Apache-2.0",
       "url": "https://developer.android.com/jetpack/androidx"
+    },
+    {
+      "name": "Google Identity Services",
+      "artifacts": [
+        "com.google.android.gms:play-services-auth"
+      ],
+      "license": "Android SDK License",
+      "url": "https://developer.android.com/studio/terms.html"
     },
     {
       "name": "Google ML Kit GenAI Prompt API",

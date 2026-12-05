@@ -4,11 +4,11 @@ use gpui_apple::metal_renderer::DrawablesInUse;
 use objc2::{
     class, msg_send,
     rc::Retained,
-    runtime::{AnyClass, Bool},
+    runtime::{AnyClass, Bool, ProtocolObject},
 };
 use objc2_app_kit::{NSView, NSWindowOrderingMode};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_metal::MTLTexture;
+use objc2_metal::{MTLPixelFormat, MTLTexture};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::sync::OnceLock;
 
@@ -302,6 +302,10 @@ impl CompositedHost {
                 };
                 self.layers[index].prepared = preparation;
                 let layer = &self.layers[index].layer;
+                if layer.pixelFormat() != like.pixelFormat() {
+                    layer.setPixelFormat(like.pixelFormat());
+                    layer.setColorspace(like.colorspace().as_deref());
+                }
                 let in_use = self.layers[index].in_use.clone();
                 let size = NSSize::new(f64::from(pixels.width), f64::from(pixels.height));
                 if layer.drawableSize() != size {
@@ -370,6 +374,16 @@ impl CompositedHost {
     }
 }
 
+fn drawable_fits(
+    texture: &ProtocolObject<dyn MTLTexture>,
+    pixels: PixelRect,
+    format: MTLPixelFormat,
+) -> bool {
+    texture.width() == pixels.width as usize
+        && texture.height() == pixels.height as usize
+        && texture.pixelFormat() == format
+}
+
 pub(super) fn prepare(
     scene: &Scene,
     acquire: impl FnOnce(&[CompositedGroup]) -> Vec<GroupLayer>,
@@ -392,10 +406,7 @@ pub(super) fn prepare(
         let Some(drawable) = layer.nextDrawable() else {
             continue;
         };
-        let texture = drawable.texture();
-        if texture.width() != group.pixels.width as usize
-            || texture.height() != group.pixels.height as usize
-        {
+        if !drawable_fits(&drawable.texture(), group.pixels, layer.pixelFormat()) {
             continue;
         }
         prepared
@@ -499,6 +510,43 @@ mod tests {
             "a withdrawn container is out of the window, so the stacking must be redone"
         );
         assert_eq!(host.subviews().len(), 1);
+    }
+
+    #[test]
+    fn a_group_drawable_of_another_format_is_not_drawn_into() {
+        use objc2_metal::MTLDevice as _;
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let pixels = PixelRect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 32,
+        };
+        let texture = |format: MTLPixelFormat, width: usize| {
+            let descriptor = objc2_metal::MTLTextureDescriptor::new();
+            unsafe {
+                descriptor.setWidth(width);
+                descriptor.setHeight(32);
+            }
+            descriptor.setPixelFormat(format);
+            descriptor.setUsage(objc2_metal::MTLTextureUsage::RenderTarget);
+            device
+                .newTextureWithDescriptor(&descriptor)
+                .expect("a texture")
+        };
+        let eight_bit = texture(MTLPixelFormat::BGRA8Unorm, 64);
+        let deep = texture(MTLPixelFormat::RGBA16Float, 64);
+        let narrow = texture(MTLPixelFormat::RGBA16Float, 32);
+        assert!(drawable_fits(&deep, pixels, MTLPixelFormat::RGBA16Float));
+        assert!(!drawable_fits(
+            &eight_bit,
+            pixels,
+            MTLPixelFormat::RGBA16Float
+        ));
+        assert!(!drawable_fits(&deep, pixels, MTLPixelFormat::BGRA8Unorm));
+        assert!(!drawable_fits(&narrow, pixels, MTLPixelFormat::RGBA16Float));
     }
 
     #[test]

@@ -293,7 +293,6 @@ impl Msg {
             Msg::Reload { tab, hard } => host.reload(tab, hard),
             Msg::Stop(tab) => host.stop_loading(tab),
             Msg::Mute { tab, muted } => host.set_muted(tab, muted),
-            Msg::Zoom { tab, step: 0 } => host.set_zoom(tab, 1.0),
             Msg::Zoom { tab, step } => host.zoom_step(tab, step.signum()),
             Msg::DevTools(tab, None) => host.toggle_devtools(tab),
             Msg::DevTools(tab, Some(panel)) => host.show_devtools_panel(tab, panel),

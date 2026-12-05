@@ -33,7 +33,7 @@ pub fn copied_url_toast(
     } else {
         toast(message, ToastKind::Info, None, now)
     };
-    shown.icon = Some("link".into());
+    shown.icon = Some(ardia_ui::popovers::toast::COPIED_ICON.into());
     shown
 }
 
@@ -241,7 +241,10 @@ mod tests {
             "Copied Current URL\nShare a link directly to this text instead?"
         );
         assert_eq!(offered.action.as_deref(), Some("copyQuoteLink:t1"));
-        assert_eq!(offered.icon.as_deref(), Some("link"));
+        assert_eq!(
+            offered.icon.as_deref(),
+            Some(ardia_ui::popovers::toast::COPIED_ICON)
+        );
         let plain = copied_url_toast("Copied Current URL", &tab, false, 0);
         assert_eq!(plain.message, "Copied Current URL");
         assert_eq!(plain.action, None);

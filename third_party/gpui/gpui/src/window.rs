@@ -3688,6 +3688,12 @@ impl Window {
         self.platform_window.draw_with_next_commit();
     }
 
+    #[allow(missing_docs)]
+    pub fn wake_native_view_behind(&self, view: &NativeView, behind: &NativeView) -> bool {
+        self.platform_window
+            .wake_native_view_behind(view.id(), behind.id())
+    }
+
     /// Schedule a frame to be drawn on the next animation frame.
     ///
     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
@@ -4165,6 +4171,11 @@ impl Window {
     #[allow(missing_docs)]
     pub fn set_traffic_light_origin(&self, origin: Point<Pixels>) {
         self.platform_window.set_traffic_light_origin(origin);
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_deep_color(&self, deep_color: bool) {
+        self.platform_window.set_deep_color(deep_color);
     }
 
     /// Mark the window as dirty at the platform level.
@@ -4770,8 +4781,10 @@ impl Window {
                 || self.scene_animation_interval.get().is_some(),
             self.scene_animation_interval.get().is_some(),
         );
-        self.needs_present
-            .set(!submitted && self.platform_window.awaits_presentation());
+        self.needs_present.set(
+            (!submitted && self.platform_window.awaits_presentation())
+                || (submitted && self.platform_window.presented_stale_format()),
+        );
         profiling::finish_frame!();
         submitted
     }

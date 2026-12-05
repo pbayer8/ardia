@@ -63,3 +63,5 @@ apps/browser/sim-out/
 /packages/plugin-broker/target/
 
 /target
+
+*.db

@@ -74,6 +74,9 @@ public final class WebTab: DiscardablePage, Identifiable {
   public private(set) var isFindingInPage = false
   public private(set) var navigationGeneration = 0
   public private(set) var committedDocuments = 0
+  public private(set) var isSyntheticDocument = false
+  public private(set) var hasSyntheticHistory = false
+  public private(set) var passwordDocumentFailed = false
   public private(set) var sameDocumentNavigations = 0
   public static var labScrollCountsAsTouch = false
   public private(set) var hasCommittedLoad = true
@@ -100,6 +103,8 @@ public final class WebTab: DiscardablePage, Identifiable {
   @ObservationIgnored private var revivingForPerson = false
   @ObservationIgnored private var historyAwaitsRestore = false
   @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+  @ObservationIgnored private var syntheticNavigation: WKNavigation?
+  @ObservationIgnored private var syntheticHistory: [WKBackForwardListItem] = []
   @ObservationIgnored private var pendingURL: URL?
   @ObservationIgnored private var swipeSnapshots: [ObjectIdentifier: UIImage] = [:]
   @ObservationIgnored private var swipeSnapshotOrder: [ObjectIdentifier] = []
@@ -129,6 +134,7 @@ public final class WebTab: DiscardablePage, Identifiable {
   @discardableResult
   public func navigate(_ navigation: (WKWebView) -> Void) -> Bool {
     guard let webView else { return false }
+    navigationGeneration += 1
     if webView.backForwardList.currentItem == nil, let session = engine?.tabs.tab(id)?.interactionState {
       historyAwaitsRestore = false
       PageSession.restore(session, into: webView, then: navigation)
@@ -136,6 +142,14 @@ public final class WebTab: DiscardablePage, Identifiable {
       navigation(webView)
     }
     return true
+  }
+
+  public func loadHTML(_ html: String, baseURL: URL) -> Bool {
+    isSyntheticDocument = true
+    hasSyntheticHistory = true
+    engine?.tabs.saveInteractionState(nil, for: id)
+    navigationGeneration += 1
+    return navigate { syntheticNavigation = $0.loadHTMLString(html, baseURL: baseURL) }
   }
 
   public func snapshotForSwipe(_ direction: SwipeNavigationDirection) -> UIImage? {
@@ -207,6 +221,7 @@ public final class WebTab: DiscardablePage, Identifiable {
       went = (step < 0 ? webView.goBack() : webView.goForward()) != nil
     }
     guard went else { return }
+    navigationGeneration += 1
     processRecovery.reloadStarted()
   }
 
@@ -232,6 +247,7 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   private func restartAfterProcessEnded(in webView: WKWebView) {
+    navigationGeneration += 1
     failure = nil
     guard webView.backForwardList.currentItem != nil else {
       loadContent(into: webView)
@@ -321,6 +337,7 @@ public final class WebTab: DiscardablePage, Identifiable {
     let isPopup = popupConfiguration != nil
     let configuration = popupConfiguration ?? Self.makeConfiguration(dataStore: isPrivate ? engine.privateDataStore() : .default())
     popupConfiguration = nil
+    PagePasswordFields.install(on: configuration.userContentController)
     let webView = FindReportingWebView(frame: .zero, configuration: configuration)
     webView.overrideUserInterfaceStyle = engine.pageStyleForNewPage()
     webView.onFindSessionChange = { [weak self] active in self?.isFindingInPage = active }
@@ -386,6 +403,10 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   func saveState() {
+    if hasSyntheticHistory {
+      engine?.tabs.saveInteractionState(nil, for: id)
+      return
+    }
     guard let engine, let session = PageSession.toSave(from: webView, stored: nil) else { return }
     engine.tabs.saveInteractionState(session, for: id)
   }
@@ -524,6 +545,8 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   fileprivate func didStartNavigation() {
+    passwordDocumentFailed = false
+    navigationGeneration += 1
     failure = nil
   }
 
@@ -539,7 +562,16 @@ public final class WebTab: DiscardablePage, Identifiable {
     if active.contains(.location) { webView?.reload() }
   }
 
-  fileprivate func didCommit() {
+  fileprivate func didCommit(_ navigation: WKNavigation?) {
+    let synthetic = navigation != nil && navigation === syntheticNavigation
+    if synthetic, let item = webView?.backForwardList.currentItem { syntheticHistory.append(item) }
+    let current = webView?.backForwardList.currentItem
+    isSyntheticDocument = synthetic || current.map { item in syntheticHistory.contains { $0 === item } } == true
+    if let list = webView?.backForwardList {
+      let items = list.backList + (list.currentItem.map { [$0] } ?? []) + list.forwardList
+      syntheticHistory.removeAll { saved in !items.contains { $0 === saved } }
+    }
+    syntheticNavigation = nil
     processRecovery.pageCommitted(host: PageHost.key(webView?.url))
     hasCommittedLoad = true
     committedDocuments += 1
@@ -595,6 +627,7 @@ public final class WebTab: DiscardablePage, Identifiable {
     if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
     if error.domain == WKError.errorDomain && error.code == 102 { return }
     if error.domain == "WebKitErrorDomain" && (error.code == 102 || error.code == 204) { return }
+    passwordDocumentFailed = true
     guard provisional else { return }
     processRecovery.loadFailed()
     failure = .network(title: String(localized: "This Webpage Couldn’t Load"), message: Self.message(for: error))
@@ -602,6 +635,7 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   fileprivate func processTerminated() {
+    passwordDocumentFailed = true
     engine?.onPageProcess?(id, .gone, isPrivate)
     request?.dismiss()
     request = nil
@@ -735,7 +769,7 @@ final class WebTabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIS
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-    current(webView)?.didCommit()
+    current(webView)?.didCommit(navigation)
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

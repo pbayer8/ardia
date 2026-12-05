@@ -308,7 +308,9 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Vec<libc::sock_filter>> {
         ));
     }
     Ok(bytes
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|chunk| libc::sock_filter {
             code: u16::from_ne_bytes([chunk[0], chunk[1]]),
             jt: chunk[2],
@@ -439,6 +441,44 @@ pub fn launcher_baseline() -> Filter {
 
 pub fn sidecar_offline(landlock_abi: u32) -> Filter {
     let mut rules = vec![
+        Rule::plain(libc::SYS_socket, DENY),
+        Rule::when(
+            libc::SYS_socketpair,
+            vec![
+                LowWordMatch::equals(0, libc::AF_UNIX as u32),
+                LowWordMatch::masked(
+                    1,
+                    !SOCKET_TYPE_FLAGS,
+                    &[libc::SOCK_STREAM as u32, libc::SOCK_SEQPACKET as u32],
+                ),
+            ],
+            Action::Allow,
+        ),
+        Rule::plain(libc::SYS_socketpair, DENY),
+    ];
+    if landlock_abi < 3 {
+        rules.push(Rule::plain(libc::SYS_truncate, DENY));
+    }
+    Filter {
+        default: Action::Allow,
+        rules,
+    }
+}
+
+pub fn sidecar_online(landlock_abi: u32) -> Filter {
+    let mut rules = vec![
+        Rule::when(
+            libc::SYS_socket,
+            vec![
+                LowWordMatch::one_of(0, &[libc::AF_INET as u32, libc::AF_INET6 as u32]),
+                LowWordMatch::masked(
+                    1,
+                    !SOCKET_TYPE_FLAGS,
+                    &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32],
+                ),
+            ],
+            Action::Allow,
+        ),
         Rule::plain(libc::SYS_socket, DENY),
         Rule::when(
             libc::SYS_socketpair,
@@ -894,6 +934,67 @@ mod tests {
         assert_eq!(
             call(&program, libc::SYS_clone3, [0; 6]),
             NOT_IMPLEMENTED.code()
+        );
+    }
+
+    #[test]
+    fn online_sidecars_allow_ip_streams_and_datagrams_only() {
+        let program = compile(&sidecar_online(4)).unwrap();
+        let nonblock = (libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u64;
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [
+                    libc::AF_INET as u64,
+                    libc::SOCK_STREAM as u64 | nonblock,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            RET_ALLOW
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_INET6 as u64, libc::SOCK_DGRAM as u64, 0, 0, 0, 0]
+            ),
+            RET_ALLOW
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+            ),
+            DENY.code()
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_INET as u64, libc::SOCK_RAW as u64, 0, 0, 0, 0]
+            ),
+            DENY.code()
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_PACKET as u64, libc::SOCK_RAW as u64, 0, 0, 0, 0]
+            ),
+            DENY.code()
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socketpair,
+                [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+            ),
+            RET_ALLOW
         );
     }
 

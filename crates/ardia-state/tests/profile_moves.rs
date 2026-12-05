@@ -1,6 +1,6 @@
 mod common;
 
-use ardia_state::actions::Action;
+use ardia_state::actions::{Action, GroupPlace};
 use ardia_state::groups;
 use ardia_state::model::Orientation;
 use common::{World, check_invariants};
@@ -149,6 +149,7 @@ fn a_group_holding_groups_moves_with_its_tabs_nesting_and_split() {
         group: outer.clone(),
         profile: work.clone(),
         background: true,
+        place: None,
     });
     let root = out.group.expect("the moved group");
     for t in [&a, &b, &c, &d] {
@@ -170,6 +171,101 @@ fn a_group_holding_groups_moves_with_its_tabs_nesting_and_split() {
     assert_eq!(child.tab_ids, vec![c.clone(), d.clone()]);
     let split = w.state.split_of(c.as_str()).expect("the split comes back");
     assert!(split.tab_ids().contains(&d));
+    check_invariants(&w.state);
+}
+
+fn profile_order(
+    w: &World,
+    win: &ardia_state::WindowId,
+    profile: &ardia_state::ProfileId,
+) -> Vec<ardia_state::TabId> {
+    w.order(win)
+        .into_iter()
+        .filter(|t| &w.state.tabs[t].profile_id == profile)
+        .collect()
+}
+
+#[test]
+fn a_group_moved_to_another_profile_lands_in_the_slot_and_lane_it_was_dropped_on() {
+    let mut w = World::new();
+    let win = w.open();
+    let a = w.open_tab(&win, "https://a.test/");
+    let b = w.open_tab(&win, "https://b.test/");
+    let c = w.open_tab(&win, "https://c.test/");
+    let d = w.open_tab(&win, "https://d.test/");
+    let home = w.default_profile();
+    let listed = w
+        .act(Action::GroupTabs {
+            tabs: vec![a.clone(), b.clone()],
+            name: "Listed".into(),
+            pinned: false,
+        })
+        .group
+        .expect("listed");
+    let pinned = w
+        .act(Action::GroupTabs {
+            tabs: vec![c.clone(), d.clone()],
+            name: "Pinned".into(),
+            pinned: true,
+        })
+        .group
+        .expect("pinned");
+    let work = work_profile(&mut w);
+    w.act(Action::SwitchProfile {
+        window: win.clone(),
+        profile: work.clone(),
+    });
+    let w1 = w.open_tab(&win, "https://w1.test/");
+    let w2 = w.open_tab(&win, "https://w2.test/");
+    let w3 = w.open_tab(&win, "https://w3.test/");
+    w.act(Action::SwitchProfile {
+        window: win.clone(),
+        profile: home,
+    });
+    let listed = w
+        .act(Action::MoveGroupToProfile {
+            group: listed,
+            profile: work.clone(),
+            background: true,
+            place: Some(GroupPlace {
+                before: Some(w3),
+                pinned: true,
+                parent: None,
+            }),
+        })
+        .group
+        .expect("the moved group");
+    assert!(
+        w.state.groups[&listed].pinned,
+        "an unpinned group dropped in the pinned lane pins"
+    );
+    let order = profile_order(&w, &win, &work);
+    let at = order.iter().position(|t| *t == a).expect("a moved");
+    assert_eq!(order[at..at + 2], [a, b]);
+    let pinned = w
+        .act(Action::MoveGroupToProfile {
+            group: pinned,
+            profile: work.clone(),
+            background: true,
+            place: Some(GroupPlace {
+                before: Some(w2.clone()),
+                pinned: false,
+                parent: None,
+            }),
+        })
+        .group
+        .expect("the moved group");
+    assert!(
+        !w.state.groups[&pinned].pinned,
+        "a pinned group dropped in the list unpins"
+    );
+    let order = profile_order(&w, &win, &work);
+    let at = order.iter().position(|t| *t == w1).expect("w1");
+    assert_eq!(
+        order[at..at + 4],
+        [w1, c, d, w2],
+        "the pinned group lands between w1 and w2: {order:?}"
+    );
     check_invariants(&w.state);
 }
 

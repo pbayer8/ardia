@@ -98,6 +98,11 @@ impl StripFollow {
         queue.push_back((tab, now));
     }
 
+    #[cfg(test)]
+    pub fn pending_echoes(&self, window: &WindowId) -> usize {
+        self.echoes.get(window).map_or(0, VecDeque::len)
+    }
+
     pub fn is_echo(&mut self, window: &WindowId, tab: EngineTabId, now: Instant) -> bool {
         let Some(queue) = self.echoes.get_mut(window) else {
             return false;

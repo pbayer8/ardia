@@ -16,7 +16,7 @@ function executable(path, body) {
   chmodSync(path, 0o755);
 }
 
-function launch(t, args, { command = "data", env = {}, folder = null, installed = "script", status = 0, flatpak = false, namespaces = true } = {}) {
+function launch(t, args, { command = "data", env = {}, folder = null, installed = "script", status = 0, flatpak = false, namespaces = true, appLibrary = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "ardia-launch-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const runtime = join(root, "lib/ardia");
@@ -30,6 +30,7 @@ function launch(t, args, { command = "data", env = {}, folder = null, installed 
   executable(join(root, "bin/cobalt"), 'printf "cobalt %s\\n" "$@"');
   chmodSync(join(runtime, "ardia-launch"), 0o755);
   executable(join(runtime, "chrome"), 'printf "browser %s\\n" "$@"');
+  if (appLibrary) writeFileSync(join(runtime, "libardia_app.so"), "so");
   const homes = { data: join(root, "data/ardia/cli"), own: join(root, "own"), home: join(root, "home/.local/share/ardia/cli") };
   if (command) {
     const installedCommand = join(homes[command], "9.9.9/bin/ardia");
@@ -108,4 +109,17 @@ test("outside a Flatpak cobalt is never used, and without a sandbox the launch i
 
 test("inside another app's Flatpak the launcher starts the browser itself, not through cobalt", (t) => {
   assert.deepEqual(launch(t, ["--version"], { flatpak: true, env: { FLATPAK_ID: "org.gnome.Builder" }, command: null }), ["browser --version"]);
+});
+
+test("with the GPUI app library the browser runs on X11 unless a platform was chosen", (t) => {
+  assert.deepEqual(launch(t, ["https://example.com"], { appLibrary: true }), ["browser --ozone-platform=x11", "browser https://example.com"]);
+  assert.deepEqual(launch(t, ["--ozone-platform=wayland"], { appLibrary: true }), ["browser --ozone-platform=wayland"]);
+  assert.deepEqual(launch(t, ["https://example.com"], { appLibrary: true, flatpak: true, env: { FLATPAK_ID: "dev.ardia.Ardia" } }), ["cobalt --ozone-platform=x11", "cobalt https://example.com"]);
+  assert.deepEqual(launch(t, ["https://example.com"]), ["browser https://example.com"]);
+});
+
+test("switches after -- are positional, so they choose no platform and don't count as --no-sandbox", (t) => {
+  assert.deepEqual(launch(t, ["--", "--ozone-platform=wayland"], { appLibrary: true }), ["browser --ozone-platform=x11", "browser --", "browser --ozone-platform=wayland"]);
+  assert.deepEqual(launch(t, ["--ozone-platform=wayland", "--", "page"], { appLibrary: true }), ["browser --ozone-platform=wayland", "browser --", "browser page"]);
+  assert.deepEqual(launch(t, ["--", "--no-sandbox"], { command: null }), ["browser --", "browser --no-sandbox"]);
 });

@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 use serde_json::json;
+
+use crate::control_scope::{ControlScope, PerScope};
+use crate::coordinator::AppCoordinator;
 
 const UNKNOWN: u8 = 0;
 const ACTIVE: u8 = 1;
@@ -11,10 +15,68 @@ const INACTIVE: u8 = 2;
 
 static APP_ACTIVE: AtomicU8 = AtomicU8::new(UNKNOWN);
 static ASLEEP: AtomicBool = AtomicBool::new(false);
+static WAKE_HOOKS: PerScope<Vec<Weak<AppCoordinator>>> = PerScope::new();
+
+pub fn register_wake(coordinator: &Arc<AppCoordinator>) {
+    WAKE_HOOKS.with(|hooks| {
+        hooks.retain(|weak| weak.strong_count() > 0);
+        let target = Arc::downgrade(coordinator);
+        if !hooks.iter().any(|existing| existing.ptr_eq(&target)) {
+            hooks.push(target);
+        }
+    });
+    start();
+}
+
+fn live_in(hooks: &mut Vec<Weak<AppCoordinator>>) -> Vec<Arc<AppCoordinator>> {
+    let mut live = Vec::new();
+    hooks.retain(|weak| match weak.upgrade() {
+        Some(coordinator) => {
+            live.push(coordinator);
+            true
+        }
+        None => false,
+    });
+    live
+}
+
+pub fn notify_wake_in_scope() {
+    let coordinators = WAKE_HOOKS.with(live_in);
+    for coordinator in coordinators {
+        coordinator.on_system_wake();
+    }
+}
+
+fn live_in_every_scope() -> Vec<(ControlScope, Vec<Arc<AppCoordinator>>)> {
+    WAKE_HOOKS.each_scoped(|scope, hooks| (scope, live_in(hooks)))
+}
+
+pub fn notify_wake_in_every_scope() {
+    for (scope, group) in live_in_every_scope() {
+        scope.run(|| {
+            for coordinator in &group {
+                coordinator.on_system_wake();
+            }
+        });
+    }
+}
+
+fn check_health_in_every_scope() {
+    for (scope, group) in live_in_every_scope() {
+        scope.run(|| {
+            for coordinator in &group {
+                coordinator.check_control_socket_health();
+            }
+        });
+    }
+}
 
 pub fn note_app_active(active: bool) {
     let next = if active { ACTIVE } else { INACTIVE };
     let before = APP_ACTIVE.swap(next, Ordering::AcqRel);
+    if active {
+        check_health_in_every_scope();
+    }
     if before == UNKNOWN || before == next {
         return;
     }
@@ -27,7 +89,11 @@ pub fn note_app_active(active: bool) {
 }
 
 pub fn note_sleep(asleep: bool) {
-    if ASLEEP.swap(asleep, Ordering::AcqRel) == asleep {
+    let changed = ASLEEP.swap(asleep, Ordering::AcqRel) != asleep;
+    if !asleep {
+        notify_wake_in_every_scope();
+    }
+    if !changed {
         return;
     }
     let name = if asleep {

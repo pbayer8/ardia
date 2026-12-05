@@ -31,6 +31,13 @@ const ETC_ENTRIES: &[&str] = &[
     "/etc/host.conf",
 ];
 
+const ONLINE_ETC_ENTRIES: &[&str] = &[
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/services",
+    "/etc/protocols",
+];
+
 const DEVICES_READ_WRITE: &[&str] = &["/dev/null", "/dev/zero", "/dev/full", "/dev/tty"];
 const DEVICES_READ: &[&str] = &["/dev/random", "/dev/urandom"];
 
@@ -61,6 +68,7 @@ pub struct Plan {
 #[derive(Clone, Debug)]
 pub struct Input {
     pub kind: RunKind,
+    pub network: bool,
     pub plugin: RawFd,
     pub data: Option<RawFd>,
     pub program_folder: Option<RawFd>,
@@ -115,6 +123,13 @@ pub fn system_entries(kind: RunKind) -> Vec<Entry> {
 pub fn build(input: &Input) -> Plan {
     let kind = input.kind;
     let mut entries = system_entries(kind);
+    if kind == RunKind::Sidecar && input.network {
+        for item in ONLINE_ETC_ENTRIES {
+            if Path::new(item).exists() {
+                entries.push(system(item, READ_FILE));
+            }
+        }
+    }
     entries.push(Entry {
         dest: "/tmp".into(),
         source: Source::Tmpfs { bytes: TMP_BYTES },
@@ -262,6 +277,7 @@ mod tests {
     fn input(kind: RunKind) -> Input {
         Input {
             kind,
+            network: false,
             plugin: 9,
             data: (kind == RunKind::Sidecar).then_some(10),
             program_folder: (kind == RunKind::Sidecar).then_some(11),
@@ -371,10 +387,32 @@ mod tests {
 
     #[test]
     fn the_host_reads_its_plugin_folder_and_nothing_else() {
-        let plan = build(&input(RunKind::Host));
+        let mut req = input(RunKind::Host);
+        req.network = true;
+        let plan = build(&req);
         let rules = plan.landlock_rules();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].target, Target::Path(PLUGIN_IN_JAIL.into()));
         assert_eq!(rules[0].rights, READ);
+    }
+
+    #[test]
+    fn online_sidecars_mount_resolver_files_read_only() {
+        let offline = build(&input(RunKind::Sidecar));
+        assert!(!offline
+            .entries
+            .iter()
+            .any(|e| e.dest == Path::new("/etc/hosts") || e.dest == Path::new("/etc/resolv.conf")));
+        let mut req = input(RunKind::Sidecar);
+        req.network = true;
+        let online = build(&req);
+        if Path::new("/etc/hosts").exists() {
+            let entry = online
+                .entries
+                .iter()
+                .find(|e| e.dest == Path::new("/etc/hosts"))
+                .expect("/etc/hosts entry");
+            assert_eq!(entry.rights, READ_FILE);
+        }
     }
 }

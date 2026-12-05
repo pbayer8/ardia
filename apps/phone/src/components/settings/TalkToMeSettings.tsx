@@ -4,9 +4,11 @@ import { actionWords } from "../../lib/sharedWords";
 import { talkToMeFooter, talkToMeSize, talkToMeSpeedLabel } from "../../state/browseForMe/copy";
 import { cancelTalkToMeVoice, downloadTalkToMeVoice, refreshTalkToMe, removeTalkToMeVoice, sampleTalkToMeVoice, setTalkToMeOn, setTalkToMeSpeed, talkToMeNotices, useTalkToMeState } from "../../state/browseForMe/talkToMe";
 import { popSettings } from "../../state/settings/nav";
+import { countUsage } from "../../state/telemetry/telemetry";
 import type { TalkToMeDownload } from "../../platform/browseForMe";
 import { ConfirmDialog, font, space, useTheme } from "../ui";
 import { ButtonRow, Group, NavRow, PickerRow, SettingsPage, ToggleRow, ValueRow } from "./SettingsKit";
+import { useWhenOpened } from "./settingsOpened";
 
 export function TalkToMeSettings() {
   const state = useTalkToMeState();
@@ -64,6 +66,7 @@ export function TalkToMeSettings() {
 }
 
 export function TalkToMeNoticesPage() {
+  useWhenOpened(() => countUsage("talk_to_me_notices_opened"));
   const theme = useTheme();
   const [notices, setNotices] = useState<string | null | undefined>(undefined);
   useEffect(() => {

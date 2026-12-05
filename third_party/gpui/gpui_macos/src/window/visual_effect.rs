@@ -20,9 +20,11 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSColor, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
+use objc2_core_graphics::{CGMutablePath, CGPath};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::{
     cell::RefCell,
+    ptr,
     rc::Rc,
     sync::{
         Arc, OnceLock,
@@ -116,12 +118,28 @@ pub(super) enum EffectMask {
         clip: [f64; 4],
         size: [f64; 2],
         radii: [f64; 4],
+        triangle: Option<[[f64; 2]; 3]>,
     },
 }
 
 impl EffectMask {
-    pub(super) fn new(size: [f64; 2], clip: Option<[f64; 4]>, radii: [f64; 4]) -> Self {
+    pub(super) fn new(
+        size: [f64; 2],
+        clip: Option<[f64; 4]>,
+        radii: [f64; 4],
+        triangle: Option<[[f32; 2]; 3]>,
+    ) -> Self {
         let [width, height] = size;
+        if let Some(corners) = triangle {
+            return Self::Shaped {
+                clip: clip.unwrap_or([0., 0., width, height]),
+                size,
+                radii: [0.; 4],
+                triangle: Some(
+                    corners.map(|[x, y]| [width * f64::from(x), height * (1. - f64::from(y))]),
+                ),
+            };
+        }
         let limit = (width.min(height) / 2.).max(0.);
         let radii = radii.map(|radius| {
             if radius.is_finite() {
@@ -148,6 +166,7 @@ impl EffectMask {
                 clip: clip.unwrap_or([0., 0., width, height]),
                 size,
                 radii,
+                triangle: None,
             },
         }
     }
@@ -186,12 +205,17 @@ impl EffectMask {
                 Self::Rounded { radius, corners } => {
                     (radius, corners, cut.map(|cut| cut([0., 0.])))
                 }
-                Self::Shaped { clip, size, radii } => {
+                Self::Shaped {
+                    clip,
+                    size,
+                    radii,
+                    triangle,
+                } => {
                     let mask = new_layer();
                     let _: () = msg_send![&*mask, setFrame: rect(clip)];
                     let _: () = msg_send![&*mask, setMasksToBounds: Bool::YES];
                     let inside_clip = [-clip[0], -clip[1]];
-                    if radii.iter().all(|radius| *radius == 0.) {
+                    if triangle.is_none() && radii.iter().all(|radius| *radius == 0.) {
                         match &cut {
                             Some(cut) => {
                                 let _: () = msg_send![&*mask, addSublayer: &*cut(inside_clip)];
@@ -205,7 +229,10 @@ impl EffectMask {
                             &*shape,
                             setFrame: rect([-clip[0], -clip[1], width, height])
                         ];
-                        set_rounded_path(&shape, [0., 0., width, height], radii);
+                        match triangle {
+                            Some(corners) => set_triangle_path(&shape, corners),
+                            None => set_rounded_path(&shape, [0., 0., width, height], radii),
+                        }
                         if let Some(cut) = &cut {
                             let _: () = msg_send![&*shape, setMask: &*cut([0., 0.])];
                         }
@@ -220,6 +247,21 @@ impl EffectMask {
             let _: () = msg_send![&*layer, setMasksToBounds: Bool::new(radius > 0.)];
             let _: () = msg_send![&*layer, setMask: mask.as_deref()];
         }
+    }
+}
+
+pub(super) unsafe fn set_triangle_path(shape: &AnyObject, corners: [[f64; 2]; 3]) {
+    let path = CGMutablePath::new();
+    let no_transform = ptr::null();
+    unsafe {
+        let [[x, y], ..] = corners;
+        CGMutablePath::move_to_point(Some(&path), no_transform, x, y);
+        for [x, y] in &corners[1..] {
+            CGMutablePath::add_line_to_point(Some(&path), no_transform, *x, *y);
+        }
+        CGMutablePath::close_subpath(Some(&path));
+        let path: *const CGPath = &**path;
+        let _: () = msg_send![shape, setPath: path];
     }
 }
 
@@ -289,7 +331,7 @@ impl EffectPlacement {
         .map(points);
         Some(Self {
             frame,
-            mask: EffectMask::new([width, height], clip, radii),
+            mask: EffectMask::new([width, height], clip, radii, region.triangle),
             material: region.material,
             blending: region.blending,
             state: region.state,
@@ -705,6 +747,7 @@ mod tests {
             appearance: gpui::BackdropAppearance::System,
             layers: None,
             alpha: 1.,
+            triangle: None,
         }
     }
 
@@ -754,6 +797,7 @@ mod tests {
                 clip: [0., 0., 50., 30.],
                 size: [50., 30.],
                 radii: [10., 4., 15., 0.],
+                triangle: None,
             }
         );
 
@@ -769,11 +813,12 @@ mod tests {
                 clip: [10., 0., 40., 20.],
                 size: [50., 30.],
                 radii: [10.; 4],
+                triangle: None,
             }
         );
 
         assert_eq!(
-            EffectMask::new([50., 30.], None, [f64::NAN, -3., 0., 0.]),
+            EffectMask::new([50., 30.], None, [f64::NAN, -3., 0., 0.], None),
             EffectMask::Square
         );
     }
@@ -1050,7 +1095,7 @@ mod tests {
         };
 
         placement.frame = [10., 20., 90., 70.];
-        placement.mask = EffectMask::new([90., 70.], None, [0.; 4]);
+        placement.mask = EffectMask::new([90., 70.], None, [0.; 4], None);
         harness.apply(placement.clone());
         {
             let stack = harness.view.layers.borrow();
@@ -1202,6 +1247,38 @@ mod tests {
         let shows = path_shows(&cut);
         assert!(!shows(10., 10.), "no material under the opaque strip");
         assert!(shows(35., 10.), "material beside it");
+    }
+
+    #[test]
+    fn a_triangular_effect_view_shows_its_material_only_inside_the_triangle() {
+        let mut caret = region(0., [20.; 4]);
+        caret.triangle = Some([[0., 0.], [0.5, 1.], [1., 0.]]);
+        let placement = EffectPlacement::new(&caret, 2., [0.; 4]).unwrap();
+        assert_eq!(
+            placement.mask,
+            EffectMask::Shaped {
+                clip: [0., 0., 50., 30.],
+                size: [50., 30.],
+                radii: [0.; 4],
+                triangle: Some([[0., 30.], [25., 0.], [50., 30.]]),
+            }
+        );
+
+        let mut harness = Harness::new();
+        harness.apply(placement);
+        let layer: Retained<AnyObject> = unsafe { msg_send![&*harness.view.view, layer] };
+        let radius: f64 = unsafe { msg_send![&*layer, cornerRadius] };
+        assert_eq!(radius, 0., "the corner radii give way to the triangle");
+        let mask: Option<Retained<AnyObject>> = unsafe { msg_send![&*layer, mask] };
+        let mask = mask.expect("a triangular mask");
+        let sublayers: Retained<objc2_foundation::NSArray<AnyObject>> =
+            unsafe { msg_send![&*mask, sublayers] };
+        let shape = sublayers.firstObject().expect("the triangle");
+        let shows = path_shows(&shape);
+        assert!(shows(25., 25.), "material near the wide edge");
+        assert!(shows(25., 2.), "material near the tip");
+        assert!(!shows(3., 2.), "no material beside the tip on the left");
+        assert!(!shows(47., 2.), "no material beside the tip on the right");
     }
 
     #[test]

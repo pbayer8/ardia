@@ -768,6 +768,7 @@
   "minimalismMode": false,
   "minimalismPinnedIcons": "letters",
   "mouseButtonsSwitchProfiles": true,
+  "mouseGestures": false,
   "mouseShortcuts": {},
   "mutedSites": [],
   "neverTranslateSites": {},

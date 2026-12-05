@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, type GestureResponderEvent, Pressable, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ScrollViewInstance, type StyleProp, type TextStyle, type ViewInstance } from "react-native";
+import { ActivityIndicator, type GestureResponderEvent, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ScrollViewInstance, type StyleProp, type TextStyle, type ViewInstance } from "react-native";
 import Animated, { FadeIn, FadeOut, LayoutAnimationConfig, useAnimatedStyle, useSharedValue, withSpring } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { isSettingsOpening, rememberSettingsScroll, settingsScroll, useSettingsNav } from "../../state/settings/nav";
@@ -10,6 +10,7 @@ import { useMaterialTheme } from "../ui/materialTheme";
 import { revealInList, type SettingsReveal } from "./settingsReveal";
 import { SettingsPageOpenedContext } from "./settingsOpened";
 import { NoticeDot, withUpdateWords } from "./UpdateDot";
+import { navRowAccessibility } from "./navRowAccessibility";
 
 export const SettingsHostedContext = createContext(false);
 export const SettingsFormColorsContext = createContext<ReturnType<typeof rolesFor> | null>(null);
@@ -260,8 +261,7 @@ function ClassicNavRow({ title, icon, tint, value, detail, chevron = true, divid
     <View>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={withUpdateWords(detail ? `${title}, ${detail}` : title, dot)}
-        accessibilityValue={value ? { text: value } : undefined}
+        {...navRowAccessibility(withUpdateWords(detail ? `${title}, ${detail}` : title, dot), value, Platform.OS)}
         onPress={onPress} style={({ pressed }) => [styles.row, pressed ? { backgroundColor: theme.rowHighlight } : null]}>
         <Label title={title} icon={icon} tint={tint} detail={detail} />
         {dot ? <NoticeDot /> : null}

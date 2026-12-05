@@ -27,6 +27,8 @@ on:
       - "clippy.toml"
       - ".github/workflows/agent-check.yml"
       - "scripts/gpui-checks.sh"
+      - "scripts/gpui-patch.sh"
+      - "patches/gpui-liquid-glass.patch"
       - "scripts/lint-patterns.sh"
       - "sgconfig.yml"
       - "tools/lint-rules/**"
@@ -303,6 +305,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Vendored GPUI matches its patch
+        run: scripts/gpui-patch.sh check
       - name: Rustfmt
         run: |
           rustup toolchain install --profile minimal --component rustfmt
@@ -409,6 +413,22 @@ jobs:
       - name: Clippy
         if: matrix.role == 'lint'
         run: scripts/gpui-checks.sh --crates "$GPUI_CRATES" clippy
+      - name: Linux plugin launcher and sandbox
+        if: runner.os == 'Linux' && matrix.role == 'test'
+        run: |
+          scripts/linux/apt-install.sh bubblewrap python3
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --manifest-path packages/plugin-broker/Cargo.toml --target x86_64-unknown-linux-gnu --bin ardia-plugin-launcher
+          echo "ARDIA_PLUGIN_HOST=$PWD/packages/plugin-broker/target/x86_64-unknown-linux-gnu/release/ardia-plugin-launcher" >> "$GITHUB_ENV"
+          echo "ARDIA_REQUIRE_PLUGIN_LAUNCHER=1" >> "$GITHUB_ENV"
+      - name: Windows plugin host
+        if: runner.os == 'Windows' && matrix.role == 'test' && (contains(fromJSON(needs.plan.outputs.crates), 'ardia-app') || needs.plan.outputs.plugin_host == 'true')
+        run: |
+          cargo build --locked --manifest-path packages/plugin-broker/Cargo.toml --target-dir target -p ardia-plugin-host
+          echo "ARDIA_PLUGIN_HOST=$(cygpath -w "$PWD/target/debug/ardia-plugin-host.exe")" >> "$GITHUB_ENV"
+          echo "ARDIA_REQUIRE_PLUGIN_HOST=1" >> "$GITHUB_ENV"
       - name: Test
         if: matrix.role == 'test'
         run: |

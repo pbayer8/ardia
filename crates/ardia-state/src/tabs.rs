@@ -166,6 +166,12 @@ pub struct Tab {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "json::lenient"
     )]
+    pub close_return_to: Option<TabId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "json::lenient"
+    )]
     pub link_opener_id: Option<TabId>,
     #[serde(
         default,
@@ -305,6 +311,7 @@ impl Tab {
             reopen_at_pinned_url: None,
             page,
             opener_id: None,
+            close_return_to: None,
             link_opener_id: None,
             live_item: None,
             pin_key: None,

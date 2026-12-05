@@ -121,7 +121,7 @@ double DeviceScaleForBrowser(BrowserWindowInterface* browser) {
   }
   ui::BaseWindow* window = browser->GetWindow();
   gfx::NativeWindow native = window ? window->GetNativeWindow() : nullptr;
-  display::Screen* screen = display::Screen::GetScreen();
+  display::Screen* screen = display::Screen::Get();
   if (!native || !screen) {
     return 1.0;
   }
@@ -360,7 +360,7 @@ std::optional<WindowGeometry> X11WindowGeometry(uint32_t window_xid) {
     return std::nullopt;
   }
   const auto window = static_cast<x11::Window>(window_xid);
-  auto geom = connection->GetGeometry({window}).Sync();
+  auto geom = connection->GetGeometry(window).Sync();
   if (!geom) {
     return std::nullopt;
   }

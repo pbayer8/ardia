@@ -31,6 +31,7 @@ static RETRIES_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 pub fn stop_retries() {
     RETRIES_STOPPED.store(true, std::sync::atomic::Ordering::Release);
+    crate::update_prewarm::stop();
 }
 
 pub fn retries_stopped() -> bool {
@@ -948,6 +949,7 @@ fn drop_staged(staged: &Staged, latest: Option<String>) {
             channel_name(current_channel())
         ),
     }
+    crate::update_prewarm::reject();
     STAGED_ACTION
         .with(|action| *action.borrow_mut() = Some((staged.build.clone(), StagedAction::Drop)));
     set_pending(None);
@@ -956,6 +958,7 @@ fn drop_staged(staged: &Staged, latest: Option<String>) {
 
 pub fn staged_skipped_by_user(build: Option<String>) {
     log::info!("[updater] the update was skipped in the updater's window");
+    crate::update_prewarm::reject();
     let staged_build = STAGED.with(|staged| staged.borrow_mut().take().map(|staged| staged.build));
     STAGED_ACTION.with(|action| *action.borrow_mut() = None);
     if let Some(build) = build.or(staged_build) {
@@ -1001,8 +1004,11 @@ pub(crate) fn start_for(coordinator: &std::sync::Arc<crate::coordinator::AppCoor
                 .emit(ardia_ui::host_data::HostTopics::UPDATES);
         }
     });
-    let config = &coordinator.config;
-    with(config.scratch, config.background, |_| ());
+    let scratch = coordinator.config.scratch;
+    let background = coordinator.config.background;
+    coordinator.after_first_windows(move |_| {
+        with(scratch, background, |_| ());
+    });
 }
 
 pub fn pending_update() -> Option<PendingUpdate> {
@@ -1868,7 +1874,9 @@ mod platform {
                 item: &AnyObject,
                 _install: &block2::Block<dyn Fn()>,
             ) -> Bool {
-                super::on_staged(&item_build(item), &item_version(item), item_channel(item).as_deref());
+                let build = item_build(item);
+                crate::update_prewarm::start(&build);
+                super::on_staged(&build, &item_version(item), item_channel(item).as_deref());
                 Bool::NO
             }
 
@@ -1883,8 +1891,31 @@ mod platform {
         }
     );
 
+    struct SendChoiceReply(block2::RcBlock<dyn Fn(isize)>);
+
+    unsafe impl Send for SendChoiceReply {}
+
+    impl SendChoiceReply {
+        fn call(&self, choice: isize) {
+            self.0.call((choice,));
+        }
+
+        fn skip_keeping_skips(&self) {
+            skip_keeping_skips(&self.0);
+        }
+
+        fn answer_install(&self, outcome: crate::update_prewarm::InstallOutcome) {
+            match outcome {
+                crate::update_prewarm::InstallOutcome::Proceed => self.call(CHOICE_INSTALL),
+                crate::update_prewarm::InstallOutcome::Reject => self.skip_keeping_skips(),
+            }
+        }
+    }
+
     pub struct DriverIvars {
         standard: Retained<AnyObject>,
+        shown_build: std::cell::RefCell<Option<String>>,
+        pending_install: crate::update_prewarm::PendingInstall,
     }
 
     define_class!(
@@ -1914,20 +1945,41 @@ mod platform {
                 let stage: isize = unsafe { msg_send![state, stage] };
                 let user: Bool = unsafe { msg_send![state, userInitiated] };
                 let channel = item_channel(item);
+                let build = item_build(item);
+                *self.ivars().shown_build.borrow_mut() = (!build.is_empty()).then(|| build.clone());
                 if stage != STAGE_INSTALLING
                     && !super::on_channel(channel.as_deref(), current_channel())
                 {
                     if user.as_bool() {
                         note_later(SwitchEvent::Switched(current_channel()));
                     }
+                    self.ivars().pending_install.clear();
+                    crate::update_prewarm::reject();
                     return skip_keeping_skips(reply);
                 }
                 if stage == STAGE_INSTALLING {
-                    match answer_for_staged(&item_build(item), &item_version(item), channel.as_deref(), user.as_bool()) {
-                        StagedAnswer::Skip => return skip_keeping_skips(reply),
-                        StagedAnswer::Install => return reply.call((CHOICE_INSTALL,)),
-                        StagedAnswer::Keep => return reply.call((CHOICE_DISMISS,)),
-                        StagedAnswer::Ask => {}
+                    match answer_for_staged(&build, &item_version(item), channel.as_deref(), user.as_bool()) {
+                        StagedAnswer::Skip => {
+                            self.ivars().pending_install.clear();
+                            crate::update_prewarm::reject();
+                            return skip_keeping_skips(reply);
+                        }
+                        StagedAnswer::Install => {
+                            let reply = SendChoiceReply(reply.copy());
+                            let hold =
+                                crate::update_prewarm::before_install(&build, move |outcome| {
+                                    reply.answer_install(outcome);
+                                });
+                            self.ivars().pending_install.replace(Some(hold));
+                            return;
+                        }
+                        StagedAnswer::Keep => {
+                            crate::update_prewarm::warm(&build);
+                            return reply.call((CHOICE_DISMISS,));
+                        }
+                        StagedAnswer::Ask => {
+                            crate::update_prewarm::warm(&build);
+                        }
                     }
                 } else if !user.as_bool() {
                     if pending_update().is_none_or(|pending| !pending.downloaded) {
@@ -1938,16 +1990,31 @@ mod platform {
                     }
                     return reply.call((CHOICE_DISMISS,));
                 }
-                let installing_build = (stage == STAGE_INSTALLING).then(|| item_build(item));
+                let installing_build = (stage == STAGE_INSTALLING).then_some(build);
+                let pending_install = self.ivars().pending_install.clone();
                 let reply = reply.copy();
                 let carried = crate::counted::carried();
                 let watched = block2::RcBlock::new(move |choice: isize| {
                     let _counting = carried.enter();
                     if choice == CHOICE_SKIP {
+                        pending_install.clear();
+                        crate::update_prewarm::reject();
                         let build = installing_build.clone();
                         later(std::time::Duration::ZERO, move || {
                             super::staged_skipped_by_user(build)
                         });
+                        reply.call((choice,));
+                        return;
+                    }
+                    if choice == CHOICE_INSTALL
+                        && let Some(build) = installing_build.as_deref()
+                    {
+                        let reply = SendChoiceReply(reply.clone());
+                        let hold = crate::update_prewarm::before_install(build, move |outcome| {
+                            reply.answer_install(outcome);
+                        });
+                        pending_install.replace(Some(hold));
+                        return;
                     }
                     reply.call((choice,));
                 });
@@ -1955,12 +2022,61 @@ mod platform {
                     msg_send![&*self.ivars().standard, showUpdateFoundWithAppcastItem: item, state: state, reply: &*watched]
                 };
             }
+
+            #[unsafe(method(showReadyToInstallAndRelaunch:))]
+            fn ready_to_install(&self, reply: &block2::Block<dyn Fn(isize)>) {
+                let build = self
+                    .ivars()
+                    .shown_build
+                    .borrow()
+                    .clone()
+                    .or_else(|| super::staged().map(|staged| staged.build))
+                    .filter(|build| !build.is_empty());
+                if let Some(build) = build.as_deref() {
+                    crate::update_prewarm::warm(build);
+                }
+                let pending_install = self.ivars().pending_install.clone();
+                let reply = reply.copy();
+                let carried = crate::counted::carried();
+                let watched = block2::RcBlock::new(move |choice: isize| {
+                    let _counting = carried.enter();
+                    if choice == CHOICE_INSTALL
+                        && let Some(build) = build.as_deref()
+                    {
+                        let reply = SendChoiceReply(reply.clone());
+                        let hold = crate::update_prewarm::before_install(build, move |outcome| {
+                            reply.answer_install(outcome);
+                        });
+                        pending_install.replace(Some(hold));
+                        return;
+                    }
+                    if choice == CHOICE_SKIP {
+                        pending_install.clear();
+                        crate::update_prewarm::reject();
+                    }
+                    reply.call((choice,));
+                });
+                let _: () = unsafe {
+                    msg_send![&*self.ivars().standard, showReadyToInstallAndRelaunch: &*watched]
+                };
+            }
+
+            #[unsafe(method(dismissUpdateInstallation))]
+            fn dismiss_installation(&self) {
+                self.ivars().pending_install.clear();
+                *self.ivars().shown_build.borrow_mut() = None;
+                let _: () = unsafe { msg_send![&*self.ivars().standard, dismissUpdateInstallation] };
+            }
         }
     );
 
     impl QuietDriver {
         fn new(standard: Retained<AnyObject>) -> Retained<QuietDriver> {
-            let this = QuietDriver::alloc().set_ivars(DriverIvars { standard });
+            let this = QuietDriver::alloc().set_ivars(DriverIvars {
+                standard,
+                shown_build: std::cell::RefCell::new(None),
+                pending_install: crate::update_prewarm::PendingInstall::default(),
+            });
             unsafe { msg_send![super(this), init] }
         }
     }

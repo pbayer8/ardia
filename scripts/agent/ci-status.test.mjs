@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -37,6 +37,12 @@ esac
 chmodSync(join(bin, "gh"), 0o755);
 
 const counts = (pairs) => pairs.map(([state, count]) => ({ state, count }));
+function writeJson(file, value) {
+  const staging = `${file}.tmp`;
+  writeFileSync(staging, JSON.stringify(value));
+  renameSync(staging, file);
+}
+
 function pr(number, { state = "PENDING", checks = [["build", "IN_PROGRESS", null]], threads = [], more = false, moreThreads = false, title = `PR ${number}`, head = `${number}`.padEnd(40, "a"), fork = false, branch = `branch-${number}` } = {}) {
   const nodes = checks.map(([name, status, conclusion, at = "2026-11-30T20:00:00Z", workflow = "CI"]) => ({
     __typename: "CheckRun",
@@ -83,18 +89,18 @@ function fixture(t) {
     FAKE_RUNS: join(dir, "runs.json"),
   };
   const setPrsIn = (file, prs) =>
-    writeFileSync(
+    writeJson(
       file,
-      JSON.stringify({
+      {
         data: {
           rateLimit: { cost: 1, remaining: 4999 },
           recent: { nodes: prs },
           repository: Object.fromEntries(prs.map((p) => [`w${p.number}`, p])),
         },
-      }),
+      },
     );
   const setPrs = (...prs) => setPrsIn(env.FAKE_GRAPHQL, prs);
-  const setRuns = (...runs) => writeFileSync(env.FAKE_RUNS, JSON.stringify({ workflow_runs: runs }));
+  const setRuns = (...runs) => writeJson(env.FAKE_RUNS, { workflow_runs: runs });
   const run = (args, extra = {}, cwd = undefined) => spawnSync(ciStatus, args, { env: { ...env, ...extra }, encoding: "utf8", timeout: 60_000, cwd });
   const calls = () => (existsSync(env.FAKE_GH_LOG) ? readFileSync(env.FAKE_GH_LOG, "utf8").split("\n").filter(Boolean) : []);
   t.after(() => rmSync(env.AC_CI_CACHE, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
@@ -212,7 +218,7 @@ test("a cache left behind by a poller that died is refreshed, never read as curr
   const stale = cacheOf(env);
   mkdirSync(stale, { recursive: true });
   const old = Date.now() / 1000 - 3600;
-  writeFileSync(join(stale, "status.json"), JSON.stringify({ repo: "example/repo", fetched_at: old, errors: [], runs: {}, prs: { 7: { number: 7, head: "x", rollup: "SUCCESS", counts: {}, checks: [], detailed_at: old, fetched_at: old } } }));
+  writeJson(join(stale, "status.json"), { repo: "example/repo", fetched_at: old, errors: [], runs: {}, prs: { 7: { number: 7, head: "x", rollup: "SUCCESS", counts: {}, checks: [], detailed_at: old, fetched_at: old } } });
   setPrs(pr(7, { state: "FAILURE", checks: [["build", "COMPLETED", "FAILURE"]] }));
   const result = run(["--wait", "7", "--until", "green", "--deadline", "30"]);
   assert.equal(result.status, 1, result.stderr);
@@ -226,7 +232,7 @@ test("a poller still running from other code never answers this copy's readers",
   const others = [join(env.AC_CI_CACHE, "example--repo"), join(env.AC_CI_CACHE, "example--repo@000000000000")];
   const holders = others.map((other) => {
     mkdirSync(other, { recursive: true });
-    writeFileSync(join(other, "status.json"), JSON.stringify(fresh));
+    writeJson(join(other, "status.json"), fresh);
     const lock = join(other, "poller.lock");
     writeFileSync(lock, "");
     return spawn("python3", ["-c", "import fcntl, sys, time; f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)", lock], { stdio: ["ignore", "pipe", "ignore"] });
@@ -243,7 +249,7 @@ test("readers queued behind other watched runs wait for their turn instead of gi
   const { env, dir } = fixture(t);
   const ids = Array.from({ length: 12 }, (_, i) => 301 + i);
   for (const id of ids) {
-    writeFileSync(join(dir, `run-${id}.json`), JSON.stringify({ id, path: ".github/workflows/agent-check.yml", status: "completed", conclusion: "success", display_title: `old ${id}` }));
+    writeJson(join(dir, `run-${id}.json`), { id, path: ".github/workflows/agent-check.yml", status: "completed", conclusion: "success", display_title: `old ${id}` });
   }
   const waits = ids.map(
     (id) =>
@@ -261,7 +267,7 @@ test("check details that are no longer current don't override a fresh summary", 
   mkdirSync(cache, { recursive: true });
   const now = Date.now() / 1000;
   setPrs(pr(5, { state: "FAILURE", checks: [["build", "COMPLETED", "FAILURE"]] }));
-  writeFileSync(join(cache, "status.json"), JSON.stringify({ repo: "example/repo", fetched_at: now, errors: [], runs: {}, prs: { 5: { number: 5, head: pr(5).headRefOid, rollup: "FAILURE", counts: { failure: 1 }, checks: [{ workflow: "CI", name: "build", state: "SUCCESS", at: "" }], detailed_at: now - 3600, fetched_at: now } } }));
+  writeJson(join(cache, "status.json"), { repo: "example/repo", fetched_at: now, errors: [], runs: {}, prs: { 5: { number: 5, head: pr(5).headRefOid, rollup: "FAILURE", counts: { failure: 1 }, checks: [{ workflow: "CI", name: "build", state: "SUCCESS", at: "" }], detailed_at: now - 3600, fetched_at: now } } });
   const listed = run([], { AC_CI_POLL: "600" });
   assert.match(listed.stdout, /#5\s+red/);
 });
@@ -275,7 +281,7 @@ test("a STALE check is never green", (t) => {
 test("a watched old run survives the 400-run cap, and one failed lookup doesn't stop another reader", async (t) => {
   const { env, dir, setRuns } = fixture(t);
   setRuns(...Array.from({ length: 401 }, (_, i) => ({ id: 10_000 + i, path: ".github/workflows/gpui.yml", status: "completed", conclusion: "success" })));
-  writeFileSync(join(dir, "run-5.json"), JSON.stringify({ id: 5, path: ".github/workflows/agent-check.yml", status: "completed", conclusion: "success", display_title: "old" }));
+  writeJson(join(dir, "run-5.json"), { id: 5, path: ".github/workflows/agent-check.yml", status: "completed", conclusion: "success", display_title: "old" });
   const ask = (id) =>
     new Promise((resolve) => {
       const child = spawn(ciStatus, ["--run", String(id), "--wait", "--deadline", "40"], { env: { ...env, AC_CI_POLL: "2", AC_CI_OLD_RUNS_PER_POLL: "1" }, stdio: "ignore" });
@@ -442,7 +448,7 @@ test("a wait on a PR not checked out here trusts only checks fetched after it st
   const cache = cacheOf(env);
   mkdirSync(cache, { recursive: true });
   const now = Date.now() / 1000;
-  writeFileSync(join(cache, "status.json"), JSON.stringify({ repo: "example/repo", fetched_at: now, errors: [], failed: [], poll: 1, runs: {}, prs: { 7: { number: 7, branch: "branch-7", head: pr(7).headRefOid, rollup: "SUCCESS", counts: { success: 1 }, checks: [{ workflow: "CI", name: "build", state: "SUCCESS", at: "" }], detailed_at: now - 1, fetched_at: now } } }));
+  writeJson(join(cache, "status.json"), { repo: "example/repo", fetched_at: now, errors: [], failed: [], poll: 1, runs: {}, prs: { 7: { number: 7, branch: "branch-7", head: pr(7).headRefOid, rollup: "SUCCESS", counts: { success: 1 }, checks: [{ workflow: "CI", name: "build", state: "SUCCESS", at: "" }], detailed_at: now - 1, fetched_at: now } } });
   setPrs(pr(7, { state: "FAILURE", checks: [["build", "COMPLETED", "FAILURE"]] }));
   const result = run(["--wait", "7", "--until", "green", "--deadline", "30"]);
   assert.equal(result.status, 1, result.stderr);
@@ -471,7 +477,7 @@ test("checks fetched before the settle period ends, or from a poller that doesn'
     ["fetched 60 s after first sight", { 7: entry({ head_seen_at: now - 200, detailed_at: now - 140, fetched_at: now - 1 }) }],
     ["no first-sight record", { 7: entry({ detailed_at: now - 1, fetched_at: now - 1 }) }],
   ]) {
-    writeFileSync(join(cache, "status.json"), JSON.stringify({ repo: "example/repo", fetched_at: now, errors: [], failed: [], poll: 1, runs: {}, prs }));
+    writeJson(join(cache, "status.json"), { repo: "example/repo", fetched_at: now, errors: [], failed: [], poll: 1, runs: {}, prs });
     const result = run(["7"], { AC_CI_SETTLE: "120", AC_CI_POLL: "600" });
     assert.match(result.stdout, /, pending, /, label);
   }
@@ -486,7 +492,7 @@ test("an answer to a request sent before the wait began doesn't count as fetched
   await new Promise((resolve) => holder.stdout.once("data", resolve));
   const later = Date.now() / 1000 + 3;
   const old = { number: 7, branch: "branch-7", cross_repo: false, head: pr(7).headRefOid, rollup: "SUCCESS", counts: { success: 1 }, checks: [{ workflow: "CI", name: "build", state: "SUCCESS", at: "" }], head_seen_at: later - 600, requested_at: later - 600, detailed_at: later, fetched_at: later };
-  writeFileSync(join(cache, "status.json"), JSON.stringify({ repo: "example/repo", fetched_at: later, errors: [], failed: [], poll: 1, runs: {}, prs: { 7: old } }));
+  writeJson(join(cache, "status.json"), { repo: "example/repo", fetched_at: later, errors: [], failed: [], poll: 1, runs: {}, prs: { 7: old } });
   const result = run(["--wait", "7", "--until", "green", "--deadline", "4"], { AC_CI_POLL: "600" });
   assert.equal(result.status, 124, "the answer to an old request isn't fresh for this wait");
 });
@@ -504,11 +510,11 @@ test("a run is read from the cache, and an older one is fetched once it's watche
   const recent = run(["--run", "900"]);
   assert.equal(recent.status, 0, recent.stderr);
   assert.match(recent.stdout, /run 900 success \.github\/workflows\/agent-check\.yml/);
-  writeFileSync(join(dir, "run-123.json"), JSON.stringify({ id: 123, name: "Agent check", path: ".github/workflows/agent-check.yml", status: "in_progress", conclusion: null, display_title: "old" }));
+  writeJson(join(dir, "run-123.json"), { id: 123, name: "Agent check", path: ".github/workflows/agent-check.yml", status: "in_progress", conclusion: null, display_title: "old" });
   const older = run(["--run", "123"]);
   assert.equal(older.status, 0, older.stderr);
   assert.match(older.stdout, /run 123 in_progress/);
-  writeFileSync(join(dir, "run-123.json"), JSON.stringify({ id: 123, path: ".github/workflows/agent-check.yml", status: "completed", conclusion: "failure", display_title: "old" }));
+  writeJson(join(dir, "run-123.json"), { id: 123, path: ".github/workflows/agent-check.yml", status: "completed", conclusion: "failure", display_title: "old" });
   const done = run(["--run", "123", "--wait", "--deadline", "30"]);
   assert.equal(done.status, 1, "a run that didn't succeed ends the wait with 1");
   assert.match(done.stdout, /run 123 failure/);

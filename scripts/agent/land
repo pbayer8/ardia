@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Land a pull request: add the land label, queue GitHub auto-merge, then read its state from the PR board, not GitHub.
+"""Land a pull request: add the land label, queue GitHub auto-merge where the repository allows it, then read its state
+from the PR board, not GitHub. This repository merges by hand: once the Land gate is green, `gh pr merge <pr> --squash`.
 
   scripts/agent/land <pr>                         add the land label (the author's opt-in: only when the PR is done), queue
-                                                  GitHub auto-merge (squash; it never merges on the spot), print where it stands
+                                                  GitHub auto-merge where allowed (squash; it never merges on the spot), print
+                                                  where it stands
   scripts/agent/land --status <pr> [--json]       where the PR stands, from the board only
   scripts/agent/land --watch <pr> [--head SHA] [--deadline SECS]
                                                   wait until the PR lands or needs you (run it with run_in_background)
@@ -18,8 +20,9 @@ asks GitHub only when the PR has left the board (merged or closed), at most ever
 A hold is the `hold` label, never a list on a Mac: GitHub won't merge while the Land gate fails, and the gate fails
 while `hold` is on.
 
-Exits: 0 when the PR landed (or auto-merge is on, for the plain form), 3 when it needs you (the gate failed, a
-conflict, an open review thread, a base that isn't main, or a stall note), 4 when it was closed without landing, 2
+Exits: 0 when the PR landed (or is labelled and waiting on its gate, for the plain form), 3 when it needs you (it's
+green and waits for a hand merge, the gate failed, a conflict, an open review thread, a base that isn't main, or a
+stall note), 4 when it was closed without landing, 2
 when the board can't answer (unreachable, or older than 20 minutes), 124 at the deadline.
 """
 import argparse
@@ -160,6 +163,8 @@ def needs_you(entry, board, labelled_at=None):
             reasons.append(reason)
     if entry.get("gate") == "success" and not entry.get("autoMerge") and board.get("autoMergeAllowed") and not reasons and not unqueued_is_stale:
         reasons.append(f"it's green but auto-merge is off: run scripts/agent/land {entry['number']}")
+    if entry.get("gate") == "success" and not entry.get("autoMerge") and not board.get("autoMergeAllowed") and not reasons:
+        reasons.append(f"it's green: merge it by hand with gh pr merge {entry['number']} --squash")
     for reason in entry.get("stalled") or []:
         if reason not in reasons and not reason.startswith("Still waiting"):
             reasons.append(reason)
@@ -217,7 +222,7 @@ def enable_auto_merge(number):
     if "clean status" in message.lower():
         return False, "GitHub could merge it right now, so it won't queue auto-merge: the Land gate isn't required yet (#5613). Nothing was merged; check the board and merge it by hand"
     if "auto merge is not allowed" in message.lower() or "not enabled" in message.lower():
-        return False, "this repository doesn't allow auto-merge yet (#5613); nothing was merged"
+        return True, f"this repository merges by hand, not with auto-merge: once the Land gate is green, run gh pr merge {number} --squash"
     return False, message[:300]
 
 

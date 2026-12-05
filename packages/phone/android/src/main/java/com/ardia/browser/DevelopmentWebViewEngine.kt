@@ -152,7 +152,7 @@ class DevelopmentWebViewEngine(
         resumeView = WebView::onResume,
         pauseTimers = WebView::pauseTimers,
         resumeTimers = WebView::resumeTimers,
-        timersHeld = { WebViewTimerHolds.held || (mediaKeepsPlaying() && (soundIsPlaying || sound.state == SoundHold.State.Lingering)) },
+        timersHeld = { WebViewTimerHolds.held || mediaKeeper.controlsHeld(SystemClock.uptimeMillis()) || (mediaKeepsPlaying() && (soundIsPlaying || sound.state == SoundHold.State.Lingering)) },
         keepsRunning = { (it as? PageMediaWebView)?.holdsWindowVisible == true },
     )
 
@@ -268,14 +268,13 @@ class DevelopmentWebViewEngine(
     }
 
     internal fun mediaEvent(payload: Map<String, Any?>) {
+        if (payload["state"] == PageMediaState.Playing.wire) roster.allPages.filter { it.id != payload["pageId"] }.forEach { it.media.invalidateControls() }
         onPageMedia?.invoke(payload)
         mediaAway.took(payload)
     }
 
     internal val mediaSettings = PageMediaSettingsStore(appContext)
-
     internal fun mediaKeepsPlaying(): Boolean = mediaSettings.current.keepsPlaying
-
     internal fun mediaDocumentStarted(pageId: String) = mediaAway.forgot(pageId)
 
     private val mediaAwayCheck: Runnable = Runnable { mediaAway.fire() }
@@ -295,7 +294,9 @@ class DevelopmentWebViewEngine(
             PageMediaSessionHub.host = { id -> roster.page(id)?.state?.value?.url?.let(BrowserUrl::host) ?: "" }
             PageMediaSessionHub.pageTitle = { id -> roster.page(id)?.state?.value?.title ?: "" }
             PageMediaSessionHub.command = sessionCommands::command
+            PageMediaSessionHub.checked = sessionCommands::checked
             PageMediaSessionHub.pauseAll = { sound.pause() }
+            PageMediaSessionHub.foregroundAllowed = sound.state != SoundHold.State.Down
             PageMediaSessionHub.publish(item, skip)
         },
         sound = { sound.state },

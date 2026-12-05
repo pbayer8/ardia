@@ -95,6 +95,12 @@ pub fn refused(message: impl Into<String>) -> ControlError {
     ControlError::new("refused", message)
 }
 
+pub fn unseen(outcome: impl std::fmt::Display) -> ControlError {
+    refused(format!(
+        "{outcome}: Ardia asks the user first, and nobody can see that question here (Ardia runs in the background, or the question couldn't be shown)."
+    ))
+}
+
 pub fn failed(message: impl Into<String>) -> ControlError {
     ControlError::new("failed", message)
 }

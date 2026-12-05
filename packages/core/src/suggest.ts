@@ -189,14 +189,28 @@ export function buildSuggestions(raw: string, source: SuggestionSource, options:
   const target = inline && inlineTarget(q, inline.c);
   const completion = target ? target.text.slice(bare.length) : "";
 
+  const tabsLead = options.switchToOpenTab && websiteFirst && !guessedUrl;
+  const bestTab = tabsLead ? tabTop.items[0] : undefined;
+  const tabLeads = bestTab !== undefined && bestTab.m >= 40 && (!noInline || typedIsPage(bestTab.c.text, q)) ? bestTab : undefined;
+  const siteRoot = tabsLead && target && completion ? target.url.toLowerCase() : null;
+  const rootOf = (url: string) => `${/^https?:\/\/[^/?#]+/i.exec(url)?.[0] ?? ""}/`.toLowerCase();
+  let siteTab: { id: string; c: Candidate } | undefined;
+  for (const t of siteRoot ? source.tabs : []) {
+    if (siteTab || !t.url || t.id === options.currentTabId || rootOf(t.url) !== siteRoot) continue;
+    const c = extra.find((x) => x.tabId === t.id) ?? pool.byKey.get(pageKey(t.url));
+    if (c) siteTab = { id: c.tabId ?? t.id, c };
+  }
+  const tabOnSite = siteRoot ? (tabTop.items.find((x) => x.m >= 40 && rootOf(x.c.url) === siteRoot) ?? (siteTab ? { c: siteTab.c, tabId: siteTab.id, m: 0, s: 0 } : undefined)) : undefined;
+  const leadingTab = (x: Ranked) => tag(pageSuggestion(x.c, x.tabId), "matching_tab");
+
   let first: Suggestion;
   if (creates.length && /^\S+\s+\S/.test(query)) first = createRow(creates[0]!);
   else if (actionMatches[0]?.exact) first = actionRow(actionMatches[0].action);
-  else if (target && completion) first = openTabAt(target.url) ?? tag(known(target.url) ?? { kind: "page", url: target.url, title: "", favicon: target.favicon }, !websiteFirst && "search_first_inline");
+  else if (target && completion) first = openTabAt(target.url) ?? (tabOnSite ? leadingTab(tabOnSite) : tag(known(target.url) ?? { kind: "page", url: target.url, title: "", favicon: target.favicon }, !websiteFirst && "search_first_inline"));
   else if (typedUrl) first = openTabAt(typedUrl) ?? known(typedUrl) ?? { kind: "page", url: typedUrl, title: "", favicon: null };
   else if (extensionMatches.exact) first = extensionMatches.rows[0]!;
-  else if (!guessedUrl && websiteFirst && best && best.m >= 40 && (!noInline || typedIsPage(best.c.text, q))) first = tag(pageSuggestion(best.c, best.tabId), best.c.renamed && "renamed_tab");
-  else first = search;
+  else if (!guessedUrl && websiteFirst && best && best.m >= 40 && (!noInline || typedIsPage(best.c.text, q))) first = tabLeads && !best.tabId && tabLeads.m >= best.m ? leadingTab(tabLeads) : tag(pageSuggestion(best.c, best.tabId), best.c.renamed && "renamed_tab");
+  else first = tabLeads ? leadingTab(tabLeads) : search;
 
   const savedGuess = guessedUrl ? ranked.find((x) => !x.tabId && sameAddress(x.c.url, guessedUrl)) : undefined;
   const guessTab = guessedUrl ? source.tabs.find((t) => t.id !== options.currentTabId && sameAddress(t.url, guessedUrl)) : undefined;

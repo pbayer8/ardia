@@ -1,8 +1,14 @@
-use std::os::fd::RawFd;
+use crate::platform::RawHandle;
 
 pub struct ConfinePoint<'a> {
-    pub channel_fd: RawFd,
-    pub kept_fds: &'a [RawFd],
+    #[cfg(unix)]
+    pub channel_fd: RawHandle,
+    #[cfg(unix)]
+    pub kept_fds: &'a [RawHandle],
+    #[cfg(not(unix))]
+    pub channel_handle: RawHandle,
+    #[cfg(not(unix))]
+    pub kept_handles: &'a [RawHandle],
     pub threads: usize,
 }
 

@@ -444,6 +444,7 @@ fn run_sdk_bench(level: &str) {
                 channel: theirs,
                 env: Vec::new(),
                 memory_mb: 128,
+                network: false,
             },
             &mut Quiet,
         )

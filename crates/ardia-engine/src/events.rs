@@ -559,6 +559,7 @@ impl EngineEvent {
                 | CastDialog { .. }
                 | ConfirmCloseWithDownloads { .. }
                 | TabOffered { .. }
+                | DocumentCommitted { .. }
                 | TabWillClose { .. }
                 | WindowClosed { .. }
                 | QuitCancelled
@@ -717,6 +718,9 @@ impl OpenPrompts {
             CastDialog { dialog, .. } if !dialog.open => {
                 self.settle(&PromptKey::CastDialog(dialog.id));
             }
+            DocumentCommitted { tab } => self.retain(|open| {
+                !(open.tab() == Some(*tab) && matches!(open, ExternalAppRequest { .. }))
+            }),
             TabWillClose { tab } => self.retain(|open| open.tab() != Some(*tab)),
             WindowClosed { window } => self.retain(|open| open.window() != Some(*window)),
             QuitCancelled => {
@@ -2609,6 +2613,49 @@ mod tests {
                 progress: 99_999.0
             })
         );
+    }
+
+    #[test]
+    fn document_commit_settles_only_that_tabs_external_app_prompts_even_across_overflow() {
+        let bus = EventBus::with_capacity(4);
+        let events = bus.subscribe();
+        bus.publish(EngineEvent::ExternalAppRequest {
+            tab: tab(1),
+            request: serde_json::json!({ "id": "x1", "app": "Zoom", "title": "Open Zoom?" }),
+        });
+        bus.publish(EngineEvent::PermissionRequested {
+            tab: Some(tab(1)),
+            request: PermissionRequest {
+                id: "p1".into(),
+                origin: "https://a.test".into(),
+                permissions: vec!["camera".into()],
+                ..Default::default()
+            },
+        });
+        bus.publish(EngineEvent::ExternalAppRequest {
+            tab: tab(2),
+            request: serde_json::json!({ "id": "x2", "app": "Slack", "title": "Open Slack?" }),
+        });
+        bus.publish(EngineEvent::DocumentCommitted { tab: tab(1) });
+        for n in 0..32u64 {
+            bus.publish(EngineEvent::TabWillClose { tab: tab(100 + n) });
+        }
+        let drained = events.drain();
+        assert!(
+            matches!(
+                drained.first(),
+                Some(EngineEvent::EventsDropped { resync: true, .. })
+            ),
+            "overflow should trigger resync and drop DocumentCommitted from the queue"
+        );
+        assert!(!bus.has_open_prompt(&PromptKey::ExternalApp("x1".into())));
+        assert!(bus.has_open_prompt(&PromptKey::Permission("p1".into())));
+        assert!(bus.has_open_prompt(&PromptKey::ExternalApp("x2".into())));
+        bus.publish(EngineEvent::ExternalAppRequest {
+            tab: tab(1),
+            request: serde_json::json!({ "id": "x3", "app": "Zoom", "title": "Open Zoom?" }),
+        });
+        assert!(bus.has_open_prompt(&PromptKey::ExternalApp("x3".into())));
     }
 }
 

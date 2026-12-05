@@ -1,5 +1,6 @@
+use crate::platform::{IoStep, RawHandle, Transport, WaitReady, Wake};
 use std::io;
-use std::os::fd::RawFd;
+use std::time::Duration;
 
 pub const MAX_INCOMING_LINE: usize = 32 << 20;
 pub const MAX_OUTGOING_LINE: usize = (1 << 20) - 1;
@@ -51,7 +52,10 @@ impl LineBuffer {
 
     pub fn next_line(&mut self) -> Result<Option<String>, Overflow> {
         loop {
-            let Some(offset) = self.pending[self.scanned..].iter().position(|&b| b == b'\n') else {
+            let Some(offset) = self.pending[self.scanned..]
+                .iter()
+                .position(|&b| b == b'\n')
+            else {
                 self.scanned = self.pending.len();
                 if self.buffered() > MAX_INCOMING_LINE {
                     return Err(Overflow::LineTooLong);
@@ -141,37 +145,35 @@ pub enum ReadOutcome {
 }
 
 pub struct Channel {
-    fd: RawFd,
+    transport: Transport,
     incoming: LineBuffer,
     outgoing: Outbox,
     closed: bool,
     ended: bool,
 }
 
-fn errno() -> i32 {
-    io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
 impl Channel {
-    pub fn new(fd: RawFd) -> Channel {
-        Channel { fd, incoming: LineBuffer::default(), outgoing: Outbox::default(), closed: false, ended: false }
+    pub fn new(handle: RawHandle) -> Channel {
+        Channel {
+            transport: Transport::new(handle),
+            incoming: LineBuffer::default(),
+            outgoing: Outbox::default(),
+            closed: false,
+            ended: false,
+        }
     }
 
-    pub fn fd(&self) -> RawFd {
-        self.fd
+    pub fn raw_handle(&self) -> RawHandle {
+        self.transport.raw_handle()
+    }
+
+    #[cfg(unix)]
+    pub fn fd(&self) -> RawHandle {
+        self.transport.raw_handle()
     }
 
     pub fn open(&mut self) -> io::Result<()> {
-        unsafe {
-            let flags = libc::fcntl(self.fd, libc::F_GETFL);
-            if flags < 0 || libc::fcntl(self.fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(self.fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
+        self.transport.open()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -180,6 +182,11 @@ impl Channel {
 
     pub fn wants_write(&self) -> bool {
         !self.closed && self.outgoing.pending() > 0
+    }
+
+    pub fn wait(&mut self, wake: &Wake, timeout: Option<Duration>) -> WaitReady {
+        let want_write = self.wants_write();
+        self.transport.wait(wake, want_write, timeout)
     }
 
     pub fn send(&mut self, line: &str) -> Option<SendRefusal> {
@@ -195,20 +202,11 @@ impl Channel {
 
     pub fn flush(&mut self) {
         while !self.closed && self.outgoing.pending() > 0 {
-            let unsent = self.outgoing.unsent();
-            let count = unsafe { libc::write(self.fd, unsent.as_ptr().cast(), unsent.len()) };
-            if count > 0 {
-                self.outgoing.advance(count as usize);
-                continue;
+            match self.transport.try_write(self.outgoing.unsent()) {
+                IoStep::Bytes(count) => self.outgoing.advance(count),
+                IoStep::WouldBlock => return,
+                IoStep::Closed => self.closed = true,
             }
-            let error = errno();
-            if count < 0 && error == libc::EINTR {
-                continue;
-            }
-            if count < 0 && (error == libc::EAGAIN || error == libc::EWOULDBLOCK) {
-                return;
-            }
-            self.closed = true;
         }
     }
 
@@ -220,7 +218,12 @@ impl Channel {
         self.read_bounded(lines, MAX_LINES_PER_READ, MAX_BYTES_PER_READ)
     }
 
-    pub fn read_bounded(&mut self, lines: &mut Vec<String>, max_lines: usize, max_bytes: usize) -> ReadOutcome {
+    pub fn read_bounded(
+        &mut self,
+        lines: &mut Vec<String>,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> ReadOutcome {
         let mut chunk = vec![0u8; READ_CHUNK.min(max_bytes.max(1))];
         let mut read = 0;
         loop {
@@ -248,20 +251,14 @@ impl Channel {
                 return ReadOutcome::Open;
             }
             let want = chunk.len().min(max_bytes - read);
-            let count = unsafe { libc::read(self.fd, chunk.as_mut_ptr().cast(), want) };
-            if count > 0 {
-                self.incoming.push(&chunk[..count as usize]);
-                read += count as usize;
-                continue;
+            match self.transport.try_read(&mut chunk[..want]) {
+                IoStep::Bytes(count) => {
+                    self.incoming.push(&chunk[..count]);
+                    read += count;
+                }
+                IoStep::WouldBlock => return ReadOutcome::Open,
+                IoStep::Closed => self.ended = true,
             }
-            let error = errno();
-            if count < 0 && error == libc::EINTR {
-                continue;
-            }
-            if count < 0 && (error == libc::EAGAIN || error == libc::EWOULDBLOCK) {
-                return ReadOutcome::Open;
-            }
-            self.ended = true;
         }
     }
 }
@@ -288,7 +285,10 @@ mod tests {
         let mut buffer = LineBuffer::default();
         assert!(lines_of(&mut buffer, b"{\"id\":").is_empty());
         assert!(lines_of(&mut buffer, b"1,").is_empty());
-        assert_eq!(lines_of(&mut buffer, b"\"x\":2}\nnext"), vec!["{\"id\":1,\"x\":2}"]);
+        assert_eq!(
+            lines_of(&mut buffer, b"\"x\":2}\nnext"),
+            vec!["{\"id\":1,\"x\":2}"]
+        );
         assert_eq!(buffer.buffered(), 4);
     }
 
@@ -320,7 +320,10 @@ mod tests {
         for _ in 0..32 {
             buffer.push_and_take(&block, &mut lines).unwrap();
         }
-        assert_eq!(buffer.push_and_take(b"x", &mut lines), Err(Overflow::LineTooLong));
+        assert_eq!(
+            buffer.push_and_take(b"x", &mut lines),
+            Err(Overflow::LineTooLong)
+        );
     }
 
     #[test]
@@ -340,7 +343,10 @@ mod tests {
         let mut lines = Vec::new();
         let mut line = vec![b'x'; MAX_INCOMING_LINE + 1];
         line.extend_from_slice(b"\nnext\n");
-        assert_eq!(buffer.push_and_take(&line, &mut lines), Err(Overflow::LineTooLong));
+        assert_eq!(
+            buffer.push_and_take(&line, &mut lines),
+            Err(Overflow::LineTooLong)
+        );
         assert!(lines.is_empty());
     }
 
@@ -358,27 +364,22 @@ mod tests {
     }
 
     fn pair() -> (Channel, Channel) {
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
-        let mut a = Channel::new(fds[0]);
-        let mut b = Channel::new(fds[1]);
+        let (left, right) = crate::platform::test_pair();
+        let mut a = Channel::new(left);
+        let mut b = Channel::new(right);
         a.open().unwrap();
         b.open().unwrap();
         (a, b)
     }
 
-    fn write_all(fd: RawFd, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-            assert!(count > 0);
-            bytes = &bytes[count as usize..];
-        }
+    fn write_all(handle: RawHandle, bytes: &[u8]) {
+        crate::platform::test_write_all(handle, bytes);
     }
 
     #[test]
     fn one_read_takes_at_most_256_lines_and_keeps_the_rest_buffered() {
         let (mut host, peer) = pair();
-        write_all(peer.fd(), "a\n".repeat(1000).as_bytes());
+        write_all(peer.raw_handle(), "a\n".repeat(1000).as_bytes());
         let mut lines = Vec::new();
         assert_eq!(host.read_lines(&mut lines), ReadOutcome::Open);
         assert_eq!(lines.len(), MAX_LINES_PER_READ);
@@ -391,26 +392,28 @@ mod tests {
         }
         assert_eq!(total, 1000);
         assert!(!host.has_buffered_input());
-        unsafe { libc::close(host.fd()) };
-        unsafe { libc::close(peer.fd()) };
+        let (h, p) = (host.raw_handle(), peer.raw_handle());
+        drop(host);
+        drop(peer);
+        crate::platform::close_handle(h);
+        crate::platform::close_handle(p);
     }
 
     #[test]
     fn one_read_takes_at_most_1_mb_from_the_socket() {
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
-        let mut host = Channel::new(fds[0]);
+        let (left, right) = crate::platform::test_pair();
+        let mut host = Channel::new(left);
         host.open().unwrap();
-        let peer = Channel::new(fds[1]);
-        let writer = std::thread::spawn({
-            let fd = peer.fd();
-            move || write_all(fd, &vec![b'z'; 3 << 20])
-        });
+        let writer = std::thread::spawn(move || write_all(right, &vec![b'z'; 3 << 20]));
         let mut lines = Vec::new();
         let mut reads = 0;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while host.incoming.buffered() < 3 << 20 {
-            assert!(std::time::Instant::now() < deadline, "only {} bytes arrived", host.incoming.buffered());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {} bytes arrived",
+                host.incoming.buffered()
+            );
             let before = host.incoming.buffered();
             assert_eq!(host.read_lines(&mut lines), ReadOutcome::Open);
             assert!(host.incoming.buffered() - before <= MAX_BYTES_PER_READ);
@@ -422,15 +425,18 @@ mod tests {
         writer.join().unwrap();
         assert!(reads >= 3);
         assert!(lines.is_empty());
-        unsafe { libc::close(host.fd()) };
-        unsafe { libc::close(peer.fd()) };
+        drop(host);
+        crate::platform::close_handle(left);
+        crate::platform::close_handle(right);
     }
 
     #[test]
     fn lines_before_eof_are_delivered_before_the_close() {
         let (mut host, peer) = pair();
-        write_all(peer.fd(), "x\n".repeat(300).as_bytes());
-        unsafe { libc::close(peer.fd()) };
+        write_all(peer.raw_handle(), "x\n".repeat(300).as_bytes());
+        let peer_handle = peer.raw_handle();
+        drop(peer);
+        crate::platform::close_handle(peer_handle);
         let mut lines = Vec::new();
         assert_eq!(host.read_lines(&mut lines), ReadOutcome::Open);
         assert_eq!(lines.len(), 256);
@@ -438,14 +444,19 @@ mod tests {
         lines.clear();
         assert_eq!(host.read_lines(&mut lines), ReadOutcome::Closed);
         assert_eq!(lines.len(), 44);
-        unsafe { libc::close(host.fd()) };
+        let host_handle = host.raw_handle();
+        drop(host);
+        crate::platform::close_handle(host_handle);
     }
 
     #[test]
     fn outgoing_limits_match_the_swift_host() {
         let mut outbox = Outbox::default();
         assert_eq!(outbox.queue(&"x".repeat(MAX_OUTGOING_LINE)), Ok(()));
-        assert_eq!(outbox.queue(&"x".repeat(MAX_OUTGOING_LINE + 1)), Err(SendRefusal::TooLong));
+        assert_eq!(
+            outbox.queue(&"x".repeat(MAX_OUTGOING_LINE + 1)),
+            Err(SendRefusal::TooLong)
+        );
         assert_eq!(outbox.queue("a\nb"), Err(SendRefusal::HasNewline));
         assert_eq!(outbox.queue("a\rb"), Err(SendRefusal::HasNewline));
         assert_eq!(outbox.unsent().len(), MAX_OUTGOING_LINE + 1);
@@ -469,24 +480,35 @@ mod tests {
 
     #[test]
     fn refusal_messages_match_the_swift_host() {
-        assert_eq!(SendRefusal::TooLong.message(), "a line to Ardia is at most 1 MB");
-        assert_eq!(SendRefusal::HasNewline.message(), "a line to Ardia can't contain a newline");
-        assert_eq!(SendRefusal::BackedUp.message(), "Ardia isn't reading, so the line was dropped");
-        assert_eq!(SendRefusal::Closed.message(), "the channel to Ardia is closed");
+        assert_eq!(
+            SendRefusal::TooLong.message(),
+            "a line to Ardia is at most 1 MB"
+        );
+        assert_eq!(
+            SendRefusal::HasNewline.message(),
+            "a line to Ardia can't contain a newline"
+        );
+        assert_eq!(
+            SendRefusal::BackedUp.message(),
+            "Ardia isn't reading, so the line was dropped"
+        );
+        assert_eq!(
+            SendRefusal::Closed.message(),
+            "the channel to Ardia is closed"
+        );
     }
 
     #[test]
     fn socketpair_round_trip_with_partial_writes() {
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
-        let mut host = Channel::new(fds[0]);
+        let (left, right) = crate::platform::test_pair();
+        let mut host = Channel::new(left);
         host.open().unwrap();
         let big = "z".repeat(MAX_OUTGOING_LINE);
         for _ in 0..4 {
             assert_eq!(host.send(&big), None);
         }
         assert!(host.wants_write());
-        let mut peer = Channel::new(fds[1]);
+        let mut peer = Channel::new(right);
         peer.open().unwrap();
         let mut got = Vec::new();
         for _ in 0..10_000 {
@@ -499,10 +521,12 @@ mod tests {
         assert_eq!(got.len(), 4);
         assert!(got.iter().all(|line| line.len() == MAX_OUTGOING_LINE));
         assert!(!host.wants_write());
-        unsafe { libc::close(fds[1]) };
+        drop(peer);
+        crate::platform::close_handle(right);
         let mut after = Vec::new();
         assert_eq!(host.read_lines(&mut after), ReadOutcome::Closed);
         assert_eq!(host.send("x"), Some(SendRefusal::Closed));
-        unsafe { libc::close(fds[0]) };
+        drop(host);
+        crate::platform::close_handle(left);
     }
 }

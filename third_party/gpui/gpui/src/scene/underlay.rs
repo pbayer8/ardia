@@ -1,5 +1,8 @@
 use super::group::GroupNative;
-use super::{DrawOrder, PaintOperation, Primitive, Quad, Scene, Shadow};
+use super::{
+    DrawOrder, LiquidGlassRegion, PaintOperation, Primitive, Quad, Scene, Shadow,
+    VisualEffectRegion,
+};
 use crate::{BackgroundTag, Bounds, Corners, Point, Rgba, ScaledPixels, point};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -255,12 +258,7 @@ impl Scene {
                     if unit(region.alpha) > 0. && region.visible_bounds().intersects(&visible) {
                         steps.push(Layer::Native {
                             alpha: unit(region.alpha),
-                            covers: encloses(region.content_mask, visible)
-                                && rounded_contains(
-                                    region.bounds,
-                                    Corners::all(region.corner_radius),
-                                    visible,
-                                ),
+                            covers: region.shape_encloses(visible),
                         });
                     }
                 }
@@ -268,8 +266,7 @@ impl Scene {
                     if unit(region.alpha) > 0. && region.visible_bounds().intersects(&visible) {
                         steps.push(Layer::Native {
                             alpha: unit(region.alpha),
-                            covers: encloses(region.content_mask, visible)
-                                && rounded_contains(region.bounds, region.corner_radii, visible),
+                            covers: region.shape_encloses(visible),
                         });
                     }
                 }
@@ -340,18 +337,12 @@ fn group_native_steps(natives: &[GroupNative], visible: Bounds<ScaledPixels>) ->
                 GroupNative::Glass(region) => (
                     region.alpha,
                     region.visible_bounds(),
-                    encloses(region.content_mask, visible)
-                        && rounded_contains(
-                            region.bounds,
-                            Corners::all(region.corner_radius),
-                            visible,
-                        ),
+                    region.shape_encloses(visible),
                 ),
                 GroupNative::Effect(region) => (
                     region.alpha,
                     region.visible_bounds(),
-                    encloses(region.content_mask, visible)
-                        && rounded_contains(region.bounds, region.corner_radii, visible),
+                    region.shape_encloses(visible),
                 ),
                 GroupNative::View(view) => {
                     let shown = clipped(view.bounds, view.content_mask.bounds);
@@ -407,13 +398,11 @@ impl Scene {
             (view.order, view.opacity, shown, encloses(shown, visible))
         });
         let glass = self.liquid_glass_regions.iter().map(|region| {
-            let covers = encloses(region.content_mask, visible)
-                && rounded_contains(region.bounds, Corners::all(region.corner_radius), visible);
+            let covers = region.shape_encloses(visible);
             (region.order, region.alpha, region.visible_bounds(), covers)
         });
         let effects = self.visual_effect_regions.iter().map(|region| {
-            let covers = encloses(region.content_mask, visible)
-                && rounded_contains(region.bounds, region.corner_radii, visible);
+            let covers = region.shape_encloses(visible);
             (region.order, region.alpha, region.visible_bounds(), covers)
         });
         attached
@@ -432,6 +421,22 @@ impl Scene {
                 )
             })
             .collect()
+    }
+}
+
+impl LiquidGlassRegion {
+    fn shape_encloses(&self, visible: Bounds<ScaledPixels>) -> bool {
+        self.triangle.is_none()
+            && encloses(self.content_mask, visible)
+            && rounded_contains(self.bounds, Corners::all(self.corner_radius), visible)
+    }
+}
+
+impl VisualEffectRegion {
+    fn shape_encloses(&self, visible: Bounds<ScaledPixels>) -> bool {
+        self.triangle.is_none()
+            && encloses(self.content_mask, visible)
+            && rounded_contains(self.bounds, self.corner_radii, visible)
     }
 }
 
@@ -626,6 +631,7 @@ mod tests {
             style: LiquidGlassStyle::Regular,
             group_id: None,
             alpha,
+            triangle: None,
         }
     }
 
@@ -812,6 +818,21 @@ mod tests {
         scene.insert_liquid_glass(glass(3, bounds(60., 100.), 0.5));
         scene.finish();
         assert_eq!(underlay_of_last(&scene), Some(1.));
+    }
+
+    #[test]
+    fn a_triangle_never_counts_as_covering_the_region_above_it() {
+        let mut scene = Scene::default();
+        let mut caret = glass(1, bounds(0., 400.), 1.);
+        caret.triangle = Some([[0., 1.], [0.5, 0.], [1., 1.]]);
+        scene.insert_liquid_glass(caret);
+        scene.insert_liquid_glass(glass(2, bounds(0., 40.), 0.5));
+        scene.finish();
+        assert_eq!(
+            underlay_of_last(&scene),
+            None,
+            "the corner above lies outside the triangle beneath it"
+        );
     }
 
     #[test]

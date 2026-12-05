@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BackHandler, FlatList, Keyboard, SectionList, StyleSheet, Text, TextInput, View } from "react-native";
-import { Pressable, type PressableEvent } from "react-native-gesture-handler";
+import type { PressableEvent } from "react-native-gesture-handler";
+import { GesturePressable as Pressable } from "../ui/GesturePressable";
 import Animated, { runOnJS, useAnimatedStyle, useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { predictiveBack } from "@ardia/phone-native";

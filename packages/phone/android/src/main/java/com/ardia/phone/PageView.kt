@@ -55,6 +55,8 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     private var summaryWatch: Job? = null
     private var touchesSummary = false
     private val hideSummary = Runnable { if (!summaryPresenter.shown) hideSummaryNow() }
+    private var loginChip: android.widget.TextView? = null
+    private var touchesLoginChip = false
 
     var pageId: String? = null
     var initialUrl: String? = null
@@ -68,7 +70,13 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         set(value) {
             if (field == value) return
             field = value
-            if (summaryLayer?.visibility == View.VISIBLE) layOutChildren()
+            if (summaryLayer?.visibility == View.VISIBLE || loginChip?.visibility == View.VISIBLE) layOutChildren()
+        }
+    var floatingBottomRoom: Double = 0.0
+        set(value) {
+            if (field == value) return
+            field = value
+            if (loginChip?.visibility == View.VISIBLE) layOutChildren()
         }
     private var appliedObscuredInsets: Pair<Double, Double> = 0.0 to 0.0
     private val insetSettlement = PageInsetSettlement()
@@ -264,7 +272,11 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
-        if (action == MotionEvent.ACTION_DOWN) touchesSummary = isOnSummary(event.x, event.y)
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchesSummary = isOnSummary(event.x, event.y)
+            touchesLoginChip = loginChip?.let { it.visibility == View.VISIBLE && event.x >= it.left && event.x < it.right && event.y >= it.top && event.y < it.bottom } == true
+        }
+        if (touchesLoginChip) return super.dispatchTouchEvent(event)
         if (!touchesSummary) pinches.observe(event)
         val handled = super.dispatchTouchEvent(event)
         when (action) {
@@ -275,7 +287,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     }
 
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-        if (touchesSummary) return super.onInterceptTouchEvent(event)
+        if (touchesSummary || touchesLoginChip) return super.onInterceptTouchEvent(event)
         return gestures.intercepts(event) || super.onInterceptTouchEvent(event)
     }
 
@@ -300,6 +312,10 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         val running = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         scope = running
         running.launch { opened.view.collect(::show) }
+        (opened as? com.ardia.browser.WebViewPage)?.logins?.let { logins ->
+            if (isAttachedToWindow) logins.show(this) else logins.hide(this)
+            running.launch { logins.offer.collect { showLoginChip(logins, it) } }
+        }
         running.launch { opened.state.collect(::sendState) }
         running.launch { sampleTone(opened) }
     }
@@ -310,6 +326,8 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         insetSettlement.touching = false
         appliedObscuredInsets = obscuredInsets
         dismissSummary(animated = false)
+        (page as? com.ardia.browser.WebViewPage)?.logins?.hide(this)
+        showLoginChip(null, null)
         drawn.reset()
         page?.id?.let { PhonePages.viewLeaves(it, this) }
         scope?.cancel()
@@ -333,6 +351,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         page?.id?.let(PhonePages::activate)
+        (page as? com.ardia.browser.WebViewPage)?.logins?.show(this)
         page?.view?.value?.let { web -> if (web.parent !== host && (web.parent == null || PhonePages.parksMedia(web))) show(web) }
         viewTreeObserver.addOnPreDrawListener(asksWhenShown)
         viewTreeObserver.addOnScrollChangedListener(pageScrolled)
@@ -341,6 +360,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
 
     override fun onDetachedFromWindow() {
         dismissSummary(animated = false)
+        (page as? com.ardia.browser.WebViewPage)?.logins?.hide(this)
         viewTreeObserver.removeOnPreDrawListener(asksWhenShown)
         viewTreeObserver.removeOnScrollChangedListener(pageScrolled)
         cancelInsetSettlement()
@@ -442,6 +462,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         }
         gestures.layout(width, height, bands.top)
         layOutSummary(width, height, bands)
+        layOutLoginChip(width, height, bands)
     }
 
     override fun requestLayout() {
@@ -602,6 +623,63 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         removeView(layer)
     }
 
+    private fun showLoginChip(logins: com.ardia.logins.PageLogins?, offer: com.ardia.logins.PageLogins.Offer?) {
+        if (logins == null || offer == null) {
+            loginChip?.visibility = View.GONE
+            return
+        }
+        offerLoginChip {
+            val activity = appContext.currentActivity ?: return@offerLoginChip
+            logins.fill(activity, (page as? com.ardia.browser.WebViewPage)?.webViewOrNull)
+        }
+    }
+
+    internal fun offerLoginChip(onTap: () -> Unit) {
+        val chip = loginChip ?: android.widget.TextView(context).also { made ->
+            val density = resources.displayMetrics.density
+            made.text = context.getString(com.ardia.browser.R.string.ardia_logins_fill)
+            made.contentDescription = made.text
+            made.isClickable = true
+            made.isFocusable = true
+            made.isFocusableInTouchMode = false
+            made.minWidth = (LOGIN_CHIP_MIN_WIDTH_DP * density).roundToInt()
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(made, object : androidx.core.view.AccessibilityDelegateCompat() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: androidx.core.view.accessibility.AccessibilityNodeInfoCompat) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Button::class.java.name
+                }
+            })
+            made.setTextColor(android.graphics.Color.WHITE)
+            made.textSize = 15f
+            made.gravity = android.view.Gravity.CENTER
+            made.setPadding((18 * density).roundToInt(), 0, (18 * density).roundToInt(), 0)
+            made.minHeight = (LOGIN_CHIP_HEIGHT_DP * density).roundToInt()
+            made.background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = LOGIN_CHIP_HEIGHT_DP * density / 2
+                setColor(0xE6202124.toInt())
+            }
+            made.elevation = SUMMARY_ELEVATION_DP * density
+            made.visibility = View.GONE
+            addView(made, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            loginChip = made
+        }
+        chip.setOnClickListener { onTap() }
+        chip.visibility = View.VISIBLE
+        chip.bringToFront()
+        layOutChildren()
+    }
+
+    private fun layOutLoginChip(width: Int, height: Int, bands: PageBands.Frame) {
+        val chip = loginChip ?: return
+        if (chip.visibility == View.GONE) return
+        val density = resources.displayMetrics.density
+        chip.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec((LOGIN_CHIP_HEIGHT_DP * density).roundToInt(), MeasureSpec.EXACTLY))
+        val left = (width - chip.measuredWidth) / 2
+        val inset = maxOf(bands.bottom, (toneInsets.second * density).roundToInt(), (summaryBottomInset * density).roundToInt()) + (floatingBottomRoom * density).roundToInt()
+        val bottom = height - inset - (LOGIN_CHIP_MARGIN_DP * density).roundToInt()
+        chip.layout(left, bottom - chip.measuredHeight, left + chip.measuredWidth, bottom)
+    }
+
     private fun ensureSummaryLayer(): View = summaryLayer ?: pageSummaryLayer(context, summaryPresenter).also { made ->
         made.elevation = SUMMARY_ELEVATION_DP * resources.displayMetrics.density
         made.visibility = View.GONE
@@ -639,6 +717,9 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         const val TONE_SETTLE_MILLIS = 250L
         const val SUMMARY_EXIT_MILLIS = 300L
         const val SUMMARY_ELEVATION_DP = 16f
+        const val LOGIN_CHIP_HEIGHT_DP = 48f
+        const val LOGIN_CHIP_MIN_WIDTH_DP = 48f
+        const val LOGIN_CHIP_MARGIN_DP = 12f
         const val SUMMARY_MARGIN_DP = 12f
         const val SUMMARY_HEIGHT_SHARE = 0.45f
         const val SUMMARY_MINIMUM_HEIGHT_DP = 160f

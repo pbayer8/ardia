@@ -450,6 +450,7 @@ pub fn external_app_prompt(
         answer(
             tab,
             SiteAnswer::ExternalApp {
+                id: ask.id.clone(),
                 open,
                 remember: open && always,
             },

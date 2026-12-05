@@ -9,7 +9,8 @@ import {
   type ViewInstance,
   type ViewStyle,
 } from "react-native";
-import { Pressable, type PressableEvent } from "react-native-gesture-handler";
+import type { PressableEvent } from "react-native-gesture-handler";
+import { GesturePressable as Pressable } from "./GesturePressable";
 import { withAlpha } from "../../lib/color";
 import type { MaterialScheme } from "../../lib/material/schemes";
 import { MATERIAL_STATE } from "./materialRoles";

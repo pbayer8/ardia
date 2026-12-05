@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use ardia_state::GroupId;
 use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
+use ardia_state::groups::FolderLook;
 use ardia_state::tabs::TabSnapshot;
 use ardia_state::windows::WindowKind;
 use ardia_state::{
@@ -144,12 +145,14 @@ pub struct Made {
 
 struct Planned {
     name: String,
+    look: Option<FolderLook>,
     tabs: Vec<TabId>,
     children: Vec<Planned>,
 }
 
 struct Planner<'a> {
     host: &'a Arc<dyn UiHost>,
+    state: &'a BrowserState,
     tree: &'a BookmarkTree,
     window: &'a WindowId,
     profile: &'a ProfileId,
@@ -166,6 +169,7 @@ impl Planner<'_> {
                 .get(folder.as_str())
                 .map(|n| n.title().to_owned())
                 .unwrap_or_default(),
+            look: self.state.folder_look(folder),
             tabs: Vec::new(),
             children: Vec::new(),
         };
@@ -209,6 +213,7 @@ fn make_group(
     planned: &Planned,
     collapsed: bool,
     pin: bool,
+    looks_restored: &mut u64,
 ) -> Option<GroupId> {
     let before: HashSet<GroupId> = host.store().snapshot().groups.keys().cloned().collect();
     host.dispatch(Action::CreateGroup {
@@ -216,16 +221,21 @@ fn make_group(
         name: planned.name.clone(),
     });
     let group = newest_group(host, &before)?;
+    if planned.look.is_some() {
+        *looks_restored += 1;
+    }
     host.dispatch(Action::UpdateGroup {
         group: group.clone(),
         patch: GroupPatch {
             pinned: pin.then_some(true),
             collapsed: Some(collapsed),
+            icon: planned.look.as_ref().map(|look| look.icon.clone()),
+            color: planned.look.as_ref().map(|look| look.color),
             ..GroupPatch::default()
         },
     });
     for child in &planned.children {
-        make_group(host, child, collapsed, false);
+        make_group(host, child, collapsed, false, looks_restored);
     }
     Some(group)
 }
@@ -268,6 +278,7 @@ pub fn add_folder_groups(
     {
         let mut planner = Planner {
             host,
+            state: &state,
             tree: &tree,
             window: &window,
             profile,
@@ -286,14 +297,16 @@ pub fn add_folder_groups(
             }
         }
     }
+    let mut looks_restored = 0;
     for planned in &plans {
-        if let Some(group) = make_group(host, planned, collapsed, true) {
+        if let Some(group) = make_group(host, planned, collapsed, true, &mut looks_restored) {
             host.dispatch(Action::SleepTabs {
                 tabs: planned.tabs.clone(),
             });
             made.groups.push(group);
         }
     }
+    ardia_telemetry::counts::add("folder_looks_restored", looks_restored);
     made
 }
 

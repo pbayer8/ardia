@@ -22,6 +22,7 @@
 #include "ardia/core/ac_host_visibility.h"
 #include "ardia/core/ac_launch_switches.h"
 #include "ardia/linux/ac_linux_app_core.h"
+#include "ardia/linux/ac_linux_app_call.h"
 #include "ardia/linux/ac_linux_app_launch_policy.h"
 #include "ardia/linux/ac_linux_fd_watch.h"
 #include "ardia/linux/ac_linux_hosted_frame_view.h"
@@ -518,8 +519,8 @@ class LinuxAppHost;
 LinuxAppHost& TheHost();
 
 AppLifecycle& TheLifecycle() {
-  static base::NoDestructor<AppLifecycle> lifecycle;
-  return *lifecycle;
+  static AppLifecycle lifecycle;
+  return lifecycle;
 }
 
 struct TaskRunnerHolder {
@@ -577,7 +578,7 @@ class AppReply {
             base::BindOnce(
                 [](ArdiaEngineReply cb, uintptr_t ctx, std::string payload) {
                   if (TheLifecycle().CanDeliverReply(false)) {
-                    cb(reinterpret_cast<void*>(ctx), payload.c_str());
+                    CallIntoApp(cb, reinterpret_cast<void*>(ctx), payload.c_str());
                   }
                 },
                 callback, reinterpret_cast<uintptr_t>(context),
@@ -590,7 +591,7 @@ class AppReply {
     if (!TheLifecycle().CanDeliverReply(is_inline)) {
       return;
     }
-    callback(context, json.c_str());
+    CallIntoApp(callback, context, json.c_str());
   }
 
   void SendSecretJson(ardia::Secret payload) {
@@ -612,7 +613,7 @@ class AppReply {
             base::BindOnce(
                 [](ArdiaEngineReply cb, uintptr_t ctx, ardia::Secret secret) {
                   if (TheLifecycle().CanDeliverReply(false)) {
-                    cb(reinterpret_cast<void*>(ctx), secret.value().c_str());
+                    CallIntoApp(cb, reinterpret_cast<void*>(ctx), secret.value().c_str());
                   }
                 },
                 callback, reinterpret_cast<uintptr_t>(context),
@@ -625,7 +626,7 @@ class AppReply {
     if (!TheLifecycle().CanDeliverReply(is_inline)) {
       return;
     }
-    callback(context, payload.value().c_str());
+    CallIntoApp(callback, context, payload.value().c_str());
   }
 
   void SendValue(const base::ValueView value) {
@@ -681,6 +682,7 @@ class AppTabObserver
   friend class content::WebContentsUserData<AppTabObserver>;
 
   void ObserveHelpers();
+  blocked_content::PopupBlockerTabHelper* LivePopups();
   void SendNavigation();
   void CheckSecurity();
   void OnRecentlyAudibleChanged(bool was_recently_audible);
@@ -729,7 +731,8 @@ class AppTabObserver
   std::string last_security_json_;
   raw_ptr<find_in_page::FindTabHelper> find_helper_ = nullptr;
   raw_ptr<zoom::ZoomController> zoom_ = nullptr;
-  raw_ptr<blocked_content::PopupBlockerTabHelper> popups_ = nullptr;
+  raw_ptr<blocked_content::PopupBlockerTabHelper, DisableDanglingPtrDetection> popups_ =
+      nullptr;
   base::CallbackListSubscription audible_subscription_;
   base::ScopedObservation<favicon::FaviconDriver, favicon::FaviconDriverObserver>
       favicon_observation_{this};
@@ -809,7 +812,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       return true;
     }
 
-    const uint32_t app_abi = abi_version_fn ? abi_version_fn() : 1u;
+    const uint32_t app_abi = abi_version_fn ? CallIntoApp(abi_version_fn) : 1u;
     const TableSelection selection =
         SelectEngineApiTable(app_abi, &V1Table(), &V2Table());
     if (!selection.table) {
@@ -820,7 +823,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     TheLifecycle().BeginStart(std::this_thread::get_id());
     ac_engine_set_event_sink(&LinuxAppHost::OnEngineServiceEvent, nullptr);
 
-    const int32_t status = start_fn(selection.table);
+    const int32_t status = CallIntoApp(start_fn, selection.table);
     if (status != ARDIA_APP_START_OK) {
       TheLifecycle().FinishStart(false);
       fd_watches_.StopAll();
@@ -831,7 +834,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       question_handler_context_ = nullptr;
       display_dispatch_ = nullptr;
       display_dispatch_context_ = nullptr;
-      const char* failure_text = failure_text_fn_ ? failure_text_fn_() : nullptr;
+      const char* failure_text = failure_text_fn_ ? CallIntoApp(failure_text_fn_) : nullptr;
       std::string reason =
           failure_text && *failure_text
               ? std::string(failure_text)
@@ -851,6 +854,9 @@ class LinuxAppHost : public BrowserCollectionObserver,
   }
 
   void StopLibrary() {
+    if (std::exchange(library_stopped_, true)) {
+      return;
+    }
     closing_all_browsers_subscription_ = {};
     terminate_check_timer_.Stop();
     pending_terminate_attempt_.reset();
@@ -858,7 +864,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     const bool call_stop = TheLifecycle().BeginStop();
     fd_watches_.StopAll();
     if (call_stop && stop_fn_) {
-      stop_fn_();
+      CallIntoApp(stop_fn_);
     }
     TheLifecycle().FinishStop();
     ac_engine_set_event_sink(nullptr, nullptr);
@@ -869,10 +875,19 @@ class LinuxAppHost : public BrowserCollectionObserver,
     display_dispatch_ = nullptr;
     display_dispatch_context_ = nullptr;
     DetachAllWindows();
-    browser_observation_.Reset();
+    StopWatchingBrowsers();
+    weak_factory_.InvalidateWeakPtrs();
     keep_alive_.reset();
     g_ardia_linux_defer_quit = nullptr;
     g_ardia_linux_before_shutdown = nullptr;
+  }
+
+  void StopWatchingBrowsers() {
+    TabStripModelObserver::StopObservingAll(this);
+    hosted_.clear();
+    foreign_.clear();
+    popup_browsers_.clear();
+    browser_observation_.Reset();
   }
 
   void SetEventSink(ArdiaEngineEventSink sink, void* context) {
@@ -934,7 +949,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       base::OnceClosure closure = base::BindOnce(
           [](ArdiaEngineTask fn, uintptr_t ctx) {
             if (TheLifecycle().CanDeliverCallback()) {
-              fn(reinterpret_cast<void*>(ctx));
+              CallIntoApp(fn, reinterpret_cast<void*>(ctx));
             }
           },
           task, raw_ctx);
@@ -1016,7 +1031,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
     std::string topic_str(topic);
     std::string json = SerializeJson(payload);
-    event_sink_(event_sink_context_, topic_str.c_str(), json.c_str());
+    CallIntoApp(event_sink_, event_sink_context_, topic_str.c_str(), json.c_str());
   }
 
   std::optional<std::string> AskQuestion(const base::DictValue& question) {
@@ -1033,14 +1048,14 @@ class LinuxAppHost : public BrowserCollectionObserver,
     if (!TheLifecycle().OnUiThread()) {
       return nullptr;
     }
-    static const std::string kNoRefusal;
-    static const std::string kLinuxTestRefusal =
+    static constexpr char kNoRefusal[] = "";
+    static constexpr char kLinuxTestRefusal[] =
         "secure test mode is unavailable on Linux";
     const auto* cmd = base::CommandLine::ForCurrentProcess();
     if (cmd && (cmd->HasSwitch(kTestSwitch) || cmd->HasSwitch(kTraceSwitch))) {
-      return kLinuxTestRefusal.c_str();
+      return kLinuxTestRefusal;
     }
-    return kNoRefusal.c_str();
+    return kNoRefusal;
   }
 
   void HostCall(const char* verb_raw,
@@ -1061,7 +1076,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
               base::BindOnce(
                   [](ArdiaEngineReply cb, uintptr_t ctx) {
                     if (TheLifecycle().CanDeliverReply(false)) {
-                      cb(reinterpret_cast<void*>(ctx),
+                      CallIntoApp(cb, reinterpret_cast<void*>(ctx),
                          "{\"error\":\"wrong thread\"}");
                     }
                   },
@@ -1105,7 +1120,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
               base::BindOnce(
                   [](ArdiaEngineReply cb, uintptr_t ctx) {
                     if (TheLifecycle().CanDeliverReply(false)) {
-                      cb(reinterpret_cast<void*>(ctx),
+                      CallIntoApp(cb, reinterpret_cast<void*>(ctx),
                          "{\"error\":\"wrong thread\"}");
                     }
                   },
@@ -1406,7 +1421,9 @@ class LinuxAppHost : public BrowserCollectionObserver,
     pending_terminate_attempt_.reset();
     quit_committed_ = true;
     TheLifecycle().FinishStop();
-    browser_observation_.Reset();
+    DetachAllWindows();
+    StopWatchingBrowsers();
+    weak_factory_.InvalidateWeakPtrs();
     keep_alive_.reset();
     g_ardia_linux_defer_quit = nullptr;
     g_ardia_linux_before_shutdown = nullptr;
@@ -1780,6 +1797,10 @@ class LinuxAppHost : public BrowserCollectionObserver,
                        uint64_t parent,
                        AppReply reply,
                        Profile* profile) {
+    if (library_stopped_ || quit_committed_) {
+      reply.SendError("Ardia is quitting");
+      return;
+    }
     if (!profile) {
       reply.SendError("profile not loaded");
       return;
@@ -2195,7 +2216,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     if (method == "showDevTools") {
       DevToolsWindow::OpenDevToolsWindow(
           contents, DevToolsToggleAction::Show(),
-          DevToolsOpenedByAction::kMainMenuOrCommandShortcut);
+          DevToolsOpenedByAction::kMainMenuOrMainShortcut);
       reply.SendDict(OkDict());
       return;
     }
@@ -2794,6 +2815,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
   void* display_dispatch_context_ = nullptr;
   bool ask_before_terminating_ = false;
   bool quit_committed_ = false;
+  bool library_stopped_ = false;
   bool creating_browser_ = false;
   bool creating_tab_ = false;
   bool moving_tab_ = false;
@@ -2961,10 +2983,11 @@ void AppTabObserver::ObserveHelpers() {
       zoom_->AddObserver(this);
     }
   }
-  if (!popups_) {
-    popups_ = blocked_content::PopupBlockerTabHelper::FromWebContents(contents);
-    if (popups_) {
-      popups_->manager()->AddObserver(this);
+  if (!LivePopups()) {
+    if (auto* popups =
+            blocked_content::PopupBlockerTabHelper::FromWebContents(contents)) {
+      popups->manager()->AddObserver(this);
+      popups_ = popups;
     }
   }
   if (!audible_subscription_) {
@@ -2974,6 +2997,15 @@ void AppTabObserver::ObserveHelpers() {
                               base::Unretained(this)));
     }
   }
+}
+
+blocked_content::PopupBlockerTabHelper* AppTabObserver::LivePopups() {
+  if (popups_ && (!web_contents() ||
+                  popups_ != blocked_content::PopupBlockerTabHelper::FromWebContents(
+                                 web_contents()))) {
+    popups_ = nullptr;
+  }
+  return popups_;
 }
 
 void AppTabObserver::CheckSecurity() {
@@ -2994,7 +3026,8 @@ void AppTabObserver::OnRecentlyAudibleChanged(bool) {
 }
 
 void AppTabObserver::SendBlockedPopup(int32_t popup_id, base::DictValue popup) {
-  if (!popups_ || !popups_->GetBlockedPopupRequests().contains(popup_id)) {
+  auto* popups = LivePopups();
+  if (!popups || !popups->GetBlockedPopupRequests().contains(popup_id)) {
     return;
   }
   Send("popupBlocked", std::move(popup));
@@ -3132,10 +3165,10 @@ void AppTabObserver::DidToggleFullscreenModeForTab(bool entered_fullscreen,
 void AppTabObserver::WebContentsDestroyed() {
   audible_subscription_ = {};
   favicon_observation_.Reset();
-  if (popups_) {
-    popups_->manager()->RemoveObserver(this);
-    popups_ = nullptr;
+  if (auto* popups = LivePopups()) {
+    popups->manager()->RemoveObserver(this);
   }
+  popups_ = nullptr;
   if (zoom_) {
     zoom_->RemoveObserver(this);
     zoom_ = nullptr;

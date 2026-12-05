@@ -317,6 +317,7 @@ impl Tx<'_> {
         entry: &ClosedTab,
         requested: Option<&WindowId>,
     ) -> Result<TabId, ActionError> {
+        let sync_key = self.free_sync_key_of_cleaned(entry);
         self.closed_mut().remove(entry.id.as_str());
         let wake = entry
             .tab_id
@@ -376,6 +377,7 @@ impl Tx<'_> {
                 };
             }
             self.activate(&tile);
+            self.reopened_into_emptied(&tile);
             return Ok(tile);
         }
         let fits = |w: &BrowserWindow| {
@@ -440,6 +442,11 @@ impl Tx<'_> {
                 nav_seq: 0,
                 made_by: None,
             };
+            if let Some(key) = sync_key
+                && t.profile_id == entry.tab.profile_id
+            {
+                t.pin_key = (key != id.as_str()).then_some(key);
+            }
         }
         if let Some(info) = &entry.group {
             let existing = self
@@ -489,6 +496,7 @@ impl Tx<'_> {
             self.reorder_window(&window);
         }
         self.activate(&id);
+        self.reopened_into_emptied(&id);
         Ok(id)
     }
 
@@ -590,6 +598,7 @@ impl Tx<'_> {
         }) {
             let id = tab.id.clone();
             self.activate(&id);
+            self.reopened_into_emptied(&id);
             self.out.tab = Some(id);
             return Ok(());
         }
@@ -655,7 +664,52 @@ impl Tx<'_> {
         }
         self.reorder_window(window);
         self.activate(&id);
+        self.reopened_into_emptied(&id);
         Ok(())
+    }
+
+    pub(super) fn reopened_into_emptied(&mut self, tab: &TabId) {
+        let Some((window, profile)) = self
+            .s
+            .tabs
+            .get(tab)
+            .map(|t| (t.window_id.clone(), t.profile_id.clone()))
+        else {
+            return;
+        };
+        let stacked = self
+            .s
+            .windows
+            .get(&window)
+            .is_some_and(|w| w.emptied_profiles.iter().any(|e| e.profile_id == profile));
+        if stacked && let Some(w) = self.window_mut(&window) {
+            w.emptied_profiles.retain(|e| e.profile_id != profile);
+        }
+    }
+
+    fn free_sync_key_of_cleaned(&self, entry: &ClosedTab) -> Option<String> {
+        if entry.tab.profile_id.is_incognito()
+            || !self.s.closed.cleaned_tabs.iter().any(|c| c.id == entry.id)
+        {
+            return None;
+        }
+        let key = entry
+            .pin_key
+            .clone()
+            .or_else(|| entry.tab_id.as_ref().map(|id| id.as_str().to_owned()))?;
+        let profile = &entry.tab.profile_id;
+        let held = self
+            .s
+            .tabs
+            .values()
+            .any(|t| t.profile_id == *profile && t.pin_key() == key)
+            || self
+                .s
+                .persisted
+                .parked_pins
+                .get(profile)
+                .is_some_and(|park| park.tabs.iter().any(|p| p.id == key));
+        (!held).then_some(key)
     }
 
     pub(super) fn index_for_profile_index(
@@ -704,6 +758,8 @@ impl Tx<'_> {
         w.maximized = entry.window.maximized;
         w.tab_layout = entry.window.tab_layout;
         w.auto_hide_tabs = entry.window.auto_hide_tabs;
+        w.profiles_left_at = entry.window.profiles_left_at.clone();
+        w.emptied_profiles = entry.window.emptied_profiles.clone();
         let mut made = Vec::with_capacity(entry.tabs.len());
         let tabs = Arc::make_mut(&mut self.s.tabs);
         for closed in &entry.tabs {
@@ -803,9 +859,11 @@ impl Tx<'_> {
                         .and_then(|i| made.get(i).cloned())
                 })
                 .collect();
-            let Some(panes) =
-                panes.filter(|p| p.len() >= 2 && p.iter().all(|t| !taken.contains(t)))
-            else {
+            let Some(panes) = panes.filter(|p| {
+                p.len() >= 2
+                    && p.iter().collect::<HashSet<_>>().len() == p.len()
+                    && p.iter().all(|t| !taken.contains(t))
+            }) else {
                 continue;
             };
             if panes

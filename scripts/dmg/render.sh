@@ -15,6 +15,7 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 flags=(--user-data-dir="$tmp/profile" --no-first-run --disable-gpu --hide-scrollbars --allow-file-access-from-files
+  --use-mock-keychain --disable-background-networking --disable-component-update --disable-sync
   --window-size=660,460 --virtual-time-budget=8000)
 [[ "$chrome" == */chrome-headless-shell ]] || flags+=(--headless=new)
 headless() { timeout 60 "$chrome" "${flags[@]}" "$@" "file://$here/background.html" </dev/null 2>/dev/null; }

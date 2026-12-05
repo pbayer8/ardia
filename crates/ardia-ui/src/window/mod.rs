@@ -9,6 +9,7 @@ pub mod frozen_page;
 pub mod full_screen_restore;
 pub mod hover_hold;
 pub mod layout;
+pub mod leaving_key;
 pub mod motion;
 pub mod native_views;
 pub mod new_tab_linger;
@@ -159,12 +160,56 @@ mod tests {
 
     #[gpui::test]
     #[cfg(target_os = "macos")]
-    fn browser_windows_draw_in_deep_color_and_settings_windows_do_not(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn browser_windows_enable_deep_color_only_for_the_new_tab_glow(cx: &mut gpui::TestAppContext) {
+        use crate::host::UiHost;
         let browser = crate::tests::support::Browser::open(cx);
         let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
-        assert!(visual.window_deep_color(), "a browser window");
+        visual.run_until_parked();
+        assert!(
+            !visual.window_deep_color(),
+            "a browser window on a normal page stays eight-bit"
+        );
+        let first_tab = browser.active();
+        browser.host.dispatch(ardia_state::Action::NewTab {
+            window: browser.window.clone(),
+            tab: ardia_state::NewTab {
+                url: None,
+                ..ardia_state::NewTab::default()
+            },
+        });
+        visual.run_until_parked();
+        assert!(
+            visual.window_deep_color(),
+            "a fresh new tab page switches the window to deep color for its glow"
+        );
+        browser
+            .host
+            .dispatch(ardia_state::Action::ActivateTab { tab: first_tab });
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(crate::window::new_tab_linger::LINGER * 2);
+        visual.run_until_parked();
+        assert!(
+            !visual.window_deep_color(),
+            "leaving the glowing new tab page drops back to eight-bit once nothing glows"
+        );
+        browser.host.dispatch(ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("newTabOpens", "commandBar"),
+            from_sync: false,
+        });
+        browser.host.dispatch(ardia_state::Action::NewTab {
+            window: browser.window.clone(),
+            tab: ardia_state::NewTab {
+                url: None,
+                ..ardia_state::NewTab::default()
+            },
+        });
+        visual.run_until_parked();
+        assert!(
+            !visual.window_deep_color(),
+            "an empty tab under the Command Bar paints no glow, so it stays eight-bit"
+        );
         let little = browser
             .host
             .open_window(ardia_state::windows::WindowKind::LittleArdia, None)
@@ -183,12 +228,18 @@ mod tests {
             })
             .expect("Little Ardia opens");
         let mut visual = gpui::VisualTestContext::from_window(little, cx);
-        assert!(visual.window_deep_color(), "a Little Ardia window");
+        assert!(
+            !visual.window_deep_color(),
+            "a Little Ardia window stays eight-bit"
+        );
         let settings = cx
             .update(|cx| crate::open_settings_window(shared, cx))
             .expect("settings open");
         let mut visual = gpui::VisualTestContext::from_window(settings, cx);
-        assert!(!visual.window_deep_color(), "the settings window");
+        assert!(
+            !visual.window_deep_color(),
+            "the settings window stays eight-bit"
+        );
     }
 
     #[test]

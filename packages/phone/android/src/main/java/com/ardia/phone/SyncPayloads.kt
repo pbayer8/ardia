@@ -42,7 +42,7 @@ object SyncPayloads {
     fun status(state: SyncState, inboxProblem: String? = null, now: Long = System.currentTimeMillis()): Map<String, Any?> = mapOf(
         "inboxProblem" to inboxProblem,
         "phase" to phase(state.phase),
-        "statusText" to if (wordsAge(state)) SyncStatusText.of(state.phase, state.lastSynced, state.pendingDownloads, now) else state.statusText,
+        "statusText" to if (wordsAge(state)) SyncStatusText.of(state.phase, state.lastSynced, state.pendingDownloads, now, state.skippedOversized) else state.statusText,
         "stalledMessage" to (state.phase as? SyncPhase.Stalled)?.message,
         "attention" to attention(state.words.attention),
         "isEnabled" to state.isEnabled,
@@ -51,6 +51,8 @@ object SyncPayloads {
         "pendingDownloads" to state.pendingDownloads,
         "lastSynced" to state.lastSynced?.toDouble(),
         "folderName" to state.folderName,
+        "usesGoogleDrive" to state.usesGoogleDrive,
+        "hasOversized" to state.words.hasOversized,
         "deviceName" to state.deviceName,
         "selectedProfileId" to state.selectedProfileId,
         "showsResetNotice" to (state.phase == SyncPhase.Reset),

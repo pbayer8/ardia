@@ -303,6 +303,7 @@ fn moving_a_group_to_another_profile_asks_first() {
         group: group.clone(),
         profile: work.clone(),
         background: false,
+        place: None,
     };
     let group_profile = |h: &Harness| {
         h.state()

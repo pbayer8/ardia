@@ -5,7 +5,10 @@ pub mod after_update;
 pub mod after_update;
 #[cfg(unix)]
 pub mod beneath;
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "beneath_windows.rs"]
+pub mod beneath;
+#[cfg(not(any(unix, windows)))]
 #[path = "beneath_unsupported.rs"]
 pub mod beneath;
 pub mod consent;
@@ -69,6 +72,14 @@ impl PluginEnv for CoordinatorEnv {
         self.with(|c| {
             c.signal.emit(HostTopics::PLUGINS);
             crate::config_theme::plugins_changed(c);
+        });
+    }
+
+    fn discovery_finished(&self) {
+        self.with(|c| {
+            c.signal.emit(HostTopics::PLUGINS);
+            crate::config_theme::plugins_changed(c);
+            c.mark_dirty();
         });
     }
 
@@ -205,6 +216,12 @@ impl PluginEnv for CoordinatorEnv {
         self.with(|c| c.restore_control_at_launch(ardia_telemetry::counts::consent_in_scope()));
     }
 
+    fn ensure_control_socket(&self) {
+        if let Some(coordinator) = self.coordinator.upgrade() {
+            coordinator.ensure_control_socket();
+        }
+    }
+
     fn open_plugin_settings(&self, name: &str) {
         let name = name.to_owned();
         self.with(|c| c.effect(crate::coordinator::ShellEffect::OpenPluginSettings(name)));
@@ -288,10 +305,15 @@ impl PluginEnv for CoordinatorEnv {
             return done(None);
         };
         let (tab, script) = (tab.clone(), script.to_owned());
-        coordinator.post(move |c| {
+        let start = move |c: &AppCoordinator| {
             let read = c.evaluate_page_within(&tab, &script, PAGE_EVALUATE_DEADLINE);
             c.spawn(async move { done(read.await) });
-        });
+        };
+        if coordinator.on_main_thread() {
+            start(&coordinator);
+        } else {
+            coordinator.post(start);
+        }
     }
 
     fn document_of(&self, tab: &TabId) -> Option<i32> {
@@ -351,12 +373,12 @@ impl PluginEnv for CoordinatorEnv {
 
 static HOOK_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-pub fn start(
+pub fn create(
     coordinator: &Arc<AppCoordinator>,
     data_dir: &Path,
     scratch: bool,
 ) -> Arc<PluginService> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = folders::home_dir();
     let config = folders::config_dir_for(data_dir, scratch, home.as_deref());
     let secrets = if scratch {
         secrets::PluginSecrets::isolated(data_dir.to_path_buf())
@@ -376,17 +398,32 @@ pub fn start(
         home.as_deref(),
         instance.as_deref(),
     );
+    service.set_trash_free(scratch);
+    service.set_refuses_removal(coordinator.config.background && !scratch);
+    crate::control_events::record_launch(&coordinator.store().snapshot());
+    service
+}
+
+pub fn finish_start(service: &PluginService, data_dir: &Path) {
+    let _release = service::DiscoveryRelease(service);
     after_update::take_quit_stops(
         data_dir,
         &crate::counted::token()
             .map(|c| c.epoch().to_owned())
             .unwrap_or_default(),
     );
-    service.set_trash_free(scratch);
-    service.set_refuses_removal(coordinator.config.background && !scratch);
-    crate::control_events::record_launch(&coordinator.store().snapshot());
-    service.start();
-    service.watch_folders();
+    if service.start_if_running() {
+        service.watch_folders();
+    }
+}
+
+pub fn start(
+    coordinator: &Arc<AppCoordinator>,
+    data_dir: &Path,
+    scratch: bool,
+) -> Arc<PluginService> {
+    let service = create(coordinator, data_dir, scratch);
+    finish_start(&service, data_dir);
     service
 }
 
@@ -473,10 +510,36 @@ impl AppCoordinator {
 
     pub(crate) fn plugins_decide(&self, event: &str) -> bool {
         self.plugin_service()
-            .is_some_and(|s| !s.plugins_deciding(event).is_empty())
+            .is_some_and(|s| s.is_discovering() || !s.plugins_deciding(event).is_empty())
     }
 
     pub(crate) fn ask_plugins_then<T: 'static>(
+        &self,
+        event: &'static str,
+        held: Option<&str>,
+        data: serde_json::Value,
+        read: impl FnOnce(&AppCoordinator, &serde_json::Value) -> Option<T> + 'static,
+        then: impl FnOnce(&AppCoordinator, Option<T>) + 'static,
+    ) {
+        let Some(service) = self.plugin_service() else {
+            return then(self, None);
+        };
+        if let Some(wait) = service.when_discovered() {
+            let me = self.weak();
+            let held = held.map(str::to_owned);
+            self.spawn(async move {
+                let _ = wait.await;
+                let Some(me) = me.upgrade() else {
+                    return;
+                };
+                me.ask_plugins_ready(event, held.as_deref(), data, read, then);
+            });
+            return;
+        }
+        self.ask_plugins_ready(event, held, data, read, then);
+    }
+
+    fn ask_plugins_ready<T: 'static>(
         &self,
         event: &'static str,
         held: Option<&str>,
@@ -553,5 +616,42 @@ mod tests {
         assert!(!service.is_isolated());
         configure(&service, &data, true, Some(&home), None);
         assert!(service.is_isolated());
+    }
+
+    #[test]
+    fn stopped_plugin_service_does_not_start_or_watch_when_background_start_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(dir.path()).unwrap();
+        let service = PluginService::new(
+            PluginFolders::new(data.clone(), data.join("config")),
+            Arc::new(CoordinatorEnv::new(Weak::new())),
+        );
+        service.begin_async_start();
+        let waiter = service.when_discovered().expect("discovery waiter");
+        service.stop_all();
+        assert!(!service.is_discovering());
+        assert!(futures::executor::block_on(waiter).is_ok());
+        assert!(!service.start_if_running());
+        service.watch_folders();
+        assert!(!service.watching_folders());
+    }
+
+    #[test]
+    fn discovery_waiters_are_released_when_a_background_start_unwinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(dir.path()).unwrap();
+        let service = PluginService::new(
+            PluginFolders::new(data.clone(), data.join("config")),
+            Arc::new(CoordinatorEnv::new(Weak::new())),
+        );
+        service.begin_async_start();
+        let waiter = service.when_discovered().expect("discovery waiter");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _release = service::DiscoveryRelease(&service);
+            panic!("background plugin start failed");
+        }));
+        assert!(unwound.is_err());
+        assert!(!service.is_discovering());
+        assert!(futures::executor::block_on(waiter).is_ok());
     }
 }

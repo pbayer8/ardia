@@ -3,6 +3,7 @@ import { closeSync, openSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { groupAlive } from "../../lib/pid.mjs";
 import { CDP_CONNECT_TIMEOUT, CdpError, connectCdp, evaluate, fetchJson } from "./cdp.mjs";
 import { currentSignal, js, pause, throwIfCancelled, until, whenCancelled } from "./util.mjs";
 
@@ -137,15 +138,6 @@ export async function launchArdia({ executable, uiDir, scratch, background = tru
   } catch (error) {
     await app.close();
     throw new Error(`${error.message}; log: ${logPath}`);
-  }
-}
-
-function groupAlive(pid) {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === "EPERM";
   }
 }
 
@@ -305,7 +297,7 @@ export class ArdiaApp {
     }
     if (this.child.pid) {
       try { process.kill(-this.child.pid, "SIGKILL"); } catch {}
-      for (let waited = 0; waited < 3000 && groupAlive(this.child.pid); waited += 50) await delay(50);
+      for (const end = performance.now() + 3000; performance.now() < end && groupAlive(this.child.pid); ) await delay(50);
     }
     return this.exited;
   }

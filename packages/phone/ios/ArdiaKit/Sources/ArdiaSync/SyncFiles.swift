@@ -13,6 +13,7 @@ struct SyncMeta: Codable, Equatable, Sendable {
   var retiringDeviceId: String?
   var visitsSyncedThrough: Date?
   var chainSeen = false
+  var loginsAwaitFolderRead: Bool?
 
   static let defaultDeviceName = deviceName(forModel: hardwareModel())
 
@@ -73,6 +74,7 @@ struct SyncJournal: Codable, Equatable, Sendable {
 
 struct SyncFiles: Sendable {
   let directory: URL
+  var lease: SyncLease? = nil
 
   var metaURL: URL { directory.appendingPathComponent("sync.json") }
   var stateURL: URL { directory.appendingPathComponent("sync-state.nns") }
@@ -133,11 +135,12 @@ struct SyncFiles: Sendable {
   }
 
   func clearFresh(for device: String) {
-    guard readFresh()?.device == device else { return }
+    guard SyncLease.permits(lease), readFresh()?.device == device else { return }
     try? FileManager.default.removeItem(at: freshURL)
   }
 
   func setAside(_ reason: String, state: Bool = true, journal: Bool = true) {
+    guard SyncLease.permits(lease) else { return }
     for url in [state ? stateURL : nil, journal ? journalURL : nil].compactMap(\.self) where FileManager.default.fileExists(atPath: url.path) {
       let aside = directory.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".\(reason).nns")
       try? FileManager.default.removeItem(at: aside)
@@ -151,6 +154,7 @@ struct SyncFiles: Sendable {
   }
 
   func write(_ data: Data, to url: URL) throws {
+    guard SyncLease.permits(lease) else { throw SyncLease.Revoked() }
     if !FileManager.default.fileExists(atPath: directory.path) {
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       var values = URLResourceValues()
@@ -165,7 +169,13 @@ struct SyncFiles: Sendable {
     #endif
   }
 
+  func removeJournal() {
+    guard SyncLease.permits(lease) else { return }
+    try? FileManager.default.removeItem(at: journalURL)
+  }
+
   func removeSyncData() {
+    guard SyncLease.permits(lease) else { return }
     for url in [stateURL, journalURL, snapshotURL, freshURL] { try? FileManager.default.removeItem(at: url) }
   }
 }

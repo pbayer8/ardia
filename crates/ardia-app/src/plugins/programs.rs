@@ -124,10 +124,16 @@ pub fn places_for(
         return Ok(places);
     }
     let home = home.ok_or("Ardia couldn't find your home folder")?;
-    Ok(Places::new(
+    #[cfg(target_os = "macos")]
+    let (store, bin_dir) = (
         home.join("Library/Application Support/Ardia/Programs"),
         home.join(".local/bin"),
-    ))
+    );
+    #[cfg(target_os = "linux")]
+    let (store, bin_dir) = (data_dir.join("Programs"), home.join(".local/bin"));
+    #[cfg(windows)]
+    let (store, bin_dir) = (data_dir.join("Programs"), data_dir.join("bin"));
+    Ok(Places::new(store, bin_dir))
 }
 
 pub fn resolved(path: &Path) -> Option<PathBuf> {
@@ -137,28 +143,23 @@ pub fn resolved(path: &Path) -> Option<PathBuf> {
         rest.push(existing.file_name()?.to_os_string());
         existing = existing.parent()?.to_path_buf();
     }
-    let mut parts: Vec<std::ffi::OsString> = std::fs::canonicalize(&existing)
-        .ok()?
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(name) => Some(name.to_os_string()),
-            _ => None,
-        })
-        .collect();
+    let canonical = std::fs::canonicalize(&existing).ok()?;
+    let mut out = PathBuf::new();
+    for component in canonical.components() {
+        out.push(component.as_os_str());
+    }
     for part in rest.into_iter().rev() {
         match part.to_str() {
             Some("..") => {
-                parts.pop()?;
+                if !out.pop() {
+                    return None;
+                }
             }
             Some(".") => {}
-            _ => parts.push(part),
+            _ => out.push(part),
         }
     }
-    Some(
-        std::iter::once(std::ffi::OsString::from("/"))
-            .chain(parts)
-            .collect(),
-    )
+    Some(out)
 }
 
 pub fn inside(path: &Path, folder: &Path) -> bool {

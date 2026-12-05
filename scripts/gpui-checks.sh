@@ -9,6 +9,7 @@
 #   --record         after your own `cargo clippy ... -D warnings`: run fmt and the touched crates' tests, then record
 #   --inputs         print the paths the push guard treats as Rust
 #   --print-touched  print the touched crates as a --crates value
+#   --print-scope    print the base the touched crates are measured against, then the --print-touched line
 #
 # On a Mac outside CI the run goes through scripts/agent/run: a free cargo slot here (the check lane, or the build lane
 # when bundle is a step), else the Agent check workflow on CI, whose passing run the push guard accepts. With
@@ -138,9 +139,28 @@ checked_inputs() {
   own_changes "$base" "$tree"
 }
 
+known_steps=(fmt lint check clippy test bundle attached dialogs apphost)
+
+refuse_unknown_steps() {
+  local arg known
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --crates) shift 2 || return 0 ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  for arg in "$@"; do
+    for known in "${known_steps[@]}"; do [ "$arg" = "$known" ] && continue 2; done
+    echo "gpui-checks: no step '$arg' (${known_steps[*]}); nothing ran" >&2
+    exit 64
+  done
+}
+refuse_unknown_steps "$@"
+
 if [ -z "${GPUI_CHECKS_HERE:-}${CI:-}" ] && { [ "$(uname -s)" = Darwin ] || [ -n "${GPUI_CHECKS_CI:-}" ]; } && [ -x "$repo/scripts/agent/run" ]; then
   case " $* " in
-    *" --inputs "* | *" --print-touched "*) ;;
+    *" --inputs "* | *" --print-touched "* | *" --print-scope "*) ;;
     *)
       lane=(--check)
       case " $* " in
@@ -165,8 +185,9 @@ scope=all
 while [ $# -gt 0 ]; do
   case "$1" in
     --inputs) printf '%s\n' "${rust_inputs[@]}"; exit 0 ;;
-    --print-touched)
+    --print-touched | --print-scope)
       resolved_base="$(change_base)"
+      if [ "$1" = --print-scope ]; then echo "$resolved_base"; fi
       touched="$(touched_crates | paste -sd, -)"
       if [ "$touched" = all ]; then echo all; elif [ -z "$touched" ]; then echo none; else echo "$touched"; fi
       exit 0
@@ -338,7 +359,7 @@ PY
         *) echo "gpui-checks: the app library runs inside the Linux and Windows engines; apphost runs there" >&2 ;;
       esac
       ;;
-    *) echo "gpui-checks: no step '$step' (fmt, lint, check, clippy, test, bundle, attached, dialogs, apphost)" >&2; exit 64 ;;
+    *) echo "gpui-checks: no step '$step' (${known_steps[*]})" >&2; exit 64 ;;
   esac
 done
 

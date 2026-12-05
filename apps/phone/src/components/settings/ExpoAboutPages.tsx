@@ -3,9 +3,12 @@ import { Button, Form, HStack, Image, LabeledContent, NavigationLink, Section, S
 import { accessibilityAddTraits, accessibilityHidden, accessibilityHint, font, foregroundStyle, frame, lineLimit, listRowBackground, navigationBarTitleDisplayMode, navigationTitle, opacity, padding, shadow, textSelection, tint, truncationMode } from "@expo/ui/swift-ui/modifiers";
 import { copy } from "../../lib/platformCopy";
 import { appVersion, openFromSettings } from "../../state/settings/actions";
+import { PHONON_NOTICES, type PhononNotices } from "../../state/settings/phononNotices";
 import { settingsRouteKey } from "../../state/settings/nav";
+import { countUsage } from "../../state/telemetry/telemetry";
 import { AppIconPreview, bouncesWhenLong, modifierList, neverBounces, settingsChrome, settingsUIAvailable, useTheme } from "../ui";
 import { dataCredits, LIBRARY_CREDITS } from "./DataPages";
+import { useWhenOpened } from "./settingsOpened";
 
 const FILL = Number.MAX_SAFE_INTEGER;
 const SECONDARY = { type: "hierarchical", style: "secondary" } as const;
@@ -70,8 +73,18 @@ export function ExpoLicensesPage() {
           </Button>
         </Section>
       ))}
+      {PHONON_NOTICES ? (
+        <Section>
+          <NavigationLink value={settingsRouteKey({ page: "talkToMeNotices" })}>
+            <VStack alignment="leading" spacing={2} modifiers={[frame({ maxWidth: FILL, alignment: "leading" })]}>
+              <Text>{TALK_TO_ME_NOTICES_TITLE}</Text>
+              <Text modifiers={[font({ textStyle: "footnote" }), foregroundStyle(SECONDARY)]}>The licenses of the Rust crates Phonon links</Text>
+            </VStack>
+          </NavigationLink>
+        </Section>
+      ) : null}
       <Section title="Code in This App">
-        {LIBRARY_CREDITS.map((credit) => (
+        {LIBRARY_CREDITS.flatMap((credit) => [
           <Button key={`${credit.name}@${credit.detail}`} onPress={() => openFromSettings(credit.url)} modifiers={[tint("primary"), accessibilityHint("Opens in a new tab")]}>
             <HStack spacing={12}>
               <VStack alignment="leading" spacing={2} modifiers={[frame({ maxWidth: FILL, alignment: "leading" })]}>
@@ -80,9 +93,45 @@ export function ExpoLicensesPage() {
               </VStack>
               <Text modifiers={[font({ textStyle: "footnote" }), foregroundStyle(SECONDARY)]}>{credit.license}</Text>
             </HStack>
-          </Button>
-        ))}
+          </Button>,
+          ...(credit.notice ? [<Text key={`${credit.name}@${credit.detail}:notice`} modifiers={[font({ textStyle: "caption" }), foregroundStyle(SECONDARY), textSelection(true)]}>{credit.notice}</Text>] : []),
+        ])}
       </Section>
+    </Form>
+  );
+}
+
+const TALK_TO_ME_NOTICES_TITLE = "Talk to Me’s Engine";
+
+const crateLicense = (crate: PhononNotices["crates"][number]) => `${crate.license} · texts ${crate.texts.join(", ")}`;
+
+export function ExpoTalkToMeNoticesPage() {
+  useWhenOpened(() => countUsage("talk_to_me_notices_opened"));
+  const notices = PHONON_NOTICES;
+  return (
+    <Form modifiers={longPage(TALK_TO_ME_NOTICES_TITLE)}>
+      {notices ? (
+        <>
+          <Section>
+            <Text>{`Talk to Me speaks through PhononCore, the compiled core of Gradium’s ptts ${notices.version}, built from these ${notices.crates.length} Rust crates. Each shows its license and the numbers of its license texts, which follow the list.`}</Text>
+          </Section>
+          <Section title="Crates">
+            {notices.crates.map((crate) => (
+              <Button key={`${crate.name}@${crate.version}`} onPress={() => openFromSettings(crate.source)} modifiers={[tint("primary"), accessibilityHint("Opens in a new tab")]}>
+                <VStack alignment="leading" spacing={2} modifiers={[frame({ maxWidth: FILL, alignment: "leading" })]}>
+                  <Text>{`${crate.name} ${crate.version}`}</Text>
+                  <Text modifiers={[font({ textStyle: "footnote" }), foregroundStyle(SECONDARY)]}>{crateLicense(crate)}</Text>
+                </VStack>
+              </Button>
+            ))}
+          </Section>
+          {notices.texts.map((text, index) => (
+            <Section key={index} title={`${index + 1}. ${text.file}`}>
+              <Text modifiers={[font({ textStyle: "caption" }), textSelection(true)]}>{text.text}</Text>
+            </Section>
+          ))}
+        </>
+      ) : null}
     </Form>
   );
 }

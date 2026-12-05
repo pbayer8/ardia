@@ -2533,9 +2533,9 @@ class HostMessageHandler : public content::WebUIMessageHandler,
         auto* binding = host_->BindingForKey(String(input, "tabId"));
         if (!binding || !binding->contents()) return Fail(id, "ERR_ENGINE", "The tab is not owned by this window");
         if (name == "tabs.devFocusPage") binding->contents()->Focus();
-        base::Value value = name == "tabs.devFocusPage" ? base::Value(true) :
+        base::Value answer = name == "tabs.devFocusPage" ? base::Value(true) :
             base::Value(name == "tabs.devBrowserId" ? TabId(binding->contents()) : host_->id());
-        return Resolve(id, std::move(value));
+        return Resolve(id, std::move(answer));
       }
       if (name == "autofill.showSuggestions") {
         auto* binding = host_->BindingForKey(String(input, "tabId"));

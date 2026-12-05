@@ -251,6 +251,7 @@ pub fn zoom_stepper(c: &Chrome, tab: &Tab, percent: bool) -> AnyElement {
             this.child(
                 div()
                     .id("site-zoom-reset")
+                    .debug_selector(|| "site-zoom-reset".into())
                     .w(px(44.))
                     .text_center()
                     .text_size(px(type_size::small()))

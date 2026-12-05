@@ -4,7 +4,7 @@ import { schemeFor, schemePairFor } from "../../lib/material/schemePick";
 import { useDynamicScheme } from "../../state/app/dynamicScheme";
 import { currentDarkScheme, useAppearanceDesign, useDarkScheme } from "../../state/settings/appearance";
 import { currentPreferences, usePreferences } from "../../state/settings/store";
-import { ink } from "./tokens";
+import { tabsInk } from "./tokens";
 
 export type MaterialTheme = { scheme: MaterialScheme; dark: boolean };
 
@@ -21,7 +21,7 @@ export function useMaterialTheme(incognito = false): MaterialTheme {
   const pair = useMaterialSchemePair();
   return useMemo(() => {
     const scheme = schemeFor(pair, dark);
-    return { scheme: incognito ? { ...scheme, surface: ink.black, surfaceContainer: ink.black, surfaceContainerHigh: ink.black } : scheme, dark };
+    return { scheme: incognito ? { ...scheme, surface: tabsInk.incognitoSheet, surfaceContainer: tabsInk.incognitoCard, surfaceContainerHigh: tabsInk.incognitoCardRaised } : scheme, dark };
   }, [pair, dark, incognito]);
 }
 

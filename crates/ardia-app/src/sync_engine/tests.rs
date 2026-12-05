@@ -110,6 +110,22 @@ fn add_tab(mac: &Mac, url: &str) -> ardia_state::TabId {
 }
 
 #[test]
+#[cfg(windows)]
+fn turning_sync_on_stays_refused_on_windows_until_its_phrase_can_be_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let a = mac("Windows PC");
+    assert_eq!(
+        a.engine.turn_on(&folder.path().to_string_lossy()),
+        Err(super::TurnOnError::Folder(
+            super::SYNC_FOLDERS_UNSUPPORTED.to_owned()
+        ))
+    );
+    assert!(!a.engine.enabled());
+    assert!(a.engine.recovery_words().is_none());
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+}
+
+#[test]
 #[cfg(unix)]
 fn two_macs_pair_through_a_temporary_folder_and_send_a_tab() {
     let folder = tempfile::tempdir().unwrap();
@@ -399,17 +415,101 @@ fn a_write_into_a_missing_chain_fails_and_never_makes_it_again() {
 
 #[cfg(windows)]
 #[test]
-fn making_a_new_sync_folder_on_windows_says_it_needs_macos_or_linux() {
+fn deleting_a_chain_clears_a_write_that_was_interrupted_while_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("Ardia Sync");
+    let keys = Arc::new(SyncKeys::new(&[11u8; 32][..]));
+    let scope = folder
+        .join(keys.chain_tag())
+        .join(keys.scope_tag("bookmarks"));
+    std::fs::create_dir_all(&scope).unwrap();
+    let record = keys.scope_tag("record");
+    std::fs::write(scope.join(core_vault::file_name(&record)), b"sealed").unwrap();
+    std::fs::write(
+        scope.join(format!(".replace-{}", uuid::Uuid::new_v4().simple())),
+        b"half written",
+    )
+    .unwrap();
+    let chain = folder.join(keys.chain_tag());
+    let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
+    vault.delete_chain().unwrap();
+    assert!(!chain.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_vanished_windows_vault_root_is_an_error_not_an_empty_vault() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("unplugged-drive");
+    let keys = Arc::new(SyncKeys::new(&[13u8; 32][..]));
+    let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
+    let state = vault.local_chain_state();
+    assert_eq!(
+        state.as_ref().err().map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound),
+        "{state:?}"
+    );
+    assert!(!vault.chain_exists());
+    assert_eq!(vault.status(), super::vault::ChainStatus::Unavailable);
+    std::fs::create_dir_all(&folder).unwrap();
+    assert!(matches!(vault.local_chain_state(), Ok(false)));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_chain_windows_cannot_open_is_unavailable_not_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("Ardia Sync");
+    let keys = Arc::new(SyncKeys::new(&[9u8; 32][..]));
+    let chain = folder.join(keys.chain_tag());
+    std::fs::create_dir_all(&chain).unwrap();
+    let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
+    assert_eq!(vault.status(), super::vault::ChainStatus::Ok);
+    let denied = std::process::Command::new("icacls")
+        .arg(&chain)
+        .args(["/deny", "*S-1-1-0:(RX)"])
+        .status()
+        .unwrap();
+    assert!(denied.success());
+    let status = vault.status();
+    let exists = vault.chain_exists();
+    let state = vault.local_chain_state();
+    let _ = std::process::Command::new("icacls")
+        .arg(&chain)
+        .args(["/remove:d", "*S-1-1-0"])
+        .status();
+    assert_eq!(status, super::vault::ChainStatus::Unavailable);
+    assert!(exists);
+    assert!(state.is_err());
+    std::fs::remove_dir(&chain).unwrap();
+    assert_eq!(vault.status(), super::vault::ChainStatus::Missing);
+}
+
+#[cfg(windows)]
+#[test]
+fn making_a_new_sync_folder_on_windows_places_its_chain_and_refuses_a_second() {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("Ardia Sync");
     let keys = Arc::new(SyncKeys::new(&[7u8; 32][..]));
+    let tag = keys.chain_tag().to_owned();
     let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
-    match vault.create_chain_in_new_folder() {
-        Err(super::vault::NewFolderError::Failed(reason)) => {
-            assert!(reason.contains("macOS or Linux"), "{reason}")
-        }
-        other => panic!("making a sync folder on Windows was {other:?}"),
-    }
+    vault.create_chain_in_new_folder().unwrap();
+    assert!(folder.join(&tag).is_dir());
+    let leftovers: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ardia-vault-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(matches!(
+        vault.create_chain_in_new_folder(),
+        Err(super::vault::NewFolderError::Exists)
+    ));
 }
 
 #[cfg(unix)]
@@ -1649,4 +1749,60 @@ fn a_recent_device_tab_opens_nothing_when_its_window_switches_profile_before_it_
         tab_urls(&b)
     );
     assert_eq!(counted("synced_tab_no_profile_window"), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_send_checks_its_request_and_its_page_only_once_it_holds_the_document() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().to_string_lossy().into_owned();
+    let a = mac("Sender Mac");
+    let b = mac("Receiver Mac");
+    a.engine.turn_on(&path).unwrap();
+    cycle(&[&a]);
+    let words = a.engine.recovery_words().unwrap();
+    b.engine.enter_phrase(&path, &words.join(" ")).unwrap();
+    cycle(&[&b, &a, &b, &a]);
+    let b_id = b.engine.published().device_id.unwrap();
+    let url = "https://example.com/checked";
+    let tab = add_tab(&a, url);
+
+    assert!(
+        !a.engine
+            .send_tab_if(&tab, &b_id, Some("https://example.com/before"), || true),
+        "a tab that moved on from the page that was checked isn't sent"
+    );
+
+    let wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let held = a.engine.doc.lock();
+    let engine = a.engine.clone();
+    let asked = wanted.clone();
+    let (tab_id, device) = (tab.clone(), b_id.clone());
+    let sending = std::thread::spawn(move || {
+        engine.send_tab_if(&tab_id, &device, Some(url), move || {
+            asked.load(std::sync::atomic::Ordering::Acquire)
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while a.engine.inner.try_lock().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the send never took the engine's lock"
+        );
+        std::thread::yield_now();
+    }
+    assert!(!sending.is_finished(), "the send waits for the document");
+    wanted.store(false, std::sync::atomic::Ordering::Release);
+    drop(held);
+    assert!(
+        !sending.join().unwrap(),
+        "a request that ended while it waited sends nothing"
+    );
+
+    let doc = a.engine.doc.clone();
+    assert!(
+        a.engine
+            .send_tab_if(&tab, &b_id, Some(url), || doc.try_lock().is_none()),
+        "the same send goes, and it asks whether it's still wanted only with the document held"
+    );
 }

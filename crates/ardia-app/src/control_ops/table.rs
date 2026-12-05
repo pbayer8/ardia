@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
+pub const A_PERSON_ANSWERS: Duration = Duration::from_secs(110);
+
 pub type Done = Box<dyn FnOnce(Result<Value, ControlError>) + Send + 'static>;
 
 pub type RunNow = fn(&AppCoordinator, u64, &Value) -> Result<Value, ControlError>;
@@ -125,6 +127,26 @@ pub fn answer_now(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_method_that_asks_the_user_waits_long_enough_for_a_person_to_answer() {
+        let asking: Vec<&SocketMethod> = methods()
+            .filter(|m| m.description.contains("Ardia asks"))
+            .collect();
+        assert!(
+            asking.len() >= 4,
+            "only {} asking methods found",
+            asking.len()
+        );
+        for method in asking {
+            assert!(
+                method.wait.is_some_and(|wait| wait >= A_PERSON_ANSWERS),
+                "{} asks the user but answers within {:?}",
+                method.name,
+                method.wait
+            );
+        }
+    }
 
     #[test]
     fn every_table_method_is_named_once_and_off_the_fixed_catalog() {

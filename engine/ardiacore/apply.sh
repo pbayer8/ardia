@@ -545,6 +545,69 @@ hook(["bool (*g_ardia_external_protocol_dialog)(\n",
       "      g_ardia_external_protocol_dialog(url, web_contents, initiating_origin,\n"], edit, HOOKS)
 PY
 
+hook "$src/chrome/browser/external_protocol/external_protocol_handler.cc" "external protocol document capture" <<'PY'
+old_ns = "\nnamespace {\n"
+decl = """
+int (*g_ardia_external_protocol_document_commits)(
+    content::WebContents* web_contents) = nullptr;
+"""
+old = """  shell_integration::DefaultSchemeHandlerWorkerCallback callback =
+      base::BindOnce(&OnDefaultSchemeClientWorkerFinished, escaped_url,"""
+new = """  if (!g_external_protocol_handler_delegate && web_contents) {
+    content::WebContents* outermost = web_contents->GetOutermostWebContents();
+    content::WeakDocumentPtr asked_primary_document =
+        outermost && outermost->GetPrimaryMainFrame()
+            ? outermost->GetPrimaryMainFrame()->GetWeakDocumentPtr()
+            : content::WeakDocumentPtr();
+    const bool had_primary_document =
+        asked_primary_document.AsRenderFrameHostIfValid() != nullptr;
+    const int asked_document_commits =
+        outermost && g_ardia_external_protocol_document_commits
+            ? g_ardia_external_protocol_document_commits(outermost)
+            : -1;
+    web_contents_getter = base::BindRepeating(
+        [](const content::WebContents::Getter& inner,
+           const content::WeakDocumentPtr& asked_primary_document,
+           bool had_primary_document,
+           int asked_document_commits) -> content::WebContents* {
+          content::WebContents* current = inner.Run();
+          if (!current) {
+            return nullptr;
+          }
+          content::WebContents* outermost = current->GetOutermostWebContents();
+          if (!outermost) {
+            return nullptr;
+          }
+          if (asked_document_commits >= 0 &&
+              g_ardia_external_protocol_document_commits &&
+              g_ardia_external_protocol_document_commits(outermost) !=
+                  asked_document_commits) {
+            return nullptr;
+          }
+          if (had_primary_document) {
+            content::RenderFrameHost* asked_rfh =
+                asked_primary_document.AsRenderFrameHostIfValid();
+            if (!asked_rfh || !asked_rfh->IsActive() ||
+                asked_rfh != outermost->GetPrimaryMainFrame()) {
+              return nullptr;
+            }
+          }
+          return current;
+        },
+        std::move(web_contents_getter), asked_primary_document,
+        had_primary_document, asked_document_commits);
+  }
+  shell_integration::DefaultSchemeHandlerWorkerCallback callback =
+      base::BindOnce(&OnDefaultSchemeClientWorkerFinished, escaped_url,"""
+rfh_include = '#include "content/public/browser/render_frame_host.h"\n'
+def edit(s):
+    assert s.count(old) == 1
+    at = s.index(old_ns)
+    return (s[:at] + decl + s[at:]).replace(old, new)
+hook(["int (*g_ardia_external_protocol_document_commits)(\n",
+      "              g_ardia_external_protocol_document_commits(outermost) !=\n"], edit, rfh_include)
+PY
+
 hook "$src/chrome/browser/history/history_tab_helper.cc" "HistoryTabHelper" <<'PY'
 old_fn = "bool HistoryTabHelper::IsEligibleTab(\n"
 decl = ("// Ardia: ArdiaCore (engine/ardiacore) keeps its own pages out of history.\n"

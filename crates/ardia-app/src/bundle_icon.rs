@@ -47,6 +47,73 @@ pub fn step(shown: &str, disk: &Disk, chosen: bool) -> Step {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Refresh {
+    #[default]
+    Unknown,
+    Pending,
+    Current,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registration {
+    Registered,
+    Refused,
+    Skipped,
+}
+
+pub fn refresh_after(registration: Registration) -> Refresh {
+    match registration {
+        Registration::Registered => Refresh::Current,
+        Registration::Refused | Registration::Skipped => Refresh::Pending,
+    }
+}
+
+pub fn reregisters(
+    step: Step,
+    changed: bool,
+    writable: bool,
+    disk: &Disk,
+    shown: &str,
+    refresh: Refresh,
+) -> bool {
+    match (step, refresh) {
+        (Step::Write | Step::Clear, _) if changed => true,
+        (_, Refresh::Pending) => writable,
+        (Step::Keep, Refresh::Unknown) => writable && matches!(disk, Disk::Ours(id) if id == shown),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundleIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+pub fn bundle_identity(path: &Path) -> Option<BundleIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_dir().then(|| BundleIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn bundle_identity(_path: &Path) -> Option<BundleIdentity> {
+    None
+}
+
+pub fn still_names(path: &Path, expected: Option<BundleIdentity>) -> bool {
+    expected.is_some() && bundle_identity(path) == expected
+}
+
+pub fn bundle_changes_allowed(scratch: bool) -> bool {
+    !scratch
+}
+
 pub fn state(shown: &str, disk: &Disk) -> &'static str {
     match (shown, disk) {
         ("default", Disk::Ours(_) | Disk::Damaged) => "missing",
@@ -85,6 +152,10 @@ pub fn helper_written_key(helper: &Path) -> String {
         .unwrap_or("helper");
     let slug: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     format!("{WRITTEN_KEY}.{slug}")
+}
+
+pub fn refresh_pending_key(written_key: &str) -> String {
+    format!("{written_key}.RefreshPending")
 }
 
 pub fn custom_icon_path(bundle: &Path) -> PathBuf {
@@ -375,6 +446,13 @@ pub trait IconDisk: Send + Sync {
     }
     fn writable(&self) -> bool;
     fn set_icon(&self, id: Option<&str>) -> bool;
+    fn reregister(&self) -> Registration {
+        Registration::Registered
+    }
+    fn refresh_pending(&self) -> bool {
+        false
+    }
+    fn set_refresh_pending(&self, _pending: bool) {}
 }
 
 #[derive(Default)]
@@ -387,6 +465,7 @@ pub struct BundleIconWriter {
     disk: Arc<dyn IconDisk>,
     queue: Mutex<Queue>,
     work: Mutex<()>,
+    refresh: Mutex<Refresh>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,6 +601,7 @@ impl BundleIconWriter {
             disk,
             queue: Mutex::new(Queue::default()),
             work: Mutex::new(()),
+            refresh: Mutex::new(Refresh::Unknown),
         })
     }
 
@@ -575,6 +655,27 @@ impl BundleIconWriter {
             }
             Step::Clear => can_write && self.disk.set_icon(None),
         };
+        let writable = if step == Step::Keep {
+            self.disk.writable()
+        } else {
+            can_write
+        };
+        let changed = step != Step::Keep && (ok || cleared_damaged);
+        let mut refresh = self.refresh.lock().unwrap_or_else(|p| p.into_inner());
+        if *refresh == Refresh::Unknown && self.disk.refresh_pending() {
+            *refresh = Refresh::Pending;
+        }
+        if changed {
+            *refresh = Refresh::Pending;
+            self.disk.set_refresh_pending(true);
+        }
+        if reregisters(step, changed, writable, &disk, shown, *refresh) {
+            let before = *refresh;
+            *refresh = refresh_after(self.disk.reregister());
+            if *refresh != before {
+                self.disk.set_refresh_pending(*refresh == Refresh::Pending);
+            }
+        }
         if !ok && can_write {
             if cleared_damaged {
                 log::warn!(
@@ -603,6 +704,7 @@ impl BundleIconWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn steps_and_states_match_the_old_writer() {
@@ -674,6 +776,12 @@ mod tests {
         icon: Mutex<Option<String>>,
         written: Mutex<Vec<(String, String)>>,
         writable: bool,
+        reregistered: std::sync::atomic::AtomicUsize,
+        refuses_registration: std::sync::atomic::AtomicBool,
+        skips_registration: std::sync::atomic::AtomicBool,
+        registrations: std::sync::atomic::AtomicUsize,
+        refusals: std::sync::atomic::AtomicUsize,
+        pending: Mutex<bool>,
     }
 
     impl IconDisk for FakeDisk {
@@ -697,6 +805,24 @@ mod tests {
             *self.icon.lock().unwrap() = id.map(str::to_owned);
             true
         }
+        fn reregister(&self) -> Registration {
+            self.reregistered.fetch_add(1, Ordering::SeqCst);
+            if self.skips_registration.load(Ordering::SeqCst) {
+                Registration::Skipped
+            } else if self.refuses_registration.load(Ordering::SeqCst) {
+                self.refusals.fetch_add(1, Ordering::SeqCst);
+                Registration::Refused
+            } else {
+                self.registrations.fetch_add(1, Ordering::SeqCst);
+                Registration::Registered
+            }
+        }
+        fn refresh_pending(&self) -> bool {
+            *self.pending.lock().unwrap()
+        }
+        fn set_refresh_pending(&self, pending: bool) {
+            *self.pending.lock().unwrap() = pending;
+        }
     }
 
     fn fake(icon: Option<&str>, writable: bool) -> Arc<FakeDisk> {
@@ -704,7 +830,469 @@ mod tests {
             icon: Mutex::new(icon.map(str::to_owned)),
             written: Mutex::new(Vec::new()),
             writable,
+            reregistered: std::sync::atomic::AtomicUsize::new(0),
+            refuses_registration: std::sync::atomic::AtomicBool::new(false),
+            skips_registration: std::sync::atomic::AtomicBool::new(false),
+            registrations: std::sync::atomic::AtomicUsize::new(0),
+            refusals: std::sync::atomic::AtomicUsize::new(0),
+            pending: Mutex::new(false),
         })
+    }
+
+    fn sync(writer: &BundleIconWriter, shown: &str, chosen: bool) -> Option<Step> {
+        let t = writer.ticket(chosen);
+        writer.sync_now(t, shown).map(|s| s.step)
+    }
+
+    #[test]
+    fn a_refused_clear_is_retried_on_the_next_launch_and_only_once() {
+        let disk = fake(None, true);
+        let first = BundleIconWriter::new(disk.clone());
+        assert_eq!(sync(&first, "flat", true), Some(Step::Write));
+        assert!(!*disk.pending.lock().unwrap());
+
+        disk.refuses_registration.store(true, Ordering::SeqCst);
+        assert_eq!(sync(&first, "default", true), Some(Step::Clear));
+        assert_eq!(*disk.icon.lock().unwrap(), None);
+        assert!(*disk.pending.lock().unwrap());
+        assert_eq!(reregistered(&disk), 2);
+
+        disk.refuses_registration.store(false, Ordering::SeqCst);
+        let second = BundleIconWriter::new(disk.clone());
+        assert_eq!(sync(&second, "default", false), Some(Step::Keep));
+        assert_eq!(reregistered(&disk), 3);
+        assert!(!*disk.pending.lock().unwrap());
+
+        let third = BundleIconWriter::new(disk.clone());
+        assert_eq!(sync(&third, "default", false), Some(Step::Keep));
+        assert_eq!(reregistered(&disk), 3);
+    }
+
+    #[test]
+    fn a_pick_before_registration_is_enabled_registers_once_it_is() {
+        let disk = fake(None, true);
+        disk.skips_registration.store(true, Ordering::SeqCst);
+        let writer = BundleIconWriter::new(disk.clone());
+        assert_eq!(sync(&writer, "flat", true), Some(Step::Write));
+        assert_eq!(disk.registrations.load(Ordering::SeqCst), 0);
+        assert!(*disk.pending.lock().unwrap());
+
+        disk.skips_registration.store(false, Ordering::SeqCst);
+        assert_eq!(sync(&writer, "flat", false), Some(Step::Keep));
+        assert_eq!(disk.registrations.load(Ordering::SeqCst), 1);
+        assert_eq!(disk.refusals.load(Ordering::SeqCst), 0);
+        assert!(!*disk.pending.lock().unwrap());
+
+        assert_eq!(sync(&writer, "flat", false), Some(Step::Keep));
+        assert_eq!(disk.registrations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn each_bundle_keeps_its_own_pending_refresh_marker() {
+        assert_eq!(
+            refresh_pending_key(WRITTEN_KEY),
+            "ACAppIconWritten.RefreshPending"
+        );
+        let helper = helper_written_key(Path::new("Chromium Helper (Alerts).app"));
+        assert_eq!(
+            refresh_pending_key(&helper),
+            "ACAppIconWritten.ChromiumHelperAlerts.RefreshPending"
+        );
+        assert_ne!(refresh_pending_key(WRITTEN_KEY), helper);
+    }
+
+    #[test]
+    fn registration_answers_map_to_refresh_states() {
+        assert_eq!(refresh_after(Registration::Registered), Refresh::Current);
+        assert_eq!(refresh_after(Registration::Refused), Refresh::Pending);
+        assert_eq!(refresh_after(Registration::Skipped), Refresh::Pending);
+    }
+
+    fn reregistered(disk: &FakeDisk) -> usize {
+        disk.reregistered.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_written_or_cleared_icon_is_registered_again_so_notifications_draw_it() {
+        let disk = fake(None, true);
+        let writer = BundleIconWriter::new(disk.clone());
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "flat").map(|s| s.step),
+            Some(Step::Write)
+        );
+        assert_eq!(reregistered(&disk), 1);
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "noir").map(|s| s.step),
+            Some(Step::Write)
+        );
+        assert_eq!(reregistered(&disk), 2);
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "default").map(|s| s.step),
+            Some(Step::Clear)
+        );
+        assert_eq!(reregistered(&disk), 3);
+    }
+
+    #[test]
+    fn a_launch_that_finds_the_pick_on_disk_registers_it_once() {
+        let disk = fake(None, true);
+        let picked = BundleIconWriter::new(disk.clone());
+        let t = picked.ticket(true);
+        assert_eq!(
+            picked.sync_now(t, "flat").map(|s| s.step),
+            Some(Step::Write)
+        );
+        disk.reregistered.store(0, Ordering::SeqCst);
+
+        let relaunched = BundleIconWriter::new(disk.clone());
+        let t = relaunched.ticket(false);
+        assert_eq!(
+            relaunched.sync_now(t, "flat").map(|s| s.step),
+            Some(Step::Keep)
+        );
+        assert_eq!(reregistered(&disk), 1);
+        let t = relaunched.ticket(false);
+        assert_eq!(
+            relaunched.sync_now(t, "flat").map(|s| s.step),
+            Some(Step::Keep)
+        );
+        assert_eq!(reregistered(&disk), 1);
+    }
+
+    #[test]
+    fn nothing_is_registered_when_the_icon_on_disk_is_not_ours_or_unchanged() {
+        let users = fake(Some("mine"), true);
+        let writer = BundleIconWriter::new(users.clone());
+        let t = writer.ticket(false);
+        assert_eq!(writer.sync_now(t, "flat").map(|s| s.step), Some(Step::Keep));
+        assert_eq!(reregistered(&users), 0);
+
+        let plain = fake(None, true);
+        let writer = BundleIconWriter::new(plain.clone());
+        let t = writer.ticket(false);
+        assert_eq!(
+            writer.sync_now(t, "default").map(|s| s.step),
+            Some(Step::Keep)
+        );
+        assert_eq!(reregistered(&plain), 0);
+
+        let read_only = fake(None, false);
+        let writer = BundleIconWriter::new(read_only.clone());
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "flat"),
+            Some(Synced {
+                step: Step::Write,
+                ok: false
+            })
+        );
+        assert_eq!(reregistered(&read_only), 0);
+    }
+
+    #[test]
+    fn reregisters_follows_changes_pending_refreshes_and_a_first_kept_pick() {
+        use Refresh::{Current, Pending, Unknown};
+        let ours = |id: &str| Disk::Ours(id.into());
+        let none = Disk::None;
+        assert!(reregisters(Step::Write, true, true, &none, "flat", Current));
+        assert!(!reregisters(
+            Step::Write,
+            false,
+            true,
+            &none,
+            "flat",
+            Unknown
+        ));
+        assert!(reregisters(
+            Step::Write,
+            false,
+            true,
+            &none,
+            "flat",
+            Pending
+        ));
+        assert!(reregisters(
+            Step::Clear,
+            true,
+            true,
+            &ours("flat"),
+            "default",
+            Current
+        ));
+        assert!(!reregisters(
+            Step::Clear,
+            false,
+            true,
+            &ours("flat"),
+            "default",
+            Unknown
+        ));
+        assert!(reregisters(
+            Step::Keep,
+            true,
+            true,
+            &ours("flat"),
+            "flat",
+            Unknown
+        ));
+        assert!(!reregisters(
+            Step::Keep,
+            true,
+            true,
+            &ours("flat"),
+            "flat",
+            Current
+        ));
+        assert!(!reregisters(
+            Step::Keep,
+            true,
+            false,
+            &ours("flat"),
+            "flat",
+            Unknown
+        ));
+        assert!(!reregisters(
+            Step::Keep,
+            true,
+            false,
+            &none,
+            "default",
+            Pending
+        ));
+        assert!(reregisters(
+            Step::Keep,
+            true,
+            true,
+            &none,
+            "default",
+            Pending
+        ));
+        assert!(reregisters(
+            Step::Keep,
+            true,
+            true,
+            &ours("noir"),
+            "flat",
+            Pending
+        ));
+        assert!(!reregisters(
+            Step::Keep,
+            true,
+            true,
+            &Disk::Foreign,
+            "flat",
+            Unknown
+        ));
+        assert!(!reregisters(
+            Step::Keep,
+            true,
+            true,
+            &none,
+            "default",
+            Unknown
+        ));
+    }
+
+    #[test]
+    fn a_refused_refresh_of_a_second_pick_is_retried_after_the_first_succeeded() {
+        let disk = fake(None, true);
+        let writer = BundleIconWriter::new(disk.clone());
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "flat").map(|s| s.step),
+            Some(Step::Write)
+        );
+        assert_eq!(reregistered(&disk), 1);
+
+        disk.refuses_registration.store(true, Ordering::SeqCst);
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "noir").map(|s| s.step),
+            Some(Step::Write)
+        );
+        assert_eq!(reregistered(&disk), 2);
+
+        disk.refuses_registration.store(false, Ordering::SeqCst);
+        let t = writer.ticket(false);
+        assert_eq!(writer.sync_now(t, "noir").map(|s| s.step), Some(Step::Keep));
+        assert_eq!(reregistered(&disk), 3);
+
+        let t = writer.ticket(false);
+        assert_eq!(writer.sync_now(t, "noir").map(|s| s.step), Some(Step::Keep));
+        assert_eq!(reregistered(&disk), 3);
+    }
+
+    #[test]
+    fn a_refused_refresh_after_clearing_to_default_is_retried() {
+        let disk = fake(None, true);
+        let writer = BundleIconWriter::new(disk.clone());
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "flat").map(|s| s.step),
+            Some(Step::Write)
+        );
+        assert_eq!(reregistered(&disk), 1);
+
+        disk.refuses_registration.store(true, Ordering::SeqCst);
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "default").map(|s| s.step),
+            Some(Step::Clear)
+        );
+        assert_eq!(*disk.icon.lock().unwrap(), None);
+        assert_eq!(reregistered(&disk), 2);
+
+        disk.refuses_registration.store(false, Ordering::SeqCst);
+        let t = writer.ticket(false);
+        assert_eq!(
+            writer.sync_now(t, "default").map(|s| s.step),
+            Some(Step::Keep)
+        );
+        assert_eq!(reregistered(&disk), 3);
+
+        let t = writer.ticket(false);
+        assert_eq!(
+            writer.sync_now(t, "default").map(|s| s.step),
+            Some(Step::Keep)
+        );
+        assert_eq!(reregistered(&disk), 3);
+    }
+
+    #[test]
+    fn a_fresh_launch_on_the_default_icon_never_registers() {
+        let disk = fake(None, true);
+        let writer = BundleIconWriter::new(disk.clone());
+        for _ in 0..3 {
+            let t = writer.ticket(false);
+            assert_eq!(
+                writer.sync_now(t, "default").map(|s| s.step),
+                Some(Step::Keep)
+            );
+        }
+        assert_eq!(reregistered(&disk), 0);
+    }
+
+    #[test]
+    fn a_read_only_bundle_carrying_the_pick_is_not_registered_at_launch() {
+        let disk = fake(Some("flat"), false);
+        *disk.written.lock().unwrap() = vec![("fp-flat".to_owned(), "flat".to_owned())];
+        let writer = BundleIconWriter::new(disk.clone());
+        let t = writer.ticket(false);
+        assert_eq!(writer.state_now("flat"), "picked");
+        assert_eq!(writer.sync_now(t, "flat").map(|s| s.step), Some(Step::Keep));
+        assert_eq!(reregistered(&disk), 0);
+    }
+
+    #[test]
+    fn a_refused_registration_is_tried_again_on_the_next_sync() {
+        let disk = fake(None, true);
+        disk.refuses_registration.store(true, Ordering::SeqCst);
+        let writer = BundleIconWriter::new(disk.clone());
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "flat").map(|s| s.step),
+            Some(Step::Write)
+        );
+        assert_eq!(reregistered(&disk), 1);
+
+        disk.refuses_registration.store(false, Ordering::SeqCst);
+        let t = writer.ticket(true);
+        assert_eq!(writer.sync_now(t, "flat").map(|s| s.step), Some(Step::Keep));
+        assert_eq!(reregistered(&disk), 2);
+
+        let t = writer.ticket(false);
+        assert_eq!(writer.sync_now(t, "flat").map(|s| s.step), Some(Step::Keep));
+        assert_eq!(reregistered(&disk), 2);
+    }
+
+    #[test]
+    fn a_cleared_damaged_icon_is_registered_even_when_its_replacement_fails() {
+        struct HalfRepairDisk {
+            probe: Mutex<IconProbe>,
+            reregistered: std::sync::atomic::AtomicUsize,
+        }
+
+        impl IconDisk for HalfRepairDisk {
+            fn written(&self) -> Vec<(String, String)> {
+                Vec::new()
+            }
+            fn remember(&self, _written: Vec<(String, String)>) {}
+            fn fingerprint(&self) -> Option<String> {
+                None
+            }
+            fn probe(&self) -> IconProbe {
+                self.probe.lock().unwrap().clone()
+            }
+            fn writable(&self) -> bool {
+                true
+            }
+            fn set_icon(&self, id: Option<&str>) -> bool {
+                if id.is_some() {
+                    return false;
+                }
+                *self.probe.lock().unwrap() = IconProbe::None;
+                true
+            }
+            fn reregister(&self) -> Registration {
+                self.reregistered.fetch_add(1, Ordering::SeqCst);
+                Registration::Registered
+            }
+        }
+
+        let disk = Arc::new(HalfRepairDisk {
+            probe: Mutex::new(IconProbe::Damaged),
+            reregistered: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let writer = BundleIconWriter::new(Arc::clone(&disk) as Arc<dyn IconDisk>);
+        let t = writer.ticket(true);
+        assert_eq!(
+            writer.sync_now(t, "flat"),
+            Some(Synced {
+                step: Step::Write,
+                ok: false
+            })
+        );
+        assert_eq!(*disk.probe.lock().unwrap(), IconProbe::None);
+        assert_eq!(disk.reregistered.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_only_follows_the_bundle_it_was_made_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Ardia.app");
+        std::fs::create_dir(&app).unwrap();
+        let identity = bundle_identity(&app);
+        assert!(identity.is_some());
+        assert!(still_names(&app, identity));
+        assert!(!still_names(&app, None));
+
+        let moved = dir.path().join("Old.app");
+        std::fs::rename(&app, &moved).unwrap();
+        std::fs::create_dir(&app).unwrap();
+        assert!(
+            !still_names(&app, identity),
+            "a new folder at the same path"
+        );
+
+        std::fs::remove_dir(&app).unwrap();
+        std::os::unix::fs::symlink(&moved, &app).unwrap();
+        assert!(!still_names(&app, identity), "a symlink to the original");
+        assert_eq!(bundle_identity(&app), None);
+
+        std::fs::remove_file(&app).unwrap();
+        std::fs::write(&app, b"").unwrap();
+        assert_eq!(bundle_identity(&app), None);
+        assert_eq!(bundle_identity(&dir.path().join("Missing.app")), None);
+    }
+
+    #[test]
+    fn scratch_instances_never_change_or_register_the_installed_bundle() {
+        assert!(bundle_changes_allowed(false));
+        assert!(!bundle_changes_allowed(true));
     }
 
     #[test]

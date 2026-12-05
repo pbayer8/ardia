@@ -7,3 +7,6 @@ internal fun DevelopmentWebViewEngine.floatChanged(floating: String?) {
     mediaAway.left(sparing = floating)
     if (!mediaKeepsPlaying()) roster.allPages.filter { it.id != floating }.forEach { it.pauseSound() }
 }
+
+internal fun DevelopmentWebViewEngine.floatControl(target: PageMediaFloatTarget.Selection, action: String, seconds: Double? = null): Boolean =
+    roster.page(target.pageId)?.media?.floatingCommand(target.frame, target.element, target.generation, action, seconds) == true

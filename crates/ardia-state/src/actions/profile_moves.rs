@@ -110,6 +110,7 @@ impl Tx<'_> {
         group: &GroupId,
         profile: &ProfileId,
         background: bool,
+        place: Option<&GroupPlace>,
     ) -> Result<(), ActionError> {
         let g = self
             .s
@@ -124,7 +125,10 @@ impl Tx<'_> {
             return Err(ActionError::Invalid("no such profile"));
         }
         if g.profile_id == *profile {
-            return Ok(());
+            return match place {
+                Some(place) => self.place_group(group, place),
+                None => Ok(()),
+            };
         }
         let window = g.window_id.clone();
         let mut tree: Vec<Arc<TabGroup>> = vec![Arc::clone(&g)];
@@ -217,6 +221,9 @@ impl Tx<'_> {
         }
         self.restore_splits(&kept_splits, &window);
         if let Some(root) = &root {
+            if let Some(place) = place {
+                self.place_group(root, place)?;
+            }
             self.out.group = Some(root.clone());
         }
         let last = g
@@ -234,6 +241,15 @@ impl Tx<'_> {
             self.switch_to(&last);
         }
         Ok(())
+    }
+
+    fn place_group(&mut self, group: &GroupId, place: &GroupPlace) -> Result<(), ActionError> {
+        self.move_group(
+            group,
+            place.before.as_ref(),
+            place.pinned,
+            place.parent.as_ref(),
+        )
     }
 
     fn restore_splits(&mut self, kept: &[Arc<SplitView>], window: &WindowId) {

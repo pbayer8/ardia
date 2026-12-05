@@ -376,7 +376,7 @@ fn apply(
     let mut problems = checked.problems;
     problems.extend(rule_problems.into_iter().map(|p| format!("{label}: {p}")));
     let mut merged = from_rules;
-    merge(&mut merged, checked.values.clone());
+    merge(&mut merged, checked.values);
     merge(&mut merged, replaced);
     if problems.is_empty()
         && let Some(problem) = search_problem(settings, &with_values(settings, &merged))
@@ -388,7 +388,7 @@ fn apply(
     }
     let patch: Vec<(String, Value)> = merged
         .into_iter()
-        .filter(|(k, v)| !same_value(v, &value_of(settings, k)))
+        .filter(|(k, v)| k == "tabLayout" || !same_value(v, &value_of(settings, k)))
         .collect();
     let layouts = window_layouts(&before);
     if !patch.is_empty() {
@@ -401,20 +401,8 @@ fn apply(
         })
         .map_err(|e| didnt(e.to_string()))?;
     }
-    let layout = checked
-        .values
-        .iter()
-        .chain(patch.iter())
-        .find(|(k, _)| k == "tabLayout")
-        .and_then(|(_, v)| serde_json::from_value::<TabLayout>(v.clone()).ok());
-    if let Some(layout) = layout {
-        for action in ardia_ui::settings::panes::choose_tab_layout(&now(c), layout) {
-            c.dispatch_action(action)
-                .map_err(|e| didnt(e.to_string()))?;
-        }
-    }
     let after = now(c);
-    let moved = layout.is_some() && window_layouts(&after) != layouts;
+    let moved = patch.iter().any(|(k, _)| k == "tabLayout") && window_layouts(&after) != layouts;
     let mut changed: Vec<String> = patch
         .iter()
         .map(|(k, _)| k.clone())

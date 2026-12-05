@@ -20,7 +20,7 @@ struct SeededRandom: RandomNumberGenerator {
   }
 }
 
-final class FakeICloud {
+final class FakeICloud: @unchecked Sendable {
   struct Entry {
     var isDirectory: Bool
     var isPlaceholder: Bool
@@ -32,6 +32,7 @@ final class FakeICloud {
   private var synced: Set<String> = []
   private var random: SeededRandom
   private let fileManager = FileManager.default
+  private let queue = DispatchQueue(label: "FakeICloud")
 
   init(root: URL, seed: UInt64 = 1) throws {
     macFolder = root.appendingPathComponent("Mac/Ardia Sync", isDirectory: true)
@@ -47,11 +48,23 @@ final class FakeICloud {
     return Set(mac.keys) != Set(phone.keys) || mac.contains { $0.value.isPlaceholder } || phone.contains { $0.value.isPlaceholder }
   }
 
-  func deliverEverything() {
-    for _ in 0..<4 where hasUndelivered { deliver() }
+  func deliverEverything() async {
+    await OffMain.value(on: queue) { self.deliverAll() }
   }
 
-  func deliver(chance: Double = 1, asPlaceholders placeholderChance: Double = 0) {
+  func deliver(chance: Double = 1, asPlaceholders placeholderChance: Double = 0) async {
+    await OffMain.value(on: queue) { self.deliverOnce(chance: chance, placeholderChance: placeholderChance) }
+  }
+
+  func makeConflictCopies(in relativeDirectory: String) async throws {
+    try await OffMain.run(on: queue) { try self.makeConflictCopiesNow(in: relativeDirectory) }
+  }
+
+  private func deliverAll() {
+    for _ in 0..<4 where hasUndelivered { deliverOnce(chance: 1, placeholderChance: 0) }
+  }
+
+  private func deliverOnce(chance: Double, placeholderChance: Double) {
     let mac = entries(macFolder)
     let phone = entries(phoneFolder)
     let everywhere = Set(mac.keys).union(phone.keys)
@@ -91,7 +104,7 @@ final class FakeICloud {
     synced = next
   }
 
-  func makeConflictCopies(in relativeDirectory: String) throws {
+  private func makeConflictCopiesNow(in relativeDirectory: String) throws {
     for folder in [macFolder, phoneFolder] {
       let directory = folder.appendingPathComponent(relativeDirectory, isDirectory: true)
       let names = try fileManager.contentsOfDirectory(atPath: directory.path).filter { !$0.hasPrefix(".") }

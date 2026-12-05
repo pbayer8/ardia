@@ -430,7 +430,7 @@ pub fn toast_width(room: Option<f32>, two_actions: bool) -> f32 {
     }
 }
 
-pub fn toast_tint(p: &Palette) -> gpui::Div {
+pub fn toast_tint(p: &Palette, corner: f32) -> gpui::Div {
     div()
         .debug_selector(|| "toast-tint".into())
         .absolute()
@@ -438,10 +438,36 @@ pub fn toast_tint(p: &Palette) -> gpui::Div {
         .left(px(-HAIRLINE))
         .right(px(-HAIRLINE))
         .bottom(px(-HAIRLINE))
-        .rounded(px(radius::panel()))
+        .rounded(px(corner))
         .bg(p.toast_fill)
         .border(px(HAIRLINE))
         .border_color(p.popover_border)
+}
+
+pub fn toast_shell(p: &Palette, corner: f32) -> gpui::Div {
+    div()
+        .rounded(px(corner))
+        .border(px(HAIRLINE))
+        .border_color(gpui::transparent_black())
+        .shadow(shadows(&shadow::CARD, p.dark))
+        .relative()
+        .child(material_layer(
+            TOAST_MATERIAL,
+            corner,
+            HAIRLINE,
+            p.surface_dark,
+        ))
+        .child(toast_tint(p, corner))
+}
+
+pub fn toast_glyph(glyph: impl IntoElement) -> gpui::Div {
+    div()
+        .flex_none()
+        .size(px(TOAST_ICON_BOX))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph)
 }
 
 pub fn toast_card(
@@ -452,52 +478,85 @@ pub fn toast_card(
     room: Option<f32>,
     actions: Vec<AnyElement>,
 ) -> gpui::Div {
-    toast_card_lines(p, title, message, glyph, room, actions, None)
+    toast_card_lines(
+        p,
+        title,
+        message,
+        glyph.map(|glyph| toast_glyph(icon(glyph, TOAST_ICON, p.icon)).into_any_element()),
+        room,
+        actions,
+        None,
+    )
+}
+
+pub const TOAST_PRESS_GROUP: &str = "toast-press";
+
+pub fn toast_capsule(
+    p: &Palette,
+    title: impl Into<SharedString>,
+    glyph: Option<AnyElement>,
+    room: Option<f32>,
+    pressed_hover: Option<gpui::Hsla>,
+) -> gpui::Div {
+    let corner = capsule(toast_layout::CAPSULE_HEIGHT);
+    toast_shell(p, corner)
+        .when_some(pressed_hover, |this, fill| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(corner))
+                    .group_hover(TOAST_PRESS_GROUP, move |style| style.bg(fill)),
+            )
+        })
+        .max_w(px(toast_width(room, false)))
+        .h(px(toast_layout::CAPSULE_HEIGHT))
+        .pl(px(if glyph.is_some() {
+            toast_layout::CAPSULE_ICON_INSET
+        } else {
+            toast_layout::CAPSULE_PAD
+        }))
+        .pr(px(toast_layout::CAPSULE_PAD))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(toast_layout::CAPSULE_GAP))
+        .text_size(px(type_size::body()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text)
+        .children(glyph)
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .overflow_hidden()
+                .line_height(px(line_height::body()))
+                .child(title.into()),
+        )
 }
 
 pub fn toast_card_lines(
     p: &Palette,
     title: impl Into<SharedString>,
     message: Option<SharedString>,
-    glyph: Option<Icon>,
+    glyph: Option<AnyElement>,
     room: Option<f32>,
     actions: Vec<AnyElement>,
     title_lines: Option<usize>,
 ) -> gpui::Div {
     let two_actions = actions.len() > 1;
-    div()
+    toast_shell(p, radius::panel())
         .max_w(px(toast_width(room, two_actions)))
         .px(px(space::XL))
         .py(px(space::ML))
-        .rounded(px(radius::panel()))
-        .border(px(HAIRLINE))
-        .border_color(gpui::transparent_black())
-        .shadow(shadows(&shadow::CARD, p.dark))
-        .relative()
-        .child(material_layer(
-            TOAST_MATERIAL,
-            radius::panel(),
-            HAIRLINE,
-            p.surface_dark,
-        ))
-        .child(toast_tint(p))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(space::ML))
         .text_size(px(type_size::body()))
         .text_color(p.text)
-        .when_some(glyph, |this, glyph| {
-            this.child(
-                div()
-                    .flex_none()
-                    .size(px(TOAST_ICON_BOX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(glyph, TOAST_ICON, p.icon)),
-            )
-        })
+        .children(glyph)
         .child(
             div()
                 .flex_shrink(1.)

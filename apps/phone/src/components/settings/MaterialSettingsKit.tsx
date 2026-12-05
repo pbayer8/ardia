@@ -1,6 +1,6 @@
 import { Children, createContext, useContext, useState, type ReactNode, type RefObject } from "react";
 import { ActivityIndicator, StyleSheet, Text, View, type ViewInstance } from "react-native";
-import { Pressable } from "react-native-gesture-handler";
+import { GesturePressable as Pressable } from "../ui/GesturePressable";
 import { withAlpha } from "../../lib/color";
 import { MaterialIconButton, Symbol, ToggleTrack, type SymbolName } from "../ui";
 import { MATERIAL_STATE } from "../ui/materialRoles";
@@ -9,6 +9,7 @@ import { useMaterialTheme } from "../ui/materialTheme";
 import { MATERIAL_SEGMENT_GAP, materialSegmentCorners, materialShape, materialSize, materialType } from "../ui/materialTokens";
 import { dismissWords } from "../../lib/sharedWords";
 import { NoticeDot, withUpdateWords } from "./UpdateDot";
+import { navRowAccessibility } from "./navRowAccessibility";
 
 const AVATAR = 40;
 const RADIO = 20;
@@ -171,7 +172,7 @@ export function MaterialNavRow({ title, icon, value, detail, dot = false, valueA
   const ripple = useMaterialRipple();
   const supporting = value ?? detail;
   return (
-    <Pressable testID={`materialSettingsRow:${title}`} accessibilityRole="button" accessibilityLabel={withUpdateWords(detail ? `${title}, ${detail}` : title, dot)} accessibilityValue={value ? { text: value } : undefined} android_ripple={ripple} onPress={onPress} style={rowStyle(supporting)}>
+    <Pressable testID={`materialSettingsRow:${title}`} accessibilityRole="button" {...navRowAccessibility(withUpdateWords(detail ? `${title}, ${detail}` : title, dot), value, "android")} android_ripple={ripple} onPress={onPress} style={rowStyle(supporting)}>
       <MaterialSettingsLeading icon={icon} />
       <ItemText title={title} supporting={supporting} supportingActs={valueActs && value !== undefined} />
       {dot ? <NoticeDot /> : null}

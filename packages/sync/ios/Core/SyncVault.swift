@@ -260,13 +260,18 @@ public final class SyncCoordination: @unchecked Sendable {
     public init() {}
   }
 
+  public typealias Schedule = @Sendable (TimeInterval, DispatchWorkItem) -> Void
+  public static let afterDelay: Schedule = { delay, work in DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work) }
+
   public let timeout: TimeInterval
+  private let schedule: Schedule
   private let lock = NSLock()
   private var active: [ObjectIdentifier: NSFileCoordinator] = [:]
   private var cancelled = false
 
-  public init(timeout: TimeInterval) {
+  public init(timeout: TimeInterval, schedule: @escaping Schedule = SyncCoordination.afterDelay) {
     self.timeout = timeout
+    self.schedule = schedule
   }
 
   public func cancelAll() {
@@ -350,7 +355,7 @@ public final class SyncCoordination: @unchecked Sendable {
       }
       if expire { coordinator.cancel() }
     }
-    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+    schedule(timeout, timer)
     body(coordinator) { [lock] in
       lock.withLock { () -> Bool in
         guard !attempt.expired, !self.cancelled else { return false }

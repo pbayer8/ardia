@@ -236,15 +236,20 @@ fn uninstall(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
                 name_of(&x)
             )));
         };
+        if !c.a_person_can_see_questions() {
+            return Err(super::kit::unseen(format!(
+                "{} wasn't removed",
+                name_of(&x)
+            )));
+        }
         let message =
             if ExtensionInstallSource::from_engine_row(&x) == ExtensionInstallSource::Unpacked {
                 "The extension's folder stays on your Mac.".to_owned()
             } else {
                 "Its data and settings will be removed too.".to_owned()
             };
-        let asked = ardia_ui::host::UiHost::confirm_in_window(
-            c.as_ref(),
-            window.clone(),
+        let asked = c.ask_in_window_seen(
+            &window,
             ardia_ui::host::Confirmation {
                 title: format!("Remove “{}”?", name_of(&x)),
                 message,
@@ -253,8 +258,14 @@ fn uninstall(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
             },
         );
         drop(c);
-        let yes = asked.await.unwrap_or(false);
+        let answer = asked.await.ok().flatten();
         let c = still_serving(&weak, connection)?;
+        let Some(yes) = answer else {
+            return Err(super::kit::unseen(format!(
+                "{} wasn't removed",
+                name_of(&x)
+            )));
+        };
         if yes {
             let id = x["id"].as_str().unwrap_or_default().to_owned();
             c.uninstall_extension(&window, &id);
@@ -507,7 +518,7 @@ pub const METHODS: &[SocketMethod] = &[
         params: || old::params("extensions.uninstall"),
         result: "{removed}",
         run: Run::Later(uninstall),
-        wait: None,
+        wait: Some(super::table::A_PERSON_ANSWERS),
     },
     SocketMethod {
         name: "extensions.install",

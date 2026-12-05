@@ -1879,6 +1879,7 @@ impl Render for GlassGroupOuter {
                                         style: Default::default(),
                                         group_id: None,
                                         alpha: 0.7,
+                                        triangle: None,
                                     },
                                     Vec::new(),
                                 );
@@ -2067,6 +2068,7 @@ fn fading_glass_group(top: f32) -> crate::Div {
                             style: Default::default(),
                             group_id: None,
                             alpha: 0.7,
+                            triangle: None,
                         },
                         Vec::new(),
                     );

@@ -1,7 +1,7 @@
 # Phone: iPhone and Android
 
 Rules for `apps/phone` and `packages/phone`. The root `AGENTS.md` still applies; the phone's architecture and
-tooling are in `docs/phone.md`.
+tooling are in `apps/phone/ARCHITECTURE.md`.
 
 ## Platform capabilities
 
@@ -31,13 +31,13 @@ On iPhone, missing on Android:
 | Feature | Android today |
 |---|---|
 | Sync with the Mac: synced tabs, Spaces, Send to Your Mac, the Mac's tabs widget (#5710) | built, but off in release builds (`SyncOffer.kt`, lab builds only) |
-| Play from the system media controls after a pause (#6269) | Pause, Stop, skip, next and previous while something plays; the controls leave 30 s after the sound stops |
-| Page Zoom that scales the whole page (#5711) | scales text only (`pageZoomScalesTextOnly`) |
-| Clearing cookies and cache for a time range | all time only; history follows the range |
-| Incognito on every phone | needs a System WebView with profiles, else it asks for a WebView update |
-| Open and archived tabs in system search (#5712) | absent |
 
-On Android, missing on iPhone: none.
+On Android, missing on iPhone:
+
+| Feature | iPhone today |
+|---|---|
+| Sync through Google Drive (#6549) | iCloud Drive sync |
+| Site icons fetched only from the public web (#6321) | favicons, Space tiles and the Mac tabs widget follow redirects to any address |
 
 Waiting on the owner (the other phone may have no way to match):
 - Handoff of the current page between iPhone and Mac.
@@ -56,3 +56,14 @@ These are decided and are not gaps:
 - Liquid Glass is drawn differently on each phone; the look is the same.
 - Control Center controls on iPhone are Quick Settings tiles on Android.
 - Full Page screenshots on iPhone is Capture more on Android.
+- Page Zoom scales the whole page on iPhone and only the text on Android (`pageZoomScalesTextOnly`, #5711).
+  WebView has no equivalent to `WKWebView.pageZoom`. The three attempts and their failures are in
+  [the phone docs](ARCHITECTURE.md#the-page-view).
+- Clearing cookies and cache on Android clears all time. History follows the chosen range. The WebView APIs are
+  listed in [the phone docs](ARCHITECTURE.md#the-page-view).
+- Incognito on Android requires System WebView profile support (`MULTI_PROFILE`, added in WebView 119).
+  On older WebViews, Ardia asks for a WebView update.
+- iPhone puts open and archived tabs in Spotlight (#5712). We found no documented way for a sideloaded app to put
+  those tabs in Pixel system search on Android 15 or 16. See [System entry points on Android](ARCHITECTURE.md#system-entry-points-on-android).
+- Synced passwords fill only in Ardia's own tabs, including private tabs, on both iPhone and Android
+  (owner, 2026-12-03).

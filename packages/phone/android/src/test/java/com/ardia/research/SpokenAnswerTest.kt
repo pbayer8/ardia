@@ -58,6 +58,12 @@ class SpokenAnswerTest {
         assertTrue(SpokenAnswer.isReadable("The Golden Gate Bridge opened in 1937 [1]. It is painted orange.", recognized))
         assertTrue(SpokenAnswer.isReadable("Yes [1].", recognized))
         assertTrue(SpokenAnswer.isReadable("Café au lait, naïve résumé.", recognized))
+        assertTrue(SpokenAnswer.isReadable("Cafe\u0301 au lait, nai\u0308ve re\u0301sume\u0301.", recognized))
+        val english = "The Golden Gate Bridge opened in 1937 and is painted orange."
+        assertEquals(Language.English, SpokenAnswer.language(english) { "en-US" })
+        assertEquals(Language.English, SpokenAnswer.language(english) { "en_GB" })
+        assertEquals(Language.Other("eng"), SpokenAnswer.language(english) { "eng" })
+        assertEquals(Language.Other("fr-CA"), SpokenAnswer.language(english) { "fr-CA" })
         assertFalse(SpokenAnswer.isReadable("東京は日本の首都です。", recognized))
         assertFalse(SpokenAnswer.isReadable("Москва — столица.", recognized))
         assertFalse(SpokenAnswer.isReadable("[1]", recognized))

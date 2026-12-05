@@ -69,6 +69,7 @@ pub struct NativeMouse {
     pub button: MouseButton,
     pub clicks: usize,
     pub down: bool,
+    pub dragged: bool,
     pub modifiers: Modifiers,
 }
 
@@ -303,6 +304,17 @@ fn parse_action(action: &Value, steps: &mut Vec<Step>) -> Result<(), String> {
         .ok_or("every action needs a type")?;
     let mods = modifiers(action)?;
     match kind {
+        "drag" if action.get("native").and_then(Value::as_bool) == Some(true) => {
+            steps.push(Step::NativeMouse(NativeMouse {
+                x: number(action, "x")?,
+                y: number(action, "y")?,
+                button: button(action)?,
+                clicks: 1,
+                down: true,
+                dragged: true,
+                modifiers: mods,
+            }))
+        }
         "move" => steps.push(Step::Move {
             x: number(action, "x")?,
             y: number(action, "y")?,
@@ -336,6 +348,7 @@ fn parse_action(action: &Value, steps: &mut Vec<Step>) -> Result<(), String> {
                         button,
                         clicks: count,
                         down,
+                        dragged: false,
                         modifiers: mods,
                     }));
                 }
@@ -1042,6 +1055,9 @@ fn post_native_mouse(
     const BUTTON_NUMBER: u32 = 3;
 
     let (kind, button) = match (mouse.button, mouse.down) {
+        (MouseButton::Right, _) if mouse.dragged => (NSEventType::RightMouseDragged, 1),
+        (MouseButton::Middle, _) if mouse.dragged => (NSEventType::OtherMouseDragged, 2),
+        _ if mouse.dragged => (NSEventType::LeftMouseDragged, 0),
         (MouseButton::Right, true) => (NSEventType::RightMouseDown, 1),
         (MouseButton::Right, false) => (NSEventType::RightMouseUp, 1),
         (MouseButton::Middle, true) => (NSEventType::OtherMouseDown, 2),
@@ -1086,6 +1102,17 @@ fn post_native_mouse(
             points.in_window
         );
         return false;
+    }
+    if mouse.button == MouseButton::Right {
+        let app: Option<Retained<AnyObject>> =
+            unsafe { msg_send![class!(NSApplication), sharedApplication] };
+        let Some(app) = app else {
+            return false;
+        };
+        crate::mouse_gestures::driving(|| {
+            let _: () = unsafe { msg_send![&*app, sendEvent: &*ns_event] };
+        });
+        return true;
     }
     let _: () = unsafe { msg_send![window, sendEvent: &*ns_event] };
     true
@@ -1288,6 +1315,44 @@ mod tests {
             }
             other => panic!("expected a native click, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_native_right_press_drag_and_release_stay_appkit_events_in_order() {
+        let steps = parse(&json!({ "actions": [
+            { "type": "down", "x": 10, "y": 20, "button": "right", "native": true },
+            { "type": "drag", "x": 40, "y": 20, "button": "right", "native": true },
+            { "type": "up", "x": 40, "y": 20, "button": "right", "native": true },
+            { "type": "drag", "x": 1, "y": 2 },
+        ] }))
+        .unwrap();
+        let native: Vec<(f32, bool, bool)> = steps[..3]
+            .iter()
+            .map(|step| match step {
+                Step::NativeMouse(mouse) => {
+                    assert_eq!(mouse.button, MouseButton::Right);
+                    (mouse.x, mouse.down, mouse.dragged)
+                }
+                other => panic!("expected a native mouse event, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            native,
+            [
+                (10.0, true, false),
+                (40.0, true, true),
+                (40.0, false, false)
+            ]
+        );
+        assert!(steps[..3].iter().all(Step::goes_through_appkit_text_input));
+        assert!(matches!(
+            steps[3],
+            Step::Move {
+                pressed: Some(MouseButton::Left),
+                ..
+            }
+        ));
+        assert!(parse(&json!({ "type": "drag", "x": "1", "y": 2, "native": true })).is_err());
     }
 
     #[test]

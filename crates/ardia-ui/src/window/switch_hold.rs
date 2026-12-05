@@ -5,6 +5,7 @@ use ardia_state::TabId;
 use gpui::{AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div};
 
 pub const SWITCH_HOLD_MAX: Duration = Duration::from_millis(500);
+pub const SWITCH_ACTIVATE_AFTER: Duration = Duration::from_millis(40);
 pub const HELD_SUFFIX: &str = "#held";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub struct SwitchHold {
     pub incoming: TabId,
     mark: u64,
     since: Instant,
+    released: bool,
+    ticket: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +67,8 @@ pub fn begin(
         incoming: incoming.clone(),
         mark: frame.mark,
         since: now,
+        released: false,
+        ticket: 0,
     })
 }
 
@@ -81,6 +86,30 @@ impl SwitchHold {
 
     pub fn held_for(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.since)
+    }
+
+    pub fn with_ticket(self, ticket: u64) -> Self {
+        Self { ticket, ..self }
+    }
+
+    pub fn mark(&self) -> u64 {
+        self.mark
+    }
+
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
+
+    pub fn released(&self) -> bool {
+        self.released
+    }
+
+    pub fn release(&mut self) -> bool {
+        !std::mem::replace(&mut self.released, true)
+    }
+
+    pub fn due_for_release(&self, now: Instant) -> bool {
+        !self.released && self.held_for(now) >= SWITCH_ACTIVATE_AFTER
     }
 }
 

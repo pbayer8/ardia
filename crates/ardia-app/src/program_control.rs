@@ -816,6 +816,10 @@ impl AppCoordinator {
         if !self.commit_app_off(stop.authorised_by) {
             return;
         }
+        log::warn!(
+            "control: turned off because the engine's control server failed: {}",
+            stop.reason
+        );
         ardia_telemetry::counts::count("cli_control_failures");
         ardia_telemetry::counts::count(stop.failure.counter());
         ardia_telemetry::counts::count(ControlStopKind::of(&stop.reason).counter());
@@ -836,6 +840,9 @@ impl AppCoordinator {
         let on = self.program_control_on();
         let show_pill = self.store().snapshot().settings.show_cli_pill;
         self.with_program_control(|book| book.settings_seen(on, show_pill));
+        if on && let Some(me) = self.weak().upgrade() {
+            let _ = me.ensure_control_socket();
+        }
         if !self.on_main_thread() {
             self.post(|coordinator| coordinator.sync_control_server());
             return;
@@ -878,6 +885,11 @@ impl AppCoordinator {
                     | ardia_engine::EngineError::MissingService(_)
                     | ardia_engine::EngineError::Unsupported(_),
                 ) => Value::Null,
+                Err(ardia_engine::EngineError::Service { message, .. })
+                    if ardia_engine::engine_api::is_unsupported_reply(&message) =>
+                {
+                    Value::Null
+                }
                 Err(problem) => json!({
                     "state": NO_ANSWER_STATE,
                     "connections": 0,

@@ -57,7 +57,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static STAGED_THIS_RUN: parking_lot::Mutex<std::collections::BTreeSet<String>> =
     parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
@@ -85,7 +85,12 @@ pub struct StagedCrx {
     pub file: std::path::PathBuf,
     #[cfg(unix)]
     root: std::os::fd::OwnedFd,
-    #[cfg(unix)]
+    #[cfg(windows)]
+    root: crate::plugins::beneath::Folder,
+    #[cfg(windows)]
+    holding: Option<crate::plugins::beneath::Folder>,
+    #[cfg(windows)]
+    identity: (u64, u128),
     name: String,
 }
 
@@ -104,7 +109,7 @@ impl Drop for StagedCrx {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn refused(why: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_owned())
 }
@@ -214,7 +219,7 @@ fn entries_of(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Vec<std::ffi:
     Ok(names)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_staging_name(name: &[u8]) -> bool {
     name.strip_prefix(STAGING_PREFIX.as_bytes())
         .is_some_and(|id| id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit))
@@ -408,23 +413,125 @@ pub fn reclaim_dropped_crx_staging(root: &std::path::Path) -> std::io::Result<us
     Ok(reclaimed)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn stage_dropped_crx(
     path: &std::path::Path,
     root: &std::path::Path,
     limit: u64,
 ) -> std::io::Result<StagedCrx> {
-    let _ = (path, root, limit);
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "Installing a dropped extension needs Ardia on macOS or Linux for now.",
-    ))
+    use crate::opened_file::{Links, Opened, open};
+    use crate::plugins::beneath::Folder;
+    use std::io::Read;
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("crx"))
+    {
+        return Err(refused("not an absolute path to a .crx file"));
+    }
+    let (source, meta) = match open(path, Links::Refuse) {
+        Opened::File(file, meta) => (file, meta),
+        Opened::Failed(error) => return Err(error),
+        Opened::Missing => return Err(refused("not a regular file")),
+    };
+    if !meta.is_file() || meta.len() > limit {
+        return Err(refused("not a regular file within the size limit"));
+    }
+
+    std::fs::create_dir_all(root)?;
+    let root = Folder::open(root)?;
+    let name = format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let mut active = STAGED_THIS_RUN.lock();
+    let held = root.create_folder_new(&name)?;
+    let identity = held.identity()?;
+    let folder = held.path()?;
+    drop(held.create_regular(STAGING_MARKER)?);
+    active.insert(name.clone());
+    drop(active);
+    let staged = StagedCrx {
+        file: folder.join(STAGED_CRX_NAME),
+        folder,
+        root,
+        holding: Some(held),
+        identity,
+        name,
+    };
+    let mut out = staged
+        .holding
+        .as_ref()
+        .ok_or_else(|| refused("the staging folder is missing"))?
+        .create_regular(STAGED_CRX_NAME)?;
+    let copied = std::io::copy(&mut source.take(limit.saturating_add(1)), &mut out)?;
+    if copied > limit {
+        return Err(refused("over the size limit"));
+    }
+    out.sync_all()?;
+    Ok(staged)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn reclaim_one(
+    root: &crate::plugins::beneath::Folder,
+    name: &str,
+    expected: Option<(u64, u128)>,
+) -> std::io::Result<bool> {
+    use crate::plugins::beneath::file_identity;
+    if !is_staging_name(name.as_bytes()) {
+        return Ok(false);
+    }
+    let dir = root.folder_at(name)?;
+    let id = dir.identity()?;
+    let contents = dir.limited_names(3)?;
+    if expected.is_some_and(|expected| expected != id)
+        || !contents.iter().any(|entry| entry == STAGING_MARKER)
+        || contents
+            .iter()
+            .any(|entry| entry != STAGING_MARKER && entry != STAGED_CRX_NAME)
+        || contents
+            .iter()
+            .any(|name| !dir.regular_size(name).is_ok_and(|size| size.is_some()))
+    {
+        return Ok(false);
+    }
+    dir.delete_regular(STAGED_CRX_NAME)?;
+    dir.delete_regular(STAGING_MARKER)?;
+    drop(dir);
+    root.remove_folder_if(name, |file| file_identity(file).ok() == Some(id))
+}
+
+#[cfg(windows)]
+impl Drop for StagedCrx {
+    fn drop(&mut self) {
+        drop(self.holding.take());
+        if let Err(problem) = reclaim_one(&self.root, &self.name, Some(self.identity)) {
+            log::warn!("a staged extension wasn't removed: {problem}");
+        }
+        STAGED_THIS_RUN.lock().remove(&self.name);
+    }
+}
+
+#[cfg(windows)]
 pub fn reclaim_dropped_crx_staging(root: &std::path::Path) -> std::io::Result<usize> {
-    let _ = root;
-    Ok(0)
+    use crate::plugins::beneath::Folder;
+    let dir = match Folder::open(root) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let active = STAGED_THIS_RUN.lock();
+    let mut reclaimed = 0;
+    for name in dir.limited_names(4096)? {
+        if !active.contains(&name) {
+            match reclaim_one(&dir, &name, None) {
+                Ok(true) => reclaimed += 1,
+                Ok(false) => {}
+                Err(problem) => {
+                    log::warn!("an abandoned staged extension wasn't removed: {problem}")
+                }
+            }
+        }
+    }
+    Ok(reclaimed)
 }
 
 pub const POPUP_SIZE: (f32, f32) = (25.0, 25.0);
@@ -3510,4 +3617,21 @@ mod tests {
         assert_eq!(trailing, 1);
         drop(started);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn desktop_folder_stages_only_a_bounded_regular_crx_and_reclaims_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("staging");
+    let source = tmp.path().join("input.crx");
+    std::fs::write(&source, b"extension").unwrap();
+    assert!(stage_dropped_crx(&source, &root, 2).is_err());
+    assert!(stage_dropped_crx(std::path::Path::new("input.crx"), &root, 32).is_err());
+    let staged = stage_dropped_crx(&source, &root, 32).unwrap();
+    assert_eq!(std::fs::read(&staged.file).unwrap(), b"extension");
+    assert_eq!(reclaim_dropped_crx_staging(&root).unwrap(), 0);
+    let folder = staged.folder.clone();
+    drop(staged);
+    assert!(!folder.exists());
 }

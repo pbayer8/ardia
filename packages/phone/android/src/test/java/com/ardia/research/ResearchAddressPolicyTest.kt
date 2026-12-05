@@ -1,10 +1,12 @@
 package com.ardia.research
 
+import com.ardia.design.HttpFaviconFetcher
 import kotlinx.coroutines.runBlocking
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -82,6 +84,32 @@ class ResearchAddressPolicyTest {
                 assertFalse(target, text.getOrNull().orEmpty().contains("private"))
             }
             assertTrue(web.requested.none { !it.startsWith("public.example/") })
+        }
+    }
+
+    @Test
+    fun faviconsAreFetchedOnlyFromThePublicWeb() {
+        FakeWeb().use { web ->
+            val fetcher = HttpFaviconFetcher(names = web.names, sockets = web.sockets)
+            web.page("public.example/favicon.ico", "public icon")
+            web.redirect("public.example/moved.ico", "http://192.168.0.1/favicon.ico")
+            web.redirect("public.example/rebound.ico", "http://rebind.example/favicon.ico")
+            web.page("rebind.example/favicon.ico", "private icon")
+            web.page("192.168.0.1/favicon.ico", "router icon")
+            runBlocking {
+                assertNotNull(fetcher.fetch("http://public.example/favicon.ico"))
+                assertNull(fetcher.fetch("http://public.example/moved.ico"))
+                assertNull(fetcher.fetch("http://public.example/rebound.ico"))
+                assertNull(fetcher.fetch("http://rebind.example/favicon.ico"))
+                assertNull(fetcher.fetch("http://192.168.0.1/favicon.ico"))
+                assertNull(fetcher.fetch("http://010.0.0.1/favicon.ico"))
+                assertNull(fetcher.fetch("http://93.184.216.34./favicon.ico"))
+                assertNull(fetcher.fetch("https://[1:2:3:4:5:6:7::8]/favicon.ico"))
+            }
+            assertFalse(ResearchAddressPolicy.allowsHost("010.0.0.1"))
+            assertFalse(ResearchAddressPolicy.allowsHost("93.184.216.34."))
+            assertFalse(ResearchAddressPolicy.allowsUrl("https://[1:2:3:4:5:6:7::8]/"))
+            assertTrue(web.requested.none { it.startsWith("rebind.example") || it.startsWith("192.168.0.1") || it.startsWith("010.0.0.1") || it.startsWith("93.184.216.34.") })
         }
     }
 

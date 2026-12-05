@@ -40,6 +40,9 @@ object UsageConsent {
 }
 
 object PendingCounts {
+    const val SYNC_DRIVE_CONNECTED = "sync_drive_connected"
+    const val SYNC_DRIVE_ACCESS_LOST = "sync_drive_access_lost"
+    const val SYNC_DRIVE_OVERSIZED_RECORDS = "sync_drive_oversized_records"
     const val TABS_SENT = "tabs_sent"
     const val GLASS_SHADERS_FAILED = "glass_shaders_failed"
     const val GLASS_UNSOURCED = "glass_unsourced"
@@ -49,6 +52,12 @@ object PendingCounts {
     const val NIGHT_SHADE_VERDICTS_REUSED = "night_shade_verdicts_reused"
     const val NIGHT_SHADE_VERDICTS_LEARNED = "night_shade_verdicts_learned"
     const val NIGHT_SHADE_VERDICTS_CORRECTED = "night_shade_verdicts_corrected"
+    const val AUTOFILL_FILLS_SUGGESTION = "autofill_fills_suggestion"
+    const val AUTOFILL_FILLS_LIST = "autofill_fills_list"
+    const val AUTOFILL_AUTH_CANCELLED = "autofill_auth_cancelled"
+    const val AUTOFILL_AUTH_FAILED = "autofill_auth_failed"
+    const val PASSWORDS_OPEN_FAILED = "passwords_open_failed"
+    const val PASSWORDS_STORE_FAILED = "passwords_store_failed"
     const val MEDIA_KEPT_PLAYING_BACKGROUND = "media_kept_playing_background"
 
     fun nightShadeField(use: NightShadeVerdictUse): String = when (use) {

@@ -24,6 +24,8 @@ let package = Package(
     .testTarget(name: "PhoneScreenLayoutTests", dependencies: ["PhoneScreenLayout"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .target(name: "PhoneLaunchLook", dependencies: [.product(name: "ArdiaDesign", package: "ArdiaKit")], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "PhoneLaunchLookTests", dependencies: ["PhoneLaunchLook", .product(name: "ArdiaDesign", package: "ArdiaKit")], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "PhoneTalkToMe", swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "PhoneTalkToMeTests", dependencies: ["PhoneTalkToMe", .product(name: "ArdiaBrowser", package: "ArdiaKit")], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "PhoneBlockingTests", dependencies: ["PhoneBlocking", .product(name: "ArdiaBrowser", package: "ArdiaKit")], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )

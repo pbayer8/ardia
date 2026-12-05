@@ -28,6 +28,7 @@ struct GlassLook {
     style: LiquidGlassStyle,
     group_id: Option<u64>,
     alpha: Option<f32>,
+    triangle: Option<[[f32; 2]; 3]>,
     frame: Option<GlassFrame>,
 }
 
@@ -60,6 +61,12 @@ impl LiquidGlass {
 
     pub fn corner_radius(self, corner_radius: impl Into<Pixels>) -> Self {
         self.rounded(corner_radius.into())
+    }
+
+    /// Shows the glass only inside a triangle, its corners given in the unit
+    /// space of the element's bounds. Corner radii are ignored.
+    pub fn triangle(self, corners: [[f32; 2]; 3]) -> Self {
+        self.update(|look| look.triangle = Some(corners))
     }
 
     fn update(self, change: impl FnOnce(&mut GlassLook)) -> Self {
@@ -112,6 +119,13 @@ impl Stateful<LiquidGlass> {
 
     pub fn corner_radius(mut self, corner_radius: impl Into<Pixels>) -> Self {
         self.element = self.element.corner_radius(corner_radius);
+        self
+    }
+
+    /// Shows the glass only inside a triangle, its corners given in the unit
+    /// space of the element's bounds. Corner radii are ignored.
+    pub fn triangle(mut self, corners: [[f32; 2]; 3]) -> Self {
+        self.element = self.element.triangle(corners);
         self
     }
 }
@@ -276,6 +290,7 @@ impl Element for GlassLayer {
                 style: look.style,
                 group_id: look.group_id,
                 alpha: look.alpha.unwrap_or(1.),
+                triangle: look.triangle,
             });
         }
     }
@@ -713,6 +728,7 @@ mod tests {
                                     style: LiquidGlassStyle::Regular,
                                     group_id: None,
                                     alpha: 1.,
+                                    triangle: None,
                                 });
                                 window.paint_visual_effect(crate::PaintVisualEffect {
                                     id: Some(2),
@@ -830,6 +846,7 @@ mod tests {
             style: LiquidGlassStyle::Regular,
             group_id: None,
             alpha,
+            triangle: None,
         }
     }
 

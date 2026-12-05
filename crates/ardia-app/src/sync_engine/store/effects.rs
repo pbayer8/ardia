@@ -18,7 +18,10 @@ pub fn listing_of(id: &str) -> &str {
 pub fn survives_new_setup(effect: &Effect) -> bool {
     matches!(
         effect,
-        Effect::ForgetKey { .. } | Effect::DeleteChain { .. } | Effect::ForgetRetired { .. }
+        Effect::ForgetKey { .. }
+            | Effect::DeleteChain { .. }
+            | Effect::ForgetRetired { .. }
+            | Effect::ForgetDrive { .. }
     )
 }
 

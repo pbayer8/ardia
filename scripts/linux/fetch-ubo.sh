@@ -3,7 +3,7 @@ set -euo pipefail
 usage='usage: scripts/linux/fetch-ubo.sh
 
 Prepares the uBlock Origin build Ardia ships as its content blocker by running
-packages/ardiacore/scripts/ubo.sh with Linux stand-ins for lockf and shasum,
+crates/ardia-app/resources/ubo.sh with Linux stand-ins for lockf and shasum,
 then prints the prepared extension directory for scripts/linux/package.py
 --content-blocker.'
 case "${1:-}" in
@@ -44,7 +44,8 @@ done
 exec sha256sum "$@"
 SH
 chmod +x "$shims/lockf" "$shims/shasum"
-PATH="$shims:$PATH" "$repo/packages/ardiacore/scripts/ubo.sh" >&2
-ext="$repo/packages/ardiacore/vendor/ubo/ext"
+vendor="${UBO_VENDOR_DIR:-$repo/target/gpui-ubo}"
+PATH="$shims:$PATH" UBO_VENDOR_DIR="$vendor" "$repo/crates/ardia-app/resources/ubo.sh" >&2
+ext="$vendor/ubo/ext"
 [ -f "$ext/manifest.json" ] || { echo "fetch-ubo.sh: no uBlock Origin at $ext" >&2; exit 1; }
 echo "$ext"

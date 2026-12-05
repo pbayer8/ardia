@@ -12,6 +12,9 @@ object PageMediaSessionHub {
         private set
 
     @Volatile
+    var foregroundAllowed: Boolean = false
+
+    @Volatile
     var host: (String) -> String = { "" }
 
     @Volatile
@@ -19,6 +22,9 @@ object PageMediaSessionHub {
 
     @Volatile
     var command: (shown: PageMediaShown, name: String, seconds: Double?) -> Boolean = { _, _, _ -> false }
+
+    @Volatile
+    var checked: (PageMediaShown, String, (Boolean) -> Unit) -> Boolean = { _, _, completed -> completed(false); false }
 
     @Volatile
     var pauseAll: () -> Unit = { }
@@ -93,8 +99,13 @@ object PageMediaSessionHub {
         return command(shown, name, seconds)
     }
 
-    fun pauseEverywhere(shown: PageMediaShown?) {
-        shown?.let { sendFor(it, "pause") }
+    fun stopEverywhere(displayed: PageMediaShown?) {
+        displayed?.takeIf { it == shown() }?.let { checked(it, "cancelSystem") { }; sendFor(it, "pause") }
+        pauseAll()
+    }
+
+    fun pauseEverywhere(displayed: PageMediaShown?) {
+        displayed?.takeIf { it == shown() }?.let { checked(it, "systemPause") { } }
         pauseAll()
     }
 }

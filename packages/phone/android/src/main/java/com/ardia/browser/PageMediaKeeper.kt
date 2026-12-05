@@ -1,7 +1,7 @@
 package com.ardia.browser
 
 class PageMediaKeeper {
-    data class Claim(val playing: Boolean, val hasVideo: Boolean, val startedAt: Long, val pausedAt: Long?, val ended: Boolean = false)
+    data class Claim(val playing: Boolean, val hasVideo: Boolean, val startedAt: Long, val pausedAt: Long?, val ended: Boolean = false, val resumeUntil: Long? = null)
 
     data class Kept(val firm: Set<String>, val whileMemoryAllows: Set<String>, val underPressure: Set<String>) {
         companion object {
@@ -29,7 +29,7 @@ class PageMediaKeeper {
         val frame = heard.frame
         val at = frame?.updatedAt ?: now
         if (heard.publish) {
-            claim(id, frame?.let { Claim(it.report.state == PageMediaState.Playing, it.report.hasVideo, it.startedAt, it.pausedAt, it.report.ended) }, at)
+            claim(id, frame?.let { Claim(it.report.state == PageMediaState.Playing, it.report.hasVideo, it.startedAt, it.pausedAt, it.report.ended, heard.resumeUntil) }, at)
             return true
         }
         if (!heard.renewed) return false
@@ -47,7 +47,7 @@ class PageMediaKeeper {
 
     private fun pausedHoldEnds(claim: Claim): Long? {
         if (!claim.hasVideo || claim.playing) return null
-        return claim.pausedAt?.let { it + holdAfterPause(claim) }
+        return claim.resumeUntil ?: claim.pausedAt?.let { it + holdAfterPause(claim) }
     }
 
     fun forget(id: String) {
@@ -55,6 +55,8 @@ class PageMediaKeeper {
         playAsked.remove(id)
         lingering.remove(id)
     }
+
+    fun controlsHeld(now: Long): Boolean = claims.values.any { (it.claim.resumeUntil ?: Long.MIN_VALUE) > now }
 
     fun visibleHold(now: Long, keepsPlaying: Boolean): String? {
         lingering.entries.removeAll { it.value <= now }
@@ -78,12 +80,14 @@ class PageMediaKeeper {
             .sortedByDescending { it.value.claim.pausedAt ?: 0L }
             .take(PAUSED_SLOTS)
             .map { it.key }
-        return Kept(firm.toSet(), paused.toSet(), firm.take(1).toSet())
+        val controls = claims.entries.filter { (it.value.claim.resumeUntil ?: Long.MIN_VALUE) > now }.sortedByDescending { it.value.claim.pausedAt ?: 0L }.take(PAUSED_SLOTS).map { it.key }
+        return Kept((firm + controls).toSet(), paused.toSet(), (firm.take(1) + controls.take(1)).toSet())
     }
 
     fun parks(id: String, now: Long): Boolean {
         val heard = claims[id]
         if (heard != null && heard.claim.hasVideo && id in kept(now).firm) return true
+        if (heard?.claim?.hasVideo == true && (heard.claim.resumeUntil ?: Long.MIN_VALUE) > now) return true
         return (playAsked[id] ?: Long.MIN_VALUE) > now
     }
 
@@ -97,7 +101,7 @@ class PageMediaKeeper {
 
     fun refreshDue(now: Long): List<String> {
         val firm = kept(now).firm
-        return firm.filter { id -> claims[id]?.let { now - maxOf(it.at, it.askedAt) >= REFRESH_MS } == true }
+        return firm.filter { id -> claims[id]?.let { it.claim.playing && now - maxOf(it.at, it.askedAt) >= REFRESH_MS } == true }
     }
 
     fun refreshed(id: String, now: Long) {
@@ -109,7 +113,7 @@ class PageMediaKeeper {
         val kept = kept(now)
         for ((id, heard) in claims) {
             if (fresh(heard, now)) times += heard.at + CLAIM_LIFETIME_MS
-            if (id in kept.firm) times += maxOf(heard.at, heard.askedAt) + REFRESH_MS
+            if (id in kept.firm && heard.claim.playing) times += maxOf(heard.at, heard.askedAt) + REFRESH_MS
             val pausedAt = heard.claim.pausedAt
             if (id in kept.whileMemoryAllows && pausedAt != null) times += pausedAt + PAUSED_FOR_MS
         }

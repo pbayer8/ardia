@@ -253,7 +253,7 @@ class FlatpakTests(unittest.TestCase):
 
     def test_the_finish_args_give_a_browser_what_it_needs_and_no_more_of_home_than_import_reads(self):
         args = formats.flatpak_manifest(self.SOURCE)['finish-args']
-        for wanted in ('--share=network', '--share=ipc', '--socket=wayland', '--socket=fallback-x11', '--socket=pulseaudio', '--device=all',
+        for wanted in ('--share=network', '--share=ipc', '--socket=wayland', '--socket=x11', '--socket=pulseaudio', '--device=all',
                        '--filesystem=xdg-download', '--talk-name=org.freedesktop.Notifications', '--talk-name=org.freedesktop.secrets'):
             self.assertIn(wanted, args)
         for arg in args:

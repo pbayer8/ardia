@@ -13,7 +13,7 @@ use ardia_state::engines::{
 use ardia_state::model::PageEngine;
 use ardia_state::settings::{EngineMode, SettingsPatch};
 use ardia_state::tabs::FindState;
-use ardia_state::windows::{Toast, ToastKind};
+use ardia_state::windows::ToastKind;
 use ardia_state::{Action, BrowserState, ProfileId, TabId, WindowId};
 use ardia_telemetry::Consent;
 use ardia_ui::host::HostTabView;
@@ -302,9 +302,46 @@ impl AppCoordinator {
             zoom: listed.zoom,
             muted: listed.muted,
             inspectable: true,
+            hidden_until_painted: super::retiring::hides_until_painted(
+                listed.live.peek,
+                super::retiring::retired_of(tab).is_some(),
+            ),
+            backdrop: Some(crate::reconcile::contents_background(
+                state,
+                &listed.window_id,
+                self.system_dark(),
+            )),
             generation,
             sink: self.webkit_sink(generation),
         })
+    }
+
+    pub(crate) fn backdrop_targets(
+        &self,
+        state: &BrowserState,
+        live: &[TabId],
+    ) -> Vec<(TabId, ardia_engine::Rgba)> {
+        let system_dark = self.system_dark();
+        let mut colors = HashMap::new();
+        let held = super::retiring::retired_webkit_tabs_of(self.retiring_owner);
+        let mut seen = HashSet::new();
+        live.iter()
+            .chain(held.iter())
+            .filter(|tab| seen.insert((*tab).clone()))
+            .filter_map(|tab| {
+                let listed = state.tab(tab.as_str())?;
+                let color = *colors.entry(listed.window_id.clone()).or_insert_with(|| {
+                    crate::reconcile::contents_background(state, &listed.window_id, system_dark)
+                });
+                Some((tab.clone(), color))
+            })
+            .collect()
+    }
+
+    fn recolor_backdrops(&self, state: &BrowserState, live: &[TabId]) {
+        for (tab, color) in self.backdrop_targets(state, live) {
+            page::recolor_backdrop(&tab, color);
+        }
     }
 
     pub(crate) fn materialize_webkit(&self, state: &BrowserState, tab: &TabId) -> bool {
@@ -351,6 +388,8 @@ impl AppCoordinator {
     }
 
     pub(crate) fn forget_webkit_page(&self, tab: &TabId) {
+        self.drop_page_requests(tab, true);
+        page::forget_external_asks(tab);
         self.end_upload_arms_for_unbound_tab(tab);
         self.leave_webkit_site(tab);
         self.webkit_services_closed(tab);
@@ -404,6 +443,7 @@ impl AppCoordinator {
             .collect();
         self.webkit_reconsider_sight();
         self.settle_retiring();
+        self.recolor_backdrops(state, &live);
         self.sync_site_data_watch();
         let gone: Vec<TabId> = {
             let bridge = self.bridge.lock();
@@ -433,6 +473,10 @@ impl AppCoordinator {
             book.pending_moves.retain(|tab, _| open(tab));
             book.last_moved.retain(|tab, _| open(tab));
         }
+        page::keep_copied_history(|tab| {
+            state.tab(tab.as_str()).is_some()
+                && tab_engine(state, tab.as_str()) == PageEngine::Webkit
+        });
         self.end_closed_private_sessions(state);
         let shown = webkit_shown_tabs(state);
         for tab in live {
@@ -741,6 +785,7 @@ impl AppCoordinator {
                 if finished_pending {
                     self.finish_webkit_load(&tab);
                 }
+                self.drop_app_link_asks_of_left_document(&tab, true);
                 self.note_document(&tab, PageEngine::Webkit);
                 self.note_document_committed_for_file_arms();
                 crate::control_events::note_webkit_commit(&tab);
@@ -795,6 +840,7 @@ impl AppCoordinator {
                             ..PageUpdate::default()
                         },
                     });
+                    self.wake_lifecycle();
                 }
             }
             WebKitEvent::Fullscreen(on) => {
@@ -1290,7 +1336,9 @@ impl AppCoordinator {
                 if Instant::now() + OPENER_RETRY > until {
                     return OpenerState::Unknown;
                 }
-                let _ = pause(OPENER_RETRY).await;
+                if pause(OPENER_RETRY).await.is_err() {
+                    return OpenerState::Unknown;
+                }
             }
         }
         .boxed_local()
@@ -1674,17 +1722,16 @@ impl AppCoordinator {
             return;
         }
         telemetry::note_engine_mode_video_notice(false);
+        let mut toast = ardia_ui::popovers::toast::toast(
+            chromium_mode_toast(site),
+            ToastKind::Info,
+            Some(OPEN_SETTINGS),
+            ardia_state::store::now_ms(),
+        );
+        toast.icon = Some("play.rectangle".into());
         self.dispatch_quietly(Action::PushToast {
             window: listed.window_id.clone(),
-            toast: Toast {
-                id: 0,
-                kind: ToastKind::Info,
-                message: chromium_mode_toast(site),
-                action: Some(OPEN_SETTINGS.into()),
-                icon: Some("play.rectangle".into()),
-                created_at: ardia_state::Millis::default(),
-                expires_at: None,
-            },
+            toast,
         });
     }
 

@@ -25,6 +25,18 @@ export function takeTabSwitcherRowCloses(): number {
   return taken;
 }
 
+let stepsToUnloaded = 0;
+
+export function noteTabStepToUnloaded(consent?: ConsentToken | null) {
+  countFor(consentOrNow(consent), () => void stepsToUnloaded++);
+}
+
+export function takeTabStepsToUnloaded(): number {
+  const taken = stepsToUnloaded;
+  stepsToUnloaded = 0;
+  return taken;
+}
+
 let menuReleases = 0;
 
 onConsentPeriodChange(() => (menuReleases = 0));

@@ -70,6 +70,12 @@ pub fn run(engine: &Arc<SyncEngine>, action: SyncAction) -> SyncAnswer {
             }
             SyncAnswer::Path(picked)
         }
+        SyncAction::ChooseGoogleDrive { cleanup } => {
+            match engine.choose_google_drive(cleanup, platform::open_url) {
+                Ok(location) => SyncAnswer::Path(Some(location)),
+                Err(error) => SyncAnswer::Failed(error),
+            }
+        }
         SyncAction::SetFolder(path) => {
             engine.set_folder(&path);
             SyncAnswer::Done
@@ -161,6 +167,11 @@ pub fn run(engine: &Arc<SyncEngine>, action: SyncAction) -> SyncAnswer {
             })
             .is_some(),
         ),
+        SyncAction::RevealFolder(path)
+            if ardia_ui::sync_api::google_drive_account(&path).is_some() =>
+        {
+            SyncAnswer::Done
+        }
         SyncAction::RevealFolder(path) => {
             platform::reveal(&path);
             SyncAnswer::Done
@@ -514,17 +525,33 @@ pub mod platform {
 
     use crate::sync_engine::SyncEngine;
 
-    pub fn choose_folder(_engine: &SyncEngine, _current: Option<String>) -> Option<String> {
-        None
+    pub fn choose_folder(engine: &SyncEngine, current: Option<String>) -> Option<String> {
+        pick_folder(engine, current, super::CHOOSE_PROMPT, None)
     }
 
     pub fn pick_folder(
-        _engine: &SyncEngine,
+        engine: &SyncEngine,
         _current: Option<String>,
-        _prompt: &'static str,
+        prompt: &'static str,
         _message: Option<&'static str>,
     ) -> Option<String> {
-        None
+        let host = engine.host();
+        let (id, reply) = host.on_main(crate::sync_engine::host::MAIN_TIMEOUT, move |app| {
+            app.choose_sync_folder(prompt)
+        })??;
+        let started = std::time::Instant::now();
+        loop {
+            match reply.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(folder) => return folder,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if host.quitting() || host.app_shutting_down() || started.elapsed() >= super::PANEL_WAIT
+            {
+                host.post(move |app| app.answer_sync_picker(id, None));
+                return None;
+            }
+        }
     }
 
     pub fn save_panel(_engine: &SyncEngine, _name: &'static str, _text: bool) -> Option<String> {
@@ -543,7 +570,42 @@ pub mod platform {
         false
     }
 
-    pub fn reveal(_path: &str) {}
+    pub fn reveal(path: &str) {
+        let path = Path::new(path);
+        if !path.is_absolute() || !path.is_dir() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut open = std::process::Command::new("/usr/bin/xdg-open");
+            open.arg(path);
+            if let Ok(mut child) = crate::spawn::spawn(&mut open) {
+                let _ = crate::counted::thread_under(
+                    "reveal-folder",
+                    crate::counted::token(),
+                    move || {
+                        let _ = child.wait();
+                    },
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+            unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    path.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                )
+            };
+        }
+    }
 
     pub fn open_url(_url: &str) {}
 

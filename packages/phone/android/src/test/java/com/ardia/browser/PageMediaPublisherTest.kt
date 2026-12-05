@@ -22,11 +22,12 @@ class PageMediaPublisherTest {
         val posted = ArrayList<Triple<Long, String, String>>()
         val claimed = ArrayList<PageMediaIntake.Heard<*>>()
 
-        fun publisher(pageId: String): PageMediaPublisher<String> {
+        fun publisher(pageId: String, keepsPlaying: Boolean = false): PageMediaPublisher<String> {
             val index = publishers.size
             return PageMediaPublisher<String>(
                 pageId = pageId,
                 isPrivate = false,
+                keepsPlaying = { keepsPlaying },
                 clock = { now },
                 wallClock = { now.toDouble() },
                 timers = { timer, at -> if (at == null) due.remove(index to timer) else due[index to timer] = at },
@@ -49,6 +50,134 @@ class PageMediaPublisherTest {
                 now += 1
             }
         }
+    }
+
+    @Test
+    fun theExactReceiptSurvivesADecoyAndConfirmationClearsTheQueuedPendingEventImmediately() {
+        val bench = Bench()
+        val page = bench.publisher("page", keepsPlaying = true)
+        fun heard(body: String, owner: String = "player") = page.heard(PageMediaScript.PREFIX + body, owner, page.currentGeneration)
+        heard("""{"type":"media","token":"frame123","state":"playing","playback":1}""")
+        page.systemCommand("systemPause", 1, "frame123") { }
+        heard("""{"type":"controlAnswer","token":"frame123","request":1,"playback":1,"accepted":true,"receipt":{"state":"paused","playback":1,"systemPause":1,"position":5}}""")
+        assertTrue(bench.emitted.last().second["resumeUntil"] != null)
+        heard("""{"type":"media","token":"decoy123","state":"paused","playback":30}""", "decoy")
+        bench.runUntil(200)
+        assertEquals("frame123", bench.emitted.last().second["frame"])
+        assertEquals(1, bench.emitted.last().second["playback"])
+        val answered = ArrayList<Boolean>()
+        page.systemCommand("systemPlay", 1, "frame123", answered::add)
+        heard("""{"type":"media","token":"frame123","state":"playing","playback":2,"systemPlay":2}""")
+        heard("""{"type":"controlAnswer","token":"frame123","request":2,"playback":1,"accepted":true,"receipt":{"state":"playing","playback":2,"systemPlay":2}}""")
+        assertTrue(answered.isEmpty())
+        assertEquals(true, bench.emitted.last().second["controlPending"])
+        heard("""{"type":"controlConfirmed","token":"frame123","request":2,"playback":1,"accepted":true,"receipt":{"state":"playing","playback":2}}""")
+        assertEquals(listOf(true), answered)
+        assertEquals(false, bench.emitted.last().second["controlPending"])
+        assertEquals("playing", bench.emitted.last().second["state"])
+        bench.runUntil(400)
+        assertEquals(false, bench.emitted.last().second["controlPending"])
+    }
+
+    @Test
+    fun retiringAnOfferFrameRepublishesEvenWhenAnUnrelatedPausedFrameWasAlreadyBest() {
+        for (retire in listOf<(PageMediaPublisher<String>) -> Unit>(
+            { it.forget("player") },
+            { it.heard(PageMediaScript.PREFIX + """{"type":"gone","token":"frame123"}""", "player", it.currentGeneration) },
+            { it.documentChanged() },
+        )) {
+            val bench = Bench()
+            val page = bench.publisher("page", keepsPlaying = true)
+            page.heard(PageMediaScript.PREFIX + """{"type":"media","token":"frame123","state":"playing","playback":1}""", "player", page.currentGeneration)
+            page.systemCommand("systemPause", 1, "frame123") { }
+            page.heard(PageMediaScript.PREFIX + """{"type":"controlAnswer","token":"frame123","request":1,"playback":1,"accepted":true,"receipt":{"state":"paused","playback":1,"systemPause":1}}""", "player", page.currentGeneration)
+            page.heard(PageMediaScript.PREFIX + """{"type":"media","token":"frame123","state":"paused","playback":1,"systemPause":1}""", "player", page.currentGeneration)
+            page.heard(PageMediaScript.PREFIX + """{"type":"media","token":"decoy123","state":"paused","playback":9}""", "decoy", page.currentGeneration)
+            bench.runUntil(200)
+            assertNotNull(bench.emitted.last().second["resumeUntil"])
+            val before = bench.emitted.size
+            retire(page)
+            assertTrue(bench.emitted.size > before)
+            assertNull(bench.emitted.last().second["resumeUntil"])
+        }
+    }
+
+    @Test
+    fun aLateOrBudgetDroppedConfirmationThroughIntakeCancelsTheOriginalRequest() {
+        for (drop in listOf(false, true)) {
+            val bench = Bench()
+            val page = bench.publisher("page", keepsPlaying = true)
+            fun heard(body: String) = page.heard(PageMediaScript.PREFIX + body, "player", page.currentGeneration)
+            heard("""{"type":"media","token":"frame123","state":"playing","playback":1}""")
+            page.systemCommand("systemPause", 1, "frame123") { }
+            heard("""{"type":"controlAnswer","token":"frame123","request":1,"playback":1,"accepted":true,"receipt":{"state":"paused","playback":1,"systemPause":1}}""")
+            val results = ArrayList<Boolean>()
+            page.systemCommand("systemPlay", 1, "frame123", results::add)
+            heard("""{"type":"controlAnswer","token":"frame123","request":2,"playback":1,"accepted":true,"receipt":{"state":"playing","playback":2,"systemPlay":2}}""")
+            val answer = """{"type":"controlConfirmed","token":"frame123","request":2,"playback":1,"accepted":true,"receipt":{"state":"playing","playback":2}}"""
+            if (drop) { repeat(30) { heard("""{"type":"hello","token":"frame123"}""") }; heard(answer) }
+            assertTrue(results.isEmpty())
+            bench.now = PageMediaControl.COMMAND_MILLIS
+            page.fire(PageMediaPublisher.Timer.Control)
+            if (!drop) heard(answer)
+            assertEquals(listOf(false), results)
+            assertTrue(bench.posted.any { it.third.contains("\"name\":\"cancelSystem\"") && it.third.contains("\"request\":2") && it.third.contains("\"stamp\":1") })
+            assertEquals(true, bench.emitted.last().second["controlSuppressed"])
+        }
+    }
+
+    @Test
+    fun atomicFloatingActionsUseElementAndWindowWithoutWaitingForPlaybackReports() {
+        val bench = Bench()
+        val page = bench.publisher("page", keepsPlaying = true)
+        page.heard(PageMediaScript.PREFIX + """{"type":"media","token":"frame123","state":"playing","playback":1,"element":1,"hasVideo":true,"isFullscreen":true}""", "player", page.currentGeneration)
+        for (action in listOf("bind", "pause", "play", "skip", "pause", "defer", "close")) {
+            assertTrue(action, page.floatingCommand("frame123", 1, 1, action, if (action == "skip") 15.0 else null))
+        }
+        val sent = bench.posted.map { org.json.JSONObject(it.third.removePrefix(PageMediaScript.PREFIX)) }.filter { it.optString("name") == "floating" }
+        assertEquals(listOf("bind", "pause", "play", "skip", "pause", "defer", "close"), sent.map { it.getString("action") })
+        assertTrue(sent.all { it.getInt("element") == 1 && it.getInt("scope") == 1 && !it.has("stamp") })
+        assertFalse(page.floatingCommand("frame123", 1, 1, "bind", null))
+        assertTrue(page.floatingCommand("frame123", 1, 2, "bind", null))
+        val before = bench.posted.size
+        assertFalse(page.floatingCommand("frame123", 1, 1, "close", null))
+        assertEquals(before, bench.posted.size)
+    }
+
+    @Test
+    fun aDeferredFloatingCloseRemainsBoundToItsOldFrameAfterAnotherWindowEnters() {
+        val bench = Bench()
+        val page = bench.publisher("page", keepsPlaying = true)
+        for ((owner, token) in listOf("old" to "frame123", "new" to "other123")) page.heard(PageMediaScript.PREFIX + """{"type":"media","token":"$token","state":"playing","playback":1,"element":1}""", owner, page.currentGeneration)
+        assertTrue(page.floatingCommand("frame123", 1, 1, "bind", null))
+        assertTrue(page.floatingCommand("frame123", 1, 1, "defer", null))
+        assertTrue(page.floatingCommand("other123", 1, 2, "bind", null))
+        assertTrue(page.floatingCommand("frame123", 1, 1, "close", null))
+        assertTrue(page.floatingCommand("other123", 1, 2, "pause", null))
+        assertFalse(page.floatingCommand("frame123", 1, 1, "play", null))
+    }
+
+    @Test
+    fun acknowledgedReceiptsRemainTheFrameStateWithoutDependingOnLaterOrdinaryReports() {
+        val bench = Bench()
+        val page = bench.publisher("page", keepsPlaying = true)
+        fun heard(body: String) = page.heard(PageMediaScript.PREFIX + body, "player", page.currentGeneration)
+        heard("""{"type":"media","token":"frame123","state":"playing","playback":1,"plays":1}""")
+        page.transferring()
+        page.systemCommand("systemPause", 1, "frame123") { }
+        heard("""{"type":"controlAnswer","token":"frame123","request":1,"playback":1,"accepted":true,"receipt":{"state":"paused","playback":1,"systemPause":1,"plays":1}}""")
+        page.systemCommand("systemPlay", 1, "frame123") { }
+        heard("""{"type":"controlAnswer","token":"frame123","request":2,"playback":1,"accepted":true,"receipt":{"state":"playing","playback":2,"plays":2}}""")
+        heard("""{"type":"controlConfirmed","token":"frame123","request":2,"playback":1,"accepted":true,"receipt":{"state":"playing","playback":2,"plays":2}}""")
+        bench.now = PageMediaControl.COMMAND_MILLIS
+        page.fire(PageMediaPublisher.Timer.Control)
+        assertEquals("playing", bench.emitted.last().second["state"])
+        assertEquals(2, bench.emitted.last().second["playback"])
+        assertEquals(false, bench.emitted.last().second["controlSuppressed"])
+        heard("""{"type":"media","token":"frame123","state":"playing","playback":2,"plays":2}""")
+        bench.runUntil(3_200)
+        assertEquals("playing", bench.emitted.last().second["state"])
+        assertEquals(false, bench.emitted.last().second["controlSuppressed"])
     }
 
     @Test

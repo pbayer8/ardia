@@ -190,6 +190,23 @@ fn evened(slots: Vec<SplitSlot>) -> Vec<SplitSlot> {
     slots.iter().map(|s| s.with_size(1.0 / n)).collect()
 }
 
+fn shares_of_one(sizes: &[f64]) -> Option<Vec<f64>> {
+    if sizes.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+        return None;
+    }
+    let shares: Vec<f64> = if (sizes.iter().sum::<f64>() - 1.0).abs() <= f64::EPSILON {
+        sizes.to_vec()
+    } else {
+        let peak = sizes.iter().copied().fold(0.0, f64::max);
+        let total: f64 = sizes.iter().map(|s| s / peak).sum();
+        sizes.iter().map(|s| s / peak / total).collect()
+    };
+    shares
+        .iter()
+        .all(|s| s.is_finite() && *s > EPSILON)
+        .then_some(shares)
+}
+
 fn spans(sizes: &[f64]) -> Vec<(f64, f64)> {
     let mut at = 0.0;
     sizes
@@ -487,7 +504,7 @@ impl SplitView {
     }
 
     pub fn normalized(&self) -> SplitView {
-        match self.slots.as_slice() {
+        let mut out = match self.slots.as_slice() {
             [
                 SplitSlot::Stack {
                     stack, stack_sizes, ..
@@ -505,7 +522,26 @@ impl SplitView {
                 ..self.clone()
             },
             _ => self.clone(),
+        };
+        let sizes: Vec<f64> = out.slots.iter().map(SplitSlot::size).collect();
+        out.slots = match shares_of_one(&sizes) {
+            Some(sizes) => out
+                .slots
+                .iter()
+                .zip(sizes)
+                .map(|(slot, size)| slot.with_size(size))
+                .collect(),
+            None => evened(out.slots),
+        };
+        for slot in &mut out.slots {
+            if let SplitSlot::Stack { stack_sizes, .. } = slot {
+                *stack_sizes = match shares_of_one(&stack_sizes[..]).as_deref() {
+                    Some(&[a, b]) => [a, b],
+                    _ => [0.5, 0.5],
+                };
+            }
         }
+        out
     }
 
     pub fn without_panes(&self, gone: &HashSet<TabId>) -> SplitView {

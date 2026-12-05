@@ -104,11 +104,12 @@ import Testing
 
   @Test func remoteSuggestionsAreOffForURLsAndBangsButAskedForPlainQueries() async {
     let recorded = Omnibox(directory: nil, suggestionSession: RecordingURLProtocol.session())
-    _ = await recorded.remoteSuggestions(for: "https://example.com")
-    _ = await recorded.remoteSuggestions(for: "cats !w")
-    #expect(RecordingURLProtocol.requests.isEmpty)
-    _ = await recorded.remoteSuggestions(for: "cats")
-    #expect(RecordingURLProtocol.requests.count == 1)
+    let token = "cats\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+    _ = await recorded.remoteSuggestions(for: "https://example.com/\(token)")
+    _ = await recorded.remoteSuggestions(for: "\(token) !w")
+    #expect(RecordingURLProtocol.requests(mentioning: token).isEmpty)
+    _ = await recorded.remoteSuggestions(for: token)
+    #expect(RecordingURLProtocol.requests(mentioning: token).count == 1)
   }
 
   @Test func suggestionRequestsKeepNoCookiesOrCache() {
@@ -132,7 +133,9 @@ import Testing
 final class RecordingURLProtocol: URLProtocol {
   private static let recorded = Mutex<[URLRequest]>([])
 
-  static var requests: [URLRequest] { recorded.withLock { $0 } }
+  static func requests(mentioning token: String) -> [URLRequest] {
+    recorded.withLock { $0 }.filter { $0.url?.absoluteString.contains(token) == true }
+  }
 
   static func session() -> URLSession {
     let configuration = URLSessionConfiguration.ephemeral

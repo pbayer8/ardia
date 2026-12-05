@@ -9,22 +9,7 @@ pub const HIDDEN_FRAME_PACE: Duration = Duration::from_millis(16);
 
 #[cfg(target_os = "macos")]
 pub fn request_frame(window: &mut Window) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return;
-    };
-    let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
-    unsafe {
-        let layer: *mut AnyObject = msg_send![view, layer];
-        if let Some(layer) = layer.as_ref() {
-            let _: () = msg_send![layer, setNeedsDisplay];
-        }
-    }
+    window.draw_this_turn();
 }
 
 #[cfg(not(target_os = "macos"))]

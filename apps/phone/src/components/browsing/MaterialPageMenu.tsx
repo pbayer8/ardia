@@ -1,6 +1,6 @@
 import { Children, type ReactNode } from "react";
 import { ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
-import { Pressable } from "react-native-gesture-handler";
+import { GesturePressable as Pressable } from "../ui/GesturePressable";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { withAlpha } from "../../lib/color";
 import { copy } from "../../lib/platformCopy";
@@ -27,7 +27,7 @@ import {
   summarizeCurrentPage,
 } from "../../state/page/actions";
 import { menuSwitchHint, type MenuModel, type MenuSwitch } from "../../state/page/pageMenu";
-import { useMenuTitle, useTitleFeedback } from "../../state/page/hooks";
+import { useTitleFeedback } from "../../state/page/hooks";
 import type { MenuPage } from "../../state/page/store";
 import { useIsPinned, useSendTargets } from "../../state/sync/hooks";
 import { syncOffered } from "../../state/sync/offer";
@@ -35,13 +35,15 @@ import { useTab } from "../../state/tabs/hooks";
 import { usePageSummariesEnabled } from "../../state/pageSummary/enabled";
 import { MaterialSettingsSheetSurface } from "../settings/MaterialSettingsKit";
 import { ThisSiteSections } from "../settings/ThisSite";
-import { Favicon, iconRoles, MaterialIconButton, Symbol, Toggle, type MenuItem, type SymbolName } from "../ui";
+import { Favicon, iconRoles, MaterialIconButton, space, Symbol, Toggle, type MenuItem, type SymbolName } from "../ui";
 import { MATERIAL_STATE } from "../ui/materialRoles";
 import { useMaterialRipple } from "../ui/MaterialSurfaces";
 import { useMaterialTheme } from "../ui/materialTheme";
 import { MATERIAL_SEGMENT_GAP, materialDuration, materialSegmentCorners, materialShape, materialSize, materialType } from "../ui/materialTokens";
 import { MenuTrigger } from "../ui/MenuTrigger";
 import { barAddress } from "./FloatingBar";
+import { AddressButton, useMenuAddress } from "./pageMenuAddress";
+import { pageMenuCards } from "./pageMenuTokens";
 
 const TONAL_BUTTON_HEIGHT = 40;
 const SEND_MENU_WIDTH = 250;
@@ -143,22 +145,31 @@ function MenuHeader({ tabId, model }: { tabId: string; model: MenuModel }) {
   const { scheme } = useMaterialTheme();
   const ripple = useMaterialRipple();
   const tab = useTab(tabId);
-  const title = useMenuTitle(tabId);
+  const title = useMenuAddress(tabId);
   const feedback = useTitleFeedback();
   const shown = feedback ?? title;
   const address = tab ? barAddress(tab) : null;
   return (
     <View testID="materialPageMenuHeader">
-      <Pressable testID="pageMenuTitle" accessibilityRole="button" accessibilityLabel={shown} accessibilityHint="Edits the search" android_ripple={ripple} onPress={editPageQuery} style={styles.titleRow}>
-        {address?.pageUrl && !address.isPrivate ? (
+      <AddressButton
+        testID="pageMenuTitle"
+        label={shown}
+        hint="Edits the search"
+        ripple={ripple}
+        onPress={editPageQuery}
+        style={styles.titleRow}
+        lineHeight={materialType.bodyMedium.lineHeight}
+        lines={pageMenuCards.addressLines}
+        leading={address?.pageUrl && !address.isPrivate ? (
           <Favicon iconUrl={address.iconUrl} pageUrl={address.pageUrl} size={materialSize.icon} />
         ) : (
           <Symbol name={address?.isPrivate ? "eyes" : "magnifyingglass"} size={materialSize.icon} color={scheme.onSurfaceVariant} />
         )}
-        <Animated.Text key={shown} entering={TITLE_IN} exiting={TITLE_OUT} numberOfLines={1} style={[materialType.titleMedium, styles.flex, { color: feedback ? scheme.primary : scheme.onSurface }]}>
+      >
+        <Animated.Text key={shown} entering={TITLE_IN} exiting={TITLE_OUT} numberOfLines={feedback ? 1 : undefined} style={[feedback ? materialType.titleMedium : materialType.bodyMedium, { color: feedback ? scheme.primary : scheme.onSurface }]}>
           {shown}
         </Animated.Text>
-      </Pressable>
+      </AddressButton>
       <View testID="materialPageMenuNav" style={styles.nav}>
         <IconButton icon="chevronLeft" label="Back" enabled={model.back} onPress={menuBack} />
         <IconButton icon="chevronRight" label="Forward" enabled={model.forward} onPress={menuForward} />
@@ -307,7 +318,7 @@ const styles = StyleSheet.create({
   group: { gap: MATERIAL_SEGMENT_GAP },
   segment: { overflow: "hidden" },
   flex: { flex: 1, minWidth: 0 },
-  titleRow: { flexDirection: "row", alignItems: "center", gap: 16, minHeight: materialSize.listItemOneLine, paddingHorizontal: 24 },
+  titleRow: { flexDirection: "row", alignItems: "center", gap: 16, minHeight: materialSize.listItemOneLine, paddingHorizontal: 24, paddingVertical: space.s },
   nav: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingHorizontal: 12, minHeight: materialSize.touchTarget + 8 },
   actions: { flexDirection: "row", gap: 8, paddingHorizontal: 16, paddingVertical: 8 },
   tonal: { flexGrow: 1, flexShrink: 1, height: TONAL_BUTTON_HEIGHT, borderRadius: materialShape.full, overflow: "hidden", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 10 },

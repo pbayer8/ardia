@@ -19,6 +19,10 @@ data class PageMediaSessionItem(
     val playback: Int = 0,
     val frame: String = "",
     val bare: Boolean = false,
+    val resumeUntil: Long? = null,
+    val controlUntil: Long? = null,
+    val controlPending: Boolean = false,
+    val controlSuppressed: Boolean = false,
 )
 
 class PageMediaNowPlaying {
@@ -67,6 +71,10 @@ class PageMediaNowPlaying {
             ended = payload["ended"] == true,
             playback = (payload["playback"] as? Number)?.toInt()?.takeIf { it > 0 } ?: 0,
             frame = payload["frame"] as? String ?: "",
+            resumeUntil = (payload["resumeUntil"] as? Number)?.toLong(),
+            controlUntil = (payload["controlUntil"] as? Number)?.toLong(),
+            controlPending = payload["controlPending"] == true,
+            controlSuppressed = payload["controlSuppressed"] == true,
         )
     }
 }
@@ -84,6 +92,7 @@ data class PageMediaSessionView(
     val speed: Float = 1f,
     val moving: Boolean = false,
     val bare: Boolean = false,
+    val canResume: Boolean = false,
 ) {
     companion object {
         const val INCOGNITO_TITLE = "Playing in Incognito"
@@ -95,12 +104,12 @@ data class PageMediaSessionView(
             val position = (item.positionMs + moved).let { at -> item.durationMs?.let { at.coerceAtMost(it) } ?: at }
             val skip = (PageMediaFrames.skipSeconds(skipSeconds.toDouble()) ?: PageMediaFrames.SKIP_CHOICES[1]) * 1000L
             if (item.isPrivate) {
-                return PageMediaSessionView(INCOGNITO_TITLE, null, null, item.durationMs, position, item.playing, skip, item.canPrevious, item.canNext, speed, moving, item.bare)
+                return PageMediaSessionView(INCOGNITO_TITLE, null, null, item.durationMs, position, item.playing, skip, item.canPrevious, item.canNext, speed, moving, item.bare, item.resumeUntil != null)
             }
             val site = host(item.pageId)
             val title = item.title.ifEmpty { pageTitle(item.pageId) }.ifEmpty { site }
             val artist = item.artist.ifEmpty { site }.takeIf { it.isNotEmpty() && it != title }
-            return PageMediaSessionView(title, artist, item.artworkUrl, item.durationMs, position, item.playing, skip, item.canPrevious, item.canNext, speed, moving, item.bare)
+            return PageMediaSessionView(title, artist, item.artworkUrl, item.durationMs, position, item.playing, skip, item.canPrevious, item.canNext, speed, moving, item.bare, item.resumeUntil != null)
         }
     }
 }

@@ -17,7 +17,7 @@ struct TalkToMeSections: View {
         downloadRow
       }
     } footer: {
-      Text(footer)
+      Text(TalkToMeCopy.footer(isOn: talk.isOn, download: talk.download))
     }
     .onAppear { talk.refresh() }
 
@@ -43,7 +43,7 @@ struct TalkToMeSections: View {
 
       Section {
         if case .ready(let bytes?) = talk.download {
-          LabeledContent("Voice Download", value: TalkToMe.size(bytes))
+          LabeledContent("Voice Download", value: TalkToMeCopy.size(bytes))
         }
         Button("Remove Voice Download", role: .destructive) { confirmsRemoval = true }
       }
@@ -53,17 +53,6 @@ struct TalkToMeSections: View {
         Text("Talk to Me turns off. You can download the voice again any time.")
       }
     }
-  }
-
-  private var footer: String {
-    var parts = [String(localized: "When an answer is done, the bar at its end plays it out loud, or hold your iPhone to your ear to listen. Phonon, an on-device voice, speaks it on this iPhone, and nothing you hear leaves it.")]
-    if case .absent(let bytes?) = talk.download, !talk.isOn {
-      parts.append(String(localized: "Turning it on downloads the voice (\(TalkToMe.size(bytes)))."))
-    } else if !talk.isOn {
-      parts.append(String(localized: "Turning it on downloads the voice."))
-    }
-    parts.append(String(localized: "English only for now: answers in other languages aren’t read aloud."))
-    return parts.joined(separator: " ")
   }
 
   @ViewBuilder
@@ -77,7 +66,7 @@ struct TalkToMeSections: View {
       }
       .accessibilityElement(children: .combine)
     case .absent(let bytes):
-      Button(bytes.map { String(localized: "Download Voice (\(TalkToMe.size($0)))") } ?? String(localized: "Download Voice")) {
+      Button(bytes.map { String(localized: "Download Voice (\(TalkToMeCopy.size($0)))") } ?? String(localized: "Download Voice")) {
         talk.startDownload()
       }
     case .downloading(let fraction):

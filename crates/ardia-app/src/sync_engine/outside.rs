@@ -22,6 +22,7 @@ pub struct EngineOutside {
     key_store: Arc<dyn KeyStore>,
     keys: Arc<KeyState>,
     ubiquity: Arc<dyn Ubiquity>,
+    data_dir: PathBuf,
     active: Mutex<Active>,
 }
 
@@ -36,12 +37,14 @@ impl EngineOutside {
         key_store: Arc<dyn KeyStore>,
         keys: Arc<KeyState>,
         ubiquity: Arc<dyn Ubiquity>,
+        data_dir: &Path,
     ) -> EngineOutside {
         EngineOutside {
             host,
             key_store,
             keys,
             ubiquity,
+            data_dir: data_dir.to_path_buf(),
             active: Mutex::new(Active::default()),
         }
     }
@@ -87,6 +90,25 @@ impl EngineOutside {
             log::warn!("[sync] the sync data can't be deleted without its key, so it stays");
             return EffectOutcome::Done;
         };
+        if let Some(account) = ardia_ui::sync_api::google_drive_account(folder) {
+            let is_current = self.active.lock().folder.as_deref() == Some(Path::new(folder));
+            if is_current {
+                let Some(active) = self.keys.keys() else {
+                    return EffectOutcome::Later;
+                };
+                if active.chain_tag() == keys.chain_tag() {
+                    return EffectOutcome::Done;
+                }
+            }
+            let session = super::drive::Credentials::for_directory(&self.data_dir, account);
+            return match Vault::google_drive(keys, session).delete_chain() {
+                Ok(()) => EffectOutcome::Done,
+                Err(problem) => {
+                    log::warn!("[sync] deleting Google Drive sync data is pending: {problem}");
+                    EffectOutcome::Later
+                }
+            };
+        }
         let vault = Vault::new(Path::new(folder), keys, self.ubiquity.clone());
         let Some(in_use) = self.in_use(Path::new(folder), &vault.chain_path()) else {
             return EffectOutcome::Later;
@@ -158,6 +180,23 @@ impl Outside for EngineOutside {
                 profile, details, ..
             } => self.create_profile(profile, details),
             Effect::DeleteChain { folder, device } => self.delete_chain(folder, device),
+            Effect::ForgetDrive { account } => {
+                let in_use = self
+                    .active
+                    .lock()
+                    .folder
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .and_then(ardia_ui::sync_api::google_drive_account)
+                    == Some(account.as_str());
+                if in_use
+                    || super::drive::Credentials::for_directory(&self.data_dir, account).forget()
+                {
+                    EffectOutcome::Done
+                } else {
+                    EffectOutcome::Later
+                }
+            }
             Effect::ForgetKey { device } => self.forget_key(device),
         }
     }

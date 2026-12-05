@@ -35,13 +35,13 @@ export function syncRowSubtitle(status: SyncStatus): StatusLine {
     case "stalled":
       return { text: status.statusText, isWarning: true };
     default:
-      return { text: isSyncOff(status) ? "Every tab, anywhere." : status.statusText, isWarning: false };
+      return { text: isSyncOff(status) ? "Every tab, anywhere." : status.statusText, isWarning: status.hasOversized === true };
   }
 }
 
 export function syncHeroSubtitle(status: SyncStatus): StatusLine {
   if (isSyncOff(status)) return { text: copy().syncHero, isWarning: false };
-  return { text: status.statusText, isWarning: status.attention !== "none" };
+  return { text: status.statusText, isWarning: status.attention !== "none" || status.hasOversized === true };
 }
 
 export const bannerNeedsAction = (phase: SyncPhase) => phase === "needsFolderAccess" || phase === "locked" || phase === "reset";
@@ -67,6 +67,7 @@ export function connectMessage(result: ConnectResult): string | null {
     case "cancelled":
       return null;
     case "invalidPhrase":
+    case "driveUnavailable":
       return result.problem;
     case "mismatch":
       return "This recovery phrase doesn’t match the synced data in this folder. Check the phrase, or choose the folder your other devices sync to.";
@@ -244,8 +245,8 @@ export function pinAnnouncement(outcome: PinOutcome, inPageMenu: boolean, copy: 
   return { where: "toast", text: outcome === "pinned" ? PINNED_TOAST : copy.alreadyPinnedToast, icon: "star" };
 }
 
-export function syncNowFeedback(phase: SyncPhase): "success" | "error" | null {
-  if (phase === "updated") return "success";
+export function syncNowFeedback(phase: SyncPhase, hasOversized = false): "success" | "error" | null {
+  if (phase === "updated") return hasOversized ? "error" : "success";
   if (phase === "stalled" || phase === "offline" || phase === "needsFolderAccess" || phase === "locked" || phase === "reset") return "error";
   return null;
 }

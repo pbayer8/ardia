@@ -379,21 +379,24 @@ pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
             if t.id == a || t.id == b {
                 continue;
             }
-            let Some(opener) = t.opener_id.as_ref() else {
+            let swapped = |id: &TabId| {
+                if holder_side(&t.window_id, &t.profile_id) && *id == a {
+                    Some(b.clone())
+                } else if copy_side(&t.window_id, &t.profile_id) && *id == b {
+                    Some(a.clone())
+                } else {
+                    None
+                }
+            };
+            let opener = t.opener_id.as_ref().and_then(swapped);
+            let close_return_to = t.close_return_to.as_ref().and_then(swapped);
+            if opener.is_none() && close_return_to.is_none() {
                 continue;
-            };
-            let swapped = if holder_side(&t.window_id, &t.profile_id) && *opener == a {
-                Some(b.clone())
-            } else if copy_side(&t.window_id, &t.profile_id) && *opener == b {
-                Some(a.clone())
-            } else {
-                None
-            };
-            if let Some(opener) = swapped {
-                let mut edited = (**t).clone();
-                edited.opener_id = Some(opener);
-                tabs.insert(t.id.clone(), Arc::new(edited));
             }
+            let mut edited = (**t).clone();
+            edited.opener_id = opener.or(edited.opener_id);
+            edited.close_return_to = close_return_to.or(edited.close_return_to);
+            tabs.insert(t.id.clone(), Arc::new(edited));
         }
     }
     let mut groups = None;

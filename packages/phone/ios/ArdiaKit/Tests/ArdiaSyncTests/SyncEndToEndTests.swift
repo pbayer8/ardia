@@ -8,30 +8,31 @@ import Testing
   static let profile = "personal000000000000000000"
   static let scope = "p:\(profile)"
 
-  func seededMac(_ sandbox: Sandbox, entropy: Data) throws -> FakeMac {
-    let mac = try FakeMac(folder: sandbox.folder, entropy: entropy)
-    try mac.put("app", "dev:\(mac.device)", #"{"n":"MacBook Pro"}"#)
-    try mac.put("app", "prof:\(Self.profile)", #"{"n":"Personal","c":"blue","i":null,"d":true}"#)
-    try mac.put("app", "set:searchEngine", #"{"v":"duckduckgo"}"#)
-    try mac.put("app", "set:interfaceStyle", #"{"v":"classic"}"#)
-    try mac.put("app", "set:appearance", #"{"v":"dark"}"#)
-    try mac.put(Self.scope, "tabs:\(mac.device)", #"{"n":"MacBook Pro","tabs":[{"u":"https://news.example/","t":"News"},{"u":"https://mail.example/","t":"Mail"}]}"#)
-    try mac.put(Self.scope, "pin:t:tile", #"{"g":null,"u":"https://calendar.example/","t":null,"i":null,"ti":"Calendar","pos":"1"}"#)
-    try mac.put(Self.scope, "pin:t:row", #"{"g":null,"u":"https://notes.example/","t":"Notes","i":null,"ti":"Notes page","pos":"2"}"#)
-    try mac.put(Self.scope, "pinrow:row", "1")
-    try mac.put(Self.scope, "pin:g:group", #"{"n":"Trip","i":null,"c":"orange","pos":"3"}"#)
-    try mac.put(Self.scope, "pin:t:member", #"{"g":"group","u":"https://flights.example/","t":null,"i":null,"ti":"Flights","pos":"1"}"#)
-    try mac.put(Self.scope, "bm:folder", #"{"k":"f","p":"bar","t":"Reading","a":1,"pos":"1"}"#)
-    try mac.put(Self.scope, "bm:docs", #"{"k":"u","p":"folder","t":"Docs","u":"https://docs.example/","a":2,"pos":"1"}"#)
-    try mac.put(Self.scope, "pw:https://bank.example\nluke", #"{"o":"https://bank.example","u":"luke","p":"hunter2"}"#)
+  func seededMac(_ sandbox: Sandbox, entropy: Data) async throws -> FakeMac {
+    let mac = try await FakeMac(folder: sandbox.folder, entropy: entropy)
+    try await mac.put("app", "dev:\(mac.device)", #"{"n":"MacBook Pro"}"#)
+    try await mac.put("app", "prof:\(Self.profile)", #"{"n":"Personal","c":"blue","i":null,"d":true}"#)
+    try await mac.put("app", "set:searchEngine", #"{"v":"duckduckgo"}"#)
+    try await mac.put("app", "set:interfaceStyle", #"{"v":"classic"}"#)
+    try await mac.put("app", "set:appearance", #"{"v":"dark"}"#)
+    try await mac.put(Self.scope, "tabs:\(mac.device)", #"{"n":"MacBook Pro","tabs":[{"u":"https://news.example/","t":"News"},{"u":"https://mail.example/","t":"Mail"}]}"#)
+    try await mac.put(Self.scope, "pin:t:tile", #"{"g":null,"u":"https://calendar.example/","t":null,"i":null,"ti":"Calendar","pos":"1"}"#)
+    try await mac.put(Self.scope, "pin:t:row", #"{"g":null,"u":"https://notes.example/","t":"Notes","i":null,"ti":"Notes page","pos":"2"}"#)
+    try await mac.put(Self.scope, "pinrow:row", "1")
+    try await mac.put(Self.scope, "pin:g:group", #"{"n":"Trip","i":null,"c":"orange","pos":"3"}"#)
+    try await mac.put(Self.scope, "pin:t:member", #"{"g":"group","u":"https://flights.example/","t":null,"i":null,"ti":"Flights","pos":"1"}"#)
+    try await mac.put(Self.scope, "bm:folder", #"{"k":"f","p":"bar","t":"Reading","a":1,"pos":"1"}"#)
+    try await mac.put(Self.scope, "bm:docs", #"{"k":"u","p":"folder","t":"Docs","u":"https://docs.example/","a":2,"pos":"1"}"#)
+    try await mac.put(Self.scope, "pw:https://bank.example\nluke", #"{"o":"https://bank.example","u":"luke","p":"hunter2"}"#)
     let visit = Date.now.addingTimeInterval(-3600).millisecondsSince1970
-    try mac.put(Self.scope, "h:https://read.example/", #"{"t":"Reading","n":1,"vt":[\#(Int(visit))]}"#)
-    try mac.sync(["app", Self.scope])
+    try await mac.put(Self.scope, "h:https://read.example/", #"{"t":"Reading","n":1,"vt":[\#(Int(visit))]}"#)
+    try await mac.sync(["app", Self.scope])
     return mac
   }
 
   func service(_ sandbox: Sandbox, source: FakeSource) -> SyncService {
     let service = SyncService(directory: sandbox.state, keyStore: FileKeyStore(directory: sandbox.keys))
+    service.withoutWallClockDeadline()
     service.source = source
     return service
   }
@@ -40,7 +41,7 @@ import Testing
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let entropy = RecoveryPhrase.generateEntropy()
-    _ = try seededMac(sandbox, entropy: entropy)
+    _ = try await seededMac(sandbox, entropy: entropy)
     let words = RecoveryPhrase.words(for: entropy)
     let folderBefore = sandbox.contents(sandbox.folder)
     let source = FakeSource()
@@ -73,7 +74,7 @@ import Testing
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let entropy = RecoveryPhrase.generateEntropy()
-    let mac = try seededMac(sandbox, entropy: entropy)
+    let mac = try await seededMac(sandbox, entropy: entropy)
     let source = FakeSource()
     source.savesReceived = false
     let service = service(sandbox, source: source)
@@ -81,28 +82,28 @@ import Testing
     await service.syncNow()
     let me = try #require(service.snapshot.devices.first { $0.isCurrent })
     let key = "send:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-    try mac.put(Self.scope, key, #"{"u":"https://sent.example/","t":"Sent","to":"\#(me.id)","from":"\#(mac.device)","at":\#(Int(Date.now.millisecondsSince1970))}"#)
-    try mac.sync([Self.scope])
+    try await mac.put(Self.scope, key, #"{"u":"https://sent.example/","t":"Sent","to":"\#(me.id)","from":"\#(mac.device)","at":\#(Int(Date.now.millisecondsSince1970))}"#)
+    try await mac.sync([Self.scope])
     await service.syncNow()
     await service.syncNow()
     #expect(source.received.map(\.url).contains("https://sent.example/"))
-    try mac.sync([Self.scope])
-    #expect(try mac.store(Self.scope)[key] != nil)
+    try await mac.sync([Self.scope])
+    #expect(try await mac.store(Self.scope)[key] != nil)
 
     source.savesReceived = true
     source.received = []
     await service.syncNow()
     await service.syncNow()
     #expect(source.received.map(\.url) == ["https://sent.example/"])
-    try mac.sync([Self.scope])
-    #expect(try mac.store(Self.scope)[key] == nil)
+    try await mac.sync([Self.scope])
+    #expect(try await mac.store(Self.scope)[key] == nil)
   }
 
   @Test func theIPhoneJoinsSeesTheMacAndTheMacSeesTheIPhone() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let entropy = RecoveryPhrase.generateEntropy()
-    let mac = try seededMac(sandbox, entropy: entropy)
+    let mac = try await seededMac(sandbox, entropy: entropy)
     let source = FakeSource()
     source.tabs = [LocalTabRecord(url: "https://phone.example/", title: "On the phone", lastActive: .now, profileSyncId: nil)]
     let service = service(sandbox, source: source)
@@ -128,29 +129,29 @@ import Testing
     #expect(me.kind == .phone)
     #expect(service.devicesThatReceiveTabs.isEmpty)
 
-    try mac.sync(["app", Self.scope])
-    #expect((try mac.store("app")["dev:\(me.id)"] as? [String: Any])?["k"] as? String == "phone")
-    let tabs = try #require(try mac.store(Self.scope)["tabs:\(me.id)"] as? [String: Any])
+    try await mac.sync(["app", Self.scope])
+    #expect((try await mac.store("app")["dev:\(me.id)"] as? [String: Any])?["k"] as? String == "phone")
+    let tabs = try #require(try await mac.store(Self.scope)["tabs:\(me.id)"] as? [String: Any])
     #expect((tabs["tabs"] as? [[String: String]])?.map { $0["u"] } == ["https://phone.example/"])
 
-    try mac.put(Self.scope, "send:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", #"{"u":"https://sent.example/","t":"Sent","to":"\#(me.id)","from":"\#(mac.device)","at":\#(Int(Date.now.millisecondsSince1970))}"#)
-    try mac.sync([Self.scope])
+    try await mac.put(Self.scope, "send:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", #"{"u":"https://sent.example/","t":"Sent","to":"\#(me.id)","from":"\#(mac.device)","at":\#(Int(Date.now.millisecondsSince1970))}"#)
+    try await mac.sync([Self.scope])
     await service.syncNow()
     await service.syncNow()
     #expect(source.received.map(\.url) == ["https://sent.example/"])
     #expect(source.received.first?.fromDevice == "MacBook Pro")
-    try mac.sync([Self.scope])
-    #expect(try mac.store(Self.scope)["send:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"] == nil)
+    try await mac.sync([Self.scope])
+    #expect(try await mac.store(Self.scope)["send:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"] == nil)
 
-    try mac.put("app", "dev:\(mac.device)", #"{"n":"MacBook Pro","k":"mac","f":["send"]}"#)
-    try mac.sync(["app"])
+    try await mac.put("app", "dev:\(mac.device)", #"{"n":"MacBook Pro","k":"mac","f":["send"]}"#)
+    try await mac.sync(["app"])
     await service.syncNow()
     let target = try #require(service.devicesThatReceiveTabs.first)
     let shareKey = UUID()
     #expect(await service.send(url: URL(string: "https://to-mac.example/")!, title: "To Mac", to: target, key: shareKey))
     await service.syncNow()
-    try mac.sync([Self.scope])
-    let sendRecords = try mac.store(Self.scope).filter { $0.key.hasPrefix("send:") }
+    try await mac.sync([Self.scope])
+    let sendRecords = try await mac.store(Self.scope).filter { $0.key.hasPrefix("send:") }
     #expect(sendRecords.map(\.key) == ["send:\(shareKey.uuidString.lowercased())"])
     let sent = sendRecords.compactMap { $0.value as? [String: Any] }
     #expect(sent.map { $0["u"] as? String } == ["https://to-mac.example/"])
@@ -159,18 +160,18 @@ import Testing
     await service.stopSyncing()
     #expect(service.phase == .off)
     #expect(sandbox.contents(sandbox.keys).isEmpty)
-    try mac.sync(["app", Self.scope])
-    #expect(try mac.store("app")["dev:\(me.id)"] == nil)
-    #expect(try mac.store(Self.scope)["tabs:\(me.id)"] == nil)
-    #expect(try mac.store(Self.scope)["bm:docs"] != nil)
-    #expect(try mac.store(Self.scope)["pw:https://bank.example\nluke"] != nil)
+    try await mac.sync(["app", Self.scope])
+    #expect(try await mac.store("app")["dev:\(me.id)"] == nil)
+    #expect(try await mac.store(Self.scope)["tabs:\(me.id)"] == nil)
+    #expect(try await mac.store(Self.scope)["bm:docs"] != nil)
+    #expect(try await mac.store(Self.scope)["pw:https://bank.example\nluke"] != nil)
   }
 
   @Test func damagedAndHalfWrittenFilesAreNotApplied() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let entropy = RecoveryPhrase.generateEntropy()
-    let mac = try seededMac(sandbox, entropy: entropy)
+    let mac = try await seededMac(sandbox, entropy: entropy)
     let source = FakeSource()
     let service = service(sandbox, source: source)
     #expect(await service.connect(phrase: RecoveryPhrase.words(for: entropy).joined(separator: " "), folder: sandbox.folder) == .connected)
@@ -178,8 +179,8 @@ import Testing
 
     let scopeFolder = mac.scopeFolder(Self.scope)
     let before = Set(sandbox.contents(scopeFolder))
-    try mac.put(Self.scope, "bm:late", #"{"k":"u","p":"other","t":"Late","u":"https://late.example/","a":3,"pos":"5"}"#)
-    try mac.sync([Self.scope])
+    try await mac.put(Self.scope, "bm:late", #"{"k":"u","p":"other","t":"Late","u":"https://late.example/","a":3,"pos":"5"}"#)
+    try await mac.sync([Self.scope])
     let added = try #require(Set(sandbox.contents(scopeFolder)).subtracting(before).first)
     let file = scopeFolder.appendingPathComponent(added)
     let whole = try Data(contentsOf: file)
@@ -200,7 +201,7 @@ import Testing
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let entropy = RecoveryPhrase.generateEntropy()
-    let mac = try seededMac(sandbox, entropy: entropy)
+    let mac = try await seededMac(sandbox, entropy: entropy)
     let source = FakeSource()
     source.tabs = [LocalTabRecord(url: "https://one.example/", title: "One", lastActive: .now, profileSyncId: nil)]
     let first = service(sandbox, source: source)

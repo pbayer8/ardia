@@ -127,7 +127,9 @@ export const createPeekSlice: StateCreator<BrowserState, [], [], PeekSlice> = (s
     s = { ...s, peeks: without(s.peeks, [peek.sourceId]) };
     if (activate) s = forgetOpeners(s, windowId, tab.profileId);
     const loaded = hasNavigatedPage(tab);
-    const moved = { ...tab, openerId: s.tabs[peek.sourceId] ? peek.sourceId : null, page: loaded ? renavigated(tab, navigationTo(tab.url)) : tab.page, lastActiveAt: Date.now() };
+    const shown = s.windows[windowId]!.activeTabIds[tab.profileId];
+    const closeReturnTo = activate && shown && s.tabs[shown]?.pin?.as === "tile" ? shown : undefined;
+    const moved = { ...tab, closeReturnTo, openerId: s.tabs[peek.sourceId] ? peek.sourceId : null, page: loaded ? renavigated(tab, navigationTo(tab.url)) : tab.page, lastActiveAt: Date.now() };
     if (moved.openerId) moved.linkOpenerId = peek.sourceId;
     const tabs = withEntry(s.tabs, tab.id, moved);
     const w = s.windows[windowId]!;

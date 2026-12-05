@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 thread_local! {
     static STEPPED: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    static STEPPED_FROM_MS: Cell<i64> = const { Cell::new(0) };
     static STILL: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -22,11 +23,22 @@ pub fn now() -> Instant {
     })
 }
 
+pub fn now_ms() -> i64 {
+    STEPPED.with(|stepped| {
+        stepped
+            .get()
+            .map_or_else(ardia_state::store::now_ms, |(_, ahead)| {
+                STEPPED_FROM_MS.with(Cell::get) + ahead.as_millis() as i64
+            })
+    })
+}
+
 pub fn since(at: Instant) -> Duration {
     now().saturating_duration_since(at)
 }
 
 pub fn step_by_hand() {
+    STEPPED_FROM_MS.with(|from| from.set(ardia_state::store::now_ms()));
     STEPPED.with(|stepped| stepped.set(Some((Instant::now(), Duration::ZERO))));
 }
 

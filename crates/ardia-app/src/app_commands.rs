@@ -928,7 +928,7 @@ pub mod native {
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSAttributedString, NSMutableAttributedString, NSString};
 
     pub const NORMAL_LEVEL: isize = 0;
     pub const FLOATING_LEVEL: isize = 3;
@@ -982,43 +982,89 @@ pub mod native {
         NSString::from_str(text)
     }
 
-    pub fn show_about() {
-        let version = crate::cli::current_app_version();
+    pub fn about_credits(version: &str) -> Option<Retained<NSMutableAttributedString>> {
+        use objc2::AnyThread;
+        use objc2_app_kit::NSTextAlignment;
         unsafe {
             let small: f64 = msg_send![objc2::class!(NSFont), smallSystemFontSize];
             let font: *mut AnyObject = msg_send![objc2::class!(NSFont), systemFontOfSize: small];
             let color: *mut AnyObject = msg_send![objc2::class!(NSColor), secondaryLabelColor];
-            let centered: *mut AnyObject = msg_send![objc2::class!(NSMutableParagraphStyle), new];
-            let _: () = msg_send![centered, setAlignment: 2isize];
-            let plain: *mut AnyObject = msg_send![objc2::class!(NSMutableDictionary), new];
-            let _: () = msg_send![plain, setObject: font, forKey: &*ns("NSFont")];
-            let _: () = msg_send![plain, setObject: color, forKey: &*ns("NSColor")];
-            let _: () = msg_send![plain, setObject: centered, forKey: &*ns("NSParagraphStyle")];
-            let credits: *mut AnyObject =
-                msg_send![objc2::class!(NSMutableAttributedString), alloc];
+            let centered: Retained<AnyObject> =
+                msg_send![objc2::class!(NSMutableParagraphStyle), new];
+            let _: () = msg_send![&*centered, setAlignment: NSTextAlignment::Center];
+            let plain: Retained<AnyObject> = msg_send![objc2::class!(NSMutableDictionary), new];
+            let _: () = msg_send![&*plain, setObject: font, forKey: &*ns("NSFont")];
+            let _: () = msg_send![&*plain, setObject: color, forKey: &*ns("NSColor")];
+            let _: () = msg_send![&*plain, setObject: &*centered, forKey: &*ns("NSParagraphStyle")];
             let opening = ns(&format!("{}\n\n", super::ABOUT_NOTICE));
-            let credits: *mut AnyObject =
-                msg_send![credits, initWithString: &*opening, attributes: plain];
-            let append = |text: &str, attributes: *mut AnyObject| {
-                let part: *mut AnyObject = msg_send![objc2::class!(NSAttributedString), alloc];
-                let part: *mut AnyObject =
-                    msg_send![part, initWithString: &*ns(text), attributes: attributes];
-                let _: () = msg_send![credits, appendAttributedString: part];
-            };
-            for (index, (title, url)) in super::about_links(&version).iter().enumerate() {
-                if index > 0 {
-                    append("  ·  ", plain);
+            let credits: Option<Retained<NSMutableAttributedString>> = msg_send![
+                NSMutableAttributedString::alloc(),
+                initWithString: &*opening,
+                attributes: &*plain
+            ];
+            let credits = credits?;
+            let append = |text: &str, attributes: &AnyObject| {
+                let part: Option<Retained<NSAttributedString>> = msg_send![
+                    NSAttributedString::alloc(),
+                    initWithString: &*ns(text),
+                    attributes: attributes
+                ];
+                if let Some(part) = part {
+                    credits.appendAttributedString(&part);
                 }
-                let linked: *mut AnyObject = msg_send![plain, mutableCopy];
-                let _: () = msg_send![linked, setObject: &*ns(url), forKey: &*ns("NSLink")];
-                append(title, linked);
+            };
+            for (index, (title, url)) in super::about_links(version).iter().enumerate() {
+                if index > 0 {
+                    append("  ·  ", &plain);
+                }
+                let linked: Retained<AnyObject> = msg_send![&*plain, mutableCopy];
+                let _: () = msg_send![&*linked, setObject: &*ns(url), forKey: &*ns("NSLink")];
+                append(title, &linked);
             }
-            let options: *mut AnyObject = msg_send![objc2::class!(NSMutableDictionary), new];
+            Some(credits)
+        }
+    }
+
+    pub fn show_about() {
+        let version = crate::cli::current_app_version();
+        let Some(credits) = about_credits(&version) else {
+            return;
+        };
+        unsafe {
+            let options: Retained<AnyObject> = msg_send![objc2::class!(NSMutableDictionary), new];
             let shown = ns(&super::display_version(&version));
-            let _: () = msg_send![options, setObject: &*shown, forKey: &*ns("ApplicationVersion")];
-            let _: () = msg_send![options, setObject: credits, forKey: &*ns("Credits")];
+            let _: () =
+                msg_send![&*options, setObject: &*shown, forKey: &*ns("ApplicationVersion")];
+            let _: () = msg_send![&*options, setObject: &*credits, forKey: &*ns("Credits")];
             let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
-            let _: () = msg_send![app, orderFrontStandardAboutPanelWithOptions: options];
+            let _: () = msg_send![app, orderFrontStandardAboutPanelWithOptions: &*options];
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::NSTextAlignment;
+
+        #[test]
+        fn every_line_of_the_about_credits_is_centered_on_this_architecture() {
+            let credits = super::about_credits("0.9.0").expect("credits");
+            let text = super::ns("NSParagraphStyle");
+            let length = credits.length();
+            assert!(length > 0);
+            let mut at = 0;
+            while at < length {
+                let mut range = objc2_foundation::NSRange::new(0, 0);
+                let style: *mut AnyObject = unsafe {
+                    msg_send![&*credits, attribute: &*text, atIndex: at, effectiveRange: &mut range]
+                };
+                assert!(!style.is_null(), "character {at} has no paragraph style");
+                let alignment: NSTextAlignment = unsafe { msg_send![style, alignment] };
+                assert_eq!(alignment, NSTextAlignment::Center, "character {at}");
+                assert_ne!(alignment, NSTextAlignment::Right, "character {at}");
+                at = (range.location + range.length).max(at + 1);
+            }
         }
     }
 }
@@ -2751,6 +2797,34 @@ mod tests {
             menu(&app, cx, "copyUrl");
             let copied = cx.read_from_clipboard().and_then(|item| item.text());
             assert_eq!(copied.as_deref(), Some("https://shop.example/item?id=7"));
+        }
+
+        #[gpui::test]
+        fn menu_copy_url_copies_the_peek_over_the_tab_under_it(cx: &mut gpui::TestAppContext) {
+            let (app, window) = opened(cx);
+            let source = app
+                .dispatch_action(Action::NewTab {
+                    window: window.clone(),
+                    tab: ardia_state::NewTab {
+                        url: Some("https://source.example/".into()),
+                        ..ardia_state::NewTab::default()
+                    },
+                })
+                .expect("a page")
+                .tab
+                .expect("a tab");
+            settle(&app, cx);
+            app.dispatch_action(Action::OpenPeek {
+                window,
+                url: "https://peek.example/page".into(),
+                source: Some(source),
+            })
+            .expect("a peek");
+            settle(&app, cx);
+            assert!(app.command_enabled("copyUrl", None));
+            menu(&app, cx, "copyUrl");
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some("https://peek.example/page"));
         }
 
         #[gpui::test]

@@ -99,11 +99,16 @@ internal class WebViewPage(
     private var isNavigatingHistory = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val blobs = PageBlobs({ mainHandler.post(it) })
-    internal val media = PageMedia(id, isPrivate, mainHandler, engine::mediaHeard, engine::mediaEvent, engine::mediaKeepsPlaying) {
+    private var mediaDocument: PageMediaDocument<JavaScriptReplyProxy>? = null
+    private fun isCurrentMediaFrame(reply: JavaScriptReplyProxy): Boolean = mediaDocument?.admits(reply) == true
+    internal val media = PageMedia(id, isPrivate, mainHandler, engine::mediaHeard, engine::mediaEvent, engine::mediaKeepsPlaying, ::isCurrentMediaFrame) {
         sound.reset()
         engine.mediaDocumentStarted(id)
     }
-    private val sound = PageSound<JavaScriptReplyProxy>({ frame, text -> frame.postMessage(text) }, SystemClock::elapsedRealtime) { engine.soundChanged() }
+    private val sound = PageSound<JavaScriptReplyProxy>(
+        { frame, text -> if (isCurrentMediaFrame(frame)) frame.postMessage(text) },
+        SystemClock::elapsedRealtime,
+    ) { engine.soundChanged() }
 
     internal val isSounding: Boolean get() = sound.isSounding
 
@@ -120,6 +125,7 @@ internal class WebViewPage(
     private var pendingVisit: VisitKind? = null
     private var lastCommitAt = Long.MIN_VALUE / 2
     private var lastCommittedUrl: String? = null
+    internal val logins = com.ardia.logins.PageLogins(engine.appContext, isPrivate, committedUrl = { lastCommittedUrl })
     private var failedUrl: String? = null
     private var titledUrl: String? = setup.url.takeIf { setup.title.isNotBlank() }
     private var findQuery = ""
@@ -541,24 +547,39 @@ internal class WebViewPage(
             if (bottom - top != oldBottom - oldTop) scrollTracker.resized(SystemClock.uptimeMillis())
         }
         installNightShade(web, mutableState.value.url)
-        if (engine.supportsDocumentStartScripts && engine.supportsMessageListener) {
+        val documents = if (engine.supportsDocumentStartScripts && engine.supportsMessageListener) {
+            val generation = media.generation
+            PageMediaDocument<JavaScriptReplyProxy>(
+                clock = SystemClock::uptimeMillis,
+                evaluate = { script -> web.evaluateJavascript(script, null) },
+                post = { reply, text -> runCatching { reply.postMessage(text) } },
+                later = { delay, resume -> mainHandler.postDelayed(resume, delay) },
+                changed = media::documentChanged,
+                retire = { reply ->
+                    media.forget(reply)
+                    sound.forget(reply)
+                },
+                receive = { reply, data -> if (!media.heard(data, reply, generation)) sound.heard(data, reply) },
+            ).also { mediaDocument = it }
+        } else null
+        if (documents != null) {
             WebViewCompat.addDocumentStartJavaScript(web, TouchScrollers.script, setOf("*"))
             WebViewCompat.addDocumentStartJavaScript(web, PageBlobs.script, setOf("*"))
             PageMediaScript.load(engine.appContext.assets, engine.mediaKeepsPlaying())?.let { WebViewCompat.addDocumentStartJavaScript(web, it, setOf("*")) }
             WebViewCompat.addDocumentStartJavaScript(web, PageSound.script, setOf("*"))
+            WebViewCompat.addDocumentStartJavaScript(web, PageMediaDocument.script, setOf("*"))
             PageMediaParking.watch(web) {
                 media.transferring()
                 engine.mediaSettleSoon()
             }
         }
+        if (engine.supportsMessageListener && com.ardia.logins.LoginStore.isolatedWorldsSupported()) installLogins(web)
         if (engine.supportsMessageListener) {
-            val mediaGeneration = media.generation
             WebViewCompat.addWebMessageListener(web, PageScripts.BRIDGE_NAME, setOf("*")) { _, message, origin, isMainFrame, reply ->
                 val data = if (message.type == WebMessageCompat.TYPE_STRING) message.data else null
                 when {
                     blobs.heard(data, origin.toString(), isMainFrame, reply) { reply.postMessage(it) } -> Unit
-                    media.heard(data, reply, mediaGeneration) -> Unit
-                    sound.heard(data, reply) -> Unit
+                    documents?.heard(reply, isMainFrame, data) == true -> Unit
                     data == PageScripts.NIGHT_SHADE_MESSAGE -> {
                         val host = BrowserUrl.host(origin.toString())
                         val sites = engine.sitePreferences
@@ -574,6 +595,11 @@ internal class WebViewPage(
                 }
             }
         }
+    }
+
+    @SuppressLint("RequiresFeature")
+    private fun installLogins(web: WebView) {
+        com.ardia.logins.PageLoginScript.install(web, { web === webView }, { data, origin, isMainFrame, reply -> logins.heard(data, origin, isMainFrame, reply, web) }, logins::navigationEvent)
     }
 
     @SuppressLint("RequiresFeature")
@@ -638,6 +664,8 @@ internal class WebViewPage(
     }
 
     private fun tearDown(web: WebView) {
+        mediaDocument?.close()
+        mediaDocument = null
         media.ended()
         mutableRequest.value?.dismiss()
         mutableRequest.value = null
@@ -658,6 +686,8 @@ internal class WebViewPage(
         installedBundle = null
         web.stopLoading()
         (web.parent as? ViewGroup)?.removeView(web)
+        logins.navigated()
+        lastCommittedUrl = null
         engine.beforeDestroyWebView(web)
         web.destroy()
         webView = null
@@ -747,7 +777,8 @@ internal class WebViewPage(
 
     internal fun pageStarted(web: WebView, url: String) {
         if (web !== webView) return
-        media.documentChanged()
+        logins.navigated()
+        mediaDocument?.started()
         viewMoved()
         filterPageUrl = url
         reportsContent = false
@@ -842,10 +873,12 @@ internal class WebViewPage(
 
     internal fun historyUpdated(web: WebView, url: String, isReload: Boolean) {
         if (web !== webView) return
+        mediaDocument?.committed()
         processRecovery.pageCommitted(PageHost.key(url))
         viewMoved()
         val previous = lastCommittedUrl
         lastCommittedUrl = url
+        if (previous == null || BrowserUrl.withoutFragment(previous) != BrowserUrl.withoutFragment(url)) logins.navigated()
         val kind = pendingVisit
         pendingVisit = null
         val now = SystemClock.elapsedRealtime()
@@ -900,6 +933,7 @@ internal class WebViewPage(
 
     internal fun failed(web: WebView, url: String, reason: NetworkFailure) {
         if (web !== webView) return
+        logins.navigated()
         processRecovery.loadFailed()
         failedUrl = url
         update {

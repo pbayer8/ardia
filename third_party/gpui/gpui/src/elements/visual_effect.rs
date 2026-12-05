@@ -40,6 +40,7 @@ struct EffectLook {
     emphasized: bool,
     appearance: BackdropAppearance,
     layers: Option<Arc<VisualEffectLayers>>,
+    triangle: Option<[[f32; 2]; 3]>,
     frame: Option<EffectFrame>,
 }
 
@@ -52,6 +53,7 @@ impl Default for EffectLook {
             emphasized: false,
             appearance: BackdropAppearance::System,
             layers: None,
+            triangle: None,
             frame: None,
         }
     }
@@ -96,6 +98,12 @@ impl VisualEffect {
         self.update(|look| {
             look.layers = (!layers.is_empty()).then(|| Arc::new(layers));
         })
+    }
+
+    /// Shows the material only inside a triangle, its corners given in the
+    /// unit space of the element's bounds. Corner radii are ignored.
+    pub fn triangle(self, corners: [[f32; 2]; 3]) -> Self {
+        self.update(|look| look.triangle = Some(corners))
     }
 
     fn update(self, change: impl FnOnce(&mut EffectLook)) -> Self {
@@ -150,6 +158,13 @@ impl Stateful<VisualEffect> {
     /// Sets the layers drawn over the material and beneath the children.
     pub fn layers(mut self, layers: VisualEffectLayers) -> Self {
         self.element = self.element.layers(layers);
+        self
+    }
+
+    /// Shows the material only inside a triangle, its corners given in the
+    /// unit space of the element's bounds. Corner radii are ignored.
+    pub fn triangle(mut self, corners: [[f32; 2]; 3]) -> Self {
+        self.element = self.element.triangle(corners);
         self
     }
 }
@@ -313,6 +328,7 @@ impl Element for EffectLayer {
                 emphasized: look.emphasized,
                 appearance: look.appearance,
                 layers: look.layers.clone(),
+                triangle: look.triangle,
             })
         };
         if let Some(effect) = effect {

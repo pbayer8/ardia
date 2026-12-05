@@ -107,6 +107,7 @@ source_set("page_messages") {
 
 source_set("linux") {
   sources = [
+    "ac_linux_app_call.h",
     "ac_linux_app_core.cc",
     "ac_linux_app_core.h",
     "ac_linux_app_host.cc",
@@ -204,6 +205,7 @@ source_set("linux") {
     "ac_linux_history_zoom.h",
     "ac_linux_host.cc",
     "ac_linux_host.h",
+    "ac_linux_host_shown.cc",
     "ac_linux_hosted_frame_view.cc",
     "ac_linux_hosted_frame_view.h",
     "ac_linux_import_crypto.cc",

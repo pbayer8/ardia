@@ -529,15 +529,19 @@
     let pageThemeQueued = false;
     const PAGE_THEME_GAP_MS = 100;
     const themeTouched = (records) => {
-      let page = false;
+      let touched = null;
       for (const r of records) {
         if (r.type === "childList") {
-          for (const n of r.addedNodes) if (n.nodeName === "META") return "meta";
-          for (const n of r.removedNodes) if (n.nodeName === "META") return "meta";
-        } else if (r.target.nodeName === "META") return "meta";
-        else if ((r.target === document.documentElement || r.target === document.body) && r.oldValue !== r.target.getAttribute(r.attributeName)) page = true;
+          if (r.target === document.documentElement) {
+            for (const nodes of [r.addedNodes, r.removedNodes])
+              for (const n of nodes) if (n.nodeName === "HEAD" || n.nodeName === "BODY") return "roots";
+          }
+          for (const n of r.addedNodes) if (n.nodeName === "META") touched = "meta";
+          for (const n of r.removedNodes) if (n.nodeName === "META") touched = "meta";
+        } else if (r.target.nodeName === "META") touched = "meta";
+        else if (!touched && (r.target === document.documentElement || r.target === document.body) && r.oldValue !== r.target.getAttribute(r.attributeName)) touched = "page";
       }
-      return page ? "page" : null;
+      return touched;
     };
     const queueTheme = () => {
       if (themeQueued) return;
@@ -556,25 +560,33 @@
       pageThemeQueued = true;
       after(() => {
         pageThemeQueued = false;
-        queueTheme();
+        scheduleTheme();
       }, PAGE_THEME_GAP_MS);
     };
-    const themeChanged = (records) => {
-      const touched = themeTouched(records);
-      if (touched === "meta") scheduleTheme();
-      else if (touched === "page") queuePageTheme();
-    };
-    const startTheme = () => {
-      reportTheme();
-      const observer = new NativeMutationObserver(themeChanged);
-      observer.observe(document.head || document.documentElement, {
+    let themeObserver;
+    const watchThemeRoots = () => {
+      themeObserver.disconnect();
+      if (document.head) themeObserver.observe(document.head, {
         childList: true,
         subtree: true,
         attributes: true,
         attributeFilter: ["content", "media", "name"],
       });
       for (const el of [document.documentElement, document.body])
-        if (el) observer.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
+        if (el) themeObserver.observe(el, { childList: el === document.documentElement, attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
+    };
+    const themeChanged = (records) => {
+      const touched = themeTouched(records);
+      if (touched === "roots") {
+        watchThemeRoots();
+        scheduleTheme();
+      } else if (touched === "meta") scheduleTheme();
+      else if (touched === "page") queuePageTheme();
+    };
+    const startTheme = () => {
+      reportTheme();
+      themeObserver = new NativeMutationObserver(themeChanged);
+      watchThemeRoots();
       for (const ms of [300, 1000, 3000]) after(scheduleTheme, ms);
     };
     onReady(startTheme);

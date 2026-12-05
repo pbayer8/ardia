@@ -3,7 +3,7 @@ import { requireOptionalNativeModule } from "expo-modules-core";
 import { createElement, type ComponentType } from "react";
 import type { Subscription } from "./pageTypes";
 
-export type BrowseForMeOutcome = "chatgpt" | "on_device" | "excerpts" | "failed";
+export type BrowseForMeOutcome = "chatgpt" | "on_device" | "needs_chatgpt" | "failed";
 
 export type ChatGPTModelChoice = { slug: string; name: string; efforts: string[]; defaultEffort: string | null };
 
@@ -39,7 +39,7 @@ export type BrowseForMeEvent =
   | { name: "searchWeb"; query: string }
   | { name: "openLink"; url: string }
   | { name: "closed" }
-  | { name: "settled"; outcome: BrowseForMeOutcome; chatGPTFellBack: boolean; geminiNanoMissing?: string | null; rewroteAfterGeminiNanoDownload?: boolean; refusedPrivateAddress?: boolean }
+  | { name: "settled"; outcome: BrowseForMeOutcome; chatGPTFellBack: boolean; geminiNanoMissing?: string | null; refusedPrivateAddress?: boolean }
   | { name: "talkToMe"; count: string }
   | { name: "talkToMeState"; state: TalkToMeState }
   | { name: "account"; connected: boolean; account?: ChatGPTAccountState };

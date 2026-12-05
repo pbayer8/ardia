@@ -8,10 +8,12 @@ import { syncRowSubtitle } from "../../state/sync/syncRules";
 import { duration, font, settingsLayout, settingsTint, space, Symbol, useDesign, useTheme, useWarningInk } from "../ui";
 import { BarButton, Group, IconTile, NavRow, SettingsPage } from "./SettingsKit";
 import { SettingsPaneList } from "./SettingsPanes";
+import { usePasswordsOffered } from "../../state/settings/passwords";
 
 export function SettingsRoot() {
   const stacks = useWindowDimensions().fontScale >= settingsLayout.accessibilityFontScale;
   const material = useDesign() === "material";
+  const passwords = usePasswordsOffered();
   return (
     <SettingsPage
       title={destinationWords.settings}
@@ -22,6 +24,11 @@ export function SettingsRoot() {
       {syncOffered() ? (
         <Group>
           {material ? <MaterialSyncRow /> : <SyncCard stacks={stacks} />}
+        </Group>
+      ) : null}
+      {passwords ? (
+        <Group>
+          <NavRow title="Passwords" icon="lockFill" tint={settingsTint.green} onPress={() => pushSettings({ page: "passwords" })} />
         </Group>
       ) : null}
       <SettingsPaneList />

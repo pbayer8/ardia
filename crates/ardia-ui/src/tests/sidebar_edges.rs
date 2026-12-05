@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ardia_state::model::TabPin;
 use ardia_state::{Action, GroupId, TabId};
@@ -22,12 +22,36 @@ fn group(browser: &Browser, cx: &mut TestAppContext, tabs: &[&TabId], name: &str
         .expect("a group")
 }
 
+const FRAME: Duration = Duration::from_millis(16);
+
+struct SteppedClock;
+
+impl SteppedClock {
+    fn start() -> Self {
+        crate::sidebar::motion_clock::step_by_hand();
+        SteppedClock
+    }
+}
+
+impl Drop for SteppedClock {
+    fn drop(&mut self) {
+        crate::sidebar::motion_clock::run_freely();
+    }
+}
+
+fn tick(cx: &mut TestAppContext, by: Duration) {
+    assert!(
+        crate::sidebar::motion_clock::stepped(),
+        "start a SteppedClock so time moves only when the test moves it"
+    );
+    crate::sidebar::motion_clock::advance(by);
+    cx.executor().advance_clock(by);
+}
+
 fn next_frames(browser: &Browser, cx: &mut TestAppContext, for_ms: u64) -> usize {
-    let until = Instant::now() + Duration::from_millis(for_ms);
     let mut delivered = 0;
-    while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(16));
-        cx.executor().advance_clock(Duration::from_millis(16));
+    for _ in 0..for_ms.div_ceil(FRAME.as_millis() as u64) {
+        tick(cx, FRAME);
         delivered += browser
             .handle
             .update(cx, |_, window, cx| window.simulate_next_frame(cx))
@@ -67,14 +91,16 @@ fn rest_on_the_header(browser: &Browser, cx: &mut TestAppContext) -> gpui::Point
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.simulate_mouse_move(header.center(), None, Modifiers::none());
     visual.run_until_parked();
-    let settle =
-        crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(200);
-    next_frames(browser, cx, settle.as_millis() as u64);
+    std::thread::sleep(
+        crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50),
+    );
+    next_frames(browser, cx, 200);
     header.center()
 }
 
 #[gpui::test]
 fn a_clicked_group_turns_its_chevron_all_the_way_on_plain_frames(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let (browser, g) = icon_group_beside_the_active_tab(cx);
     let at = rest_on_the_header(&browser, cx);
     assert_eq!(chevron_drawn(&g), Some(1.0), "the open group's chevron");
@@ -94,6 +120,7 @@ fn a_clicked_group_turns_its_chevron_all_the_way_on_plain_frames(cx: &mut TestAp
 fn a_group_that_keeps_its_active_tab_turns_its_chevron_all_the_way_on_plain_frames(
     cx: &mut TestAppContext,
 ) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let g1 = browser.new_tab(cx, "https://g1.test/");
     let g = group(&browser, cx, &[&g1], "G");
@@ -229,9 +256,13 @@ fn rest_on(visual: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
         visual.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
         visual.run_until_parked();
     }
-    std::thread::sleep(Duration::from_millis(
-        crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-    ));
+    let hold = Duration::from_millis(crate::sidebar::drag::SPLIT_HOLD_MS + 40);
+    assert!(
+        crate::sidebar::motion_clock::stepped(),
+        "start a SteppedClock so time moves only when the test moves it"
+    );
+    crate::sidebar::motion_clock::advance(hold);
+    visual.executor().advance_clock(hold);
     visual.simulate_mouse_move(
         at + point(px(1.), px(0.)),
         MouseButton::Left,
@@ -249,6 +280,7 @@ fn toasts(browser: &Browser) -> usize {
 
 #[gpui::test]
 fn the_lone_pinned_pane_of_a_full_split_offers_no_room(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     browser.hold_makes(cx, "split");
     let a = browser.new_tab(cx, "https://a.test/");
@@ -422,7 +454,7 @@ fn page_to(browser: &Browser, profile: &ardia_state::ProfileId) {
         .position(|p| p == profile)
         .expect("listed");
     crate::sidebar::pager::with_pager(browser.window.as_str(), |pager| {
-        pager.page_to(profile, index, Instant::now(), true)
+        pager.page_to(profile, index, crate::sidebar::motion_clock::now(), true)
     });
     crate::UiHost::dispatch(
         &*browser.host,
@@ -435,10 +467,11 @@ fn page_to(browser: &Browser, profile: &ardia_state::ProfileId) {
 
 fn wait_out_paging(browser: &Browser, cx: &mut TestAppContext) {
     let window = browser.window.as_str().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while crate::sidebar::pager::paging(&window) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(16));
-        cx.executor().advance_clock(Duration::from_millis(16));
+    let mut frames_left = Duration::from_secs(3).as_millis() / FRAME.as_millis();
+    while crate::sidebar::pager::paging(&window) {
+        assert!(frames_left > 0, "the pager never came to rest");
+        frames_left -= 1;
+        tick(cx, FRAME);
         browser
             .handle
             .update(cx, |_, window, _| window.refresh())
@@ -450,6 +483,7 @@ fn wait_out_paging(browser: &Browser, cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_drag_paged_onto_top_apps_under_a_resting_pointer_pins_a_tile_there(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     browser.act(
         cx,
@@ -490,6 +524,11 @@ fn a_drag_paged_onto_top_apps_under_a_resting_pointer_pins_a_tile_there(cx: &mut
         visual.simulate_mouse_move(resting, MouseButton::Left, Modifiers::none());
         visual.run_until_parked();
     }
+    assert_eq!(
+        crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.edge),
+        None,
+        "a pointer resting on a tile near the sidebar's edge aims at the tile, not the edge"
+    );
     page_to(&browser, &work);
     wait_out_paging(&browser, cx);
     let window = browser.window.as_str().to_owned();
@@ -512,7 +551,334 @@ fn a_drag_paged_onto_top_apps_under_a_resting_pointer_pins_a_tile_there(cx: &mut
 }
 
 #[gpui::test]
+fn a_row_held_over_the_list_at_the_sidebars_edge_pages_to_the_next_profile(
+    cx: &mut TestAppContext,
+) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    let home_tile = browser.new_tab(cx, "https://home-tile.test/");
+    set_pin(&browser, cx, &home_tile, TabPin::TILE);
+    let d = browser.new_tab(cx, "https://d.test/");
+    let e = browser.new_tab(cx, "https://e.test/");
+    let home = home_profile(&browser);
+    let work = work_profile(&browser, cx);
+    switch_to(&browser, cx, &work);
+    browser.new_tab(cx, "https://w-list.test/");
+    switch_to(&browser, cx, &home);
+    browser.redraw(cx);
+    wait_out_paging(&browser, cx);
+    let from = browser
+        .bounds(cx, selector("tab-row", d.as_str()))
+        .expect("row d");
+    let over = browser
+        .bounds(cx, selector("tab-row", e.as_str()))
+        .expect("row e");
+    let at_edge = point(over.right() - px(3.), over.center().y);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        from.center() + point(px(0.), px(12.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    for _ in 0..3 {
+        visual.simulate_mouse_move(at_edge, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+    }
+    assert_eq!(
+        crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.edge),
+        Some(crate::sidebar::drag::Edge::Right),
+        "a row's own edge sits inside the sidebar's edge band, so the edge arms over it"
+    );
+    next_frames(&browser, cx, crate::sidebar::drag::EDGE_HOLD_MS + 200);
+    assert_eq!(home_profile(&browser), work);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_up(at_edge, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn an_armed_edge_never_pages_away_from_top_apps_a_page_brought_under_the_pointer(
+    cx: &mut TestAppContext,
+) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("addressBar", "sidebar"),
+            from_sync: false,
+        },
+    );
+    let home_tile = browser.new_tab(cx, "https://home-tile.test/");
+    set_pin(&browser, cx, &home_tile, TabPin::TILE);
+    let d = browser.new_tab(cx, "https://d.test/");
+    for i in 0..8 {
+        browser.new_tab(cx, &format!("https://home-{i}.test/"));
+    }
+    let home = home_profile(&browser);
+    let work = work_profile(&browser, cx);
+    switch_to(&browser, cx, &work);
+    let work_tiles: Vec<TabId> = (0..12)
+        .map(|i| {
+            let tile = browser.new_tab(cx, &format!("https://work-tile-{i}.test/"));
+            set_pin(&browser, cx, &tile, TabPin::TILE);
+            tile
+        })
+        .collect();
+    browser.new_tab(cx, "https://w-list.test/");
+    browser.redraw(cx);
+    wait_out_paging(&browser, cx);
+    let low_tile = work_tiles
+        .iter()
+        .filter_map(|t| browser.bounds(cx, selector("tile", t.as_str())))
+        .max_by(|a, b| {
+            (a.bottom(), a.right())
+                .partial_cmp(&(b.bottom(), b.right()))
+                .expect("finite")
+        })
+        .expect("a work tile");
+    switch_to(&browser, cx, &home);
+    browser.redraw(cx);
+    wait_out_paging(&browser, cx);
+    let home_grid = browser
+        .bounds(cx, selector("tile", home_tile.as_str()))
+        .expect("the home tile");
+    let resting = point(low_tile.right() - px(3.), low_tile.center().y);
+    assert!(
+        resting.y > home_grid.bottom() + px(40.),
+        "the work tile sits over home's list: {resting:?} below {home_grid:?}"
+    );
+    let from = browser
+        .bounds(cx, selector("tab-row", d.as_str()))
+        .expect("row d");
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        from.center() + point(px(0.), px(12.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    for _ in 0..3 {
+        visual.simulate_mouse_move(resting, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+    }
+    let window = browser.window.as_str().to_owned();
+    assert_eq!(
+        crate::sidebar::drag::with_drag(&window, |s| (s.edge, s.over_tiles)),
+        (Some(crate::sidebar::drag::Edge::Right), false),
+        "over home's list the edge arms"
+    );
+    page_to(&browser, &work);
+    wait_out_paging(&browser, cx);
+    assert_eq!(
+        crate::sidebar::drag::with_drag(&window, |s| (s.edge, s.over_tiles)),
+        (None, true),
+        "the page brought Top Apps under the pointer, so the edge lets go"
+    );
+    next_frames(&browser, cx, crate::sidebar::drag::EDGE_HOLD_MS + 200);
+    assert_eq!(
+        home_profile(&browser),
+        work,
+        "the held edge never pages away from the tile drop"
+    );
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_up(resting, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    let state = browser.state();
+    let tab = state.tab(d.as_str()).expect("d");
+    assert_eq!(tab.profile_id, work);
+    assert!(
+        tab.pin.as_ref().is_some_and(TabPin::is_tile),
+        "{:?}",
+        tab.pin
+    );
+}
+
+#[gpui::test]
+fn a_row_dragged_far_past_a_docked_sidebars_window_edge_arms_no_edge(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let d = browser.new_tab(cx, "https://d.test/");
+    browser.new_tab(cx, "https://e.test/");
+    work_profile(&browser, cx);
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    let from = browser
+        .bounds(cx, selector("tab-row", d.as_str()))
+        .expect("row d");
+    let sidebar = browser
+        .bounds(cx, "sidebar-list")
+        .expect("the sidebar list");
+    let window = browser.window.as_str().to_owned();
+    let edge_at = |visual: &mut VisualTestContext, x: f32| {
+        for _ in 0..3 {
+            visual.simulate_mouse_move(
+                point(px(x), from.center().y),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            visual.run_until_parked();
+        }
+        crate::sidebar::drag::with_drag(&window, |s| s.edge)
+    };
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        from.center() + point(px(0.), px(12.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(
+        f32::from(sidebar.left()) < crate::sidebar::drag::EDGE_REACH,
+        "the sidebar is docked to the window's left edge: {sidebar:?}"
+    );
+    assert_eq!(
+        edge_at(&mut visual, -400.),
+        None,
+        "a pointer over another window never arms the edge"
+    );
+    assert_eq!(
+        edge_at(&mut visual, -10.),
+        Some(crate::sidebar::drag::Edge::Left),
+        "just past the window's edge still arms"
+    );
+    assert_eq!(edge_at(&mut visual, -400.), None, "and lets go far outside");
+    visual.simulate_mouse_up(from.center(), MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+}
+
+fn profile_order(browser: &Browser, profile: &ardia_state::ProfileId) -> Vec<TabId> {
+    let state = browser.state();
+    order(browser)
+        .into_iter()
+        .filter(|t| {
+            state
+                .tab(t.as_str())
+                .is_some_and(|t| &t.profile_id == profile)
+        })
+        .collect()
+}
+
+struct GroupHop {
+    browser: Browser,
+    members: [TabId; 2],
+    work: ardia_state::ProfileId,
+    pinned: [TabId; 2],
+    listed: [TabId; 3],
+}
+
+fn a_home_group_and_a_work_page(cx: &mut TestAppContext) -> GroupHop {
+    let browser = Browser::open(cx);
+    let a = browser.new_tab(cx, "https://a.test/");
+    let b = browser.new_tab(cx, "https://b.test/");
+    group(&browser, cx, &[&a, &b], "Trip");
+    browser.new_tab(cx, "https://home-list.test/");
+    let home = home_profile(&browser);
+    let work = work_profile(&browser, cx);
+    switch_to(&browser, cx, &work);
+    let p1 = browser.new_tab(cx, "https://p1.test/");
+    set_pin(&browser, cx, &p1, TabPin::Row);
+    let p2 = browser.new_tab(cx, "https://p2.test/");
+    set_pin(&browser, cx, &p2, TabPin::Row);
+    let w1 = browser.new_tab(cx, "https://w1.test/");
+    let w2 = browser.new_tab(cx, "https://w2.test/");
+    let w3 = browser.new_tab(cx, "https://w3.test/");
+    switch_to(&browser, cx, &home);
+    browser.redraw(cx);
+    wait_out_paging(&browser, cx);
+    GroupHop {
+        browser,
+        members: [a, b],
+        work,
+        pinned: [p1, p2],
+        listed: [w1, w2, w3],
+    }
+}
+
+fn drop_the_group_in_work(
+    hop: &GroupHop,
+    cx: &mut TestAppContext,
+    over: &TabId,
+) -> Option<crate::sidebar::drag::DropSpot> {
+    let browser = &hop.browser;
+    let header = browser.bounds(cx, "group-header").expect("the group");
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(header.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        header.center() + point(px(0.), px(12.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    page_to(browser, &hop.work);
+    wait_out_paging(browser, cx);
+    let row = browser
+        .bounds(cx, selector("tab-row", over.as_str()))
+        .expect("the aimed row");
+    let at = point(row.center().x, row.top() + px(3.));
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    for _ in 0..3 {
+        visual.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+    }
+    let aimed = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.spot.clone());
+    visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    next_frames(browser, cx, 400);
+    aimed
+}
+
+fn moved_group(hop: &GroupHop) -> std::sync::Arc<ardia_state::groups::TabGroup> {
+    let state = hop.browser.state();
+    let group = state
+        .group_of(hop.members[0].as_str())
+        .expect("the members stay grouped");
+    assert_eq!(group.profile_id, hop.work, "the group moves to work");
+    group.clone()
+}
+
+#[gpui::test]
+fn a_group_dropped_between_another_profiles_rows_lands_between_them(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let hop = a_home_group_and_a_work_page(cx);
+    let [w1, w2, w3] = hop.listed.clone();
+    let aimed = drop_the_group_in_work(&hop, cx, &w3);
+    assert!(aimed.is_some(), "the drop aims at a slot");
+    let group = moved_group(&hop);
+    assert!(!group.pinned, "a list drop keeps the group in the list");
+    let order = profile_order(&hop.browser, &hop.work);
+    let at = order.iter().position(|t| *t == w1).expect("w1");
+    assert_eq!(
+        order[at..],
+        [w1, w2, hop.members[0].clone(), hop.members[1].clone(), w3],
+        "the group lands where the drop aimed ({aimed:?})"
+    );
+}
+
+#[gpui::test]
+fn a_list_group_dropped_among_another_profiles_pinned_rows_pins_there(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let hop = a_home_group_and_a_work_page(cx);
+    let [p1, p2] = hop.pinned.clone();
+    let aimed = drop_the_group_in_work(&hop, cx, &p2);
+    assert!(aimed.is_some(), "the drop aims at a slot");
+    let group = moved_group(&hop);
+    assert!(group.pinned, "a drop among pinned rows pins the group");
+    let order = profile_order(&hop.browser, &hop.work);
+    let at = order.iter().position(|t| *t == p1).expect("p1");
+    assert_eq!(
+        order[at..at + 4],
+        [p1, hop.members[0].clone(), hop.members[1].clone(), p2],
+        "the group lands where the drop aimed ({aimed:?})"
+    );
+}
+
+#[gpui::test]
 fn a_tab_dropped_on_another_profiles_folded_group_moves_into_it(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let d = browser.new_tab(cx, "https://d.test/");
     browser.new_tab(cx, "https://e.test/");
@@ -672,6 +1038,7 @@ fn a_cancelled_drag_over_the_bookmarks_bar_leaves_no_spot_for_the_next_page_drop
 
 #[gpui::test]
 fn a_lone_split_pane_scrolled_far_away_keeps_its_selected_pill(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     for i in 0..200 {
         crate::UiHost::store(&*browser.host)
@@ -713,10 +1080,11 @@ fn a_lone_split_pane_scrolled_far_away_keeps_its_selected_pill(cx: &mut TestAppC
         });
         visual.run_until_parked();
     }
-    std::thread::sleep(Duration::from_millis(
-        crate::sidebar::selected_pill::SETTLE_MS + 50,
-    ));
-    next_frames(&browser, cx, 300);
+    next_frames(
+        &browser,
+        cx,
+        crate::sidebar::selected_pill::SETTLE_MS + 50 + 300,
+    );
     let pill = browser
         .bounds(cx, "selected-row-pill")
         .expect("the pill points at the selected pane");
@@ -728,6 +1096,7 @@ fn a_lone_split_pane_scrolled_far_away_keeps_its_selected_pill(cx: &mut TestAppC
 
 #[gpui::test]
 fn the_outgoing_page_of_a_swipe_keeps_its_own_live_folders(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     use crate::sidebar::live_folders::rows::fixtures::{folder, pr};
     use crate::sidebar::live_folders::rows::{FetchState, FolderData, FolderKind, Section, Status};
     let browser = Browser::open(cx);

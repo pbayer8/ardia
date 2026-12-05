@@ -119,6 +119,14 @@ class PageMediaAway<R : Any>(private val frames: PageMediaFrames<R>) {
 
     private fun once(outcome: Outcome): Step<R> = if (counted.add(outcome)) Step(outcomes = listOf(outcome)) else Step()
 
+    fun forget(owner: R) {
+        asked.entries.removeAll { it.value.owner == owner }
+        unconfirmed.removeAll { it.first == owner }
+        leftAsked.removeAll { it.first == owner }
+        undoAsked.keys.removeAll { it.first == owner }
+        if (asked.isEmpty()) answersDueAt = null
+    }
+
     fun forget() {
         away = false
         asked.clear()

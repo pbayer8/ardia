@@ -5,10 +5,15 @@
 
 #include <string>
 
+namespace content {
+class WebContents;
+}
+
 namespace ardiacore {
 
 void InstallExternalAppPrompts();
 void ResolveExternalApp(const std::string& request_id, bool open, bool remember);
+void DropExternalAppRequestsForTab(content::WebContents* contents);
 NSArray<NSDictionary*>* TestExternalLaunches();
 bool TestNoLaunch();
 void RecordTestLaunch(NSDictionary* launch);

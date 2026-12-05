@@ -118,11 +118,7 @@ impl ScrollPhaseGuard {
                     self.cooldown = None;
                     return PhaseAction::CancelBeforeForward(previous);
                 }
-                if self
-                    .cooldown
-                    .is_some_and(|cd| event_window.is_some_and(|win| win != cd.target.window))
-                    && let Some(cd) = self.cooldown.take()
-                {
+                if let Some(cd) = self.cooldown.take() {
                     return PhaseAction::CancelBeforeForward(cd.target);
                 }
                 PhaseAction::Pass
@@ -135,9 +131,7 @@ impl ScrollPhaseGuard {
                 if let Some(previous) = previous_active {
                     return PhaseAction::CancelBeforeForward(previous);
                 }
-                if let Some(cd) = previous_cooldown
-                    && target != Some(cd.target)
-                {
+                if let Some(cd) = previous_cooldown {
                     return PhaseAction::CancelBeforeForward(cd.target);
                 }
                 PhaseAction::Pass
@@ -330,6 +324,7 @@ fn dispatch_cancel_events<E>(
     build_cancel: impl FnOnce() -> Option<E>,
     build_teardown: impl FnOnce() -> Option<E>,
     send: impl FnOnce(&E, Option<&E>) -> bool,
+    counts_on_success: &[&'static str],
 ) -> bool {
     let Some(cancel_event) = build_cancel() else {
         ardia_telemetry::counts::count("scroll_phase_cancel_failures");
@@ -348,6 +343,9 @@ fn dispatch_cancel_events<E>(
         return false;
     }
     ardia_telemetry::counts::count("scroll_phase_cancellations");
+    for name in counts_on_success {
+        ardia_telemetry::counts::count(name);
+    }
     true
 }
 
@@ -368,7 +366,7 @@ mod mac {
     use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
     use objc2_foundation::{NSPoint, NSRect, NSString};
 
-    use super::{ActiveScroll, PhaseAction, ScrollPhaseGuard, classify_phases};
+    use super::{ActiveScroll, PhaseAction, ScrollEventKind, ScrollPhaseGuard, classify_phases};
     use crate::page_swipe::phase_of;
 
     const CG_SCROLL_PHASE_CANCELLED: i64 = 8;
@@ -435,10 +433,14 @@ mod mac {
     }
 
     fn now_secs() -> f64 {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         unsafe {
-            let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
-            msg_send![info, systemUptime]
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time);
         }
+        time.tv_sec as f64 + time.tv_nsec as f64 / 1e9
     }
 
     fn set_window_location(event: &CGEvent, location: CGPoint) {
@@ -585,17 +587,17 @@ mod mac {
         )
     }
 
-    fn deliver_cancel(tracked: Rc<TrackedView>) {
+    fn deliver_cancel(tracked: Rc<TrackedView>, counts_on_success: &[&'static str]) -> bool {
         if !is_main_thread() {
-            return;
+            return false;
         }
         let Some(view) = tracked.view.load() else {
-            return;
+            return false;
         };
         let window: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, window] };
         let Some(window) = window else {
             ardia_telemetry::counts::count("scroll_phase_cancel_failures");
-            return;
+            return false;
         };
         let short_circuit = sel!(shortCircuitScrollWheelEvent:);
         let responds: Bool = unsafe { msg_send![&*view, respondsToSelector: short_circuit] };
@@ -635,7 +637,8 @@ mod mac {
                 }
                 true
             },
-        );
+            counts_on_success,
+        )
     }
 
     fn chromium_page_view_under(
@@ -704,7 +707,7 @@ mod mac {
                 }
             });
             if let Some(tracked) = pending {
-                deliver_cancel(tracked);
+                deliver_cancel(tracked, &[]);
             }
             return;
         }
@@ -739,6 +742,11 @@ mod mac {
             let prev_active = state.active.take();
             let prev_latched = state.latched.take();
             let prev_cooldown = state.cooldown.take();
+            let retouch = matches!(
+                scroll_kind,
+                ScrollEventKind::MayBegin | ScrollEventKind::Began
+            ) && state.guard.active().is_none()
+                && state.guard.cooldown_target(now).is_some();
             let action = state
                 .guard
                 .on_scroll(scroll_kind, target, event_window_id, now);
@@ -752,13 +760,18 @@ mod mac {
             }
             match action {
                 PhaseAction::CancelBeforeForward(expected) => {
-                    find_tracked(expected, &cancel_candidates)
+                    find_tracked(expected, &cancel_candidates).map(|tracked| (tracked, retouch))
                 }
                 PhaseAction::Pass => None,
             }
         });
-        if let Some(tracked) = pending {
-            deliver_cancel(tracked);
+        if let Some((tracked, retouch)) = pending {
+            let counts: &[&'static str] = if retouch {
+                &["scroll_phase_retouch_cancellations"]
+            } else {
+                &[]
+            };
+            deliver_cancel(tracked, counts);
         }
     }
 
@@ -782,7 +795,7 @@ mod mac {
             }
         });
         if let Some(tracked) = pending {
-            deliver_cancel(tracked);
+            deliver_cancel(tracked, &[]);
         }
     }
 
@@ -806,7 +819,7 @@ mod mac {
             }
         });
         if let Some(tracked) = pending {
-            deliver_cancel(tracked);
+            deliver_cancel(tracked, &[]);
         }
     }
 
@@ -874,7 +887,7 @@ mod mac {
             to_cancel
         });
         if let Some(tracked) = pending {
-            deliver_cancel(tracked);
+            deliver_cancel(tracked, &[]);
         }
     }
 
@@ -902,8 +915,28 @@ mod mac {
     }
 
     fn observe_notification(name: &str, block: RcBlock<dyn Fn(*mut AnyObject)>) {
+        let center: *mut AnyObject =
+            unsafe { msg_send![class!(NSNotificationCenter), defaultCenter] };
+        observe_notification_in(center, name, block);
+    }
+
+    fn observe_workspace_notification(name: &str, block: RcBlock<dyn Fn(*mut AnyObject)>) {
+        let center: *mut AnyObject = unsafe {
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            msg_send![workspace, notificationCenter]
+        };
+        observe_notification_in(center, name, block);
+    }
+
+    fn observe_notification_in(
+        center: *mut AnyObject,
+        name: &str,
+        block: RcBlock<dyn Fn(*mut AnyObject)>,
+    ) {
+        if center.is_null() {
+            return;
+        }
         unsafe {
-            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
             let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
             let name = NSString::from_str(name);
             let nothing: *mut AnyObject = ptr::null_mut();
@@ -945,6 +978,10 @@ mod mac {
         ] {
             observe_notification(name, RcBlock::new(|_note: *mut AnyObject| cancel_active()));
         }
+        observe_workspace_notification(
+            "NSWorkspaceWillSleepNotification",
+            RcBlock::new(|_note: *mut AnyObject| cancel_active()),
+        );
         for name in [
             "NSWindowDidResignKeyNotification",
             "NSWindowWillCloseNotification",
@@ -1153,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_follow_up_trackpad_gesture_on_same_view_does_not_cancel_cooldown() {
+    fn touch_within_post_ended_cooldown_ends_the_earlier_gesture_on_the_same_view_first() {
         let mut guard = ScrollPhaseGuard::default();
         assert_eq!(
             guard.on_scroll(
@@ -1170,6 +1207,83 @@ mod tests {
         );
         assert_eq!(
             guard.on_scroll(ScrollEventKind::MayBegin, None, Some(PAGE_A.window), 1.08),
+            PhaseAction::CancelBeforeForward(PAGE_A)
+        );
+        assert_eq!(guard.cooldown_target(1.08), None);
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::Began,
+                Some(PAGE_A),
+                Some(PAGE_A.window),
+                1.09,
+            ),
+            PhaseAction::Pass
+        );
+        assert_eq!(guard.active(), Some(PAGE_A));
+    }
+
+    #[test]
+    fn began_without_may_begin_within_cooldown_ends_the_earlier_gesture_on_the_same_view_first() {
+        let mut guard = ScrollPhaseGuard::default();
+        guard.on_scroll(
+            ScrollEventKind::Began,
+            Some(PAGE_A),
+            Some(PAGE_A.window),
+            1.0,
+        );
+        guard.on_scroll(ScrollEventKind::Ended, None, Some(PAGE_A.window), 1.05);
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::Began,
+                Some(PAGE_A),
+                Some(PAGE_A.window),
+                1.07,
+            ),
+            PhaseAction::CancelBeforeForward(PAGE_A)
+        );
+        assert_eq!(guard.active(), Some(PAGE_A));
+        assert_eq!(guard.cooldown_target(1.07), None);
+    }
+
+    #[test]
+    fn touch_during_momentum_ends_the_coasting_gesture_first() {
+        let mut guard = ScrollPhaseGuard::default();
+        guard.on_scroll(
+            ScrollEventKind::Began,
+            Some(PAGE_A),
+            Some(PAGE_A.window),
+            1.0,
+        );
+        guard.on_scroll(ScrollEventKind::Ended, None, Some(PAGE_A.window), 1.05);
+        guard.on_scroll(
+            ScrollEventKind::Momentum { ended: false },
+            None,
+            Some(PAGE_A.window),
+            1.06,
+        );
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::MayBegin, None, Some(PAGE_A.window), 1.6),
+            PhaseAction::CancelBeforeForward(PAGE_A)
+        );
+    }
+
+    #[test]
+    fn touch_after_post_ended_cooldown_expiry_passes() {
+        let mut guard = ScrollPhaseGuard::default();
+        guard.on_scroll(
+            ScrollEventKind::Began,
+            Some(PAGE_A),
+            Some(PAGE_A.window),
+            1.0,
+        );
+        guard.on_scroll(ScrollEventKind::Ended, None, Some(PAGE_A.window), 1.05);
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::MayBegin,
+                None,
+                Some(PAGE_A.window),
+                1.05 + POST_END_COOLDOWN_SECS + 0.01,
+            ),
             PhaseAction::Pass
         );
         assert_eq!(
@@ -1177,7 +1291,7 @@ mod tests {
                 ScrollEventKind::Began,
                 Some(PAGE_A),
                 Some(PAGE_A.window),
-                1.09,
+                1.05 + POST_END_COOLDOWN_SECS + 0.02,
             ),
             PhaseAction::Pass
         );
@@ -1653,6 +1767,7 @@ mod tests {
                 sent.push((*cancel, teardown.copied()));
                 true
             },
+            &[],
         );
         assert!(!dispatched);
         assert!(sent.is_empty());
@@ -1681,6 +1796,7 @@ mod tests {
                 sent.push((*cancel, teardown.copied()));
                 true
             },
+            &[],
         );
         assert!(dispatched_both);
         assert_eq!(sent, vec![("cancel", Some("teardown"))]);
@@ -1697,6 +1813,7 @@ mod tests {
                 sent.push((*cancel, teardown.copied()));
                 true
             },
+            &[],
         );
         assert!(dispatched_scroll_only);
         assert!(!teardown_built);
@@ -1717,5 +1834,124 @@ mod tests {
             None,
             "{counts:?}"
         );
+    }
+
+    #[test]
+    fn counts_named_for_a_cancel_are_taken_only_when_it_is_sent() {
+        use serde_json::Value;
+
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        let retouch = &["scroll_phase_retouch_cancellations"];
+
+        assert!(!dispatch_cancel_events(
+            true,
+            || None::<&str>,
+            || Some("teardown"),
+            |_, _| true,
+            retouch,
+        ));
+        assert!(!dispatch_cancel_events(
+            true,
+            || Some("cancel"),
+            || None,
+            |_, _| true,
+            retouch,
+        ));
+        assert!(!dispatch_cancel_events(
+            true,
+            || Some("cancel"),
+            || Some("teardown"),
+            |_, _| false,
+            retouch,
+        ));
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert_eq!(
+            counts
+                .get("scroll_phase_retouch_cancellations")
+                .and_then(Value::as_u64),
+            None,
+            "{counts:?}"
+        );
+
+        assert!(dispatch_cancel_events(
+            true,
+            || Some("cancel"),
+            || Some("teardown"),
+            |_, _| true,
+            retouch,
+        ));
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert_eq!(
+            counts
+                .get("scroll_phase_retouch_cancellations")
+                .and_then(Value::as_u64),
+            Some(1),
+            "{counts:?}"
+        );
+        assert_eq!(
+            counts
+                .get("scroll_phase_cancellations")
+                .and_then(Value::as_u64),
+            Some(1),
+            "{counts:?}"
+        );
+    }
+
+    #[test]
+    fn resting_touch_without_motion_leaves_no_gesture_behind() {
+        let mut guard = ScrollPhaseGuard::default();
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::MayBegin, None, Some(PAGE_A.window), 1.0),
+            PhaseAction::Pass
+        );
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Cancelled, None, Some(PAGE_A.window), 1.2),
+            PhaseAction::Pass
+        );
+        assert_eq!(guard.active(), None);
+        assert_eq!(guard.latched(), None);
+        assert_eq!(guard.cooldown_target(1.2), None);
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::MayBegin, None, Some(PAGE_A.window), 1.25),
+            PhaseAction::Pass
+        );
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::Began,
+                Some(PAGE_A),
+                Some(PAGE_A.window),
+                1.26,
+            ),
+            PhaseAction::Pass
+        );
+    }
+
+    #[test]
+    fn stationary_after_a_latch_keeping_cancel_rearms_the_same_view_without_hit_testing() {
+        let mut guard = ScrollPhaseGuard::default();
+        guard.on_scroll(
+            ScrollEventKind::Began,
+            Some(PAGE_A),
+            Some(PAGE_A.window),
+            1.0,
+        );
+        assert_eq!(
+            guard.on_cancel_window(PAGE_A.window, true, 1.01),
+            PhaseAction::CancelBeforeForward(PAGE_A)
+        );
+        assert_eq!(guard.active(), None);
+        assert_eq!(guard.latched(), Some(PAGE_A));
+        assert!(!guard.needs_target_lookup(ScrollEventKind::Stationary, Some(PAGE_A.window)));
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Stationary, None, Some(PAGE_A.window), 1.02),
+            PhaseAction::Pass
+        );
+        assert_eq!(guard.active(), Some(PAGE_A));
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Ended, None, Some(PAGE_A.window), 1.03),
+            PhaseAction::Pass
+        );
+        assert_eq!(guard.cooldown_target(1.03), Some(PAGE_A));
     }
 }

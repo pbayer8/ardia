@@ -71,6 +71,7 @@ test("SwiftUI Settings pages never bounce; Library, Archive, Licenses and Truste
     "settings/ExpoBlockingPages.tsx",
     "settings/ExpoClearDataPage.tsx",
     "settings/ExpoInfoPages.tsx",
+    "settings/ExpoPasswordsPage.tsx",
     "settings/ExpoPhrasePage.tsx",
     "settings/ExpoSearchEnginePage.tsx",
     "settings/ExpoSettingsPanes.tsx",

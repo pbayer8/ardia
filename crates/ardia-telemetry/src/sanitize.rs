@@ -11,61 +11,192 @@ struct Rules {
     secret: Regex,
     text: Vec<(Regex, &'static str)>,
     long_token: Regex,
-    key: Regex,
-    webui_page_key: Regex,
-    webui_pages_key: Regex,
-    webui_page: Regex,
-    webui_pages: Regex,
-    source_place: Regex,
-    source_place_key: Regex,
 }
 
 fn compile(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").expect("empty pattern"))
 }
 
-fn rules() -> &'static Rules {
+struct Classes {
+    word: &'static str,
+    digit: &'static str,
+}
+
+const ASCII_CLASSES: Classes = Classes {
+    word: "A-Za-z0-9_",
+    digit: "0-9",
+};
+
+const UNICODE_CLASSES: Classes = Classes {
+    word: r"\w",
+    digit: r"\d",
+};
+
+fn build_rules(classes: &Classes) -> Rules {
+    let w = classes.word;
+    let d = classes.digit;
+    Rules {
+        tokens: vec![
+            (
+                compile(
+                    r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+                ),
+                "<token>",
+            ),
+            (
+                compile(&format!(
+                    r"\b(?:gh[pousr]_[A-Za-z0-9]{{20,}}|github_pat_[{w}]{{20,}}|glpat-[{w}-]{{20,}})"
+                )),
+                "<token>",
+            ),
+            (
+                compile(&format!(
+                    r"\bsk-(?:ant-|proj-|svcacct-|admin-)?[{w}-]{{16,}}"
+                )),
+                "<token>",
+            ),
+            (
+                compile(r"\b(?:[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})"),
+                "<token>",
+            ),
+            (
+                compile(r"\bxox[abposre]-[A-Za-z0-9-]{10,}|\bxapp-[A-Za-z0-9-]{10,}"),
+                "<token>",
+            ),
+            (
+                compile(&format!(
+                    r"\bAIza[{w}-]{{30,}}|\bya29\.[{w}-]{{20,}}|\b1//0[{w}-]{{20,}}"
+                )),
+                "<token>",
+            ),
+            (compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<token>"),
+            (
+                compile(&format!(r"\beyJ[{w}-]{{6,}}\.[{w}-]{{6,}}(?:\.[{w}-]*)?")),
+                "<token>",
+            ),
+        ],
+        bearer: compile(&format!(
+            r"(?i)\b(?:Bearer|Basic|Token)\s+([{w}.~+/=-]{{8,}})"
+        )),
+        secret: compile(
+            r"(?i)\b((?:pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token)\s*[=:]\s*)([^\s,;&<>]+)",
+        ),
+        text: vec![
+            (
+                compile(
+                    r"(?i)\b(?:about|data|blob|javascript|mailto|file|chrome|ardia|chrome-extension|devtools|view-source):\S+",
+                ),
+                "<url>",
+            ),
+            (
+                compile(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>)\]}]*"#),
+                "<url>",
+            ),
+            (
+                compile(&format!(r"[{w}.%+-]+@[{w}-]+(?:\.[{w}-]+)+")),
+                "<email>",
+            ),
+            (
+                compile(r#"(^|[\s(\[{=:,"'])~?/?(?:[^\s/"'<>()\[\]{}]+/)+[^\s"'<>()\[\]{},;]*"#),
+                "${1}<path>",
+            ),
+            (compile(r"(^|[\s(\[{=:,])~($|[\s)\]},;])"), "${1}<path>${2}"),
+            (
+                compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
+                "<id>",
+            ),
+            (
+                compile(&format!(
+                    r"\b(?:[{d}]{{1,3}}\.){{3}}[{d}]{{1,3}}(?::[{d}]+)?\b"
+                )),
+                "<ip>",
+            ),
+            (compile(r"(?i)\[[0-9a-f:]*:[0-9a-f:]*\]"), "<ip>"),
+            (
+                compile(&format!(
+                    r"(?i)(^|[^{w}.<])[{w}-]+(?:[{w}.-]*)\.(?:{FILE_EXTENSIONS})\b"
+                )),
+                "${1}<file>",
+            ),
+            (
+                compile(&format!(
+                    r"(?i)\b(?:[a-z0-9-]+\.)+(?:[a-z]{{2,24}}|xn--[a-z0-9-]+)\b(?::[{d}]+)?"
+                )),
+                "<host>",
+            ),
+            (
+                compile(&format!(r"(?i)\b(?:localhost|127\.0\.0\.1)(?::[{d}]+)?\b")),
+                "<host>",
+            ),
+            (compile(&format!(r"\b[{d}]{{5,}}\b")), "<n>"),
+            (compile(r"(?i)\b(?:0x)?[0-9a-f]{12,}\b"), "<hex>"),
+        ],
+        long_token: compile(r"[A-Za-z0-9+/_-]{32,}={0,2}"),
+    }
+}
+
+fn ascii_rules() -> &'static Rules {
     static RULES: OnceLock<Rules> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let page = "[a-z0-9-]{1,32}(?:/[a-z0-9-]{1,32})?";
-        Rules {
-            tokens: vec![
-                (compile(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"), "<token>"),
-                (compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})"), "<token>"),
-                (compile(r"\bsk-(?:ant-|proj-|svcacct-|admin-)?[\w-]{16,}"), "<token>"),
-                (compile(r"\b(?:[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})"), "<token>"),
-                (compile(r"\bxox[abposre]-[A-Za-z0-9-]{10,}|\bxapp-[A-Za-z0-9-]{10,}"), "<token>"),
-                (compile(r"\bAIza[\w-]{30,}|\bya29\.[\w-]{20,}|\b1//0[\w-]{20,}"), "<token>"),
-                (compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<token>"),
-                (compile(r"\beyJ[\w-]{6,}\.[\w-]{6,}(?:\.[\w-]*)?"), "<token>"),
-            ],
-            bearer: compile(r"(?i)\b(?:Bearer|Basic|Token)\s+([\w.~+/=-]{8,})"),
-            secret: compile(r"(?i)\b((?:pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token)\s*[=:]\s*)([^\s,;&<>]+)"),
-            text: vec![
-                (compile(r"(?i)\b(?:about|data|blob|javascript|mailto|file|chrome|ardia|chrome-extension|devtools|view-source):\S+"), "<url>"),
-                (compile(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>)\]}]*"#), "<url>"),
-                (compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)+"), "<email>"),
-                (compile(r#"(^|[\s(\[{=:,"'])~?/?(?:[^\s/"'<>()\[\]{}]+/)+[^\s"'<>()\[\]{},;]*"#), "${1}<path>"),
-                (compile(r"(^|[\s(\[{=:,])~($|[\s)\]},;])"), "${1}<path>${2}"),
-                (compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), "<id>"),
-                (compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<ip>"),
-                (compile(r"(?i)\[[0-9a-f:]*:[0-9a-f:]*\]"), "<ip>"),
-                (compile(&format!(r"(?i)(^|[^\w.<])[\w-]+(?:[\w.-]*)\.(?:{FILE_EXTENSIONS})\b")), "${1}<file>"),
-                (compile(r"(?i)\b(?:[a-z0-9-]+\.)+(?:[a-z]{2,24}|xn--[a-z0-9-]+)\b(?::\d+)?"), "<host>"),
-                (compile(r"(?i)\b(?:localhost|127\.0\.0\.1)(?::\d+)?\b"), "<host>"),
-                (compile(r"\b\d{5,}\b"), "<n>"),
-                (compile(r"(?i)\b(?:0x)?[0-9a-f]{12,}\b"), "<hex>"),
-            ],
-            long_token: compile(r"[A-Za-z0-9+/_-]{32,}={0,2}"),
-            key: compile(r"(?i)^\$?[a-z][a-z0-9_]{0,48}$"),
-            webui_page_key: compile(r"(?:^|_)webui_page$"),
-            webui_pages_key: compile(r"(?:^|_)webui_pages$"),
-            webui_page: compile(&format!("^{page}$")),
-            webui_pages: compile(&format!(r"^{page}:\d{{1,6}}(?:,{page}:\d{{1,6}}){{0,2}}$")),
-            source_place: compile(r"^[A-Za-z0-9_+-]{1,70}\.(?:cc|cpp|cxx|c|h|hh|hpp|mm|m|swift|rs|ts|tsx|js|mjs):[1-9]\d{0,5}$"),
-            source_place_key: compile(r"^crash_(?:fatal_at|posted_from)$"),
+    RULES.get_or_init(|| build_rules(&ASCII_CLASSES))
+}
+
+fn unicode_rules() -> &'static Rules {
+    static RULES: OnceLock<Rules> = OnceLock::new();
+    RULES.get_or_init(|| build_rules(&UNICODE_CLASSES))
+}
+
+fn rules_for(text: &str) -> &'static Rules {
+    if text.is_ascii() {
+        ascii_rules()
+    } else {
+        unicode_rules()
+    }
+}
+
+fn is_webui_segment(segment: &str) -> bool {
+    (1..=32).contains(&segment.len())
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_webui_page(value: &str) -> bool {
+    match value.split_once('/') {
+        Some((a, b)) => !b.contains('/') && is_webui_segment(a) && is_webui_segment(b),
+        None => is_webui_segment(value),
+    }
+}
+
+fn is_webui_pages(value: &str) -> bool {
+    let mut count = 0usize;
+    for item in value.split(',') {
+        count += 1;
+        if count > 3 {
+            return false;
         }
-    })
+        let Some((page, digits)) = item.split_once(':') else {
+            return false;
+        };
+        if !is_webui_page(page)
+            || !(1..=6).contains(&digits.len())
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+    }
+    count > 0
+}
+
+fn is_webui_page_key(key: &str) -> bool {
+    key == "webui_page" || key.ends_with("_webui_page")
+}
+
+fn is_webui_pages_key(key: &str) -> bool {
+    key == "webui_pages" || key.ends_with("_webui_pages")
+}
+
+fn is_source_place_key(key: &str) -> bool {
+    matches!(key, "crash_fatal_at" | "crash_posted_from")
 }
 
 fn has_digit_or_sign(text: &str, signs: &str) -> bool {
@@ -74,7 +205,10 @@ fn has_digit_or_sign(text: &str, signs: &str) -> bool {
 }
 
 pub fn scrub_tokens(text: &str) -> String {
-    let rules = rules();
+    scrub_tokens_with(rules_for(text), text)
+}
+
+fn scrub_tokens_with(rules: &Rules, text: &str) -> String {
     let mut text = text.to_owned();
     for (index, (pattern, placeholder)) in rules.tokens.iter().enumerate() {
         text = pattern.replace_all(&text, *placeholder).into_owned();
@@ -138,8 +272,24 @@ fn take_chars(text: &str, count: usize) -> String {
     text.chars().take(count).collect()
 }
 
+fn redact_with(rules: &Rules, text: &str) -> String {
+    let mut text = scrub_tokens_with(rules, text);
+    for (pattern, placeholder) in &rules.text {
+        text = pattern.replace_all(&text, *placeholder).into_owned();
+    }
+    rules
+        .long_token
+        .replace_all(&text, |caps: &Captures| {
+            if looks_random(&caps[0]) {
+                "<token>".to_owned()
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+
 pub fn scrub_text(input: &str, max: usize) -> String {
-    let rules = rules();
     let first_line = input.split('\n').next().unwrap_or("");
     let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
     let capped = first_line.chars().count() > max;
@@ -155,20 +305,7 @@ pub fn scrub_text(input: &str, max: usize) -> String {
         None if capped => without_partial_last_word(&text),
         None => text,
     };
-    text = scrub_tokens(&text);
-    for (pattern, placeholder) in &rules.text {
-        text = pattern.replace_all(&text, *placeholder).into_owned();
-    }
-    text = rules
-        .long_token
-        .replace_all(&text, |caps: &Captures| {
-            if looks_random(&caps[0]) {
-                "<token>".to_owned()
-            } else {
-                caps[0].to_owned()
-            }
-        })
-        .into_owned();
+    text = redact_with(rules_for(&text), &text);
     text = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -187,19 +324,63 @@ pub fn scrub_text(input: &str, max: usize) -> String {
 }
 
 pub fn is_source_place(text: &str) -> bool {
-    text.len() <= 80 && rules().source_place.is_match(text)
+    if text.len() > 80 {
+        return false;
+    }
+    let Some((file, line)) = text.rsplit_once(':') else {
+        return false;
+    };
+    if !(1..=6).contains(&line.len())
+        || !line.as_bytes()[0].is_ascii_digit()
+        || line.as_bytes()[0] == b'0'
+        || !line.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if !(1..=70).contains(&stem.len())
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    {
+        return false;
+    }
+    matches!(
+        ext,
+        "cc" | "cpp"
+            | "cxx"
+            | "c"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "mm"
+            | "m"
+            | "swift"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "mjs"
+    )
 }
 
 pub fn valid_key(key: &str) -> bool {
-    rules().key.is_match(key)
+    let rest = key.strip_prefix('$').unwrap_or(key);
+    let bytes = rest.as_bytes();
+    (1..=49).contains(&bytes.len())
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn scrub_string(key: &str, value: &str) -> String {
-    let rules = rules();
-    if rules.webui_page_key.is_match(key) && rules.webui_page.is_match(value) {
+    if is_webui_page_key(key) && is_webui_page(value) {
         return value.to_owned();
     }
-    if rules.webui_pages_key.is_match(key) && rules.webui_pages.is_match(value) {
+    if is_webui_pages_key(key) && is_webui_pages(value) {
         return value.to_owned();
     }
     scrub_text(value, 64)
@@ -220,7 +401,7 @@ pub fn clean_properties(props: &Map<String, Value>) -> Map<String, Value> {
                     out.insert(key.clone(), value.clone());
                 }
             }
-            Value::String(text) if rules().source_place_key.is_match(key) => {
+            Value::String(text) if is_source_place_key(key) => {
                 let kept = is_source_place(text).then(|| Value::String(text.clone()));
                 out.insert(key.clone(), kept.unwrap_or(Value::Null));
             }
@@ -263,6 +444,57 @@ mod tests {
         assert_eq!(scrub_text("line one\nline two", 200), "line one");
         assert_eq!(scrub_text("aaaa bbbb cccc", 8), "aaaa…");
         assert_eq!(scrub_text("it's fine", 200), "it's fine");
+    }
+
+    #[test]
+    fn text_outside_ascii_keeps_its_redaction() {
+        assert_eq!(
+            scrub_text("failed for josé.núñez@exämple.de today", 200),
+            "failed for <email> today"
+        );
+        assert_eq!(scrub_text("用户@例子.公司 bounced", 200), "<email> bounced");
+        assert_eq!(
+            scrub_text("password:\u{00a0}hunter2!x", 200),
+            "password: <secret>"
+        );
+        assert_eq!(
+            scrub_text("api_key\u{2003}=\u{00a0}sk3tch-Pa55word", 200),
+            "api_key = <secret>"
+        );
+        assert_eq!(scrub_text("Bearer\u{00a0}abcdefgh1234", 200), "<token>");
+        assert_eq!(scrub_text("open résumé.pdf now", 200), "open <file> now");
+        assert_eq!(scrub_text("opened Übersicht.docx", 200), "opened <file>");
+        assert_eq!(
+            scrub_text("read\u{00a0}/Users/jörg/Library/notes failed", 200),
+            "read <path> failed"
+        );
+        assert_eq!(scrub_text("code ١٢٣٤٥٦ é", 200), "code <n> é");
+        assert_eq!(scrub_text("ip ١٠.٠.٠.١ é", 200), "ip <ip> é");
+    }
+
+    #[test]
+    fn ascii_rules_match_unicode_rules_on_ascii_text() {
+        let corpus = [
+            "failed at https://a.example/x and b@c.io",
+            "password\x0B=\x0Chunter2!x and token:\x0Babcdefgh12",
+            "Bearer\x0Cabcdefgh1234 Basic\x0Bzz",
+            "open\x0Bconfig.json\x0C/Users/me/a/b now ~ (~)",
+            "id 0bfd5903-d13d-44db-aa99-127354f336d5 10.0.0.1:80 [::1]",
+            "ghp_abcdefghijklmnopqrstuvwxyz sk-proj-abcdefghijklmnopq AKIAABCDEFGHIJKLMNOP",
+            "eyJhbGciOi.eyJzdWIiOi.sig AIzaSyA-abcdefghijklmnopqrstuvwxyz1234 ya29.abcdefghijklmnopqrstu",
+            "host api.example.com:443 localhost:3000 code 123456 0xdeadbeefcafe",
+            "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5 plain_words_only_here_and_there_too",
+            "mailto:x@y.z view-source:abc data:text/plain,hello file:///etc/hosts",
+            "a_b-c.d_e@f-g.h_i x.y.z.w.tar.gz _x.json -y.md",
+            "client-secret: abcdef1 refresh_token = 0123456789abcdef0",
+        ];
+        for text in corpus {
+            assert_eq!(
+                redact_with(ascii_rules(), text),
+                redact_with(unicode_rules(), text),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

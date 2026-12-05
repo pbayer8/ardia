@@ -83,6 +83,7 @@ for (const entry of Object.values(JSON.parse(repoFile(MANIFEST_PATH)).modules ??
 
 const SOURCE_FILE = /\.(?:tsx?|mjs|js|swift|h|m|mm|cc|mojom)$/;
 const SCOPE_FILE = /^(?:apps\/browser\/src\/|packages\/[^/]+\/(?:src|ios)\/|engine\/(?:ardiacore|chromium)\/src\/)/;
+const ANDROID_SOURCE = /^packages\/[^/]+\/android\/.*\.(?:kt|java)$/;
 const TEST_FILE = /\.test\.[cm]?[jt]sx?$|(?:^|\/)(?:test-native|fixtures|tests|Tests)\/|(?:^|\/)test-(?:loader|hooks)\.mjs$/;
 
 const TOOL_DIRECTIVE =
@@ -580,6 +581,7 @@ function helpPrintersOf(files) {
   return printers;
 }
 
+const lineCount = (src) => (src.length ? src.split("\n").length - (src.endsWith("\n") ? 1 : 0) : 0);
 const isGenerated = (path, src) => !inStructuralScope(path) && GENERATED_MARK.test(src.slice(0, 300));
 
 function checkFile(path, src, add, markers, helpPrinters = new Set()) {
@@ -599,6 +601,7 @@ function checkFile(path, src, add, markers, helpPrinters = new Set()) {
   const { strings, stray, codeAndStrings, code, parts } = scanFile(src, lang, { codeInStrings: structural, helpPrinters: sourced, path });
   add("comments", path, stray.length);
   houseRules(path, src, lang, parts, add, markers);
+  if (ANDROID_SOURCE.test(path) && !HOUSE_TEST_FILE.test(path) && lineCount(src) > SIZE_CAP.native) add("size", path, 1);
   if (!structural) return;
 
   if (isTest || isDeclaration) {
@@ -606,7 +609,7 @@ function checkFile(path, src, add, markers, helpPrinters = new Set()) {
     return;
   }
 
-  const lines = src.length ? src.split("\n").length - (src.endsWith("\n") ? 1 : 0) : 0;
+  const lines = lineCount(src);
   const isJs = /\.tsx?$/.test(path) && (inApp || /^packages\/[^/]+\/src\//.test(path)) && !FROZEN_SPECS.has(path);
   const isNative = /\.(?:swift|h|m|mm|cc|mojom|js)$/.test(path) && !ONE_INJECTED_SCRIPT.has(path);
   if ((isJs && lines > SIZE_CAP.js) || (isNative && lines > SIZE_CAP.native)) add("size", path, 1);
@@ -1076,6 +1079,15 @@ if (ARGS.includes("--expired")) {
     assert.equal(house("apps/hello/a.xml", "<!-- <![CDATA[ -->\n<a/>\n<!-- real -->\n").comments, 2);
     assert.equal(house("infra/hello/Dockerfile", "# syntax=docker/dockerfile:1\nFROM node\n# a note\nRUN echo a#b\n").comments, 1);
   });
+  test("a phone's Kotlin and Java source over the native size cap counts, its tests don't", () => {
+    const size = (path, lines) => violationsOf(path, "val a = 1\n".repeat(lines)).size ?? 0;
+    assert.equal(size("packages/hello/android/src/main/java/com/hello/Big.kt", 601), 1);
+    assert.equal(size("packages/hello/android/src/main/java/com/hello/Big.java", 601), 1);
+    assert.equal(size("packages/hello/android/src/main/java/com/hello/Fits.kt", 600), 0);
+    assert.equal(size("packages/hello/android/src/test/java/com/hello/BigTest.kt", 601), 0);
+    assert.equal(size("packages/hello/android/src/androidTest/java/com/hello/BigTest.kt", 601), 0);
+    assert.equal(size("apps/hello/Big.kt", 601), 0);
+  });
   test("Kotlin, Rust, CSS and markup comments count, raw strings and lifetimes don't hide them", () => {
     assert.equal(house("apps/hello/Main.kt", 'val s = """// not\n"""\n/* a /* nested */ b */\nval t = "x" // c\n').comments, 2);
     assert.equal(house("packages/hello/src/lib.rs", 'fn a<\'a>(s: &\'a str) { let r = r#"// not "quoted""#; let c = \'"\'; } // c\n/// doc\n#[allow(dead_code)]\n').comments, 2);
@@ -1248,7 +1260,7 @@ if (ARGS.includes("--expired")) {
       console.log(annotation(warning));
     }
     const failing = breaches(markers);
-    assert.equal(failing.length, 0, `.only, or an expiry that isn't a date (docs/conventions.md, expiring-skip):\n${failing.join("\n")}`);
+    assert.equal(failing.length, 0, `.only, or an expiry that isn't a date (.agents/guides/conventions.md, expiring-skip):\n${failing.join("\n")}`);
   });
   const scratchRepos = () => {
     const base = mkdtempSync(posix.join(tmpdir(), "conventions-repo-"));
@@ -1353,7 +1365,7 @@ if (ARGS.includes("--expired")) {
     assert.equal(
       problems.length,
       0,
-      `Conventions check (docs/conventions.md). New violations fail; fixed ones must leave the baseline (node apps/browser/src/conventions.test.mjs --write-baseline):\n${problems.join("\n")}`,
+      `Conventions check (.agents/guides/conventions.md). New violations fail; fixed ones must leave the baseline (node apps/browser/src/conventions.test.mjs --write-baseline):\n${problems.join("\n")}`,
     );
   });
 }

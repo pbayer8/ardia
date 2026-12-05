@@ -969,7 +969,7 @@ fn committed_marker(fs: &dyn Durable, data_dir: &Path) -> io::Result<Option<Mark
 }
 
 fn current_generation(fs: &dyn Durable, data_dir: &Path) -> io::Result<Option<u64>> {
-    fs.read(&store_root(data_dir).join(super::codec::CURRENT))?
+    super::writer::current_bytes(fs, &store_root(data_dir))?
         .as_deref()
         .map(|bytes| {
             super::codec::decode_current(bytes)

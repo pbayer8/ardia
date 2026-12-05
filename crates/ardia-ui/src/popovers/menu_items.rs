@@ -1522,6 +1522,7 @@ pub fn group_menu_full(
                         group: group.clone(),
                         profile: id.clone(),
                         background: false,
+                        place: None,
                     })]
                 },
                 false,

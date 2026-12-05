@@ -23,9 +23,11 @@ function collapsedOwners(s: BrowserState, windowId: string): Map<string, string>
   return owners;
 }
 
-export function inOrderTabIds(s: BrowserState, windowId: string): string[] {
+export type StepReach = "switchable" | "every";
+
+export function inOrderTabIds(s: BrowserState, windowId: string, reach: StepReach = "switchable"): string[] {
   const active = activeTabId(s, windowId);
-  const eligible = (id: string) => id === active || isSwitchableTab(s, id);
+  const eligible = (id: string) => reach === "every" || id === active || isSwitchableTab(s, id);
   const owners = collapsedOwners(s, windowId);
   const newest = (groupId: string) =>
     s.groups[groupId]!.tabIds.filter((id) => owners.get(id) === groupId && eligible(id)).reduce<string | undefined>((a, b) => (!a || s.tabs[b]!.lastActiveAt > s.tabs[a]!.lastActiveAt ? b : a), undefined);
@@ -52,8 +54,8 @@ export function stepFrom(ids: readonly string[], from: string | undefined, delta
   return (at + delta + ids.length) % ids.length;
 }
 
-export function steppedTabId(s: BrowserState, windowId: string, delta: 1 | -1): string | undefined {
-  const ids = inOrderTabIds(s, windowId);
+export function steppedTabId(s: BrowserState, windowId: string, delta: 1 | -1, reach: StepReach = "switchable"): string | undefined {
+  const ids = inOrderTabIds(s, windowId, reach);
   const active = activeTabId(s, windowId);
   const next = ids[stepFrom(ids, active, delta)];
   return next && next !== active ? next : undefined;

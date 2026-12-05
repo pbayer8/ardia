@@ -50,14 +50,109 @@ SONAME_PACKAGES = {
     'libpango-1.0.so.0': 'libpango-1.0-0',
     'libudev.so.1': 'libudev1',
     'libX11.so.6': 'libx11-6',
+    'libX11-xcb.so.1': 'libx11-xcb1',
     'libxcb.so.1': 'libxcb1',
+    'libxcb-dri3.so.0': 'libxcb-dri3-0',
+    'libxcb-present.so.0': 'libxcb-present0',
+    'libxcb-randr.so.0': 'libxcb-randr0',
+    'libxcb-render.so.0': 'libxcb-render0',
+    'libxcb-shape.so.0': 'libxcb-shape0',
+    'libxcb-shm.so.0': 'libxcb-shm0',
+    'libxcb-sync.so.1': 'libxcb-sync1',
+    'libxcb-xfixes.so.0': 'libxcb-xfixes0',
+    'libxcb-xinput.so.0': 'libxcb-xinput0',
+    'libxcb-xkb.so.1': 'libxcb-xkb1',
     'libXcomposite.so.1': 'libxcomposite1',
+    'libXcursor.so.1': 'libxcursor1',
     'libXdamage.so.1': 'libxdamage1',
     'libXext.so.6': 'libxext6',
     'libXfixes.so.3': 'libxfixes3',
+    'libXi.so.6': 'libxi6',
+    'libXinerama.so.1': 'libxinerama1',
     'libxkbcommon.so.0': 'libxkbcommon0',
+    'libxkbcommon-x11.so.0': 'libxkbcommon-x11-0',
     'libXrandr.so.2': 'libxrandr2',
+    'libfontconfig.so.1': 'libfontconfig1',
+    'libfreetype.so.6': 'libfreetype6',
+    'libharfbuzz.so.0': 'libharfbuzz0b',
+    'libpng16.so.16': 'libpng16-16t64 | libpng16-16',
+    'libbrotlidec.so.1': 'libbrotli1',
+    'libbz2.so.1.0': 'libbz2-1.0',
+    'libz.so.1': 'zlib1g',
+    'libzstd.so.1': 'libzstd1',
+    'libssl.so.3': 'libssl3t64 | libssl3',
+    'libcrypto.so.3': 'libssl3t64 | libssl3',
+    'libvulkan.so.1': 'libvulkan1',
+    'libwayland-client.so.0': 'libwayland-client0',
+    'libsecret-1.so.0': 'libsecret-1-0',
+    'libgtk-3.so.0': 'libgtk-3-0t64 | libgtk-3-0',
+    'libgdk-3.so.0': 'libgtk-3-0t64 | libgtk-3-0',
+    'libseccomp.so.2': 'libseccomp2',
 }
+ARCH_PKGBUILD = HERE / 'arch/PKGBUILD'
+SONAME_ARCH_PACKAGES = {
+    'libgcc_s.so.1': 'libgcc',
+    'libstdc++.so.6': 'libstdc++',
+    'libasound.so.2': 'alsa-lib',
+    'libatk-1.0.so.0': 'at-spi2-core',
+    'libatk-bridge-2.0.so.0': 'at-spi2-core',
+    'libatspi.so.0': 'at-spi2-core',
+    'libcairo.so.2': 'cairo',
+    'libcups.so.2': 'libcups',
+    'libdbus-1.so.3': 'dbus',
+    'libdrm.so.2': 'libdrm',
+    'libexpat.so.1': 'expat',
+    'libgbm.so.1': 'mesa',
+    'libgio-2.0.so.0': 'glib2',
+    'libglib-2.0.so.0': 'glib2',
+    'libgobject-2.0.so.0': 'glib2',
+    'libnspr4.so': 'nspr',
+    'libnss3.so': 'nss',
+    'libnssutil3.so': 'nss',
+    'libsmime3.so': 'nss',
+    'libpango-1.0.so.0': 'pango',
+    'libudev.so.1': 'systemd-libs',
+    'libX11.so.6': 'libx11',
+    'libX11-xcb.so.1': 'libx11',
+    'libxcb.so.1': 'libxcb',
+    'libxcb-dri3.so.0': 'libxcb',
+    'libxcb-present.so.0': 'libxcb',
+    'libxcb-randr.so.0': 'libxcb',
+    'libxcb-render.so.0': 'libxcb',
+    'libxcb-shape.so.0': 'libxcb',
+    'libxcb-shm.so.0': 'libxcb',
+    'libxcb-sync.so.1': 'libxcb',
+    'libxcb-xfixes.so.0': 'libxcb',
+    'libxcb-xinput.so.0': 'libxcb',
+    'libxcb-xkb.so.1': 'libxcb',
+    'libXcomposite.so.1': 'libxcomposite',
+    'libXcursor.so.1': 'libxcursor',
+    'libXdamage.so.1': 'libxdamage',
+    'libXext.so.6': 'libxext',
+    'libXfixes.so.3': 'libxfixes',
+    'libXi.so.6': 'libxi',
+    'libXinerama.so.1': 'libxinerama',
+    'libxkbcommon.so.0': 'libxkbcommon',
+    'libxkbcommon-x11.so.0': 'libxkbcommon-x11',
+    'libXrandr.so.2': 'libxrandr',
+    'libfontconfig.so.1': 'fontconfig',
+    'libfreetype.so.6': 'freetype2',
+    'libharfbuzz.so.0': 'harfbuzz',
+    'libpng16.so.16': 'libpng',
+    'libbrotlidec.so.1': 'brotli',
+    'libbz2.so.1.0': 'bzip2',
+    'libz.so.1': 'zlib',
+    'libzstd.so.1': 'zstd',
+    'libssl.so.3': 'openssl-3',
+    'libcrypto.so.3': 'openssl-3',
+    'libvulkan.so.1': 'vulkan-icd-loader',
+    'libwayland-client.so.0': 'wayland',
+    'libsecret-1.so.0': 'libsecret',
+    'libgtk-3.so.0': 'gtk3',
+    'libgdk-3.so.0': 'gtk3',
+    'libseccomp.so.2': 'libseccomp',
+}
+ARCH_ALWAYS = ('curl', 'openssl', 'gtk3', 'ttf-liberation', 'xdg-utils')
 DEB_LOADED_AT_RUNTIME = ('libgtk-3-0t64 | libgtk-3-0', 'libsecret-1-0', 'fonts-liberation', 'xdg-utils')
 DEB_CLI_INSTALLER = ('curl',)
 DEB_UPDATER = ('openssl',)
@@ -65,6 +160,8 @@ DEB_RECOMMENDS = ('polkitd | policykit-1', 'pkexec | policykit-1', 'libvulkan1')
 BROWSER_ALTERNATIVES = ('x-www-browser', 'gnome-www-browser')
 RPM_REQUIRES = ('libgtk-3.so.0()(64bit)', 'libsecret-1.so.0()(64bit)', 'liberation-fonts', 'xdg-utils', '(curl or curl-minimal)', 'openssl', 'ca-certificates')
 RPM_RECOMMENDS = ('polkit', '/usr/bin/pkexec')
+PLUGIN_LAUNCHER = 'ardia-plugin-launcher'
+PLUGIN_SANDBOX_PACKAGE = 'bubblewrap'
 RPM_SHARED_FOLDERS = ('/usr/share/polkit-1', '/usr/share/polkit-1/actions', '/usr/share/icons/hicolor', '/usr/share/icons/hicolor/256x256',
                       '/usr/share/icons/hicolor/256x256/apps', '/usr/share/licenses')
 RPM_PAYLOAD = 'w19T.zstdio'
@@ -87,7 +184,7 @@ FLATPAK_FINISH_ARGS = (
     '--share=ipc',
     '--share=network',
     '--socket=wayland',
-    '--socket=fallback-x11',
+    '--socket=x11',
     '--socket=pulseaudio',
     '--socket=cups',
     '--socket=pcsc',
@@ -181,7 +278,11 @@ def numeric_version(version):
     return tuple(int(part) for part in version.split('.'))
 
 
-def deb_depends(runtime):
+def plugin_sandbox_packages(runtime):
+    return [PLUGIN_SANDBOX_PACKAGE] if (pathlib.Path(runtime) / PLUGIN_LAUNCHER).is_file() else []
+
+
+def system_libraries(runtime):
     bundled = {path.name for path in runtime.rglob('*') if path.is_file() or path.is_symlink()}
     sonames = set()
     glibc = {'2.17'}
@@ -193,12 +294,16 @@ def deb_depends(runtime):
             raise ValueError(f'readelf found no libraries that {path} needs')
         sonames.update(needed)
         glibc |= glibc_versions(path)
-    system = sorted(sonames - bundled - GLIBC_SONAMES)
+    return sorted(sonames - bundled - GLIBC_SONAMES), glibc
+
+
+def deb_depends(runtime):
+    system, glibc = system_libraries(runtime)
     unknown = [name for name in system if name not in SONAME_PACKAGES]
     if unknown:
         raise ValueError('no Debian package known for ' + ', '.join(unknown) + ': add it to SONAME_PACKAGES in scripts/linux/linux_formats.py')
     packages = [f'libc6 (>= {max(glibc, key=numeric_version)})']
-    for package in [SONAME_PACKAGES[name] for name in system] + list(DEB_LOADED_AT_RUNTIME + DEB_CLI_INSTALLER + DEB_UPDATER):
+    for package in [SONAME_PACKAGES[name] for name in system] + list(DEB_LOADED_AT_RUNTIME + DEB_CLI_INSTALLER + DEB_UPDATER) + plugin_sandbox_packages(runtime):
         if package not in packages:
             packages.append(package)
     return packages
@@ -281,6 +386,22 @@ def build_date():
     return datetime.datetime.fromtimestamp(int(epoch) if epoch else int(time.time()), datetime.timezone.utc)
 
 
+def pkgbuild_depends(pkgbuild=ARCH_PKGBUILD):
+    match = re.search(r'^depends=\((.*?)\)', pathlib.Path(pkgbuild).read_text(), re.S | re.M)
+    if match is None:
+        raise ValueError(f'{pkgbuild} has no depends=(...)')
+    return set(re.findall(r"'([^']+)'", match.group(1)))
+
+
+def arch_missing_depends(runtime, pkgbuild=ARCH_PKGBUILD):
+    system, _ = system_libraries(runtime)
+    unknown = [name for name in system if name not in SONAME_ARCH_PACKAGES]
+    if unknown:
+        raise ValueError('no Arch package known for ' + ', '.join(unknown) + ': add it to SONAME_ARCH_PACKAGES in scripts/linux/linux_formats.py')
+    wanted = {SONAME_ARCH_PACKAGES[name] for name in system} | set(ARCH_ALWAYS) | set(plugin_sandbox_packages(runtime))
+    return sorted(wanted - pkgbuild_depends(pkgbuild))
+
+
 def build_deb(root, destination, version):
     if shutil.which('dpkg-deb') is None:
         raise ValueError('dpkg-deb is required to build the .deb')
@@ -289,6 +410,10 @@ def build_deb(root, destination, version):
     with tempfile.TemporaryDirectory(prefix='ardia-deb-') as scratch:
         tree = pathlib.Path(scratch) / 'tree'
         usr = stage_usr(root, tree)
+        missing = arch_missing_depends(usr / 'lib/ardia')
+        if missing:
+            raise ValueError(f'{ARCH_PKGBUILD} does not depend on {", ".join(missing)}, which this build needs: '
+                             f'add them and run scripts/linux/arch/update-pkgbuild.sh --check')
         deb_docs(usr, version, date)
         normalize_usr(tree)
         control = tree / 'DEBIAN'
@@ -370,7 +495,7 @@ Vendor: Ardia
 Packager: {DEB_MAINTAINER}
 BuildArch: x86_64
 AutoReqProv: yes
-{chr(10).join(f'Requires: {name}' for name in RPM_REQUIRES)}
+{chr(10).join(f'Requires: {name}' for name in (*RPM_REQUIRES, *plugin_sandbox_packages(pathlib.Path(tree) / 'usr/lib/ardia')))}
 {chr(10).join(f'Recommends: {name}' for name in RPM_RECOMMENDS)}
 Provides: webclient
 

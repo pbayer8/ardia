@@ -705,7 +705,7 @@ pub const METHODS: &[SocketMethod] = &[
         params: window_schema,
         result: "{ok}",
         run: Run::Later(close_window),
-        wait: Some(Duration::from_secs(110)),
+        wait: Some(super::table::A_PERSON_ANSWERS),
     },
     SocketMethod {
         name: "windows.focus",

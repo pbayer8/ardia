@@ -22,6 +22,7 @@ pub const MAX_BACKDROPS: usize = 64;
 pub const MAX_BLURRED_ICONS: usize = 8;
 pub const MAX_BACKDROP_PIXELS: f32 = 1024.0;
 pub const MAX_SOURCE_SIDE: u32 = 256;
+pub const BLUR_SOURCE_SIDE: usize = ardia_theme::icon_theme::MAX_THEME_SIDE;
 
 #[derive(Clone, Debug)]
 pub enum BackdropSource {
@@ -294,6 +295,36 @@ impl Plane {
         }
     }
 
+    fn fit_within(self, side: usize) -> Plane {
+        let long = self.width.max(self.height);
+        if long <= side || self.width == 0 || self.height == 0 {
+            return self;
+        }
+        let fit = |extent: usize| ((extent * side) as f64 / long as f64).round().max(1.0) as usize;
+        let (width, height) = (fit(self.width), fit(self.height));
+        let columns = area_weights(self.width, width);
+        let rows = area_weights(self.height, height);
+        let mut pixels = Vec::with_capacity(width * height);
+        for row in &rows {
+            for column in &columns {
+                let mut sum = Pixel::default();
+                for &(y, row_weight) in row {
+                    for &(x, column_weight) in column {
+                        sum = sum.plus(
+                            self.pixels[y * self.width + x].scaled(row_weight * column_weight),
+                        );
+                    }
+                }
+                pixels.push(sum);
+            }
+        }
+        Plane {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     fn at(&self, x: i64, y: i64) -> Pixel {
         if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
             return Pixel::default();
@@ -312,6 +343,22 @@ impl Plane {
         let bottom = self.at(x0, y0 + 1).mix(self.at(x0 + 1, y0 + 1), tx);
         top.mix(bottom, ty)
     }
+}
+
+fn area_weights(source: usize, target: usize) -> Vec<Vec<(usize, f32)>> {
+    let step = source as f64 / target as f64;
+    (0..target)
+        .map(|index| {
+            let start = index as f64 * step;
+            let end = ((index + 1) as f64 * step).min(source as f64);
+            (start.floor() as usize..(end.ceil() as usize).min(source))
+                .filter_map(|pixel| {
+                    let overlap = end.min(pixel as f64 + 1.0) - start.max(pixel as f64);
+                    (overlap > 0.0).then_some((pixel, (overlap / step) as f32))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 pub fn gaussian_weights() -> Vec<f32> {
@@ -409,7 +456,7 @@ pub struct BlurredIcon {
 
 impl BlurredIcon {
     pub fn of(source: &RgbaImage) -> BlurredIcon {
-        let plain = blur(&Plane::from_image(source));
+        let plain = blur(&Plane::from_image(source).fit_within(BLUR_SOURCE_SIDE));
         let dark_ring = dark_ring(&plain);
         BlurredIcon { plain, dark_ring }
     }
@@ -660,8 +707,8 @@ mod tests {
         let ring = dark.get_pixel(66, 2).0;
         let [r, g, _, _] = color_controls([1.0, 0.0, 0.0, 1.0], DARK_SATURATION, DARK_BRIGHTNESS);
         assert_eq!(ring[3], 255);
-        assert!((f32::from(ring[0]) / 255.0 - r * DARK_RING_OPACITY).abs() < 0.02);
-        assert!((f32::from(ring[1]) / 255.0 - g * DARK_RING_OPACITY).abs() < 0.02);
+        assert!((f32::from(ring[0]) / 255.0 - r * DARK_RING_OPACITY).abs() < 0.04);
+        assert!((f32::from(ring[1]) / 255.0 - g * DARK_RING_OPACITY).abs() < 0.04);
 
         let light = render_backdrop(&red, &look(false)).unwrap();
         let fill = light.get_pixel(66, 40).0;
@@ -671,10 +718,181 @@ mod tests {
         assert!(fill[1].abs_diff(expected) <= 1);
         let ring = light.get_pixel(66, 2).0;
         assert_eq!(
-            ring,
-            [255, 0, 0, 255],
+            [ring[0], ring[3]],
+            [255, 255],
             "the light ring is the plain blur at full strength"
         );
+        assert!(ring[1] <= 16 && ring[2] <= 16, "{ring:?}");
+    }
+
+    fn circular_badge_icon(side: u32, unread_dot: bool) -> RgbaImage {
+        let brand = [88.0, 101.0, 242.0];
+        let dot = [237.0, 66.0, 69.0];
+        let white = [255.0, 255.0, 255.0];
+        let colour_at = |u: f32, v: f32| {
+            let eye = (u - 0.38).hypot(v - 0.52) <= 0.07 || (u - 0.62).hypot(v - 0.52) <= 0.07;
+            let glyph = (0.22..=0.78).contains(&u) && (0.3..=0.72).contains(&v) && !eye;
+            if unread_dot && (u - 0.8).hypot(v - 0.8) <= 0.2 {
+                Some(dot)
+            } else if (u - 0.5).hypot(v - 0.5) <= 0.5 {
+                Some(if glyph { white } else { brand })
+            } else {
+                None
+            }
+        };
+        let steps = 4;
+        RgbaImage::from_fn(side, side, |x, y| {
+            let mut sum = [0.0f32; 4];
+            for sy in 0..steps {
+                for sx in 0..steps {
+                    let u = (x as f32 + (sx as f32 + 0.5) / steps as f32) / side as f32;
+                    let v = (y as f32 + (sy as f32 + 0.5) / steps as f32) / side as f32;
+                    if let Some(rgb) = colour_at(u, v) {
+                        sum = [
+                            sum[0] + rgb[0],
+                            sum[1] + rgb[1],
+                            sum[2] + rgb[2],
+                            sum[3] + 1.0,
+                        ];
+                    }
+                }
+            }
+            if sum[3] == 0.0 {
+                return Rgba([0, 0, 0, 0]);
+            }
+            let count = (steps * steps) as f32;
+            Rgba([
+                (sum[0] / sum[3]).round() as u8,
+                (sum[1] / sum[3]).round() as u8,
+                (sum[2] / sum[3]).round() as u8,
+                (sum[3] / count * 255.0).round() as u8,
+            ])
+        })
+    }
+
+    fn ring_sides(backdrop: &RgbaImage) -> [(&'static str, [u8; 4]); 4] {
+        let (width, height) = backdrop.dimensions();
+        [
+            ("top", backdrop.get_pixel(width / 2, 2).0),
+            ("bottom", backdrop.get_pixel(width / 2, height - 3).0),
+            ("left", backdrop.get_pixel(2, height / 2).0),
+            ("right", backdrop.get_pixel(width - 3, height / 2).0),
+        ]
+    }
+
+    fn is_brand_blue(pixel: [u8; 4]) -> bool {
+        pixel[2] > pixel[0].saturating_add(50) && pixel[0] <= 200
+    }
+
+    #[test]
+    fn an_icon_blurs_alike_at_any_decoded_resolution() {
+        for unread_dot in [false, true] {
+            let sharp = circular_badge_icon(128, unread_dot);
+            let small = circular_badge_icon(BLUR_SOURCE_SIDE as u32, unread_dot);
+            for dark in [false, true] {
+                let from_sharp = render_backdrop(&sharp, &look(dark)).unwrap();
+                let from_small = render_backdrop(&small, &look(dark)).unwrap();
+                let widest = from_sharp
+                    .pixels()
+                    .zip(from_small.pixels())
+                    .flat_map(|(a, b)| (0..4).map(move |i| a[i].abs_diff(b[i])))
+                    .max()
+                    .unwrap();
+                assert!(
+                    widest <= 6,
+                    "unread_dot {unread_dot}, dark {dark}: the 128 px icon drew up to {widest} away from its 32 px self"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_icon_with_a_white_glyph_rings_its_tile_in_its_brand_colour() {
+        let icon = circular_badge_icon(128, false);
+        for dark in [false, true] {
+            let backdrop = render_backdrop(&icon, &look(dark)).unwrap();
+            for (side, pixel) in ring_sides(&backdrop) {
+                assert!(
+                    is_brand_blue(pixel),
+                    "dark {dark}: the {side} of the ring is {pixel:?}, not the icon's blue"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unread_dot_tints_its_own_corner_and_leaves_the_rest_of_the_ring_blue() {
+        let icon = circular_badge_icon(128, true);
+        for dark in [false, true] {
+            let backdrop = render_backdrop(&icon, &look(dark)).unwrap();
+            let (width, height) = backdrop.dimensions();
+            for (side, pixel) in ring_sides(&backdrop)
+                .into_iter()
+                .filter(|(side, _)| matches!(*side, "top" | "left"))
+                .chain([
+                    ("top left", backdrop.get_pixel(20, 2).0),
+                    ("upper right", backdrop.get_pixel(width - 3, height / 4).0),
+                    ("lower left", backdrop.get_pixel(width / 4, height - 3).0),
+                ])
+            {
+                assert!(
+                    is_brand_blue(pixel),
+                    "dark {dark}: the {side} of the ring is {pixel:?}, not the icon's blue"
+                );
+            }
+            let corner = backdrop.get_pixel(width - 20, height - 3).0;
+            assert!(
+                corner[0] > corner[2],
+                "dark {dark}: the bottom right corner {corner:?} carries the dot's red"
+            );
+        }
+    }
+
+    #[test]
+    fn a_downscale_by_an_uneven_ratio_weighs_each_source_pixel_by_its_overlap() {
+        for (width, height) in [(33u32, 33u32), (33, 49), (64, 37)] {
+            let red_from = width / 2;
+            let green_from = height * 2 / 3;
+            let source = RgbaImage::from_fn(width, height, |x, y| {
+                Rgba([
+                    if x >= red_from { 255 } else { 0 },
+                    if y >= green_from { 255 } else { 0 },
+                    0,
+                    255,
+                ])
+            });
+            let plane = Plane::from_image(&source).fit_within(BLUR_SOURCE_SIDE);
+            assert_eq!(plane.width.max(plane.height), BLUR_SOURCE_SIDE);
+            let covered = |index: usize, count: usize, extent: u32, from: u32| {
+                let step = f64::from(extent) / count as f64;
+                let start = index as f64 * step;
+                let end = (start + step).min(f64::from(extent));
+                ((end - start.max(f64::from(from))).max(0.0) / step) as f32
+            };
+            for ty in 0..plane.height {
+                for tx in 0..plane.width {
+                    let pixel = plane.pixels[ty * plane.width + tx];
+                    let red = covered(tx, plane.width, width, red_from);
+                    let green = covered(ty, plane.height, height, green_from);
+                    assert!(
+                        (pixel.r - red).abs() < 1e-4
+                            && (pixel.g - green).abs() < 1e-4
+                            && (pixel.a - 1.0).abs() < 1e-4,
+                        "{width}x{height} at ({tx}, {ty}) is {pixel:?}, not red {red} green {green}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_icon_with_no_pixels_blurs_to_nothing_without_panicking() {
+        for (width, height) in [(0, 64), (64, 0), (0, 0)] {
+            let blurred = BlurredIcon::of(&RgbaImage::new(width, height));
+            for dark in [false, true] {
+                assert!(compose_backdrop(&blurred, &look(dark)).is_some());
+            }
+        }
     }
 
     fn golden_fixtures() -> Vec<(RgbaImage, PinnedBackdrop)> {
@@ -731,14 +949,14 @@ mod tests {
         assert_eq!(
             drawn,
             [
-                9292081241191762788,
-                14345681086922544794,
-                18264009907485564734,
-                18264009907485564734,
-                18318161890138927611,
-                7315285098440868627,
-                12459909283891870242,
-                12459909283891870242,
+                12122365414852330568,
+                15232240226252634541,
+                8033118962044838493,
+                8033118962044838493,
+                14979472771654170005,
+                7935764699050840037,
+                14868164920234426966,
+                14868164920234426966,
             ]
         );
     }
@@ -1005,7 +1223,9 @@ mod tests {
             0,
             "the glass fill draws the inside"
         );
-        assert_eq!(out.get_pixel(66, 1).0, [255, 0, 0, 255]);
+        let ring = out.get_pixel(66, 1).0;
+        assert_eq!([ring[0], ring[1], ring[2]], [255, 0, 0]);
+        assert!(ring[3] >= 235, "{ring:?}");
         assert_eq!(out.get_pixel(66, 6)[3], 0, "the ring is two points wide");
         assert_ne!(
             BackdropKey::new(&BackdropSource::Site(SiteIcon::Google, true), &glass),

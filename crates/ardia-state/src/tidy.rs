@@ -217,16 +217,18 @@ pub fn tidy_plan_in(
     }
     let folders = folders_of(state, &order, &window, &profile, scope);
     let mut filed: Vec<&Tab> = Vec::new();
-    for group in &folders {
-        for id in state
-            .group(group.as_str())
-            .map(|g| g.tab_ids.clone())
-            .unwrap_or_default()
+    if scope == TidyScope::Pins {
+        let mut seen: HashSet<&TabId> = HashSet::new();
+        for g in folders
+            .iter()
+            .filter_map(|group| state.group(group.as_str()))
         {
-            if let Some(tab) = state.tab(id.as_str())
-                && !filed.iter().any(|f| f.id == tab.id)
-            {
-                filed.push(tab);
+            for id in &g.tab_ids {
+                if let Some(tab) = state.tab(id.as_str())
+                    && seen.insert(&tab.id)
+                {
+                    filed.push(tab);
+                }
             }
         }
     }
@@ -439,40 +441,77 @@ pub fn tidied_detail(tidied: &Tidied) -> Option<String> {
 
 pub fn untidied_order(state: &BrowserState, tidied: &Tidied) -> Option<Vec<TabId>> {
     let w = state.window(tidied.window.as_str())?;
-    let in_window = |id: &TabId| w.tab_ids.contains(id);
-    let returning: Vec<&TabId> = tidied
+    if tidied.moved.len() <= 8 {
+        let mut order = w.tab_ids.clone();
+        let mut placed = HashSet::new();
+        for id in tidied
+            .order
+            .iter()
+            .rev()
+            .filter(|id| tidied.moved.contains(id))
+        {
+            if placed.contains(id) || !w.tab_ids.contains(id) {
+                continue;
+            }
+            let block = with_split_rows(state, std::slice::from_ref(id));
+            let at = tidied.order.iter().position(|tab| tab == id)?;
+            let before = tidied.order[at + 1..]
+                .iter()
+                .find(|tab| !block.contains(tab) && w.tab_ids.contains(tab));
+            restore_tidy_block(&mut order, &block, before);
+            placed.extend(block);
+        }
+        return Some(order);
+    }
+    let mut slot_of: HashMap<&TabId, usize> = HashMap::with_capacity(w.tab_ids.len());
+    let mut order: Vec<usize> = w
+        .tab_ids
+        .iter()
+        .enumerate()
+        .map(|(at, id)| *slot_of.entry(id).or_insert(at))
+        .collect();
+    let mut first_at: HashMap<&TabId, Option<usize>> =
+        tidied.moved.iter().map(|id| (id, None)).collect();
+    let returning: Vec<_> = tidied
         .order
         .iter()
-        .filter(|id| tidied.moved.contains(id) && in_window(id))
-        .rev()
+        .enumerate()
+        .filter_map(|(at, id)| {
+            let first = first_at.get_mut(id)?.get_or_insert(at);
+            slot_of.contains_key(id).then_some((id, *first))
+        })
         .collect();
-    let mut order = w.tab_ids.clone();
     let mut placed: HashSet<TabId> = HashSet::new();
-    for id in returning {
+    for (id, at) in returning.into_iter().rev() {
         if placed.contains(id) {
             continue;
         }
         let block = with_split_rows(state, std::slice::from_ref(id));
-        let at = tidied.order.iter().position(|o| o == id).unwrap_or(0);
         let before = tidied.order[at + 1..]
             .iter()
-            .find(|o| in_window(o) && !block.contains(o))
-            .cloned();
-        let moving: Vec<TabId> = order
+            .find(|o| slot_of.contains_key(o) && !block.contains(o))
+            .and_then(|o| slot_of.get(o).copied());
+        let block_slots: Vec<usize> = block
             .iter()
-            .filter(|t| block.contains(t))
-            .cloned()
+            .filter_map(|b| slot_of.get(b).copied())
             .collect();
-        order.retain(|t| !block.contains(t));
-        let index = before
-            .and_then(|b| order.iter().position(|t| *t == b))
-            .unwrap_or(order.len());
-        for (offset, tab) in moving.into_iter().enumerate() {
-            order.insert(index + offset, tab);
-        }
+        restore_tidy_block(&mut order, &block_slots, before.as_ref());
         placed.extend(block);
     }
-    Some(order)
+    Some(
+        order
+            .into_iter()
+            .map(|slot| w.tab_ids[slot].clone())
+            .collect(),
+    )
+}
+
+fn restore_tidy_block<T: PartialEq>(order: &mut Vec<T>, block: &[T], before: Option<&T>) {
+    let moving: Vec<T> = order.extract_if(.., |tab| block.contains(tab)).collect();
+    let index = before
+        .and_then(|anchor| order.iter().position(|tab| tab == anchor))
+        .unwrap_or(order.len());
+    order.splice(index..index, moving);
 }
 
 #[cfg(test)]

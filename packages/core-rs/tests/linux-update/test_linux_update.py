@@ -108,12 +108,20 @@ def passable(value):
     return True
 
 
-def packaging_module():
+def linux_script(name, module_name):
     sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location('ardia_linux_package', REPO / 'scripts/linux/package.py')
+    spec = importlib.util.spec_from_file_location(module_name, REPO / 'scripts/linux' / name)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def packaging_module():
+    return linux_script('package.py', 'ardia_linux_package')
+
+
+def app_library():
+    return linux_script('elf_fixture.py', 'ardia_linux_elf_fixture').elf_needing('GLIBC_2.2.5', 'GLIBC_2.28')
 
 
 def elf(kind=2, machine=0x3e, segments=((1, 0, 120),), program_headers=None, entry=0x401000, length=None):
@@ -403,9 +411,8 @@ class PackagedVerifierTests(unittest.TestCase):
 
     def fake_build(self, name):
         root = self.dir / name
-        output, ui = root / 'out', root / 'ui'
+        output, app_lib = root / 'out', root / 'libardia_app_host.so'
         output.mkdir(parents=True)
-        ui.mkdir()
         for required in self.packaging.REQUIRED:
             if required == 'locales':
                 (output / required).mkdir()
@@ -413,17 +420,17 @@ class PackagedVerifierTests(unittest.TestCase):
             else:
                 (output / required).write_bytes(b'runtime')
         (output / 'chrome').chmod(0o755)
-        (ui / 'index.html').write_text('<html></html>')
-        return root, output, ui
+        app_lib.write_bytes(app_library())
+        return root, output, app_lib
 
     def test_package_py_checks_the_staged_copy_and_writes_nothing_when_it_fails(self):
-        root, output, ui = self.fake_build('refused')
+        root, output, app_lib = self.fake_build('refused')
         broken = root / 'ardia-update-verify'
         broken.write_bytes(elf(kind=1))
         broken.chmod(0o755)
         destination = root / 'ardia.tar.xz'
         with self.assertRaisesRegex(ValueError, 'lib/ardia/ardia-update-verify'):
-            self.packaging.package(output, ui, destination, update_verify=broken)
+            self.packaging.package(output, app_lib, destination, update_verify=broken)
         self.assertFalse(destination.exists())
 
     def test_the_built_verifier_passes_the_packaging_check(self):
@@ -435,8 +442,8 @@ class PackagedVerifierTests(unittest.TestCase):
         binary = pathlib.Path(built.stdout.strip())
         self.assertIsNone(self.problem(binary.read_bytes()))
         self.packaging.check_update_verify(binary)
-        root, output, ui = self.fake_build('packaged')
-        archive = self.packaging.package(output, ui, root / 'ardia.tar.xz', update_verify=binary)
+        root, output, app_lib = self.fake_build('packaged')
+        archive = self.packaging.package(output, app_lib, root / 'ardia.tar.xz', update_verify=binary)
         with tarfile.open(archive) as packed:
             member = packed.getmember('ardia/lib/ardia/ardia-update-verify')
             self.assertEqual(member.mode & 0o777, 0o755)

@@ -132,6 +132,9 @@ function useTrayTheme() {
 
 export function SearchTray() {
   const design = useDesign();
+  useLayoutEffect(() => {
+    if (design === "material") setSearchClearsPagePrefill(false);
+  }, [design]);
   if (design === "material") return <MaterialSearchTray />;
   if (!searchStageIsNative()) return <SheetTray />;
   return (
@@ -256,6 +259,7 @@ const FIRST_KEYBOARD_SHARE = 0.42;
 const firstLift = (rememberedKeyboard: number, windowHeight: number) => (hardwareKeyboardShown() || rememberedKeyboard > TRAY_LIFT.keyboardThreshold ? 0 : windowHeight * FIRST_KEYBOARD_SHARE);
 
 function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) {
+  const solid = useSolidChrome();
   countRender("TrayLayer");
   const origin = useTrayOrigin(standby);
   const theme = useTrayTheme();
@@ -675,7 +679,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
           style={[
             command ? commandPanelPlace(command, fieldHeight) : [styles.searchPanelSheet, { left: insets.left + place.cardInset, right: insets.right + place.cardInset, bottom: -extend, height: trayHeight + extend }],
             panelCornerStyle(panelRadius, corners),
-            { boxShadow: shadowCss("floating", incognito) },
+            { boxShadow: Platform.OS === "android" && !solid ? undefined : shadowCss("floating", incognito) },
             trayStyle,
           ]}
         >
@@ -1098,7 +1102,7 @@ function StagedTray() {
               onLayout={stagedContentLaidOut}
               {...closingGate(closing)}
             >
-              <View testID="traySurface" style={[panelCornerStyle(panelRadius, corners), { height: trayHeight + underKeyboard, boxShadow: shadowCss("floating", incognito) }]}>
+              <View testID="traySurface" style={[panelCornerStyle(panelRadius, corners), { height: trayHeight + underKeyboard, boxShadow: Platform.OS === "android" && !solid ? undefined : shadowCss("floating", incognito) }]}>
                 <SearchPanelFace incognito={incognito} dark={theme.dark} panelRadius={panelRadius} corners={corners} />
                 <View style={[styles.clip, panelCornerStyle(panelRadius, corners), { height: trayHeight + underKeyboard }]}>
                   <TrayContentContext.Provider value={measuredRows}>

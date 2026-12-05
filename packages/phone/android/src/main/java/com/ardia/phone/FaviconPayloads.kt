@@ -11,12 +11,13 @@ object FaviconPayloads {
         FaviconTone.Blank -> "blank"
     }
 
-    fun look(tone: FaviconTone, dark: Boolean): Map<String, Any?> = mapOf(
+    fun look(tone: FaviconTone, dark: Boolean, image: String? = null): Map<String, Any?> = listOfNotNull(
         "tone" to tone(tone),
         "backing" to when {
             tone == FaviconTone.DarkOnClear && dark -> "light"
             tone == FaviconTone.LightOnClear && !dark -> "dark"
             else -> null
         },
-    )
+        image?.let { "image" to it },
+    ).toMap()
 }

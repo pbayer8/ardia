@@ -105,35 +105,195 @@ fn format_of(mime: &str) -> Option<ImageFormat> {
     })
 }
 
-pub fn decode_data_uri(uri: &str) -> Option<Arc<Image>> {
+const LENIENT_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+pub const MAX_SVG_NODES: u32 = 4096;
+pub const MAX_SVG_STOPS: u32 = 64;
+pub const MAX_SVG_STOP_COPIES: u32 = 8192;
+const REFUSED_SVG_ELEMENTS: [&str; 10] = [
+    "clipPath",
+    "filter",
+    "foreignObject",
+    "marker",
+    "mask",
+    "pattern",
+    "text",
+    "textPath",
+    "tspan",
+    "use",
+];
+
+pub fn data_uri_payload(meta: &str, payload: &str) -> Option<Vec<u8>> {
+    let mut parts = meta.split(';');
+    let svg = parts
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/svg+xml"));
+    let base64 = parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let unescaped = percent_decode(payload);
+    let bytes = if base64 {
+        let compact: Vec<u8> = unescaped
+            .into_iter()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        LENIENT_BASE64.decode(&compact).ok()?
+    } else {
+        unescaped
+    };
+    if bytes.is_empty() || (svg && bytes.starts_with(&GZIP_MAGIC)) {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn data_uri_image(uri: &str) -> Option<(ImageFormat, Vec<u8>)> {
     if uri.len() > MAX_DATA_URI {
         return None;
     }
     let rest = uri.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
-    let mut parts = meta.split(';');
-    let format = format_of(parts.next()?)?;
-    let base64 = parts.any(|part| part.eq_ignore_ascii_case("base64"));
-    let bytes = if base64 {
-        base64::engine::general_purpose::STANDARD
-            .decode(payload.trim().as_bytes())
-            .ok()?
+    let format = format_of(meta.split(';').next()?)?;
+    Some((format, data_uri_payload(meta, payload)?))
+}
+
+pub fn decode_data_uri(uri: &str) -> Option<Arc<Image>> {
+    let (format, bytes) = data_uri_image(uri)?;
+    let raster = if format == ImageFormat::Svg {
+        svg_raster(&bytes, DATA_URI_SIDE)?
     } else {
-        payload.as_bytes().to_vec()
+        super::web_image::thumbnail(&bytes, DATA_URI_SIDE)?
     };
-    if bytes.is_empty() {
-        return None;
-    }
-    if format == ImageFormat::Svg {
-        return Some(Arc::new(Image::from_bytes(format, bytes)));
-    }
-    let raster = super::web_image::thumbnail(&bytes, DATA_URI_SIDE)?;
     let mut png = std::io::Cursor::new(Vec::new());
     raster.write_to(&mut png, image::ImageFormat::Png).ok()?;
     Some(Arc::new(Image::from_bytes(
         ImageFormat::Png,
         png.into_inner(),
     )))
+}
+
+pub fn percent_decode(payload: &str) -> Vec<u8> {
+    let raw = payload.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let escaped = (raw[at] == b'%')
+            .then(|| raw.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(raw[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+fn flat_svg_tree(bytes: &[u8]) -> Option<usvg::Tree> {
+    if bytes.starts_with(&GZIP_MAGIC) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let document = usvg::roxmltree::Document::parse_with_options(
+        text,
+        usvg::roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: MAX_SVG_NODES,
+            ..usvg::roxmltree::ParsingOptions::default()
+        },
+    )
+    .ok()?;
+    let mut elements: u32 = 0;
+    let mut stops: u32 = 0;
+    for node in document.descendants().filter(|node| node.is_element()) {
+        let name = node.tag_name().name();
+        if REFUSED_SVG_ELEMENTS.contains(&name) {
+            return None;
+        }
+        elements += 1;
+        stops += u32::from(name == "stop");
+    }
+    if stops > MAX_SVG_STOPS || stops.saturating_mul(elements) > MAX_SVG_STOP_COPIES {
+        return None;
+    }
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_xmltree(&document, &options).ok()?;
+    draws_straight_onto_the_canvas(tree.root()).then_some(tree)
+}
+
+fn draws_straight_onto_the_canvas(group: &usvg::Group) -> bool {
+    if group.should_isolate() {
+        return false;
+    }
+    group.children().iter().all(|node| {
+        let mut offscreen = false;
+        node.subroots(|_| offscreen = true);
+        !offscreen
+            && match node {
+                usvg::Node::Group(inner) => draws_straight_onto_the_canvas(inner),
+                usvg::Node::Path(path) => {
+                    path.fill().is_none_or(|fill| plain_paint(fill.paint()))
+                        && path.stroke().is_none_or(|stroke| {
+                            plain_paint(stroke.paint()) && stroke.dasharray().is_none()
+                        })
+                }
+                usvg::Node::Image(_) | usvg::Node::Text(_) => false,
+            }
+    })
+}
+
+fn plain_paint(paint: &usvg::Paint) -> bool {
+    matches!(
+        paint,
+        usvg::Paint::Color(_) | usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_)
+    )
+}
+
+pub fn svg_raster(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
+    if side == 0 {
+        return None;
+    }
+    let tree = flat_svg_tree(bytes)?;
+    let size = tree.size();
+    let (width, height) = (size.width(), size.height());
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let scale = (side as f32 / width).min(side as f32 / height);
+    let fit = |extent: f32| ((extent * scale).ceil() as u32).clamp(1, side);
+    let (out_width, out_height) = (fit(width), fit(height));
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(out_width, out_height)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(
+            out_width as f32 / width,
+            out_height as f32 / height,
+        ),
+        &mut pixmap.as_mut(),
+    );
+    let rgba = pixmap.take_demultiplied();
+    if rgba.iter().skip(3).step_by(4).all(|alpha| *alpha == 0) {
+        return None;
+    }
+    image::RgbaImage::from_raw(out_width, out_height, rgba)
 }
 
 pub fn cached_data_uri(uri: &str) -> Option<Arc<Image>> {
@@ -585,6 +745,276 @@ mod tests {
         assert!(Arc::ptr_eq(
             &first.expect("cached"),
             &second.expect("cached")
+        ));
+    }
+
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='#e33'/></svg>";
+
+    fn svg_bytes(uri: &str) -> Vec<u8> {
+        let (format, bytes) = data_uri_image(uri).expect("an svg");
+        assert_eq!(format, ImageFormat::Svg);
+        let image = decode_data_uri(uri).expect("a rendered svg");
+        let shown = image::load_from_memory(&image.bytes)
+            .expect("a png")
+            .to_rgba8();
+        assert_eq!(shown.dimensions(), (DATA_URI_SIDE, DATA_URI_SIDE));
+        let center = shown.get_pixel(DATA_URI_SIDE / 2, DATA_URI_SIDE / 2).0;
+        assert!(
+            center[0] > 200 && center[1] < 90 && center[2] < 90 && center[3] == 255,
+            "{center:?}"
+        );
+        assert_eq!(shown.get_pixel(0, 0).0[3], 0);
+        bytes
+    }
+
+    #[test]
+    fn percent_encoded_svg_data_uris_decode_to_real_svg() {
+        let encoded = format!(
+            "data:image/svg+xml,{}",
+            SVG.replace('<', "%3C")
+                .replace('>', "%3E")
+                .replace('#', "%23")
+                .replace(' ', "%20")
+                .replace('\'', "%27")
+        );
+        assert!(encoded.starts_with("data:image/svg+xml,%3Csvg"));
+        assert_eq!(svg_bytes(&encoded), SVG.as_bytes());
+        let lower = encoded.replace("%3C", "%3c").replace("%3E", "%3e");
+        assert_eq!(svg_bytes(&lower), SVG.as_bytes());
+        let with_charset = format!(
+            "data:image/svg+xml;charset=utf-8,{}",
+            encoded.trim_start_matches("data:image/svg+xml,")
+        );
+        assert_eq!(svg_bytes(&with_charset), SVG.as_bytes());
+    }
+
+    #[test]
+    fn plain_utf8_svg_data_uris_decode_as_is() {
+        let plain = format!("data:image/svg+xml;utf8,{SVG}").replace('#', "%23");
+        assert_eq!(svg_bytes(&plain), SVG.as_bytes());
+        assert!(percent_decode("100%").ends_with(b"100%"));
+        assert_eq!(percent_decode("a%zzb%4"), b"a%zzb%4");
+    }
+
+    #[test]
+    fn base64_svg_data_uris_decode() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(SVG);
+        assert_eq!(
+            svg_bytes(&format!("data:image/svg+xml;base64,{encoded}")),
+            SVG.as_bytes()
+        );
+        let escaped_padding = encoded.replace('=', "%3D");
+        let wrapped = format!(
+            "data:image/svg+xml; base64 ,{}\n{}",
+            &escaped_padding[..10],
+            &escaped_padding[10..]
+        );
+        assert_eq!(svg_bytes(&wrapped), SVG.as_bytes());
+    }
+
+    const SVGZ_BASE64: &str = "H4sIAAAAAAAC/x2M0QqDMBAEf+WgD/vmXQ1YKUke/JUQbSDWEsWzf28UFgaGYe26T3TM+bs6fLbt92ZW1UZNs5SJWxHhWoD2FHVYDgchoWdXB29DKiFHClX3oPC/URxeoDHl7PCIxoC9vT78CQspAgFrAAAA";
+
+    fn shown_side(image: &Image) -> (u32, u32) {
+        assert_eq!(image.format, ImageFormat::Png);
+        let shown = image::load_from_memory(&image.bytes).expect("a png");
+        (shown.width(), shown.height())
+    }
+
+    fn svg_uri(svg: &str) -> String {
+        format!(
+            "data:image/svg+xml,{}",
+            svg.replace('<', "%3C")
+                .replace('>', "%3E")
+                .replace('#', "%23")
+        )
+    }
+
+    fn refused_before_rendering(svg: &str) {
+        assert!(flat_svg_tree(svg.as_bytes()).is_none(), "{svg}");
+        assert!(svg_raster(svg.as_bytes(), DATA_URI_SIDE).is_none(), "{svg}");
+        let uri = svg_uri(svg);
+        assert!(decode_data_uri(&uri).is_none(), "{svg}");
+        assert_eq!(
+            favicon_of("https://example.com", Some(&uri), None, "example.com"),
+            Favicon::Letter('E'),
+            "{svg}"
+        );
+    }
+
+    fn nested(depth: usize, open: &str, close: &str, inner: &str) -> String {
+        format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
+    }
+
+    #[test]
+    fn svgs_whose_paint_needs_an_offscreen_surface_are_refused_before_rendering() {
+        let head = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>";
+        let deep_masks = (1..=6)
+            .map(|level| {
+                let next = if level < 6 {
+                    format!(" mask='url(#m{})'", level + 1)
+                } else {
+                    String::new()
+                };
+                let paint = if level == 6 { "url(#p)" } else { "#fff" };
+                format!(
+                    "<mask id='m{level}'{next}><rect width='16' height='16' fill='{paint}'/></mask>"
+                )
+            })
+            .collect::<String>();
+        for svg in [
+            format!(
+                "{head}<defs><pattern id='p' width='100000' height='100000' patternUnits='userSpaceOnUse' patternTransform='scale(1000)'><rect width='100000' height='100000' fill='#e33'/></pattern></defs><rect width='16' height='16' fill='url(#p)'/></svg>"
+            ),
+            format!(
+                "{head}<defs><pattern id='p' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='2' height='2' fill='#e33'/></pattern>{deep_masks}</defs><rect width='16' height='16' fill='#e33' mask='url(#m1)'/></svg>"
+            ),
+            format!(
+                "{head}<defs><clipPath id='c1' clip-path='url(#c2)'><rect width='16' height='16'/></clipPath><clipPath id='c2'><circle cx='8' cy='8' r='7'/></clipPath></defs><rect width='16' height='16' fill='#e33' clip-path='url(#c1)'/></svg>"
+            ),
+            format!(
+                "{head}<defs><filter id='f' x='-100000' y='-100000' width='200000' height='200000' filterUnits='userSpaceOnUse'><feGaussianBlur stdDeviation='1'/></filter></defs><rect width='16' height='16' fill='#e33' filter='url(#f)'/></svg>"
+            ),
+            format!(
+                "{head}{}</svg>",
+                nested(
+                    12,
+                    "<g opacity='0.9'>",
+                    "</g>",
+                    "<rect width='16' height='16' fill='#e33'/>"
+                )
+            ),
+            format!(
+                "{head}<g style='mix-blend-mode:multiply'><rect width='16' height='16' fill='#e33'/></g></svg>"
+            ),
+            format!("{head}<text x='2' y='14' font-size='14'>A</text></svg>"),
+            format!(
+                "{head}<defs><rect id='r' width='16' height='16' fill='#e33'/></defs><use href='#r'/></svg>"
+            ),
+            format!(
+                "{head}<path d='M0 8H16' stroke='#e33' stroke-width='2' stroke-dasharray='0.001'/></svg>"
+            ),
+            format!(
+                "<!DOCTYPE svg [<!ENTITY e 'x'>]>{head}<rect width='16' height='16' fill='#e33'/></svg>"
+            ),
+        ] {
+            refused_before_rendering(&svg);
+        }
+    }
+
+    fn gradient_svg(stops: usize, shapes: usize) -> String {
+        let stops = (0..stops)
+            .map(|i| {
+                format!(
+                    "<stop offset='{}' stop-color='#e33'/>",
+                    i as f32 / stops as f32
+                )
+            })
+            .collect::<String>();
+        let shapes = "<rect width='16' height='16' fill='url(#g)'/>".repeat(shapes);
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><defs><linearGradient id='g'>{stops}</linearGradient></defs>{shapes}</svg>"
+        )
+    }
+
+    #[test]
+    fn gradient_stops_copied_into_every_shape_are_capped_before_the_tree_is_built() {
+        let copied = gradient_svg(2000, 2000);
+        assert!(copied.matches('<').count() < MAX_SVG_NODES as usize);
+        assert!(flat_svg_tree(copied.as_bytes()).is_none());
+        assert!(svg_raster(copied.as_bytes(), DATA_URI_SIDE).is_none());
+        assert!(flat_svg_tree(gradient_svg(MAX_SVG_STOPS as usize + 1, 1).as_bytes()).is_none());
+        let ordinary = gradient_svg(16, 400);
+        assert!(svg_raster(ordinary.as_bytes(), DATA_URI_SIDE).is_some());
+    }
+
+    #[test]
+    fn an_svg_with_too_many_nodes_is_refused_and_plain_shapes_still_render() {
+        let crowded = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>{}</svg>",
+            "<rect width='1' height='1' fill='#e33'/>".repeat(MAX_SVG_NODES as usize + 1)
+        );
+        assert!(flat_svg_tree(crowded.as_bytes()).is_none());
+        let plain = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><defs><linearGradient id='g'><stop offset='0' stop-color='#e33'/><stop offset='1' stop-color='#a11'/></linearGradient></defs><g transform='translate(1 1)'><rect width='14' height='14' rx='3' fill='url(#g)' fill-opacity='0.9' stroke='#e33' stroke-width='1'/></g></svg>";
+        let image = decode_data_uri(&svg_uri(plain)).expect("a plain svg");
+        assert_eq!(shown_side(&image), (DATA_URI_SIDE, DATA_URI_SIDE));
+    }
+
+    #[test]
+    fn a_gzip_compressed_svg_data_uri_is_refused() {
+        let svgz = format!("data:image/svg+xml;base64,{SVGZ_BASE64}");
+        assert!(decode_data_uri(&svgz).is_none());
+        assert_eq!(
+            favicon_of("https://example.com", Some(&svgz), None, "example.com"),
+            Favicon::Letter('E')
+        );
+    }
+
+    #[test]
+    fn an_svg_with_huge_dimensions_rasterizes_at_favicon_size() {
+        for (width, height) in [
+            (8192, 8192),
+            (100_000, 100_000),
+            (100_000, 10),
+            (10, 100_000),
+        ] {
+            let uri = format!(
+                "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}' viewBox='0 0 16 16' preserveAspectRatio='none'%3E%3Crect width='16' height='16' fill='%23e33'/%3E%3C/svg%3E"
+            );
+            let image = decode_data_uri(&uri).expect("a favicon");
+            let (shown_width, shown_height) = shown_side(&image);
+            assert!(
+                shown_width <= DATA_URI_SIDE && shown_height <= DATA_URI_SIDE,
+                "{width}x{height} became {shown_width}x{shown_height}"
+            );
+            assert_eq!(shown_width.max(shown_height), DATA_URI_SIDE);
+        }
+    }
+
+    #[test]
+    fn an_unpadded_base64_svg_data_uri_decodes() {
+        let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(SVG);
+        assert!(!unpadded.ends_with('='));
+        assert_ne!(
+            unpadded,
+            base64::engine::general_purpose::STANDARD.encode(SVG)
+        );
+        let image = decode_data_uri(&format!("data:image/svg+xml;base64,{unpadded}"))
+            .expect("an unpadded svg");
+        assert_eq!(shown_side(&image), (DATA_URI_SIDE, DATA_URI_SIDE));
+    }
+
+    #[test]
+    fn a_percent_escape_needs_two_hex_digits() {
+        assert_eq!(percent_decode("%+A"), b"%+A");
+        assert_eq!(percent_decode("%+1"), b"%+1");
+        assert_eq!(percent_decode("%-1"), b"%-1");
+        assert_eq!(percent_decode("%31"), b"1");
+        assert_eq!(percent_decode("%4a%4A"), b"JJ");
+    }
+
+    #[test]
+    fn malformed_svg_data_uris_fall_back_to_the_letter() {
+        for broken in [
+            "data:image/svg+xml,%3Csvg",
+            "data:image/svg+xml,not an svg",
+            "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='0' height='0'/%3E",
+            "data:image/svg+xml;base64,PHN2Zw",
+            "data:image/svg+xml,",
+        ] {
+            assert!(decode_data_uri(broken).is_none(), "{broken}");
+            assert_eq!(
+                favicon_of("https://example.com", Some(broken), None, "example.com"),
+                Favicon::Letter('E'),
+                "{broken}"
+            );
+        }
+        let encoded = format!(
+            "data:image/svg+xml,{}",
+            SVG.replace('<', "%3C").replace('#', "%23")
+        );
+        assert!(matches!(
+            favicon_of("https://example.com", Some(&encoded), None, "example.com"),
+            Favicon::Image(image) if image.format == ImageFormat::Png
         ));
     }
 

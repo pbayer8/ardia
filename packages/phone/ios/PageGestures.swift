@@ -55,6 +55,7 @@ final class PageGestures: NSObject, UIGestureRecognizerDelegate {
   private let refreshControl = UIRefreshControl()
   private var state: SwipeState?
   private var animator: UIViewPropertyAnimator?
+  private var fadingTarget: UIView?
   private var refreshTimeout: Task<Void, Never>?
   private lazy var refreshFeedback = UIImpactFeedbackGenerator(style: .light, view: container ?? UIView())
   private lazy var swipeFeedback = UIImpactFeedbackGenerator(style: .medium, view: container ?? UIView())
@@ -126,7 +127,18 @@ final class PageGestures: NSObject, UIGestureRecognizerDelegate {
   }
 
   func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-    guard recognizer === pan, swipe != .off, let container, let page, let webView, webView.superview === container else { return false }
+    guard recognizer === pan, let page, wantsSwipe(on: page) else { return false }
+    guard !isSettling else {
+      if !page.isPrivate { PendingCounts.add(PendingCounts.pageSwipesOverlapped) }
+      return false
+    }
+    return true
+  }
+
+  private var isSettling: Bool { animator != nil || state != nil || fadingTarget != nil }
+
+  private func wantsSwipe(on page: WebTab) -> Bool {
+    guard swipe != .off, let container, let webView, webView.superview === container else { return false }
     let velocity = pan.velocity(in: container)
     guard abs(velocity.x) > abs(velocity.y) * 1.6, abs(velocity.x) > 120 else { return false }
     let back = velocity.x > 0
@@ -253,6 +265,11 @@ final class PageGestures: NSObject, UIGestureRecognizerDelegate {
     let origin = page
     animator.addCompletion { [weak self] _ in
       guard let self else { return }
+      guard self.state?.target === state.target else {
+        state.shade.removeFromSuperview()
+        state.target.removeFromSuperview()
+        return
+      }
       self.animator = nil
       self.webView?.transform = .identity
       self.webView?.layer.shadowOpacity = 0
@@ -265,6 +282,7 @@ final class PageGestures: NSObject, UIGestureRecognizerDelegate {
       container.bringSubviewToFront(state.target)
       state.target.transform = .identity
       state.target.layer.shadowOpacity = 0
+      self.fadingTarget = state.target
       if state.direction == .back ? !page.canGoBack : !page.canGoForward {
         self.onSwipedPastHistory?(state.direction)
       } else if state.direction == .back {
@@ -274,8 +292,9 @@ final class PageGestures: NSObject, UIGestureRecognizerDelegate {
       }
       UIView.animate(withDuration: 0.2, delay: 0.25, options: [.curveEaseOut, .allowUserInteraction]) {
         state.target.alpha = 0
-      } completion: { _ in
+      } completion: { [weak self] _ in
         state.target.removeFromSuperview()
+        if self?.fadingTarget === state.target { self?.fadingTarget = nil }
       }
     }
     self.animator = animator
@@ -285,6 +304,8 @@ final class PageGestures: NSObject, UIGestureRecognizerDelegate {
   func cancel() {
     animator?.stopAnimation(true)
     animator = nil
+    fadingTarget?.removeFromSuperview()
+    fadingTarget = nil
     guard let state else { return }
     state.target.removeFromSuperview()
     state.shade.removeFromSuperview()

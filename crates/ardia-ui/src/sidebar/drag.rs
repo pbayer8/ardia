@@ -39,8 +39,10 @@ pub const HELD_BAND: f32 = 0.1;
 pub const SPLIT_REST_SLOP: f32 = 4.0;
 pub const PANE_ZONE_SLOP: f32 = 6.0;
 pub const SPLIT_GAP: f32 = 14.0;
-pub const EDGE_BAND: f32 = 16.0;
-pub const EDGE_HOLD_MS: u64 = 550;
+pub const EDGE_BAND: f32 = 24.0;
+pub const EDGE_REACH: f32 = 32.0;
+pub const EDGE_SLOP: f32 = 10.0;
+pub const EDGE_HOLD_MS: u64 = 320;
 pub const EDGE_GLOW_WIDTH: f32 = 36.0;
 pub const GHOST_OPACITY: f32 = 0.96;
 pub const GHOST_STEP_DEEPER: f64 = 0.07;
@@ -798,6 +800,8 @@ pub fn follow_page(
     s.page = Some(profile.clone());
     s.tiles = None;
     s.over_tiles = false;
+    s.edge = None;
+    s.edge_since = None;
     s.lanes = Some(lanes);
     s.order = order;
     s.scroll = Some(scroll);
@@ -1271,6 +1275,7 @@ pub fn retarget(window: &str, win: &mut Window, cx: &mut App) -> bool {
             }
         }
         s.over_tiles = over_tiles;
+        let edge_dropped = disarm_edge_over_tiles(s);
         let pin_gap_to = if over_tiles && s.pin_zone {
             pin_slot_pitch()
         } else {
@@ -1303,7 +1308,7 @@ pub fn retarget(window: &str, win: &mut Window, cx: &mut App) -> bool {
             s.gap.clone(),
             s.preview.as_ref().map(|p| (p.tab.clone(), p.half)),
         );
-        moved || pin_gap_moved || panes_moved || before != after
+        moved || pin_gap_moved || panes_moved || edge_dropped || before != after
     });
     note_drop_aim(window);
     if let Some(after) = hold {
@@ -1401,13 +1406,41 @@ pub fn over_pins(y: f32, list_top: f32, was_over: bool) -> bool {
         }
 }
 
-pub fn edge_at(sidebar_x: f32, sidebar_w: f32, x: f32) -> Option<Edge> {
-    if sidebar_w < EDGE_BAND * 3.0 {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeZone {
+    pub left: f32,
+    pub width: f32,
+    pub window_width: f32,
+    pub scale: f32,
+}
+
+pub fn edge_at(zone: EdgeZone, x: f32, armed: Option<Edge>) -> Option<Edge> {
+    let band = EDGE_BAND * zone.scale;
+    if zone.width < band * 3.0 {
         return None;
     }
-    if x >= sidebar_x && x < sidebar_x + EDGE_BAND {
+    let right = zone.left + zone.width;
+    let grow = |edge: Edge| {
+        if armed == Some(edge) {
+            EDGE_SLOP * zone.scale
+        } else {
+            0.0
+        }
+    };
+    let reach = EDGE_REACH * zone.scale;
+    let left_rim = if zone.left <= reach { 0.0 } else { zone.left };
+    let right_rim = if right >= zone.window_width - reach {
+        zone.window_width
+    } else {
+        right
+    };
+    let left_inner = zone.left + band + grow(Edge::Left);
+    let left_outer = left_rim - reach - grow(Edge::Left);
+    let right_inner = right - band - grow(Edge::Right);
+    let right_outer = right_rim + reach + grow(Edge::Right);
+    if x >= left_outer && x < left_inner {
         Some(Edge::Left)
-    } else if x <= sidebar_x + sidebar_w && x > sidebar_x + sidebar_w - EDGE_BAND {
+    } else if x > right_inner && x <= right_outer {
         Some(Edge::Right)
     } else {
         None
@@ -1432,7 +1465,7 @@ fn set_spot(window: &str, spot: Option<DropSpot>, over_tiles: bool, win: &mut Wi
         let changed = s.spot != spot || s.over_tiles != over_tiles;
         s.spot = spot;
         s.over_tiles = over_tiles;
-        changed
+        disarm_edge_over_tiles(s) || changed
     });
     note_drop_aim(window);
     if changed {
@@ -1440,7 +1473,20 @@ fn set_spot(window: &str, spot: Option<DropSpot>, over_tiles: bool, win: &mut Wi
     }
 }
 
-fn aim_edge(
+fn edge_may_hop(s: &DragState) -> bool {
+    s.dragging.is_some() && s.lifted && !s.over_tiles && s.over_profile.is_none() && !drags_split(s)
+}
+
+fn disarm_edge_over_tiles(s: &mut DragState) -> bool {
+    if !s.over_tiles || s.edge.is_none() {
+        return false;
+    }
+    s.edge = None;
+    s.edge_since = None;
+    true
+}
+
+pub(crate) fn aim_edge(
     c_window: &str,
     emit: &Emit,
     sidebar: Option<(f32, f32)>,
@@ -1452,9 +1498,15 @@ fn aim_edge(
         return;
     };
     let scale = crate::scale::current();
-    let edge = edge_at(x * scale, w * scale, f32::from(pointer.x));
+    let zone = EdgeZone {
+        left: x * scale,
+        width: w * scale,
+        window_width: f32::from(win.viewport_size().width),
+        scale,
+    };
+    let pointer_x = f32::from(pointer.x);
     let start = with_drag(c_window, |s| {
-        let edge = edge.filter(|_| s.over_profile.is_none() && !drags_split(s));
+        let edge = edge_at(zone, pointer_x, s.edge).filter(|_| edge_may_hop(s));
         if edge.is_none() {
             s.edge_spent = false;
         }
@@ -1463,6 +1515,9 @@ fn aim_edge(
             return None;
         }
         s.edge = edge;
+        if edge.is_some() {
+            s.rest = None;
+        }
         s.edge_since = edge.map(|_| crate::sidebar::motion_clock::now());
         Some(edge)
     });
@@ -1482,6 +1537,7 @@ fn aim_edge(
         let _ = cx.update(|window, cx| {
             let fire = with_drag(&key, |s| {
                 let held = s.edge == Some(edge)
+                    && edge_may_hop(s)
                     && s.edge_since.is_some_and(|t| {
                         crate::sidebar::motion_clock::since(t)
                             >= Duration::from_millis(EDGE_HOLD_MS)
@@ -1542,9 +1598,9 @@ impl RowTarget {
 
     pub fn moved(&self, event: &DragMoveEvent<TabDrag>, win: &mut Window, cx: &mut App) {
         let pointer = event.event.position;
-        aim_edge(&self.window, &self.emit, self.sidebar, pointer, win, cx);
         note_sidebar(&self.window, self.sidebar);
         point_moved(&self.window, pointer, win, cx);
+        aim_edge(&self.window, &self.emit, self.sidebar, pointer, win, cx);
     }
 }
 
@@ -2398,6 +2454,18 @@ impl DropContext {
 
     fn placed_at(&self, tab: &TabId, state: &DragState, spot: DropSpot) -> Vec<Msg> {
         if let Some(group) = state.group.clone() {
+            if let Some(home) = state.home.as_ref().filter(|home| *home != &self.profile) {
+                let place = group_drop_place(
+                    &self.order,
+                    &self.pins,
+                    &self.groups,
+                    &self.folded,
+                    &group,
+                    &spot,
+                    &state.group_members,
+                );
+                return cross_profile_group_drop(group, home, &self.profile, place);
+            }
             return self.group_messages(group, &spot, &state.group_members);
         }
         if let Some((_, members)) = state.folder.clone() {
@@ -2698,15 +2766,24 @@ fn note_drop_counts(state: &DragState, messages: &[Msg]) {
     let made = |made: fn(&Msg) -> bool| messages.iter().any(made);
     match &state.spot {
         Some(DropSpot::Group(_)) => ardia_telemetry::counts::count("tab_hold_groups_made"),
-        Some(DropSpot::BeforeRow(key) | DropSpot::AfterRow(key))
-            if state
+        Some(spot @ (DropSpot::BeforeRow(key) | DropSpot::AfterRow(key)))
+            if !messages.is_empty() =>
+        {
+            let tab_before = matches!(spot, DropSpot::BeforeRow(_))
+                && state.group.is_none()
+                && state.folder.is_none();
+            match state
                 .lanes
                 .as_ref()
                 .and_then(|lanes| lanes.3.get(key))
-                .is_some_and(|head| head.collapsed)
-                && !messages.is_empty() =>
-        {
-            ardia_telemetry::counts::count("tab_drops_beside_folded_group")
+                .map(|head| head.collapsed)
+            {
+                Some(true) => ardia_telemetry::counts::count("tab_drops_beside_folded_group"),
+                Some(false) if tab_before => {
+                    ardia_telemetry::counts::count("tab_drops_before_open_group")
+                }
+                _ => {}
+            }
         }
         Some(DropSpot::Split(..))
             if made(|m| matches!(m, Msg::Store(Action::DropIntoSplit { .. }))) =>
@@ -2812,6 +2889,26 @@ pub fn folder_drop_messages(
     out
 }
 
+pub fn cross_profile_group_drop(
+    group: GroupId,
+    home: &ardia_state::ProfileId,
+    target: &ardia_state::ProfileId,
+    place: Option<ardia_state::actions::GroupPlace>,
+) -> Vec<Msg> {
+    let Some(place) = place else {
+        return Vec::new();
+    };
+    if home == target || home.is_incognito() || target.is_incognito() {
+        return Vec::new();
+    }
+    vec![Msg::Store(Action::MoveGroupToProfile {
+        group,
+        profile: target.clone(),
+        background: false,
+        place: Some(place),
+    })]
+}
+
 pub fn group_drop_messages(
     order: &[TabId],
     pins: &HashMap<TabId, Option<TabPin>>,
@@ -2821,6 +2918,28 @@ pub fn group_drop_messages(
     spot: &DropSpot,
     members: &HashSet<TabId>,
 ) -> Vec<Msg> {
+    group_drop_place(order, pins, groups, folded, &group, spot, members)
+        .map(|place| {
+            Msg::Store(Action::MoveGroup {
+                group,
+                before: place.before,
+                pinned: place.pinned,
+                parent: place.parent,
+            })
+        })
+        .into_iter()
+        .collect()
+}
+
+pub fn group_drop_place(
+    order: &[TabId],
+    pins: &HashMap<TabId, Option<TabPin>>,
+    groups: &HashMap<TabId, GroupId>,
+    folded: &HashMap<TabId, FoldedHead>,
+    group: &GroupId,
+    spot: &DropSpot,
+    members: &HashSet<TabId>,
+) -> Option<ardia_state::actions::GroupPlace> {
     let after = |target: &TabId| {
         order
             .iter()
@@ -2863,19 +2982,18 @@ pub fn group_drop_messages(
         | DropSpot::Folder(..)
         | DropSpot::Split(..)
         | DropSpot::Group(_)
-        | DropSpot::Pane(..) => return Vec::new(),
+        | DropSpot::Pane(..) => return None,
     };
     let pinned = *spot == DropSpot::PinnedEnd
         || anchor
             .as_ref()
             .is_some_and(|t| matches!(pins.get(t), Some(Some(TabPin::Row))));
-    let parent = parent.filter(|g| *g != group);
-    vec![Msg::Store(Action::MoveGroup {
-        group,
+    let parent = parent.filter(|g| g != group);
+    Some(ardia_state::actions::GroupPlace {
         before,
         pinned,
         parent,
-    })]
+    })
 }
 
 pub fn settle_after(window: &str, tab: &TabId, state: &DragState, cancel: bool) {
@@ -3031,9 +3149,9 @@ impl GridTarget {
             return;
         }
         let pointer = event.event.position;
-        aim_edge(&self.window, &self.emit, self.sidebar, pointer, win, cx);
         note_sidebar(&self.window, self.sidebar);
         self.aim(event.bounds, pointer, event.drag(cx).tab.clone(), win, cx);
+        aim_edge(&self.window, &self.emit, self.sidebar, pointer, win, cx);
     }
 
     pub fn aim_resting(self) -> AnyElement {
@@ -4044,7 +4162,7 @@ pub fn edge_fade(edge: Edge) -> Vec<(f32, f32)> {
 
 pub fn edge_glow(c: &Chrome) -> Option<AnyElement> {
     let edge = with_drag(c.window.id.as_str(), |s| s.edge)?;
-    let rect = c.layout.sidebar?;
+    let rect = c.layout.sidebar.or(c.layout.peek)?;
     let color = row_look::tokens_of(c).edge_glow;
     let fade = edge_fade(edge);
     let x = match edge {
@@ -4109,7 +4227,7 @@ pub fn pin_field_zone(c: &Chrome) -> Option<AnyElement> {
     }
     let tokens = row_look::tokens_of(c);
     let emit = c.emit.clone();
-    let sidebar = c.layout.sidebar.map(|r| (r.x, r.w));
+    let sidebar = c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w));
     let drops = DropContext::new(c);
     Some(
         div()
@@ -4163,7 +4281,6 @@ fn pin_zone_moved(
     win: &mut Window,
     cx: &mut App,
 ) {
-    aim_edge(window, emit, sidebar, pointer, win, cx);
     note_sidebar(window, sidebar);
     let width = f32::from(zone.size.width) / crate::scale::current();
     let placed = with_drag(window, |s| {
@@ -4174,6 +4291,7 @@ fn pin_zone_moved(
         placed
     });
     point_moved(window, pointer, win, cx);
+    aim_edge(window, emit, sidebar, pointer, win, cx);
     if placed && retarget(window, win, cx) {
         win.refresh();
     }
@@ -4226,7 +4344,7 @@ pub fn pin_slot_overlay(c: &Chrome) -> Option<AnyElement> {
     };
     let tokens = row_look::tokens_of(c);
     let emit = c.emit.clone();
-    let sidebar_rect = c.layout.sidebar.map(|r| (r.x, r.w));
+    let sidebar_rect = c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w));
     let drops = DropContext::new(c);
     Some(
         div()
@@ -5008,11 +5126,139 @@ mod tests {
     }
 
     #[test]
-    fn edges_are_sixteen_point_bands_inside_the_sidebar() {
-        assert_eq!(edge_at(0., 200., 5.), Some(Edge::Left));
-        assert_eq!(edge_at(0., 200., 195.), Some(Edge::Right));
-        assert_eq!(edge_at(0., 200., 100.), None);
-        assert_eq!(edge_at(0., 40., 5.), None);
+    fn edges_are_wide_bands_inside_the_sidebar() {
+        let zone = edge_zone(0., 200., 1000., 1.);
+        assert_eq!(edge_at(zone, 5., None), Some(Edge::Left));
+        assert_eq!(edge_at(zone, 23., None), Some(Edge::Left));
+        assert_eq!(edge_at(zone, 25., None), None);
+        assert_eq!(edge_at(zone, 195., None), Some(Edge::Right));
+        assert_eq!(edge_at(zone, 177., None), Some(Edge::Right));
+        assert_eq!(edge_at(zone, 100., None), None);
+        assert_eq!(edge_at(edge_zone(0., 60., 1000., 1.), 5., None), None);
+    }
+
+    #[test]
+    fn overshooting_the_sidebar_keeps_the_edge() {
+        let floating = edge_zone(300., 200., 1000., 1.);
+        assert_eq!(edge_at(floating, 280., None), Some(Edge::Left));
+        assert_eq!(edge_at(floating, 260., None), None);
+        assert_eq!(edge_at(floating, 530., None), Some(Edge::Right));
+        assert_eq!(edge_at(floating, 540., None), None);
+        let docked_left = edge_zone(0., 240., 1000., 1.);
+        assert_eq!(edge_at(docked_left, -20., None), Some(Edge::Left));
+        assert_eq!(edge_at(docked_left, -32., None), Some(Edge::Left));
+        let peeking_left = edge_zone(8., 240., 1000., 1.);
+        assert_eq!(edge_at(peeking_left, -20., None), Some(Edge::Left));
+        let docked_right = edge_zone(760., 240., 1000., 1.);
+        assert_eq!(edge_at(docked_right, 1020., None), Some(Edge::Right));
+        assert_eq!(edge_at(docked_right, 1032., None), Some(Edge::Right));
+        let peeking_right = edge_zone(752., 240., 1000., 1.);
+        assert_eq!(edge_at(peeking_right, 1020., None), Some(Edge::Right));
+    }
+
+    #[test]
+    fn a_docked_sidebar_ignores_a_pointer_far_outside_its_window() {
+        let docked_left = edge_zone(0., 240., 1000., 1.);
+        assert_eq!(edge_at(docked_left, -33., None), None);
+        assert_eq!(edge_at(docked_left, -400., None), None);
+        assert_eq!(edge_at(docked_left, -400., Some(Edge::Left)), None);
+        let peeking_left = edge_zone(8., 240., 1000., 1.);
+        assert_eq!(edge_at(peeking_left, -400., None), None);
+        let docked_right = edge_zone(760., 240., 1000., 1.);
+        assert_eq!(edge_at(docked_right, 1033., None), None);
+        assert_eq!(edge_at(docked_right, 1600., None), None);
+        assert_eq!(edge_at(docked_right, 1600., Some(Edge::Right)), None);
+        let peeking_right = edge_zone(752., 240., 1000., 1.);
+        assert_eq!(edge_at(peeking_right, 1600., None), None);
+        let scaled = edge_zone(0., 300., 1000., 1.5);
+        assert_eq!(edge_at(scaled, -47., None), Some(Edge::Left));
+        assert_eq!(edge_at(scaled, -49., None), None);
+    }
+
+    #[test]
+    fn dropping_a_group_in_another_profile_moves_the_group_to_the_aimed_slot_and_lane() {
+        let home = ardia_state::ProfileId::default_profile();
+        let work = ardia_state::ProfileId::new("work");
+        let incognito = ardia_state::ProfileId::incognito(&ardia_state::WindowId::new("w1"), &work);
+        let group = GroupId::new("g1");
+        let order = vec![id("pinned"), id("w1"), id("w2")];
+        let pins = HashMap::from([
+            (id("pinned"), Some(TabPin::Row)),
+            (id("w1"), None),
+            (id("w2"), None),
+        ]);
+        let members = HashSet::from([id("g-a"), id("g-b")]);
+        let drop_on = |target: &ardia_state::ProfileId, spot: DropSpot| {
+            let place = group_drop_place(
+                &order,
+                &pins,
+                &HashMap::new(),
+                &HashMap::new(),
+                &group,
+                &spot,
+                &members,
+            );
+            cross_profile_group_drop(group.clone(), &home, target, place)
+        };
+        let placed = |spot: DropSpot| match drop_on(&work, spot).as_slice() {
+            [
+                Msg::Store(Action::MoveGroupToProfile {
+                    group: g,
+                    profile: p,
+                    background: false,
+                    place: Some(place),
+                }),
+            ] if *g == group && *p == work => place.clone(),
+            other => panic!("{other:?}"),
+        };
+        let before_w1 = placed(DropSpot::BeforeRow(id("w1")));
+        let before_w2 = placed(DropSpot::BeforeRow(id("w2")));
+        assert_eq!(before_w1.before, Some(id("w1")));
+        assert_eq!(before_w2.before, Some(id("w2")));
+        assert!(!before_w1.pinned && !before_w2.pinned);
+        let pinned_end = placed(DropSpot::PinnedEnd);
+        assert!(pinned_end.pinned, "a drop on the pinned end pins the group");
+        assert_eq!(pinned_end.before, None);
+        assert!(placed(DropSpot::AfterRow(id("pinned"))).pinned);
+        let rows_end = placed(DropSpot::RowsEnd);
+        assert!(!rows_end.pinned, "a drop on the list end unpins the group");
+        assert!(drop_on(&incognito, DropSpot::RowsEnd).is_empty());
+        assert!(drop_on(&work, DropSpot::Tile(0)).is_empty());
+        assert!(drop_on(&home, DropSpot::RowsEnd).is_empty());
+    }
+
+    #[test]
+    fn an_armed_edge_survives_a_wobble_out_of_its_band() {
+        let zone = edge_zone(300., 200., 1000., 1.);
+        assert_eq!(edge_at(zone, 330., None), None);
+        assert_eq!(edge_at(zone, 330., Some(Edge::Left)), Some(Edge::Left));
+        assert_eq!(edge_at(zone, 335., Some(Edge::Left)), None);
+        assert_eq!(edge_at(zone, 262., Some(Edge::Left)), Some(Edge::Left));
+        assert_eq!(edge_at(zone, 470., Some(Edge::Right)), Some(Edge::Right));
+        assert_eq!(edge_at(zone, 330., Some(Edge::Right)), None);
+    }
+
+    #[test]
+    fn edge_bands_follow_the_ui_scale() {
+        let zone = edge_zone(0., 300., 1000., 1.5);
+        assert_eq!(edge_at(zone, 30., None), Some(Edge::Left));
+        assert_eq!(edge_at(zone, 37., None), None);
+        assert_eq!(edge_at(zone, 265., None), Some(Edge::Right));
+    }
+
+    #[test]
+    fn the_edge_hold_is_short() {
+        const { assert!(EDGE_HOLD_MS <= 350) };
+        const { assert!(EDGE_HOLD_MS > SPLIT_HOLD_MS) };
+    }
+
+    fn edge_zone(left: f32, width: f32, window_width: f32, scale: f32) -> EdgeZone {
+        EdgeZone {
+            left,
+            width,
+            window_width,
+            scale,
+        }
     }
 
     #[test]

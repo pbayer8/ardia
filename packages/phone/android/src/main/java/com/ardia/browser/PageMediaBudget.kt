@@ -27,6 +27,25 @@ class PageMediaBudget<R : Any>(
         fun freeAt(now: Long): Long = if (hasRoom(now)) now else maxOf(now, times.first() + WINDOW_MS)
     }
 
+    internal class Joins<R : Any>(private val perFrame: Int, perPage: Int) {
+        private val page = Window(perPage)
+        private val frames = mutableMapOf<R, Window>()
+
+        fun allows(sender: R, now: Long): Boolean {
+            if (!page.hasRoom(now)) return false
+            val frame = frames.getOrPut(sender) {
+                frames.entries.removeAll { it.value.quietSince(now) }
+                Window(perFrame)
+            }
+            return frame.allows(now) && page.allows(now)
+        }
+
+        fun clear() {
+            page.times.clear()
+            frames.clear()
+        }
+    }
+
     private val slots = LinkedHashMap<R, Window>()
     private val shared = Window(sharedByIdleFrames)
     private val firsts = Window(firstReports)

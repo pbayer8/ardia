@@ -366,16 +366,17 @@ fn fixup(raw: &str) -> Option<String> {
 
 pub fn is_javascript_url(url: &str) -> bool {
     let cleaned: String = url
-        .trim_start_matches(|c: char| c <= ' ')
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
-    let bare = if starts_with_ci(&cleaned, "view-source:") {
-        &cleaned["view-source:".len()..]
-    } else {
-        cleaned.as_str()
-    };
-    starts_with_ci(bare, "javascript:")
+    let mut bare = cleaned.as_str();
+    loop {
+        bare = bare.trim_start_matches(|c: char| c <= ' ');
+        if !starts_with_ci(bare, "view-source:") {
+            return starts_with_ci(bare, "javascript:");
+        }
+        bare = &bare["view-source:".len()..];
+    }
 }
 
 pub fn without_javascript_scheme(text: &str) -> &str {
@@ -1247,6 +1248,15 @@ mod tests {
             Some(PasteAction::Search("two words".into()))
         );
         assert_eq!(classify_paste("   "), None);
+    }
+
+    #[test]
+    fn nested_view_source_javascript_pastes_never_navigate() {
+        let nested = "view-source:view-source:javascript:alert(1)";
+        assert_eq!(
+            classify_paste(nested),
+            Some(PasteAction::Search(nested.into()))
+        );
     }
 
     proptest! {

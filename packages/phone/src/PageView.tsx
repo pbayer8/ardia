@@ -18,6 +18,7 @@ type NativeProps = ViewProps & {
   toneInsets?: [number, number];
   bottomInsetTransitionMs?: number;
   summaryBottomInset?: number;
+  floatingBottomRoom?: number;
   summaryLook?: PageSummaryLook;
   obscuredInsets?: [number, number];
   obscuredColors?: [NativeColor | null, NativeColor | null];
@@ -49,7 +50,7 @@ export const pageReportsDrawn = () => reportsDrawn;
 export const pageReportsHosted = () => reportsHosted;
 
 export const PageView = forwardRef<PageViewHandle, PageViewProps>(function PageView(props, ref) {
-  const { onPageState, onPageTone, onPageError, onPageDrawn, onPageHosted, onPageCoverHidden, onSwipedPastHistory, coverNativeId, toneInsets, bottomInsetTransitionMs, summaryBottomInset, summaryLook, obscuredInsets, obscuredColors, surfaceColor, ...rest } = props;
+  const { onPageState, onPageTone, onPageError, onPageDrawn, onPageHosted, onPageCoverHidden, onSwipedPastHistory, coverNativeId, toneInsets, bottomInsetTransitionMs, summaryBottomInset, floatingBottomRoom, summaryLook, obscuredInsets, obscuredColors, surfaceColor, ...rest } = props;
   const native = useRef<NativeHandle>(null);
   useImperativeHandle(
     ref,
@@ -83,7 +84,7 @@ export const PageView = forwardRef<PageViewHandle, PageViewProps>(function PageV
   return (
     <NativePageView
       {...rest}
-      {...(Platform.OS === "android" ? { bottomInsetTransitionMs, summaryBottomInset } : { summaryLook })}
+      {...(Platform.OS === "android" ? { bottomInsetTransitionMs, summaryBottomInset, floatingBottomRoom } : { summaryLook })}
       ref={native}
       toneInsets={toneInsets ? [toneInsets.top, toneInsets.bottom] : undefined}
       obscuredInsets={obscuresInsets && obscuredInsets ? [obscuredInsets.top, obscuredInsets.bottom] : undefined}

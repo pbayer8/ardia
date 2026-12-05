@@ -79,6 +79,7 @@ final class PageView: ExpoView {
   var madePinchWatcher: PagePinchWatcher?
   var summaryStage: PageSummaryStage?
   var summarySession: PageSummarySession?
+  var passwordFill: PagePasswordAttempt?
   weak var stageWebView: WKWebView?
   var stageNavigation: Int?
   var leaving: (stage: PageSummaryStage, webView: WKWebView?, wasCommitted: Bool)?
@@ -196,6 +197,7 @@ final class PageView: ExpoView {
   @MainActor
   private func parkedChanged() {
     if parked {
+      cancelPasswordFill()
       toneTask?.cancel()
       toneTask = nil
       drawnTask?.cancel()
@@ -212,6 +214,7 @@ final class PageView: ExpoView {
 
   @MainActor
   func unbind() {
+    cancelPasswordFill()
     observing += 1
     toneTask?.cancel()
     toneTask = nil
@@ -243,6 +246,7 @@ final class PageView: ExpoView {
       hostedWebView.removeFromSuperview()
     }
     if webView !== hostedWebView {
+      cancelPasswordFill()
       endPinchNow()
       forgetHostedWebView()
     }
@@ -316,6 +320,7 @@ final class PageView: ExpoView {
       onPageEvent(payload)
     }
     if !page.isLoading { madeGestures?.pageStoppedLoading() }
+    if let passwordFill, !passwordFill.matches(page) { cancelPasswordFill() }
     if let session = summarySession, !session.isCurrent(for: page) { dismissSummary(animated: false) }
     if summarySession == nil, pinchIsPending, pinchNavigation != page.navigationGeneration { endPinchNow() }
     if window != nil, !isPrivate, !parked { PhoneHandoff.offer(page.url, title: page.title, from: self) } else { PhoneHandoff.withdraw(self) }
@@ -412,6 +417,7 @@ final class PageView: ExpoView {
     super.willMove(toWindow: newWindow)
     guard newWindow == nil else { return }
     MainActor.assumeIsolated {
+      cancelPasswordFill()
       if let hostedWebView, hostedWebView.superview === self, let page { PageLastFrame.keep(hostedWebView, document: page.navigationGeneration) }
     }
   }

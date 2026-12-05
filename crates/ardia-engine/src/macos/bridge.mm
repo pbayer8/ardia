@@ -1151,6 +1151,8 @@ uint64_t gNextConfirm = 0;
 + (BOOL)openTab:(ArdiaCoreTab *)tab home:(ArdiaCoreWindow *)home opener:(ArdiaCoreTab *)opener;
 + (void)tabChanged:(ArdiaCoreTab *)tab;
 + (NSUInteger)openCount;
++ (BOOL)askExternalApp:(NSDictionary<NSString *, id> *)request forTab:(ArdiaCoreTab *)tab;
++ (void)dismissExternalAsksForTab:(ArdiaCoreTab *)tab;
 @end
 
 namespace {
@@ -1180,6 +1182,80 @@ uint64_t TabIdent(ArdiaCoreTab *tab) {
   const uint64_t ident = [Tabs() idFor:tab];
   if (tab.delegate != (id)TabDelegate()) tab.delegate = TabDelegate();
   return ident;
+}
+
+constexpr NSUInteger kUnclaimedExternalAsksKept = 8;
+
+NSMapTable<ArdiaCoreTab *, NSMutableArray<NSDictionary *> *> *UnclaimedExternalAsks() {
+  static NSMapTable *asks = [NSMapTable weakToStrongObjectsMapTable];
+  return asks;
+}
+
+struct PopupExternalAppTestHooks {
+  id (*begin_sheet)(NSDictionary<NSString *, id> *request, id window, void (^completion)(BOOL open, BOOL remember));
+  void (*end_sheet)(id sheet, id window);
+  void (*resolve)(NSString *requestId, BOOL open, BOOL remember);
+};
+
+PopupExternalAppTestHooks *g_popup_external_app_test_hooks = nullptr;
+
+NSNumber *ExternalAskDocumentCommits(NSDictionary<NSString *, id> *request) {
+  id value = request[@"documentCommits"];
+  return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+BOOL ExternalAskStaleForTab(NSDictionary<NSString *, id> *request, ArdiaCoreTab *tab) {
+  if (!tab || !request) return NO;
+  NSNumber *asked = ExternalAskDocumentCommits(request);
+  if (!asked || ![tab respondsToSelector:@selector(committedDocumentCount)]) return NO;
+  return asked.intValue < tab.committedDocumentCount;
+}
+
+NSDictionary<NSString *, id> *TagExternalAskForTab(NSDictionary<NSString *, id> *request, ArdiaCoreTab *tab) {
+  NSMutableDictionary<NSString *, id> *tagged = [(request ?: @{}) mutableCopy];
+  if (!ExternalAskDocumentCommits(tagged) && tab && [tab respondsToSelector:@selector(committedDocumentCount)]) {
+    tagged[@"documentCommits"] = @(tab.committedDocumentCount);
+  }
+  return tagged;
+}
+
+void ForgetUnclaimedExternalAsk(NSString *requestId) {
+  if (!requestId.length) return;
+  NSMapTable<ArdiaCoreTab *, NSMutableArray<NSDictionary *> *> *table = UnclaimedExternalAsks();
+  NSArray<ArdiaCoreTab *> *tabs = [[table keyEnumerator] allObjects];
+  for (ArdiaCoreTab *tab in tabs) {
+    NSMutableArray<NSDictionary *> *held = [table objectForKey:tab];
+    for (NSInteger i = (NSInteger)held.count - 1; i >= 0; --i) {
+      if ([OptStr(held[i], @"id") isEqualToString:requestId]) [held removeObjectAtIndex:i];
+    }
+    if (!held.count) [table removeObjectForKey:tab];
+  }
+}
+
+void ResolveExternalAppInEngine(NSString *requestId, BOOL open, BOOL remember) {
+  if (!requestId.length) return;
+  ForgetUnclaimedExternalAsk(requestId);
+  if (g_popup_external_app_test_hooks && g_popup_external_app_test_hooks->resolve) {
+    g_popup_external_app_test_hooks->resolve(requestId, open, remember);
+    return;
+  }
+  [EngineClass() resolveExternalApp:requestId open:open remember:remember];
+}
+
+void DropUnclaimedExternalAsks(ArdiaCoreTab *tab) {
+  if (!tab) return;
+  NSArray<NSDictionary *> *stale = [[UnclaimedExternalAsks() objectForKey:tab] copy];
+  [UnclaimedExternalAsks() removeObjectForKey:tab];
+  for (NSDictionary *request in stale) {
+    NSString *requestId = OptStr(request, @"id");
+    if (requestId.length) ResolveExternalAppInEngine(requestId, NO, NO);
+  }
+}
+
+void EmitPopupExternalAsk(ArdiaCoreTab *tab, NSDictionary<NSString *, id> *request) {
+  NSMutableDictionary *sent = [request mutableCopy];
+  sent[@"askedInPopupWindow"] = @YES;
+  Emit(@{@"event" : @"externalApp", @"tab" : @(TabIdent(tab)), @"request" : sent});
 }
 
 uint64_t ProfileIdent(ArdiaCoreProfile *profile) {
@@ -1221,6 +1297,7 @@ void StyleBrowserWindow(NSWindow *window) {
   window.title = @"Ardia";
   window.contentMinSize = NSMakeSize(500, 460);
   window.releasedWhenClosed = NO;
+  window.restorable = NO;
   window.tabbingMode = NSWindowTabbingModeDisallowed;
 }
 
@@ -1597,6 +1674,8 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 
 - (void)tabWillClose:(ArdiaCoreTab *)tab {
   ACCaptureTabMoved(TabIdent(tab));
+  DropUnclaimedExternalAsks(tab);
+  [ABPopupWindow dismissExternalAsksForTab:tab];
   Emit(@{@"event" : @"willClose", @"tab" : @(TabIdent(tab))});
 }
 
@@ -1622,6 +1701,8 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 
 - (void)tabDidCommitDocument:(ArdiaCoreTab *)tab {
   ACCaptureTabMoved(TabIdent(tab));
+  DropUnclaimedExternalAsks(tab);
+  [ABPopupWindow dismissExternalAsksForTab:tab];
   Emit(@{@"event" : @"committed", @"tab" : @(TabIdent(tab))});
 }
 
@@ -1651,7 +1732,20 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 }
 
 - (void)tab:(ArdiaCoreTab *)tab externalAppRequest:(NSDictionary<NSString *, id> *)request {
-  Emit(@{@"event" : @"externalApp", @"tab" : @(TabIdent(tab)), @"request" : request ?: @{}});
+  if (ExternalAskStaleForTab(request, tab)) {
+    NSString *requestId = OptStr(request, @"id");
+    if (requestId.length) ResolveExternalAppInEngine(requestId, NO, NO);
+    return;
+  }
+  NSDictionary<NSString *, id> *tagged = TagExternalAskForTab(request, tab);
+  if ([ABPopupWindow askExternalApp:tagged forTab:tab]) return;
+  if (OptStr(tagged, @"id").length && OptStr(tagged, @"app").length) {
+    NSMutableArray *held = [UnclaimedExternalAsks() objectForKey:tab];
+    if (!held) [UnclaimedExternalAsks() setObject:(held = [NSMutableArray array]) forKey:tab];
+    [held addObject:tagged];
+    if (held.count > kUnclaimedExternalAsksKept) [held removeObjectAtIndex:0];
+  }
+  Emit(@{@"event" : @"externalApp", @"tab" : @(TabIdent(tab)), @"request" : tagged});
 }
 
 - (void)tab:(ArdiaCoreTab *)tab requestsActivation:(NSString *)reason {
@@ -1875,6 +1969,9 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
   __weak ArdiaCoreWindow *_home;
   __weak ArdiaCoreTab *_opener;
   ABPopupOriginStrip *_strip;
+  NSString *_activeExternalAskId;
+  id _activeExternalSheet;
+  NSMutableArray<NSDictionary<NSString *, id> *> *_pendingExternalAsks;
   id _closeObserver;
   BOOL _adopting;
   BOOL _showInactive;
@@ -1905,6 +2002,110 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
   return PopupWindows().count;
 }
 
++ (void)dismissExternalAsksForTab:(ArdiaCoreTab *)tab {
+  for (ABPopupWindow *popup in [PopupWindows() copy])
+    if (popup->_tab == tab) [popup dismissExternalAsks];
+}
+
++ (BOOL)askExternalApp:(NSDictionary<NSString *, id> *)request forTab:(ArdiaCoreTab *)tab {
+  for (ABPopupWindow *popup in PopupWindows())
+    if (popup->_tab == tab && popup->_shown) return [popup askExternalApp:request];
+  return NO;
+}
+
+- (BOOL)askExternalApp:(NSDictionary<NSString *, id> *)request {
+  NSString *requestId = OptStr(request, @"id");
+  NSWindow *window = _coreWindow.window;
+  if (!requestId.length || !OptStr(request, @"app").length || !window) return NO;
+  if (ExternalAskStaleForTab(request, _tab)) {
+    ResolveExternalAppInEngine(requestId, NO, NO);
+    return YES;
+  }
+  EmitPopupExternalAsk(_tab, request);
+  if (_activeExternalSheet) {
+    if (!_pendingExternalAsks) _pendingExternalAsks = [NSMutableArray array];
+    [_pendingExternalAsks addObject:request];
+    return YES;
+  }
+  [self presentExternalAppSheet:request onWindow:window];
+  return YES;
+}
+
+- (void)presentExternalAppSheet:(NSDictionary<NSString *, id> *)request onWindow:(NSWindow *)window {
+  NSString *requestId = OptStr(request, @"id");
+  if (!requestId.length || !window) return;
+  __weak ABPopupWindow *weakSelf = self;
+  void (^finish)(BOOL, BOOL) = ^(BOOL open, BOOL remember) {
+    ABPopupWindow *popup = weakSelf;
+    if (!popup || ![popup->_activeExternalAskId isEqualToString:requestId]) return;
+    popup->_activeExternalAskId = nil;
+    popup->_activeExternalSheet = nil;
+    ResolveExternalAppInEngine(requestId, open, remember);
+    [popup presentNextExternalAsk];
+  };
+  _activeExternalAskId = requestId;
+  if (g_popup_external_app_test_hooks && g_popup_external_app_test_hooks->begin_sheet) {
+    _activeExternalSheet = g_popup_external_app_test_hooks->begin_sheet(request, window, finish);
+    return;
+  }
+  NSAlert *alert = [NSAlert new];
+  alert.messageText = OptStr(request, @"title") ?: @"";
+  alert.informativeText = OptStr(request, @"message") ?: @"";
+  [alert addButtonWithTitle:@"Open"];
+  [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+  if (NSString *remember = OptStr(request, @"remember")) {
+    alert.showsSuppressionButton = YES;
+    alert.suppressionButton.title = remember;
+  }
+  _activeExternalSheet = alert;
+  [alert beginSheetModalForWindow:window
+                completionHandler:^(NSModalResponse response) {
+                  const BOOL open = response == NSAlertFirstButtonReturn;
+                  const BOOL remember = open && alert.showsSuppressionButton && alert.suppressionButton.state == NSControlStateValueOn;
+                  finish(open, remember);
+                }];
+}
+
+- (void)presentNextExternalAsk {
+  NSWindow *window = _coreWindow.window;
+  while (!_activeExternalSheet && _pendingExternalAsks.count) {
+    NSDictionary<NSString *, id> *next = _pendingExternalAsks.firstObject;
+    [_pendingExternalAsks removeObjectAtIndex:0];
+    NSString *requestId = OptStr(next, @"id");
+    if (!requestId.length) continue;
+    if (!window || ExternalAskStaleForTab(next, _tab)) {
+      ResolveExternalAppInEngine(requestId, NO, NO);
+      continue;
+    }
+    [self presentExternalAppSheet:next onWindow:window];
+  }
+}
+
+- (void)dismissExternalAsks {
+  NSString *activeId = _activeExternalAskId;
+  id activeSheet = _activeExternalSheet;
+  NSArray<NSDictionary<NSString *, id> *> *queued = [_pendingExternalAsks copy];
+  _activeExternalAskId = nil;
+  _activeExternalSheet = nil;
+  [_pendingExternalAsks removeAllObjects];
+  if (activeSheet) {
+    NSWindow *window = _coreWindow.window;
+    if (g_popup_external_app_test_hooks && g_popup_external_app_test_hooks->end_sheet) {
+      g_popup_external_app_test_hooks->end_sheet(activeSheet, window);
+    } else if ([activeSheet isKindOfClass:NSAlert.class]) {
+      NSWindow *sheet = ((NSAlert *)activeSheet).window;
+      NSWindow *parent = sheet.sheetParent;
+      if (!parent && window && sheet && [window.sheets containsObject:sheet]) parent = window;
+      if (parent && sheet) [parent endSheet:sheet returnCode:NSModalResponseCancel];
+    }
+  }
+  if (activeId.length) ResolveExternalAppInEngine(activeId, NO, NO);
+  for (NSDictionary<NSString *, id> *request in queued) {
+    NSString *requestId = OptStr(request, @"id");
+    if (requestId.length) ResolveExternalAppInEngine(requestId, NO, NO);
+  }
+}
+
 - (instancetype)initWithTab:(ArdiaCoreTab *)tab home:(ArdiaCoreWindow *)home opener:(ArdiaCoreTab *)opener {
   if (!(self = [super init])) return nil;
   Class windowClass = WindowClass();
@@ -1921,6 +2122,7 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
   _coreWindow.delegate = self;
   window.styleMask |= NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
   window.releasedWhenClosed = NO;
+  window.restorable = NO;
   window.tabbingMode = NSWindowTabbingModeDisallowed;
   window.minSize = NSMakeSize(200, 150);
   [window setContentSize:size];
@@ -1993,6 +2195,8 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
   [self updateTitle];
   [self updateOrigin];
   _shown = YES;
+  NSArray<NSDictionary *> *early = [[UnclaimedExternalAsks() objectForKey:_tab] copy];
+  [UnclaimedExternalAsks() removeObjectForKey:_tab];
   NSWindow *window = _coreWindow.window;
   NSWindow *parent = _home.window;
   if (parent && ((parent.styleMask & NSWindowStyleMaskFullScreen) || _home.actedFullScreen))
@@ -2000,6 +2204,7 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
   if (ardia_host::Background() || _showInactive) [_coreWindow showInactive];
   else [window makeKeyAndOrderFront:nil];
   [_tab focus];
+  for (NSDictionary *request in early) [self askExternalApp:request];
 }
 
 - (void)updateTitle {
@@ -2013,6 +2218,7 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
 }
 
 - (void)windowWillClose {
+  [self dismissExternalAsks];
   if (_closeObserver) [NSNotificationCenter.defaultCenter removeObserver:_closeObserver];
   _closeObserver = nil;
   __weak NSWindow *parent = _home.window;
@@ -2187,7 +2393,9 @@ NSDictionary<NSString *, EngineOp> *EngineOps() {
         return nil;
       },
       @"resolveExternalApp" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
-        [E resolveExternalApp:Str(a, @"requestId") open:Flag(a, @"open") remember:Flag(a, @"remember")];
+        NSString *requestId = Str(a, @"requestId");
+        ForgetUnclaimedExternalAsk(requestId);
+        [E resolveExternalApp:requestId open:Flag(a, @"open") remember:Flag(a, @"remember")];
         return nil;
       },
       @"selectDevice" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
@@ -3187,7 +3395,7 @@ extern "C" ArdiaBridgeStatus ardia_bridge_page_frame(void *view, uint64_t *out_m
     if (![target isKindOfClass:NSView.class]) return ARDIA_BRIDGE_BAD_ARGUMENT;
     NSView *widget = RenderViewIn(pageView, target);
     if (!widget) return ARDIA_BRIDGE_OK;
-    *out_widget_hidden = widget.hidden;
+    *out_widget_hidden = widget.hiddenOrHasHiddenAncestor;
     uint64_t mark = 1469598103934665603ULL;
     auto mix = [&mark](const void *pointer) { mark = (mark ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pointer))) * 1099511628211ULL; };
     for (CALayer *tree in widget.layer.sublayers)
@@ -4287,5 +4495,151 @@ extern "C" uint64_t ardia_bridge_hosted_window_count(void) {
   if (!NSThread.isMainThread) return 0;
   @autoreleasepool {
     return hosted::Attached().allObjects.count;
+  }
+}
+
+@interface ABTestPopupTab : NSObject
+@property(nonatomic, weak) id delegate;
+@property(nonatomic) int committedDocumentCount;
+@end
+
+@implementation ABTestPopupTab
+@end
+
+@interface ABTestPopupCoreWindow : NSObject
+@property(nonatomic, strong) id window;
+@end
+
+@implementation ABTestPopupCoreWindow
+@end
+
+namespace {
+
+struct PopupExternalAskTestState {
+  NSMutableArray<NSString *> *begun;
+  NSMutableArray<NSString *> *ended;
+  NSMutableArray<NSDictionary<NSString *, id> *> *resolved;
+  void (^last_completion)(BOOL open, BOOL remember);
+};
+
+PopupExternalAskTestState *g_popup_test_state = nullptr;
+
+id RecordBeginSheet(NSDictionary<NSString *, id> *request, id, void (^completion)(BOOL open, BOOL remember)) {
+  NSString *requestId = OptStr(request, @"id") ?: @"";
+  [g_popup_test_state->begun addObject:requestId];
+  g_popup_test_state->last_completion = [completion copy];
+  return requestId;
+}
+
+void RecordEndSheet(id sheet, id) {
+  if ([sheet isKindOfClass:NSString.class]) [g_popup_test_state->ended addObject:(NSString *)sheet];
+}
+
+void RecordResolveExternalApp(NSString *requestId, BOOL open, BOOL remember) {
+  [g_popup_test_state->resolved addObject:@{
+    @"id" : requestId ?: @"",
+    @"open" : @(open),
+    @"remember" : @(remember),
+  }];
+}
+
+BOOL HasDecline(NSArray<NSDictionary<NSString *, id> *> *resolved, NSString *requestId) {
+  for (NSDictionary<NSString *, id> *entry in resolved) {
+    if ([entry[@"id"] isEqualToString:requestId] && ![entry[@"open"] boolValue] && ![entry[@"remember"] boolValue]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+}
+
+extern "C" bool ardia_bridge_test_popup_external_ask_commit_cleanup(char **out_error) {
+  @autoreleasepool {
+    PopupExternalAskTestState state = {
+      [NSMutableArray array],
+      [NSMutableArray array],
+      [NSMutableArray array],
+      nil,
+    };
+    PopupExternalAppTestHooks hooks = {RecordBeginSheet, RecordEndSheet, RecordResolveExternalApp};
+    g_popup_test_state = &state;
+    g_popup_external_app_test_hooks = &hooks;
+    ABPopupWindow *popup = nil;
+    ABTestPopupTab *tab = [ABTestPopupTab new];
+    auto fail = [&](const char *message) -> bool {
+      if (popup) [PopupWindows() removeObject:popup];
+      [UnclaimedExternalAsks() removeObjectForKey:(ArdiaCoreTab *)tab];
+      g_popup_external_app_test_hooks = nullptr;
+      g_popup_test_state = nullptr;
+      if (out_error) *out_error = strdup(message);
+      return false;
+    };
+
+    tab.committedDocumentCount = 1;
+    [TabDelegate() tab:(ArdiaCoreTab *)tab
+        externalAppRequest:@{@"id" : @"early-1", @"app" : @"Zoom", @"title" : @"Open Zoom?"}];
+    if ([[UnclaimedExternalAsks() objectForKey:(ArdiaCoreTab *)tab] count] != 1) {
+      return fail("early ask was not buffered before popup was shown");
+    }
+    tab.committedDocumentCount = 2;
+    [TabDelegate() tabDidCommitDocument:(ArdiaCoreTab *)tab];
+    if ([UnclaimedExternalAsks() objectForKey:(ArdiaCoreTab *)tab] != nil) {
+      return fail("document commit did not clear buffered early asks");
+    }
+    if (!HasDecline(state.resolved, @"early-1")) {
+      return fail("document commit did not decline buffered early ask");
+    }
+
+    ABTestPopupCoreWindow *coreWindow = [ABTestPopupCoreWindow new];
+    coreWindow.window = [NSObject new];
+    popup = [ABPopupWindow new];
+    [popup setValue:coreWindow forKey:@"_coreWindow"];
+    [popup setValue:tab forKey:@"_tab"];
+    [popup setValue:@YES forKey:@"_shown"];
+    [PopupWindows() addObject:popup];
+
+    [TabDelegate() tab:(ArdiaCoreTab *)tab
+        externalAppRequest:@{@"id" : @"sheet-1", @"app" : @"Zoom", @"title" : @"Open Zoom?"}];
+    [TabDelegate() tab:(ArdiaCoreTab *)tab
+        externalAppRequest:@{@"id" : @"sheet-2", @"app" : @"Slack", @"title" : @"Open Slack?"}];
+    if (![state.begun isEqualToArray:@[ @"sheet-1" ]]) {
+      return fail("popup did not present the first ask while queueing the second");
+    }
+    void (^staleCompletion)(BOOL, BOOL) = state.last_completion;
+
+    tab.committedDocumentCount = 3;
+    [TabDelegate() tabDidCommitDocument:(ArdiaCoreTab *)tab];
+    if (![state.ended isEqualToArray:@[ @"sheet-1" ]]) {
+      return fail("document commit did not end the active popup sheet");
+    }
+    if (!HasDecline(state.resolved, @"sheet-1") || !HasDecline(state.resolved, @"sheet-2")) {
+      return fail("document commit did not decline both active and queued popup asks");
+    }
+    const NSUInteger resolvedAfterCommit = state.resolved.count;
+    if (staleCompletion) staleCompletion(YES, YES);
+    if (state.resolved.count != resolvedAfterCommit || state.begun.count != 1) {
+      return fail("late sheet completion after commit triggered extra resolve or queued sheet");
+    }
+
+    [TabDelegate() tab:(ArdiaCoreTab *)tab
+        externalAppRequest:@{
+          @"id" : @"late-1",
+          @"app" : @"Zoom",
+          @"title" : @"Open Zoom?",
+          @"documentCommits" : @2,
+        }];
+    if (state.begun.count != 1 || [UnclaimedExternalAsks() objectForKey:(ArdiaCoreTab *)tab] != nil) {
+      return fail("stale late request was shown or buffered over the newer document");
+    }
+    if (!HasDecline(state.resolved, @"late-1")) {
+      return fail("stale late request was not declined");
+    }
+
+    [PopupWindows() removeObject:popup];
+    [UnclaimedExternalAsks() removeObjectForKey:(ArdiaCoreTab *)tab];
+    g_popup_external_app_test_hooks = nullptr;
+    g_popup_test_state = nullptr;
+    return true;
   }
 }

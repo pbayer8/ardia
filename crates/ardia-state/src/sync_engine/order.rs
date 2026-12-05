@@ -44,7 +44,9 @@ pub fn assign_positions(existing: &[Option<&str>]) -> Vec<String> {
     let mut tails: Vec<usize> = Vec::new();
     let mut previous = vec![usize::MAX; existing.len()];
     for (i, p) in existing.iter().enumerate() {
-        let Some(p) = p.filter(|p| !p.is_empty() && !p.ends_with('0')) else {
+        let Some(p) = p.filter(|p| {
+            !p.is_empty() && !p.ends_with('0') && p.bytes().all(|b| b.is_ascii_alphanumeric())
+        }) else {
             continue;
         };
         let (mut lo, mut hi) = (0, tails.len());
@@ -157,6 +159,14 @@ mod tests {
         assert_eq!(
             assign(&[Some("z"), Some("z0"), None, Some("zz")]),
             vec!["z", "zV", "zk", "zz"]
+        );
+    }
+
+    #[test]
+    fn positions_outside_base62_get_a_fresh_position() {
+        assert_eq!(
+            assign(&[Some("#"), Some("a b"), Some("V")]),
+            vec!["G", "O", "V"]
         );
     }
 

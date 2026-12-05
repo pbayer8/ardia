@@ -9,6 +9,8 @@ data class SyncSnapshot(
     val search: SyncedSearch? = null,
     val look: SyncedLook? = null,
     val syncedAt: Long? = null,
+    val logins: List<SyncedLoginOwner>? = null,
+    val loginsTruncated: Boolean = false,
 ) {
     val defaultProfile: SyncedProfile? get() = profiles.firstOrNull { it.isDefault } ?: profiles.firstOrNull()
 
@@ -57,7 +59,14 @@ data class SyncedProfile(
     val bookmarks: List<BookmarkItem> = emptyList(),
     val history: List<HistoryItem> = emptyList(),
     val sendTargets: List<String>? = null,
+    val loginsOwner: String? = null,
 )
+
+@Serializable
+data class SyncedLogin(val origin: String, val username: String, val sealed: String)
+
+@Serializable
+data class SyncedLoginOwner(val owner: String, val logins: List<SyncedLogin> = emptyList())
 
 @Serializable
 data class SyncedTheme(

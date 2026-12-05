@@ -18,6 +18,9 @@ pub struct PaintLiquidGlass {
     pub group_id: Option<u64>,
     /// The native glass view's alpha, from 0 to 1. Non-finite values mean 1.
     pub alpha: f32,
+    /// The corners of a triangle, in the unit space of the bounds, outside
+    /// which the glass is hidden. The corner radius is ignored when it is set.
+    pub triangle: Option<[[f32; 2]; 3]>,
 }
 
 #[allow(missing_docs)]
@@ -38,15 +41,24 @@ impl Window {
         if opacity.is_nan() || opacity <= 0. || alpha <= 0. || glass.bounds.is_empty() {
             return;
         }
-        let corner_radius = glass
-            .corner_radius
-            .max(Pixels::ZERO)
-            .min(glass.bounds.size.width.min(glass.bounds.size.height) / 2.);
+        let triangle = glass.triangle.and_then(crate::unit_triangle);
+        if glass.triangle.is_some() && triangle.is_none() {
+            return;
+        }
+        let corner_radius = if triangle.is_some() {
+            Pixels::ZERO
+        } else {
+            glass
+                .corner_radius
+                .max(Pixels::ZERO)
+                .min(glass.bounds.size.width.min(glass.bounds.size.height) / 2.)
+        };
         let frost = Frost {
             bounds: glass.bounds,
             corners: Corners::all(corner_radius),
             tint: glass.tint,
             style: glass.style,
+            triangle,
         };
         if !self.composites_liquid_glass() {
             self.with_element_opacity(Some(alpha), |window| window.paint_frosted_glass(&frost));
@@ -69,8 +81,13 @@ impl Window {
             corner_radius: corner_radius.scale(self.scale_factor() * length_scale),
             tint: glass.tint,
             style: glass.style,
-            group_id: glass.group_id,
+            group_id: if triangle.is_some() {
+                None
+            } else {
+                glass.group_id
+            },
             alpha: alpha * opacity.min(1.),
+            triangle,
         };
         if alpha < 1. {
             let fallback = self.capture_fallback(|window| {
@@ -121,6 +138,38 @@ impl Window {
         let look = FrostedLook::new(dark, glass.style);
         let bounds = glass.bounds;
         let corners = glass.corners;
+        if let Some(triangle) = glass.triangle {
+            let at = |[x, y]: [f32; 2]| {
+                point(
+                    bounds.origin.x + bounds.size.width * x,
+                    bounds.origin.y + bounds.size.height * y,
+                )
+            };
+            let shape = || {
+                let mut shape = PathBuilder::fill();
+                shape.move_to(at(triangle[0]));
+                shape.line_to(at(triangle[1]));
+                shape.line_to(at(triangle[2]));
+                shape.close();
+                shape.build()
+            };
+            if let Ok(path) = shape() {
+                self.paint_path(
+                    path,
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(look.top, 0.),
+                        linear_color_stop(look.bottom, 1.),
+                    ),
+                );
+            }
+            if let Some(tint) = glass.tint
+                && let Ok(path) = shape()
+            {
+                self.paint_path(path, Hsla::from(tint));
+            }
+            return;
+        }
         self.paint_quad(quad(
             bounds,
             corners,
@@ -203,6 +252,7 @@ pub(super) struct Frost {
     pub(super) corners: Corners<Pixels>,
     pub(super) tint: Option<Rgba>,
     pub(super) style: LiquidGlassStyle,
+    pub(super) triangle: Option<[[f32; 2]; 3]>,
 }
 
 struct FrostedLook {

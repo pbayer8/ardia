@@ -558,6 +558,11 @@ impl Writer {
                 let moved = store.head().id;
                 Err((moved, CommitError::Unsynced(problem)))
             }
+            Err(problem) if store.head().id != self.at => {
+                self.at = store.head().id;
+                self.based_on = Based::of(store.head());
+                Err((self.at, problem))
+            }
             other => other.map_err(|problem| (self.at, problem)),
         };
         let unsynced = match &landed {

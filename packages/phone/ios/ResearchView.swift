@@ -180,7 +180,7 @@ struct ResearchView: View {
     case .searching: String(localized: "Searching the web")
     case .reading(let done, let total): String(localized: "Reading \(min(done + 1, total)) of \(total) pages")
     case .writing: String(localized: "Writing your answer")
-    case .done, .failed: ""
+    case .done, .needsChatGPT, .failed: ""
     }
   }
 
@@ -264,13 +264,12 @@ struct ResearchView: View {
             .chromeButtonStyle(prominent: false)
         }
       }
+    case .needsChatGPT(let note):
+      needsChatGPT(note: note)
     default:
       VStack(alignment: .leading, spacing: Spacing.small) {
         ForEach(Array(ResearchAnswer.blocks(session.answer).enumerated()), id: \.offset) { _, block in
           blockView(block)
-        }
-        if session.phase == .done, let writer = session.writer {
-          writerNote(writer)
         }
       }
       .textSelection(.enabled)
@@ -316,33 +315,23 @@ struct ResearchView: View {
     return result
   }
 
-  @ViewBuilder
-  private func writerNote(_ writer: ResearchSession.Writer) -> some View {
-    let note: String = switch writer {
-    case .chatGPT(let model): String(localized: "Written by ChatGPT (\(model)) on your plan from the pages above. Check them for anything important.")
-    case .onDevice(nil): String(localized: "Written on this iPhone by Apple Intelligence from the pages above. Check them for anything important.")
-    case .onDevice(let fallback?): String(localized: "\(fallback) Apple Intelligence wrote this on your iPhone instead.")
-    case .excerpts(let reason): reason
-    }
-    let symbol = switch writer {
-    case .chatGPT: "sparkles"
-    case .onDevice: "apple.intelligence"
-    case .excerpts: "text.quote"
-    }
-    VStack(alignment: .leading, spacing: Spacing.medium) {
-      Label(note, systemImage: symbol)
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-      if !host.chatGPT.isConnected, !session.forcesExcerpts {
-        VStack(alignment: .leading, spacing: Spacing.tight) {
-          ContinueWithChatGPTButton { session.rewrite() }
-          Text(host.chatGPT.problem ?? String(localized: "Better answers from your ChatGPT Plus or Pro plan. Nothing goes through a server of ours."))
-            .font(.footnote)
-            .foregroundStyle(host.chatGPT.problem == nil ? Color.secondary : Color.red)
-        }
+  private func needsChatGPT(note: String?) -> some View {
+    let shownNote = host.chatGPT.problem.map { note?.replacingOccurrences(of: $0, with: "").trimmingCharacters(in: .whitespaces) } ?? note
+    return VStack(alignment: .leading, spacing: Spacing.medium) {
+      if let shownNote, !shownNote.isEmpty {
+        Text(shownNote)
+          .font(.body)
+          .foregroundStyle(.secondary)
+      }
+      Text("Continue with ChatGPT to use Browse for Me on this iPhone. It takes ChatGPT Plus or Pro.")
+        .font(.body)
+      VStack(alignment: .leading, spacing: Spacing.tight) {
+        ContinueWithChatGPTButton { session.rewrite() }
+        Text(host.chatGPT.problem ?? String(localized: "Your search and the text of the pages go straight from this iPhone to OpenAI, never through a server of ours."))
+          .font(.footnote)
+          .foregroundStyle(host.chatGPT.problem == nil ? Color.secondary : Color.red)
       }
     }
-    .padding(.top, Spacing.small)
   }
 
   @ViewBuilder

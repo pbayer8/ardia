@@ -25,7 +25,8 @@ import { splitOf } from "../splits/splits";
 import { hasPage, loadedPage, navigationOf, renavigated, wakeOf, withWake } from "./pageSession";
 import { cancelOpening, gateOpening, isGatedUrl, settleOpening } from "./openingGate";
 import { drainLive, setLive, stageLive } from "./tabLive";
-import { steppedTabId } from "./switchOrder";
+import { isSwitchableTab, steppedTabId } from "./switchOrder";
+import { noteTabStepToUnloaded } from "../telemetry/tabSwitcherOpens";
 
 
 export type TabsSlice = {
@@ -163,8 +164,10 @@ export const createTabsSlice: StateCreator<BrowserState, [], [], TabsSlice> = (s
   },
 
   cycle(windowId, delta) {
-    const next = steppedTabId(get(), windowId, delta);
-    if (next) get().activate(next);
+    const next = steppedTabId(get(), windowId, delta, "every");
+    if (!next) return;
+    if (!isSwitchableTab(get(), next)) noteTabStepToUnloaded();
+    get().activate(next);
   },
 
   navigate(id, input, { userInitiated = true, gated = false } = {}) {

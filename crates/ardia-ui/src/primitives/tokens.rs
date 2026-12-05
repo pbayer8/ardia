@@ -299,7 +299,8 @@ mod tests {
         assert_eq!(radius::sheet(), 16.0);
         assert_eq!(SheetSize::Xs.width(), 320.0);
         assert_eq!(SheetSize::Xl.width(), 560.0);
-        assert_eq!(toast_layout::BOTTOM, 24.0);
+        assert_eq!(toast_layout::CAPSULE_HEIGHT, 32.0);
+        assert_eq!(toast_layout::STACK_GAP, 6.0);
         assert_eq!(toast_layout::EDGE, 12.0);
         assert_eq!(concentric(4.0, 1.0), 3.0);
         assert_eq!(concentric(1.0, 4.0), 0.0);

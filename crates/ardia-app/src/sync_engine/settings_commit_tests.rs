@@ -16,6 +16,7 @@ use super::{Durable, RealFs, SETTING_EDITS_REFUSED, SyncEngine};
 
 struct CappedReads {
     cap: AtomicU64,
+    refuse_steps: std::sync::atomic::AtomicBool,
 }
 
 impl CappedReads {
@@ -44,6 +45,12 @@ impl Durable for CappedReads {
         RealFs.create_dir(path)
     }
     fn write_tmp(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let step = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(".f"));
+        if step && self.refuse_steps.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("the disk refused this step"));
+        }
         RealFs.write_tmp(path, bytes)
     }
     fn fsync(&self, path: &Path) -> std::io::Result<()> {
@@ -106,6 +113,7 @@ fn set_up(
     let folder = tempfile::tempdir().unwrap();
     let fs = Arc::new(CappedReads {
         cap: AtomicU64::new(RealFs.read_cap()),
+        refuse_steps: std::sync::atomic::AtomicBool::new(false),
     });
     let on = engine(data.path(), fs.clone());
     on.turn_on(&folder.path().to_string_lossy()).unwrap();
@@ -239,6 +247,7 @@ fn a_setting_saved_while_the_old_sync_files_wait_writes_only_that_setting() {
     }
     let fs = Arc::new(CappedReads {
         cap: AtomicU64::new(RealFs.read_cap()),
+        refuse_steps: std::sync::atomic::AtomicBool::new(false),
     });
     let waiting = engine(data.path(), fs);
     assert!(waiting.inner.lock().writer.deferred());
@@ -333,4 +342,56 @@ fn an_acknowledgement_let_go_unanswered_answers_refused() {
         let _ = sent.send(landed);
     }));
     assert_eq!(answered.try_recv(), Ok(false));
+}
+
+fn swap_bulk_scope(engine: &SyncEngine, round: usize) {
+    let mut inner = engine.inner.lock();
+    inner.scopes.retain(|name, _| !name.starts_with("bulk"));
+    inner
+        .scopes
+        .insert(format!("bulk{round}"), bulky_scope(40 + round));
+}
+
+fn saved_head(engine: &SyncEngine) -> super::store::Head {
+    engine.inner.lock().writer.head().expect("a saved head")
+}
+
+#[test]
+fn a_step_that_fails_after_its_compaction_keeps_the_unsaved_change_for_the_next_save() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let (data, _folder, fs, on) = set_up(RealFs.read_cap());
+    for round in 0..3 {
+        swap_bulk_scope(&on, round);
+        on.save();
+    }
+    let before = saved_head(&on).id;
+    let generation_dir =
+        super::store::store_root(data.path()).join(super::store::codec::gen_dir(before.generation));
+    let chain: u64 = RealFs
+        .list(&generation_dir)
+        .unwrap()
+        .iter()
+        .map(|name| std::fs::metadata(generation_dir.join(name)).unwrap().len())
+        .sum();
+    fs.lower_to(chain);
+    fs.refuse_steps.store(true, Ordering::SeqCst);
+    swap_bulk_scope(&on, 3);
+    on.save();
+    let compacted = saved_head(&on);
+    assert_eq!(
+        compacted.id.generation,
+        before.generation + 1,
+        "compaction ran"
+    );
+    assert_eq!(compacted.id.n, 0, "the step itself was refused");
+    assert!(!compacted.scopes.contains_key("bulk3"));
+    fs.refuse_steps.store(false, Ordering::SeqCst);
+    on.save();
+    let landed = saved_head(&on);
+    assert!(
+        landed.scopes.contains_key("bulk3"),
+        "the change the refused step carried was dropped"
+    );
+    assert!(!landed.scopes.contains_key("bulk2"));
+    assert!(on.inner.lock().scopes.contains_key("bulk3"));
 }

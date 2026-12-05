@@ -112,6 +112,9 @@ extern bool (*g_ardia_external_protocol_dialog)(
     content::WeakDocumentPtr initiator_document,
     const std::u16string& program_name);
 
+extern int (*g_ardia_external_protocol_document_commits)(
+    content::WebContents* web_contents);
+
 extern bool (*g_ardia_history_eligible)(content::WebContents*);
 
 namespace autofill {

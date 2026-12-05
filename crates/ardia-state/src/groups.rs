@@ -26,6 +26,23 @@ fn group_color<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Grou
     Ok(value.as_str().and_then(GroupColor::from_key))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderLook {
+    pub icon: Option<String>,
+    pub color: Option<GroupColor>,
+}
+
+impl FolderLook {
+    pub fn new(icon: Option<String>, color: Option<GroupColor>) -> Option<Self> {
+        let icon = icon.filter(|icon| !icon.trim().is_empty());
+        (icon.is_some() || color.is_some()).then_some(Self { icon, color })
+    }
+
+    pub fn of(group: &TabGroup) -> Option<Self> {
+        Self::new(group.icon.clone(), group.color)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TabGroup {

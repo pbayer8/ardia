@@ -388,8 +388,16 @@ impl Window {
                 continue;
             }
             let origin = crate::point(
-                if right { frame.right() - r } else { frame.left() },
-                if bottom { frame.bottom() - r } else { frame.top() },
+                if right {
+                    frame.right() - r
+                } else {
+                    frame.left()
+                },
+                if bottom {
+                    frame.bottom() - r
+                } else {
+                    frame.top()
+                },
             );
             let corner = Bounds::new(origin, crate::size(r, r)).intersect(&clip);
             if !corner.is_empty() {

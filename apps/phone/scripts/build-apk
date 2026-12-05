@@ -69,6 +69,11 @@ fi
 here="$(cd "$(dirname "$0")" && pwd)"
 root="${ARDIA_BUILD_ROOT:-$(cd "$here/../../.." && pwd)}"
 out="${ARDIA_APK_DIR:-/tmp/ardia-phone}"
+analyzer="${ARDIA_APKANALYZER:-${ANDROID_HOME:-$HOME/Library/Android/sdk}/cmdline-tools/latest/bin/apkanalyzer}"
+if [ "$r8" = "1" ] && [ ! -x "$analyzer" ]; then
+  echo "no apkanalyzer at $analyzer: install the SDK cmdline-tools or set ARDIA_APKANALYZER" >&2
+  exit 1
+fi
 tools="$(ls -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}"/build-tools/* | sort -V | tail -1)"
 free=$(df -Pk "$root" | awk 'NR==2 {print int($4 / 1048576)}')
 if [ "$free" -lt 10 ]; then

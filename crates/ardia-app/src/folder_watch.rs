@@ -166,6 +166,7 @@ mod platform {
     const NO_DEFER: u32 = 0x02;
     const WATCH_ROOT: u32 = 0x04;
     const FILE_EVENTS: u32 = 0x10;
+    const HISTORY_DONE: u32 = 0x10;
     const LATENCY: f64 = 0.2;
 
     #[link(name = "CoreServices", kind = "framework")]
@@ -185,6 +186,13 @@ mod platform {
         fn FSEventStreamInvalidate(stream: Stream);
         fn FSEventStreamRelease(stream: Stream);
         fn FSEventStreamGetLatestEventId(stream: Stream) -> u64;
+        fn FSEventsGetCurrentEventId() -> u64;
+        fn FSEventsCopyUUIDForDevice(dev: i32) -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: *const c_void);
     }
 
     unsafe extern "C" {
@@ -198,6 +206,8 @@ mod platform {
         queue: usize,
         on_change: OnChange,
         state: Mutex<State>,
+        #[cfg(test)]
+        refuse_restarts: std::sync::atomic::AtomicU32,
     }
 
     struct State {
@@ -257,12 +267,12 @@ mod platform {
         let changed: Vec<_> = (0..count)
             .filter_map(|i| {
                 let path = unsafe { *paths.add(i) };
-                (!path.is_null()).then(|| {
-                    let flag = if flags.is_null() {
-                        0
-                    } else {
-                        unsafe { *flags.add(i) }
-                    };
+                let flag = if flags.is_null() {
+                    0
+                } else {
+                    unsafe { *flags.add(i) }
+                };
+                (!path.is_null() && flag & HISTORY_DONE == 0).then(|| {
                     (
                         PathBuf::from(std::ffi::OsStr::from_bytes(unsafe {
                             CStr::from_ptr(path).to_bytes()
@@ -294,7 +304,8 @@ mod platform {
                     .iter()
                     .map(|r| (&r.real, &r.stream))
                     .eq(state.roots.iter().map(|r| (&r.real, &r.stream)));
-                if !same && restart(inner, &mut state, &next) {
+                let asked_at = unsafe { FSEventsGetCurrentEventId() };
+                if !same && restart(inner, &mut state, &next, asked_at) {
                     state.roots = next;
                 }
             }
@@ -322,12 +333,38 @@ mod platform {
         state.stream = 0;
     }
 
-    fn restart(inner: &Inner, state: &mut State, roots: &[Root]) -> bool {
+    fn keeps_history(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let uuid = unsafe { FSEventsCopyUUIDForDevice(meta.dev() as i32) };
+        if uuid.is_null() {
+            return false;
+        }
+        unsafe { CFRelease(uuid) };
+        true
+    }
+
+    fn restart(inner: &Inner, state: &mut State, roots: &[Root], asked_at: u64) -> bool {
         if roots.is_empty() {
             stop_stream(state);
             return true;
         }
-        let since = if state.stream != 0 {
+        #[cfg(test)]
+        if inner
+            .refuse_restarts
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return false;
+        }
+        let paths = stream_paths(roots);
+        let carried = if state.stream != 0 {
             let latest = unsafe { FSEventStreamGetLatestEventId(state.stream as Stream) };
             if latest != 0 {
                 latest
@@ -337,7 +374,12 @@ mod platform {
         } else {
             state.last_event
         };
-        let names: Vec<_> = stream_paths(roots)
+        let since = if paths.iter().any(|path| keeps_history(path)) {
+            carried.min(asked_at)
+        } else {
+            SINCE_NOW
+        };
+        let names: Vec<_> = paths
             .iter()
             .filter_map(|path| path.to_str().map(NSString::from_str))
             .collect();
@@ -389,6 +431,8 @@ mod platform {
                     last_event: SINCE_NOW,
                     roots: Vec::new(),
                 }),
+                #[cfg(test)]
+                refuse_restarts: std::sync::atomic::AtomicU32::new(0),
             });
             FolderWatcher {
                 inner: Arc::into_raw(inner),
@@ -413,7 +457,17 @@ mod platform {
             }
         }
 
+        #[cfg(test)]
+        pub(super) fn hold_queue(&self) -> std::sync::mpsc::Sender<()> {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            self.post(false, move |_| {
+                let _ = held.recv();
+            });
+            release
+        }
+
         pub fn watch(&self, paths: Vec<String>) {
+            let asked_at = unsafe { FSEventsGetCurrentEventId() };
             self.post(false, move |inner| {
                 let next: Vec<Root> = paths.into_iter().map(Root::new).collect();
                 let mut state = inner.state.lock();
@@ -422,10 +476,37 @@ mod platform {
                     .map(|r| (&r.real, &r.stream))
                     .eq(state.roots.iter().map(|r| (&r.real, &r.stream)));
                 let missing = state.stream == 0 && !next.is_empty();
-                if (same && !missing) || restart(inner, &mut state, &next) {
+                if (same && !missing) || restart(inner, &mut state, &next, asked_at) {
                     state.roots = next;
                 }
             });
+        }
+
+        pub fn rearm(&self) {
+            let asked_at = unsafe { FSEventsGetCurrentEventId() };
+            self.post(false, move |inner| {
+                let mut state = inner.state.lock();
+                if state.roots.is_empty() {
+                    return;
+                }
+                let next: Vec<Root> = state
+                    .roots
+                    .iter()
+                    .map(|r| Root::new(r.watched.clone()))
+                    .collect();
+                if restart(inner, &mut state, &next, asked_at) {
+                    state.roots = next;
+                } else {
+                    stop_stream(&mut state);
+                }
+            });
+        }
+
+        #[cfg(test)]
+        pub(crate) fn refuse_restarts(&self, count: u32) {
+            unsafe { &*self.inner }
+                .refuse_restarts
+                .store(count, std::sync::atomic::Ordering::Release);
         }
 
         pub fn stop(&self) {
@@ -516,6 +597,15 @@ mod platform {
         roots: Mutex<Vec<Root>>,
         state: Mutex<State>,
         deliveries: Mutex<Option<Deliveries>>,
+        delivery_alive: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DeliveryAlive(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DeliveryAlive {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub struct FolderWatcher {
@@ -638,9 +728,11 @@ mod platform {
     impl FolderWatcher {
         pub fn new(on_change: OnChange) -> FolderWatcher {
             let (sender, receiver) = mpsc::channel();
+            let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let shared = Arc::new(Shared {
                 roots: Mutex::new(Vec::new()),
                 deliveries: Mutex::new(None),
+                delivery_alive: Arc::clone(&alive),
                 state: Mutex::new(State {
                     watcher: None,
                     streams: Vec::new(),
@@ -649,12 +741,17 @@ mod platform {
                 }),
             });
             let weak = Arc::downgrade(&shared);
+            let guard_alive = Arc::clone(&alive);
             let started = crate::counted::thread_under(
                 "ardia-folder-watch",
                 crate::counted::token(),
-                move || deliver_each(on_change, weak, receiver),
+                move || {
+                    let _alive = DeliveryAlive(guard_alive);
+                    deliver_each(on_change, weak, receiver);
+                },
             );
             if let Err(problem) = &started {
+                alive.store(false, std::sync::atomic::Ordering::Release);
                 log::warn!("[watch] folder changes can't be delivered: {problem}");
             }
             *shared.deliveries.lock() = started.ok().map(|()| sender);
@@ -753,6 +850,10 @@ mod platform {
             self.watch_paths(paths.into_iter().map(PathBuf::from).collect());
         }
 
+        pub fn rearm(&self) {
+            let _ = Self::refresh(&self.shared, true);
+        }
+
         pub(crate) fn watch_paths(&self, paths: Vec<PathBuf>) {
             let next = paths.into_iter().map(Root::new).collect();
             Self::set_roots(&self.shared, &mut self.shared.state.lock(), next, false);
@@ -788,7 +889,45 @@ mod platform {
         }
 
         pub fn watching(&self) -> bool {
-            self.shared.state.lock().root_streams != 0
+            let delivering = self.shared.deliveries.lock().is_some()
+                && self
+                    .shared
+                    .delivery_alive
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let state = self.shared.state.lock();
+            delivering
+                && state.root_streams != 0
+                && state.root_streams >= stream_paths(&state.roots).len()
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_watcher_whose_delivery_thread_died_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        std::fs::create_dir(&root).unwrap();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = FolderWatcher::new(Box::new({
+            let armed = Arc::clone(&armed);
+            move |_| {
+                if armed.load(std::sync::atomic::Ordering::Acquire) {
+                    panic!("a delivery that never returns");
+                }
+            }
+        }));
+        watcher.watch(vec![root.to_str().unwrap().to_owned()]);
+        assert!(watcher.watching());
+        armed.store(true, std::sync::atomic::Ordering::Release);
+        let event = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        noticed(&watcher.shared, Ok(event));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while watcher.watching() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dead delivery thread was still reported live"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -1268,18 +1407,32 @@ mod tests {
             let _ = tx.lock().send(paths);
         }));
         let watched = folder.to_str().unwrap().to_owned();
-        watcher.watch(vec![watched.clone()]);
-        assert!(watcher.watching());
-        let mut got = None;
-        write_until_seen(
-            |touch| std::fs::write(folder.join("a.webloc"), touch.to_string()).unwrap(),
-            || {
-                got = rx.try_recv().ok();
-                got.is_some()
-            },
-            "an event for the watched folder",
-        );
-        assert_eq!(got, Some(vec![watched.clone()]));
+        #[cfg(target_os = "macos")]
+        let got = {
+            let release = watcher.hold_queue();
+            watcher.watch(vec![watched.clone()]);
+            std::fs::write(folder.join("a.webloc"), "x").unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            release.send(()).unwrap();
+            assert!(watcher.watching());
+            rx.recv_timeout(EVENT_CEILING).expect("no event")
+        };
+        #[cfg(not(target_os = "macos"))]
+        let got = {
+            watcher.watch(vec![watched.clone()]);
+            assert!(watcher.watching());
+            let mut got = None;
+            write_until_seen(
+                |touch| std::fs::write(folder.join("a.webloc"), touch.to_string()).unwrap(),
+                || {
+                    got = rx.try_recv().ok();
+                    got.is_some()
+                },
+                "an event for the watched folder",
+            );
+            got.unwrap()
+        };
+        assert_eq!(got, vec![watched.clone()]);
         watcher.watch(vec![watched]);
         assert!(watcher.watching());
         watcher.stop();

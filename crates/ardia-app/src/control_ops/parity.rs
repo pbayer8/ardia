@@ -7,6 +7,17 @@ pub const NOT_ON_MAC: &[(&str, &str)] = &[];
 
 pub const STILL_TO_PORT: &[&str] = &[];
 
+pub const NEW_ON_MAC: &[(&str, &str)] = &[
+    (
+        "sync.addRemoteProfile",
+        "added after the port: Settings' Add beside a profile from another device (#4577)",
+    ),
+    (
+        "sync.removeRemoteProfile",
+        "added after the port: Settings' Remove… beside a profile from another device (#4577)",
+    ),
+];
+
 fn old_sources() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/browser/src/state/automation")
 }
@@ -112,11 +123,32 @@ mod tests {
                 sources.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
             }
         }
+        let new: BTreeSet<&str> = NEW_ON_MAC.iter().map(|(name, _)| *name).collect();
         for method in super::super::table::methods() {
             assert!(
-                sources.contains(&format!("\"{}\"", method.name)),
-                "{} isn't an old socket method",
+                sources.contains(&format!("\"{}\"", method.name)) || new.contains(method.name),
+                "{} isn't an old socket method; a method new on the Mac goes in NEW_ON_MAC",
                 method.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_method_new_on_the_mac_is_answered_has_a_reason_and_isnt_an_old_one() {
+        let old = old_methods();
+        let port = port_methods();
+        for (name, reason) in NEW_ON_MAC {
+            assert!(
+                !reason.trim().is_empty(),
+                "{name} is listed without a reason"
+            );
+            assert!(
+                port.contains(*name),
+                "{name} isn't answered, so it isn't new on the Mac"
+            );
+            assert!(
+                !old.contains(*name),
+                "{name} is an old socket method, so it isn't new"
             );
         }
     }

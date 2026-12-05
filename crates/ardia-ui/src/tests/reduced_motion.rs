@@ -57,3 +57,21 @@ fn reduced_motion_is_noted_for_renders_without_an_app_context(cx: &mut TestAppCo
     browser.redraw(cx);
     assert!(!motion_clock::still());
 }
+
+#[gpui::test]
+fn reduced_motion_shows_a_toast_in_its_slot_at_once(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    browser.redraw(cx);
+    browser.keys(cx, "shift-cmd-c");
+    browser.redraw(cx);
+    let slot = browser
+        .bounds(cx, "toast-slot:0")
+        .expect("the toast's slot");
+    let card = browser.bounds(cx, "toast").expect("the toast");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_eq!(
+        card.origin, slot.origin,
+        "with Reduce Motion the toast doesn't drop in: it is in its slot on its first frame"
+    );
+}

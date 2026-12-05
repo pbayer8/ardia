@@ -264,24 +264,81 @@ fn cap_bytes(text: &str, limit: usize) -> String {
     out
 }
 
+const UNPORTABLE_NAME_CHARS: [char; 9] = ['/', ':', '\\', '*', '?', '"', '<', '>', '|'];
+const WINDOWS_DEVICE_NAMES: [&str; 28] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
+];
+
+fn trimmed_name(text: &str) -> &str {
+    text.trim_start_matches('.')
+        .trim()
+        .trim_end_matches(['.', ' '])
+}
+
+fn outside_device_names(name: String) -> String {
+    let stem_end = name.find('.').unwrap_or(name.len());
+    let (stem, rest) = name.split_at(stem_end);
+    if WINDOWS_DEVICE_NAMES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        format!("{stem}-{rest}")
+    } else {
+        name
+    }
+}
+
 pub fn clean_name(name: &str, fallback: &str) -> String {
     let replaced: String = name
         .chars()
-        .map(|c| if c == '/' || c == ':' { '-' } else { c })
+        .map(|c| {
+            if UNPORTABLE_NAME_CHARS.contains(&c) || (c.is_control() && !c.is_whitespace()) {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
     let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cleaned = collapsed.trim_start_matches('.').trim().to_owned();
+    let cleaned = trimmed_name(&collapsed);
     let base = if cleaned.is_empty() {
-        fallback.to_owned()
+        fallback
     } else {
         cleaned
     };
-    let capped = cap_bytes(&base, MAX_NAME_BYTES).trim().to_owned();
-    if capped.is_empty() {
+    let capped = trimmed_name(&cap_bytes(base, MAX_NAME_BYTES)).to_owned();
+    outside_device_names(if capped.is_empty() {
         fallback.to_owned()
     } else {
         capped
-    }
+    })
 }
 
 pub fn file_name_for(name: &str, link: bool) -> String {
@@ -2178,6 +2235,28 @@ mod tests {
             parse_webloc(shouted).as_deref(),
             Some("https://\u{0130}.example/\u{0130}")
         );
+    }
+
+    #[test]
+    fn names_are_valid_on_every_platform_a_shared_folder_syncs_to() {
+        assert_eq!(clean_name("Research?", "Folder"), "Research-");
+        assert_eq!(clean_name(r#"a\b<c>d"e|f*g"#, "Folder"), "a-b-c-d-e-f-g");
+        assert_eq!(clean_name("Notes. . .", "Folder"), "Notes");
+        assert_eq!(clean_name("bell\u{7}name", "Folder"), "bell-name");
+        assert_eq!(clean_name("con", "Folder"), "con-");
+        assert_eq!(clean_name("LPT1", "Folder"), "LPT1-");
+        assert_eq!(clean_name("nul.backup", "Folder"), "nul-.backup");
+        assert_eq!(clean_name("Console", "Folder"), "Console");
+        assert_eq!(clean_name("COM10", "Folder"), "COM10");
+        assert_eq!(clean_name("COM\u{b9}", "Folder"), "COM\u{b9}-");
+        assert_eq!(clean_name("lpt\u{b3}.notes", "Folder"), "lpt\u{b3}-.notes");
+        assert_eq!(file_name_for("LPT\u{b2}", true), "LPT\u{b2}-.webloc");
+        assert_eq!(file_name_for("COM\u{b3}", false), "COM\u{b3}-");
+        assert_eq!(clean_name("COM\u{b9}0", "Folder"), "COM\u{b9}0");
+        assert_eq!(file_name_for("AUX", true), "AUX-.webloc");
+        assert_eq!(file_name_for("What's new?", true), "What's new-.webloc");
+        assert_eq!(clean_name("???", "Folder"), "---");
+        assert_eq!(clean_name(". . .", "Folder"), "Folder");
     }
 
     #[test]

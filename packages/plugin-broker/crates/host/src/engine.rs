@@ -50,7 +50,11 @@ unsafe extern "C" fn heap_malloc(opaque: *mut c_void, size: q::size_t) -> *mut c
     block
 }
 
-unsafe extern "C" fn heap_calloc(opaque: *mut c_void, count: q::size_t, size: q::size_t) -> *mut c_void {
+unsafe extern "C" fn heap_calloc(
+    opaque: *mut c_void,
+    count: q::size_t,
+    size: q::size_t,
+) -> *mut c_void {
     let Some(total) = (count as usize).checked_mul(size as usize) else {
         (*(opaque as *const Governor)).heap.exhausted.set(true);
         return ptr::null_mut();
@@ -67,18 +71,26 @@ unsafe extern "C" fn heap_free(opaque: *mut c_void, block: *mut c_void) {
         return;
     }
     let heap = &(*(opaque as *const Governor)).heap;
-    heap.used.set(heap.used.get().saturating_sub(usable_size(block)));
+    heap.used
+        .set(heap.used.get().saturating_sub(usable_size(block)));
     libc::free(block);
 }
 
-unsafe extern "C" fn heap_realloc(opaque: *mut c_void, block: *mut c_void, size: q::size_t) -> *mut c_void {
+unsafe extern "C" fn heap_realloc(
+    opaque: *mut c_void,
+    block: *mut c_void,
+    size: q::size_t,
+) -> *mut c_void {
     let size = size as usize;
     if block.is_null() {
         return heap_malloc(opaque, size as q::size_t);
     }
     let heap = &(*(opaque as *const Governor)).heap;
     let before = usable_size(block);
-    if heap.limit != 0 && size > before && heap.used.get().saturating_add(size - before) > heap.limit {
+    if heap.limit != 0
+        && size > before
+        && heap.used.get().saturating_add(size - before) > heap.limit
+    {
         heap.exhausted.set(true);
         return ptr::null_mut();
     }
@@ -284,43 +296,13 @@ unsafe extern "C" fn native_atob(
     }
 }
 
-#[cfg(target_os = "macos")]
 unsafe fn usable_size(block: *mut c_void) -> usize {
-    unsafe { libc::malloc_size(block.cast_const()) }
-}
-
-#[cfg(not(target_os = "macos"))]
-unsafe fn usable_size(block: *mut c_void) -> usize {
-    unsafe { libc::malloc_usable_size(block) }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn random_bytes(at: *mut c_void, wanted: usize) -> isize {
-    let size = wanted.min(256);
-    if unsafe { libc::getentropy(at, size) } == 0 {
-        size as isize
-    } else {
-        -1
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-unsafe fn random_bytes(at: *mut c_void, wanted: usize) -> isize {
-    unsafe { libc::getrandom(at, wanted, 0) }
+    unsafe { crate::platform::usable_size(block) }
 }
 
 pub fn random_fill(bytes: &mut [u8]) {
-    let mut filled = 0;
-    while filled < bytes.len() {
-        let got = unsafe { random_bytes(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled) };
-        if got > 0 {
-            filled += got as usize;
-        } else if got < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            crate::host::hard_exit(
-                crate::exit::Exit::SandboxSetup,
-                "getrandom failed, so the plugin host can't make random values",
-            );
-        }
+    if let Err(message) = crate::platform::random_fill(bytes) {
+        crate::host::hard_exit(crate::exit::Exit::SandboxSetup, message);
     }
 }
 
@@ -405,12 +387,18 @@ unsafe extern "C" fn native_parse_url(
     set_string(ctx, object, c"pathname", &parsed.pathname);
     set_string(ctx, object, c"search", &parsed.search);
     set_string(ctx, object, c"hash", &parsed.hash);
-    q::JS_SetPropertyStr(ctx, object, c"authority".as_ptr(), new_bool(parsed.authority));
+    q::JS_SetPropertyStr(
+        ctx,
+        object,
+        c"authority".as_ptr(),
+        new_bool(parsed.authority),
+    );
     q::JS_SetPropertyStr(ctx, object, c"special".as_ptr(), new_bool(parsed.special));
     object
 }
 
-type Native = unsafe extern "C" fn(*mut q::JSContext, q::JSValue, c_int, *mut q::JSValue) -> q::JSValue;
+type Native =
+    unsafe extern "C" fn(*mut q::JSContext, q::JSValue, c_int, *mut q::JSValue) -> q::JSValue;
 
 pub const NATIVES: [(&str, Native, c_int); 11] = [
     ("log", native_log, 2),
@@ -556,7 +544,8 @@ impl Engine {
                 q::JS_FreeValue(self.ctx, value);
             }
             q::JS_FreeValue(self.ctx, exception);
-            let stack_overflow = text.contains("Maximum call stack size exceeded") || text.contains("stack overflow");
+            let stack_overflow = text.contains("Maximum call stack size exceeded")
+                || text.contains("stack overflow");
             let description = if stack.trim().is_empty() {
                 format!("Uncaught {text}")
             } else {
@@ -627,7 +616,11 @@ impl Engine {
         object
     }
 
-    unsafe fn call_installer(&self, installer: q::JSValue, mut native: q::JSValue) -> Result<(), Thrown> {
+    unsafe fn call_installer(
+        &self,
+        installer: q::JSValue,
+        mut native: q::JSValue,
+    ) -> Result<(), Thrown> {
         if !q::JS_IsFunction(self.ctx, installer) {
             q::JS_FreeValue(self.ctx, installer);
             q::JS_FreeValue(self.ctx, native);

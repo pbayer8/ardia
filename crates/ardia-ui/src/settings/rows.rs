@@ -1069,6 +1069,9 @@ pub const ROWS: &[Row] = &[
     row("shortcuts.optShiftClickOpensInGroup", Shortcuts, "Clicks", "⌥⇧-click opens tab in group", Toggle("optShiftClickOpensInGroup"))
         .explains("Opens the tab in a group with the current tab.")
         .keys("option shift click split"),
+    row("shortcuts.mouseGestures", Shortcuts, "Clicks", "Mouse gestures", Toggle("mouseGestures"))
+        .explains("Hold the right button and draw on a page: ← Back, → Forward, ↑↓ Reload, ↓→ Close Tab, ←↑ Reopen Closed Tab, →↑ New Tab, ↑← and ↑→ switch tabs. A right-click without drawing still opens the menu.")
+        .keys("mouse gesture gestures right click drag right drag draw edge vivaldi opera"),
     row("advanced.showFullUrl", Advanced, "Browsing", "Show full URL in the address bar", Toggle("showFullUrl"))
         .says("Instead of the site alone.")
         .keys("address url https"),
@@ -1541,6 +1544,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mouse_gestures_sit_with_the_clicks_and_turn_up_in_search() {
+        let row = find("shortcuts.mouseGestures").expect("row");
+        assert_eq!(row.pane, Pane::Shortcuts);
+        assert_eq!(row.section, "Clicks");
+        assert_eq!(row.title, "Mouse gestures");
+        assert_eq!(row.control, Control::Toggle("mouseGestures"));
+        assert!(row.explained);
+        assert_eq!(
+            row.description,
+            "Hold the right button and draw on a page: ← Back, → Forward, ↑↓ Reload, ↓→ Close Tab, ←↑ Reopen Closed Tab, →↑ New Tab, ↑← and ↑→ switch tabs. A right-click without drawing still opens the menu."
+        );
+        let settings = Settings::default();
+        assert!(row.shown(&settings));
+        for query in ["mouse gestures", "mouse gesture", "right drag", "edge"] {
+            assert!(
+                search(query, &settings)
+                    .iter()
+                    .any(|row| row.id == "shortcuts.mouseGestures"),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            search("mouse gestures", &settings)
+                .first()
+                .map(|row| row.id),
+            Some("shortcuts.mouseGestures")
+        );
     }
 
     #[test]

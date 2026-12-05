@@ -88,6 +88,26 @@ impl<T: Copy + PartialEq + Send + 'static> ProbeCache<T> {
         }
     }
 
+    pub fn prewarm_with(
+        &'static self,
+        probe: fn() -> T,
+        on_ready: impl FnOnce(T) + Send + 'static,
+    ) {
+        if let Some((value, _)) = *self.known.lock() {
+            on_ready(value);
+            return;
+        }
+        self.refresh_in_background(
+            probe,
+            move || {
+                if let Some((value, _)) = *self.known.lock() {
+                    on_ready(value);
+                }
+            },
+            true,
+        );
+    }
+
     pub fn forget(&self) {
         let mut known = self.known.lock();
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -183,6 +203,10 @@ pub fn cached_default_browser(on_change: impl FnOnce() + Send + 'static) -> Opti
 
 pub fn prewarm_default_browser() {
     DEFAULT_BROWSER.prewarm(is_default_browser);
+}
+
+pub fn prewarm_default_browser_then(on_ready: impl FnOnce(bool) + Send + 'static) {
+    DEFAULT_BROWSER.prewarm_with(is_default_browser, on_ready);
 }
 
 pub fn reprobe_default_browser() -> bool {

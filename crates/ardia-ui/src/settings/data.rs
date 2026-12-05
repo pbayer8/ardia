@@ -1206,6 +1206,29 @@ mod tests {
     }
 
     #[test]
+    fn whats_sent_lists_mouse_gesture_runs_by_action_and_never_the_page() {
+        let line = whats_sent_groups()
+            .into_iter()
+            .flat_map(|(_, items)| items.iter())
+            .find(|item| item.contains("mouse gesture ran"))
+            .expect("the mouse gesture line");
+        for action in [
+            "Back",
+            "Forward",
+            "Reload",
+            "Close Tab",
+            "Reopen Closed Tab",
+            "New Tab",
+            "Previous Tab",
+            "Next Tab",
+        ] {
+            assert!(line.contains(action), "{action}");
+        }
+        assert!(line.contains("once an hour"));
+        assert!(line.contains("Never which page"));
+    }
+
+    #[test]
     fn hook_answers_used_and_refused_read_as_separate_counts() {
         let line = whats_sent_groups()
             .into_iter()

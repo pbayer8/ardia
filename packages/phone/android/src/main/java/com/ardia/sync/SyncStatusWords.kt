@@ -3,17 +3,30 @@ package com.ardia.sync
 object SyncStatusText {
     const val RESET_MESSAGE = "This device is out of sync. Sync may have been reset from another device."
 
-    fun of(phase: SyncPhase, lastSynced: Long?, pendingDownloads: Int, now: Long): String = when (phase) {
-        SyncPhase.Off -> "Off"
-        SyncPhase.Starting -> "Starting up"
-        SyncPhase.Updating -> "Updating" + waiting(pendingDownloads)
-        SyncPhase.Updated -> "Updated just now" + waiting(pendingDownloads)
-        is SyncPhase.Stalled -> if (lastSynced == null) "Not syncing" else "Not syncing · Last synced ${RelativeTime.ago(lastSynced, now)}"
-        SyncPhase.Offline -> "Offline"
-        SyncPhase.NeedsFolderAccess -> "Choose your sync folder again to keep syncing."
-        SyncPhase.Locked -> "Enter your recovery phrase to keep syncing on this phone."
-        SyncPhase.Reset -> RESET_MESSAGE
+    fun of(phase: SyncPhase, lastSynced: Long?, pendingDownloads: Int, now: Long, skippedOversized: Map<String, Int> = emptyMap(), googleDrive: Boolean = false): String {
+        val warning = oversized(skippedOversized)
+        val status = when (phase) {
+            SyncPhase.Off -> "Off"
+            SyncPhase.Starting -> "Starting up"
+            SyncPhase.Updating -> "Updating" + waiting(pendingDownloads)
+            SyncPhase.Updated -> "Updated just now" + waiting(pendingDownloads)
+            is SyncPhase.Stalled -> if (lastSynced == null) "Not syncing" else "Not syncing · Last synced ${RelativeTime.ago(lastSynced, now)}"
+            SyncPhase.Offline -> "Offline"
+            SyncPhase.NeedsFolderAccess -> if (googleDrive) "Reconnect Google Drive to keep syncing." else "Choose your sync folder again to keep syncing."
+            SyncPhase.Locked -> "Enter your recovery phrase to keep syncing on this phone."
+            SyncPhase.Reset -> RESET_MESSAGE
+        }
+        return when {
+            warning == null -> status
+            phase == SyncPhase.Updated -> warning + waiting(pendingDownloads)
+            else -> "$status · $warning"
+        }
     }
+
+    private fun oversized(counts: Map<String, Int>): String? =
+        counts.entries.sortedBy { it.key }.joinToString(", ") { (kind, count) ->
+            "$count $kind${if (count == 1) "" else "s"}"
+        }.takeIf { it.isNotEmpty() }?.let { "$it too large to sync" }
 
     fun waitingForDownloads(count: Int): String = if (count == 1) "Waiting for 1 file to download" else "Waiting for $count files to download"
 
@@ -40,7 +53,7 @@ object RelativeTime {
 
 data class SyncStatusLine(val text: String, val isWarning: Boolean)
 
-data class SyncStatusWords(val phase: SyncPhase, val statusText: String, val isEnabled: Boolean) {
+data class SyncStatusWords(val phase: SyncPhase, val statusText: String, val isEnabled: Boolean, val hasOversized: Boolean = false) {
     enum class Attention { NONE, FOLDER, PHRASE, RESET, STALLED }
 
     val isOff: Boolean get() = phase == SyncPhase.Off
@@ -62,13 +75,13 @@ data class SyncStatusWords(val phase: SyncPhase, val statusText: String, val isE
             Attention.PHRASE -> SyncStatusLine("Enter Your Recovery Phrase", true)
             Attention.RESET -> SyncStatusLine("Out of Sync", true)
             Attention.STALLED -> SyncStatusLine(statusText, true)
-            Attention.NONE -> SyncStatusLine(if (isOff) "Every tab, anywhere." else statusText, false)
+            Attention.NONE -> SyncStatusLine(if (isOff) "Every tab, anywhere." else statusText, hasOversized)
         }
 
     val heroSubtitle: SyncStatusLine
         get() = when {
             isOff -> SyncStatusLine("Your Mac’s tabs here, and this phone’s on your Mac.", false)
-            attention == Attention.NONE -> SyncStatusLine(statusText, false)
+            attention == Attention.NONE -> SyncStatusLine(statusText, hasOversized)
             else -> SyncStatusLine(statusText, true)
         }
 

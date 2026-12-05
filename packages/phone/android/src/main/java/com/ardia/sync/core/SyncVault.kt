@@ -57,12 +57,12 @@ class SyncVault(val storage: SyncStorage, val keys: SyncKeys) {
     fun read(scope: String, known: Set<String>): Listing {
         val listing = Listing()
         val directory = scopePath(scope)
-        val names = storage.names(directory) ?: return listing
+        val names = storage.names(directory).orEmpty()
         val suffix = ".$EXTENSION"
         val placeholder = "$suffix.icloud"
         val scopeTag = keys.scopeTag(scope)
         val present = HashSet<String>()
-        for (name in names.sorted()) {
+        for (name in storage.readOrder(directory, names)) {
             if (name.startsWith(".") && name.endsWith(placeholder)) {
                 val id = name.substring(1, name.length - placeholder.length)
                 if (!Base32.isTag(id) || id in present) continue
@@ -78,11 +78,16 @@ class SyncVault(val storage: SyncStorage, val keys: SyncKeys) {
             if (id in known) continue
             val path = directory + name
             try {
-                listing.files += File(id, keys.open(storage.read(path), scopeTag, id))
+                listing.files += File(id, storage.readOpened(path) { keys.open(it, scopeTag, id) })
+            } catch (error: SyncReadDeferred) {
+                listing.pending += id
+            } catch (error: SyncStorageUnavailable) {
+                throw error
             } catch (error: Exception) {
                 listing.damaged += Damaged(id, storage.ageMillis(path) ?: 0L)
             }
         }
+        storage.finishRead(directory)
         return listing
     }
 

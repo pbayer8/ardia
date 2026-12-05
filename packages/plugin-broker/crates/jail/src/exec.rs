@@ -753,7 +753,7 @@ fn enter(policy: OwnedFd) -> Result<HostHandoff, Failure> {
     if let Some(fd) = &program_fd {
         rules.push((fd.as_raw_fd(), landlock::READ_FILE | landlock::EXECUTE));
     }
-    landlock::restrict_self(frame.landlock_abi, &rules).map_err(fail("landlock"))?;
+    landlock::restrict_self(frame.landlock_abi, &rules, frame.network).map_err(fail("landlock"))?;
     drop(opened);
     if frame.kind == RunKind::Sidecar {
         let program = seccomp::from_bytes(&frame.final_filter).map_err(fail("final-invalid"))?;
@@ -936,6 +936,8 @@ mod tests {
         let entry = |options: &[&str]| roots::MountEntry {
             id: 1,
             parent: 0,
+            device: b"0:1".to_vec(),
+            root: "/".into(),
             point: "/run/ardia/program".into(),
             options: options.iter().map(|o| o.as_bytes().to_vec()).collect(),
             tags: Vec::new(),
@@ -992,6 +994,8 @@ mod tests {
         let entry = |options: &[&str]| roots::MountEntry {
             id: 1,
             parent: 0,
+            device: b"0:1".to_vec(),
+            root: "/".into(),
             point: "/run/ardia/program".into(),
             options: options.iter().map(|o| o.as_bytes().to_vec()).collect(),
             tags: Vec::new(),

@@ -383,6 +383,109 @@ fn cards_show_page_pictures_and_count_ones_that_come_late(cx: &mut TestAppContex
     );
 }
 
+fn in_atlas(browser: &Browser, cx: &mut TestAppContext, image: &gpui::RenderImage) -> bool {
+    browser
+        .handle
+        .update(cx, |_, window, _| window.has_image_atlas_entry(image))
+        .expect("the window is open")
+}
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn a_replaced_or_closed_cards_picture_leaves_the_atlas(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let opened = tabs(&browser, cx, 3);
+    let first = picture();
+    browser.host.set_tab_picture(&opened[0], Arc::clone(&first));
+    cx.run_until_parked();
+    show(&browser, cx);
+    assert!(
+        in_atlas(&browser, cx, &first),
+        "the card painted its picture"
+    );
+
+    let second = picture();
+    browser
+        .host
+        .set_tab_picture(&opened[0], Arc::clone(&second));
+    cx.run_until_parked();
+    browser.redraw(cx);
+    assert!(in_atlas(&browser, cx, &second));
+    assert!(
+        !in_atlas(&browser, cx, &first),
+        "a replaced picture is dropped from the atlas"
+    );
+
+    browser.act(
+        cx,
+        ardia_state::Action::CloseTabs {
+            tabs: vec![opened[0].clone()],
+            last_closes_window: false,
+        },
+    );
+    browser.redraw(cx);
+    assert!(browser.state().tab(opened[0].as_str()).is_none());
+    assert!(
+        !in_atlas(&browser, cx, &second),
+        "a closed tab's picture is dropped from the atlas"
+    );
+}
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn a_picture_retired_after_the_switcher_closes_still_leaves_the_atlas(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let opened = tabs(&browser, cx, 3);
+    let painted = picture();
+    browser
+        .host
+        .set_tab_picture(&opened[0], Arc::clone(&painted));
+    cx.run_until_parked();
+    show(&browser, cx);
+    assert!(in_atlas(&browser, cx, &painted));
+    browser.keys(cx, "escape");
+    cx.run_until_parked();
+    assert!(open_now(&browser).is_none(), "the switcher is closed");
+
+    browser.host.set_tab_picture(&opened[0], picture());
+    cx.run_until_parked();
+    assert!(
+        !in_atlas(&browser, cx, &painted),
+        "a picture retired while the switcher is closed is dropped without waiting for it to reopen"
+    );
+}
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn only_the_shown_cards_and_a_few_beside_them_ask_for_pictures(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    tabs(&browser, cx, 15);
+    show(&browser, cx);
+    let open = tab_switcher::peek(browser.window.as_str()).expect("the switcher is open");
+    assert!(open.ids.len() > tab_switcher::MAX_CARDS + 2 * tab_switcher::PICTURE_LOOK_AHEAD);
+    let wanted: std::collections::HashSet<_> = browser.host.wanted_pictures().into_iter().collect();
+    let asked: Vec<usize> = open
+        .ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| wanted.contains(*id))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(asked.contains(&open.index), "the focused card asks");
+    let (first, last) = (asked[0], asked[asked.len() - 1]);
+    assert_eq!(
+        asked.len(),
+        last - first + 1,
+        "the asked cards sit together"
+    );
+    assert!(
+        asked.len() <= tab_switcher::MAX_CARDS + 2 * tab_switcher::PICTURE_LOOK_AHEAD,
+        "{} of {} cards asked for pictures",
+        asked.len(),
+        open.ids.len()
+    );
+}
+
 #[gpui::test]
 fn a_tab_kept_in_front_for_a_moment_gets_its_picture_taken(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);

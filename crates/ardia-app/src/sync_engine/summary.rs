@@ -143,6 +143,7 @@ impl Published {
             view.data_missing = status.data_missing;
             view.reseeding = super::reseeding(doc);
             view.first_sync = first_sync_running(doc, scopes, state);
+            view.skipped_oversized = oversized_by_kind(doc, scopes);
         } else {
             view.pending = 0;
         }
@@ -171,6 +172,55 @@ impl Published {
     pub fn locked(&self) -> bool {
         self.status.state == SyncState::Locked
     }
+}
+
+pub(super) fn oversized_by_kind(doc: &SyncDoc, scopes: &Scopes) -> BTreeMap<&'static str, u64> {
+    if doc
+        .folder
+        .as_deref()
+        .and_then(ardia_ui::sync_api::google_drive_account)
+        .is_none()
+    {
+        return BTreeMap::new();
+    }
+    let active: HashSet<_> = doc
+        .profiles
+        .values()
+        .filter(|link| link.enabled)
+        .map(|link| profile_scope(&link.sync_id))
+        .collect();
+    let mut counts = BTreeMap::new();
+    for (name, scope) in scopes {
+        if name != APP_SCOPE && !active.contains(name) {
+            continue;
+        }
+        for (key, stamp) in &scope.skipped_oversized {
+            if !scope
+                .records
+                .get(key)
+                .is_some_and(|record| &record.h == stamp)
+            {
+                continue;
+            }
+            let mut parts = key.splitn(3, ':');
+            let kind = match (parts.next(), parts.next()) {
+                (Some("tabs"), _) => "tab list",
+                (Some("otab"), Some("t")) => "tab",
+                (Some("otab"), Some("g")) => "tab group",
+                (Some("prof" | "pth" | "pta" | "ptab"), _) => "space",
+                (Some("bm"), _) => "bookmark",
+                (Some("h"), _) => "history item",
+                (Some("pin" | "pinn"), _) => "pinned item",
+                (Some("send"), _) => "sent tab",
+                (Some("dev"), _) => "device",
+                (Some("ext"), _) => "extension",
+                (Some("pw" | "pws"), _) => "password",
+                _ => "item",
+            };
+            *counts.entry(kind).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 pub fn first_sync_running(doc: &SyncDoc, scopes: &Scopes, state: &BrowserState) -> bool {

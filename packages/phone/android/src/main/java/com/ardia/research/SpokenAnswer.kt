@@ -26,10 +26,12 @@ object SpokenAnswer {
     fun language(text: String, dominantLanguage: (String) -> String?): Language {
         if (text.codePoints().filter(::isLetter).count() < decidingLetters) return Language.Undecided
         val dominant = dominantLanguage(text) ?: return Language.Undecided
-        return if (dominant == "en") Language.English else Language.Other(dominant)
+        return if (isEnglish(dominant)) Language.English else Language.Other(dominant)
     }
 
-    internal fun isNonLatinLetter(scalar: Int): Boolean = isLetter(scalar) && scalar > 0x24F && scalar !in 0x1E00..0x1EFF
+    private fun isEnglish(tag: String): Boolean = tag.split('-', '_').first().equals("en", ignoreCase = true)
+
+    internal fun isNonLatinLetter(scalar: Int): Boolean = Character.isLetter(scalar) && scalar > 0x24F && scalar !in 0x1E00..0x1EFF
 
     private fun isLetter(scalar: Int): Boolean = Character.isLetter(scalar) || Character.getType(scalar) in marks
 

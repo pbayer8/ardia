@@ -298,7 +298,14 @@ fn aim_among(
     if at > 0 {
         let above = among[at - 1];
         if !above.open_group && above.lane != below.lane {
-            let seam = (top(above) + m.height + top(below)) / 2.0;
+            let held_above_head = crate::sidebar::drag::folded_group_id(&below.tab).is_some()
+                && matches!(gap, Some(DropSpot::BeforeRow(t)) if *t == below.tab);
+            let below_top = if held_above_head {
+                top(below) - m.pitch
+            } else {
+                top(below)
+            };
+            let seam = (top(above) + m.height + below_top) / 2.0;
             if y < seam {
                 return Some(DropSpot::AfterRow(above.tab.clone()));
             }

@@ -141,14 +141,14 @@ fn attr_size(abi: u32) -> usize {
     }
 }
 
-pub fn restrict_self(abi: u32, rules: &[(RawFd, u64)]) -> io::Result<()> {
+pub fn restrict_self(abi: u32, rules: &[(RawFd, u64)], allow_network: bool) -> io::Result<()> {
     if abi == 0 {
         return Err(sys::invalid("Landlock ABI 0 can't restrict anything"));
     }
     let handled = fs_rights(abi);
     let attr = RulesetAttr {
         handled_access_fs: handled,
-        handled_access_net: net_rights(abi),
+        handled_access_net: if allow_network { 0 } else { net_rights(abi) },
         scoped: scopes(abi),
     };
     let ruleset = sys::check_long(unsafe {

@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
 import { forBuild, launchVariables, mergeLaunchEnv, scratchInstance } from "./launchEnv.mjs";
 
 import { isAlive } from "./pid.mjs";
@@ -13,6 +14,23 @@ export { isAlive, launchVariables, mergeLaunchEnv };
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const here = fileURLToPath(import.meta.url);
+const errorMessage = (error) => error instanceof Error ? error.message
+  : typeof error === "string" ? error : inspect(error, { customInspect: false });
+
+export async function withCleanup(run, cleanup) {
+  let failed = false;
+  let failure;
+  try { return await run(); } catch (error) {
+    failed = true;
+    failure = error;
+    throw error;
+  } finally {
+    try { await cleanup(); } catch (error) {
+      if (!failed) throw error;
+      throw new AggregateError([failure, error], `${errorMessage(failure)}\nCleanup failed: ${errorMessage(error)}`);
+    }
+  }
+}
 
 export const freePort = () => new Promise((resolve) => {
   const probe = createNetServer();
@@ -160,9 +178,19 @@ async function startMetroProxy(data, metroPort) {
   return { pid: child.pid, port, metroPort };
 }
 
-export async function devtools(target, { name = target.url } = {}) {
+export async function devtools(target, { name = target.url, connectTimeout } = {}) {
   const ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = () => j(new Error(`DevTools connection to ${name} failed`)))));
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = () => reject(new Error(`DevTools connection to ${name} failed`));
+      if (connectTimeout !== undefined) timer = setTimeout(() => {
+        ws.close();
+        reject(new Error(`DevTools connection to ${name} timed out`));
+      }, connectTimeout);
+    });
+  } finally { clearTimeout(timer); }
   let seq = 0, closed = false;
   const pending = new Map(), listeners = new Map();
   ws.onmessage = (m) => {
@@ -378,9 +406,10 @@ export async function launch(app, opts = {}) {
   }, opts.env));
   const log = resolve(opts.log ?? join(data, "app.out.log"));
   const before = binaryPids(binary);
-  const launchedAt = Date.now();
   const openArgs = ["-g", "-n", ...Object.entries(env).filter(([, v]) => v !== null && v !== undefined).flatMap(([k, v]) => ["--env", `${k}=${v}`]),
     "--stdout", log, "--stderr", log, ...(opts.urls?.length ? ["-a", app, ...opts.urls] : [app]), ...(opts.args?.length ? ["--args", ...opts.args] : [])];
+  const launchedAt = Date.now();
+  opts.beforeOpen?.(launchedAt);
   await new Promise((done, fail) => execFile("open", openArgs, { timeout: 30000 }, (error) => (error ? fail(error) : done())));
   let owned = null;
   try {
@@ -393,10 +422,7 @@ export async function launch(app, opts = {}) {
     if (!owned) throw new Error(`the app didn't listen on DevTools port ${port} within ${(opts.startTimeout ?? 60000) / 1000} s (log: ${log})`);
     opts.track?.();
   } catch (e) {
-    if (opts.teardown) {
-      await opts.teardown();
-      throw e;
-    }
+    if (opts.teardown) return withCleanup(() => { throw e; }, () => opts.teardown());
     const dirs = [...new Set([data, realPath(data)])];
     let spawned = [];
     for (const end = Date.now() + 10000; !spawned.length && Date.now() < end; await sleep(250)) spawned = spawnedPids(binary, before, port, dirs);
@@ -408,11 +434,9 @@ export async function launch(app, opts = {}) {
     try {
       await instance.ready(typeof opts.ready === "string" ? { test: opts.ready } : typeof opts.ready === "object" ? opts.ready : {});
     } catch (e) {
-      if (opts.teardown) {
-        opts.track?.();
-        await opts.teardown();
-      } else await instance.quit({ graceful: false });
-      throw e;
+      return withCleanup(() => { throw e; }, () => opts.teardown
+        ? withCleanup(() => opts.track?.(), () => opts.teardown())
+        : instance.quit({ graceful: false }));
     }
   return instance;
 }

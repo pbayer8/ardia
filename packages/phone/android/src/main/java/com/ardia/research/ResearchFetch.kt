@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.CookieJar
 import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -42,7 +43,7 @@ class ResearchFetch(private val dns: Dns = ResearchDns(), socketFactory: SocketF
         .apply { if (socketFactory != null) socketFactory(socketFactory) }
         .build()
 
-    suspend fun <T> exchange(request: Request, timeoutMillis: Long, read: (Response) -> T): T = coroutineScope {
+    suspend fun <T> exchange(request: Request, timeoutMillis: Long, allowsHop: (HttpUrl) -> Boolean = ResearchAddressPolicy::allowsUrl, read: (Response) -> T): T = coroutineScope {
         val calls = Calls()
         val guard = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -52,25 +53,25 @@ class ResearchFetch(private val dns: Dns = ResearchDns(), socketFactory: SocketF
             }
         }
         try {
-            withContext(Dispatchers.IO) { open(request, timeoutMillis, calls).use { read(it) } }
+            withContext(Dispatchers.IO) { open(request, timeoutMillis, allowsHop, calls).use { read(it) } }
         } finally {
             guard.cancel()
         }
     }
 
-    private fun open(request: Request, timeoutMillis: Long, calls: Calls): Response {
+    private fun open(request: Request, timeoutMillis: Long, allowsHop: (HttpUrl) -> Boolean, calls: Calls): Response {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
         if (request.method != "GET" || request.body != null) throw ProtocolException("only GET")
         var current = request
         var hops = 0
         while (true) {
-            if (!ResearchAddressPolicy.allowsUrl(current.url)) throw ResearchAddressRefused()
+            if (!allowsHop(current.url)) throw ResearchAddressRefused()
             val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
             if (remaining <= 0) throw InterruptedIOException("timeout")
             val call = calls.start(client.newBuilder().callTimeout(remaining, TimeUnit.MILLISECONDS).build().newCall(current))
             val response = call.execute()
             if (!response.isRedirect) return response
-            val next = response.header("Location")?.let { current.url.resolve(it) } ?: return response
+            val next = response.header("Location")?.let { location -> runCatching { current.url.resolve(location) }.getOrNull() } ?: return response
             response.close()
             if (++hops > MAXIMUM_REDIRECTS) throw ProtocolException("too many redirects")
             val sameOrigin = next.scheme == current.url.scheme && next.host == current.url.host && next.port == current.url.port

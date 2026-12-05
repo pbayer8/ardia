@@ -16,6 +16,10 @@ sealed interface SyncFolderLocation {
     data class Path(val path: String, override val name: String) : SyncFolderLocation
 
     @Serializable
+    @SerialName("drive")
+    data class Drive(val account: String, override val name: String = "Google Drive") : SyncFolderLocation
+
+    @Serializable
     @SerialName("tree")
     data class Tree(val treeUri: String, val subfolder: String?, override val name: String) : SyncFolderLocation
 }
@@ -24,6 +28,8 @@ sealed interface SyncFolderPick {
     data class Folder(val file: File) : SyncFolderPick
 
     data class Tree(val treeUri: String) : SyncFolderPick
+
+    data class Drive(val account: String) : SyncFolderPick
 }
 
 class SyncFolderGrant(val storage: SyncStorage, val location: SyncFolderLocation)

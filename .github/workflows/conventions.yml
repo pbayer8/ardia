@@ -28,3 +28,5 @@ jobs:
         run: node apps/browser/src/conventions.test.mjs
       - name: GPUI route parity, layout, timer and smoke invariants
         run: node --test scripts/gpui-invariants.test.mjs scripts/gpui-ux-invariants.test.mjs
+      - name: Desktop network byte accounting
+        run: node --test scripts/benchmarks/desktop/byte-ledger.test.mjs

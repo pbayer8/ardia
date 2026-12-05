@@ -24,7 +24,7 @@ use crate::settings::SettingsWindowView;
 use crate::sync_api::{
     FolderInfo, PhraseText, RemoteProfile, SyncAction, SyncAnswer, SyncState, WORDS, device_detail,
     joined_message, looking_for_profiles, phrase_problem_text, phrase_word_count,
-    remote_profile_description, status_line,
+    remote_profile_description,
 };
 
 pub const COMPUTER: &str = "Mac";
@@ -90,6 +90,7 @@ pub struct SyncUi {
     pub sheet: Option<SyncSheet>,
     pub phrase_input: Option<Entity<TextInput>>,
     pub folder: Option<FolderInfo>,
+    pub choosing_google_drive: bool,
     pub turning_on: bool,
     pub failure: Option<String>,
     pub recreating: bool,
@@ -267,11 +268,19 @@ fn finish_stop(
     if let Some(SyncSheet::DeleteData { busy, .. }) = view.sync.sheet.as_mut() {
         *busy = true;
     }
-    ask(view, SyncAction::Stop { delete_data }, cx, |view, _, cx| {
-        view.sync.sheet = None;
-        view.sync.seen = None;
-        refresh(view, cx);
-    });
+    ask(
+        view,
+        SyncAction::Stop { delete_data },
+        cx,
+        |view, answer, cx| {
+            if let SyncAnswer::Failed(problem) = answer {
+                view.sync.failure = Some(problem);
+            }
+            view.sync.sheet = None;
+            view.sync.seen = None;
+            refresh(view, cx);
+        },
+    );
 }
 
 fn show_menu(
@@ -448,7 +457,12 @@ pub fn run(
         }
         "advanced" => show_menu(
             view,
-            advanced_menu_items(locked, info.as_ref().is_some_and(|i| i.exists)),
+            advanced_menu_items(
+                locked,
+                info.as_ref().is_some_and(|i| {
+                    i.exists && crate::sync_api::google_drive_account(&i.path).is_none()
+                }),
+            ),
             window,
             cx,
         ),
@@ -466,6 +480,30 @@ pub fn run(
         ),
         "menu:folder" | "chooseFolder" => {
             choose_then(view, cx, |view, _, cx| reload_folder(view, cx))
+        }
+        "chooseGoogleDrive" | "finishDriveCleanup" => {
+            if !view.sync.choosing_google_drive {
+                view.sync.choosing_google_drive = true;
+                view.sync.failure = None;
+                ask(
+                    view,
+                    SyncAction::ChooseGoogleDrive {
+                        cleanup: command == "finishDriveCleanup",
+                    },
+                    cx,
+                    |view, answer, cx| {
+                        view.sync.choosing_google_drive = false;
+                        match answer {
+                            SyncAnswer::Path(Some(_)) => {
+                                view.sync.seen = None;
+                                reload_folder(view, cx);
+                            }
+                            SyncAnswer::Failed(problem) => view.sync.failure = Some(problem),
+                            _ => (),
+                        }
+                    },
+                );
+            }
         }
         "menu:new" => turn_on(view, None, cx),
         "menu:kit" | "kit" => open(
@@ -871,7 +909,11 @@ pub fn home() -> Option<String> {
 }
 
 pub fn label_of(info: &FolderInfo) -> String {
-    folder_label(&info.path, home().as_deref())
+    if crate::sync_api::google_drive_account(&info.path).is_some() {
+        "Google Drive".into()
+    } else {
+        folder_label(&info.path, home().as_deref())
+    }
 }
 
 pub fn saved_label(path: &str) -> String {
@@ -1469,7 +1511,11 @@ fn delete_sheet(view: &SettingsWindowView, understood: bool, busy: bool) -> AnyE
         .on_dismiss(close_handler(view))
         .child(sheet_title(
             "Delete Sync Data?",
-            Some(delete_subtitle().into()),
+            Some(if view.sync_status.folder.as_deref().and_then(crate::sync_api::google_drive_account).is_some() {
+                "Remove the shared sync from Google Drive? This stops sync on all devices. Uploads that were already in progress can leave encrypted files in Drive. Your data on each device stays.".into()
+            } else {
+                delete_subtitle().into()
+            }),
             None,
             &p,
         ))
@@ -1758,6 +1804,54 @@ pub fn section(view: &SettingsWindowView) -> AnyElement {
                 primary,
             ],
         )];
+        if crate::sync_api::google_drive_offered() {
+            let choosing = view.sync.choosing_google_drive;
+            rows.push(row(
+                &p,
+                None,
+                Some("Sync location".into()),
+                info.as_ref().map(label_of),
+                vec![
+                    button(
+                        view,
+                        "sync-choose-folder",
+                        "Choose Folder…",
+                        ButtonKind::Plain,
+                        choosing,
+                        cmd("chooseFolder"),
+                    ),
+                    button(
+                        view,
+                        "sync-choose-drive",
+                        if choosing {
+                            "Signing In…"
+                        } else {
+                            "Use Google Drive…"
+                        },
+                        ButtonKind::Plain,
+                        choosing || busy,
+                        cmd("chooseGoogleDrive"),
+                    ),
+                ],
+            ));
+        }
+        if info.as_ref().is_some_and(|info| info.drive_cleanup_pending) {
+            let choosing = view.sync.choosing_google_drive;
+            rows.push(row(
+                &p,
+                None,
+                Some("Google Drive cleanup".into()),
+                Some("Your Mac still has a cleanup request for your Google Drive sync.".into()),
+                vec![button(
+                    view,
+                    "sync-finish-drive-cleanup",
+                    "Retry…",
+                    ButtonKind::Plain,
+                    choosing,
+                    cmd("finishDriveCleanup"),
+                )],
+            ));
+        }
         if no_icloud {
             rows.push(row(
                 &p,
@@ -1819,7 +1913,11 @@ pub fn section(view: &SettingsWindowView) -> AnyElement {
     let cloud_drive_off = info
         .as_ref()
         .is_some_and(|i| i.in_icloud && !i.icloud_available);
-    let folder_missing = offline && info.as_ref().is_some_and(|i| !i.exists) && !cloud_drive_off;
+    let uses_drive = info
+        .as_ref()
+        .is_some_and(|i| crate::sync_api::google_drive_account(&i.path).is_some());
+    let folder_missing =
+        !uses_drive && offline && info.as_ref().is_some_and(|i| !i.exists) && !cloud_drive_off;
     let first = if locked {
         button(
             view,
@@ -1867,13 +1965,7 @@ pub fn section(view: &SettingsWindowView) -> AnyElement {
             &p,
             Some(sync_icon(!locked, &p)),
             Some("Sync".into()),
-            Some(status_line(
-                engine.state,
-                status.last_synced_at,
-                engine.pending,
-                since,
-                engine.first_sync,
-            )),
+            Some(engine.status_line(status.last_synced_at, engine.pending, since)),
             vec![
                 first,
                 button(
@@ -1889,9 +1981,29 @@ pub fn section(view: &SettingsWindowView) -> AnyElement {
         row(
             &p,
             None,
-            Some("Sync folder".into()),
+            Some(if uses_drive {
+                "Sync location".into()
+            } else {
+                "Sync folder".into()
+            }),
             Some(info.as_ref().map_or_else(|| " ".to_owned(), label_of)),
-            Vec::new(),
+            if uses_drive && crate::sync_api::google_drive_offered() {
+                let choosing = view.sync.choosing_google_drive;
+                vec![button(
+                    view,
+                    "sync-reconnect-drive",
+                    if choosing {
+                        "Signing In…"
+                    } else {
+                        "Reconnect Google Drive…"
+                    },
+                    ButtonKind::Plain,
+                    choosing,
+                    cmd("chooseGoogleDrive"),
+                )]
+            } else {
+                Vec::new()
+            },
         ),
         crate::settings::panes::what_syncs(view, synced.len(), all_tabs),
         row(
@@ -1911,13 +2023,7 @@ pub fn section(view: &SettingsWindowView) -> AnyElement {
             device.name.clone()
         };
         let detail = if device.current {
-            status_line(
-                engine.state,
-                status.last_synced_at,
-                0,
-                since,
-                engine.first_sync,
-            )
+            engine.status_line(status.last_synced_at, 0, since)
         } else {
             device_detail(device, since)
         };
@@ -1940,6 +2046,9 @@ pub fn section(view: &SettingsWindowView) -> AnyElement {
         ));
     }
     out = out.child(crate::primitives::list::group(&p, rows));
+    if let Some(failure) = view.sync.failure.clone() {
+        out = out.child(caption(&p, failure, true));
+    }
     if let Some((text, failed)) = view.sync.recreated.clone() {
         out = out.child(caption(&p, text, failed));
     }

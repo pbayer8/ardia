@@ -5,7 +5,7 @@ use crate::closed::{
     ClosedWindowGroup, ClosedWindowTab, ParkedGroup, ParkedPins, ParkedTab, SplitShape,
 };
 use crate::downloads::Download;
-use crate::groups::{self, GroupColor, TabGroup};
+use crate::groups::{self, FolderLook, GroupColor, TabGroup};
 use crate::history::History;
 use crate::ids::{BookmarkId, EntryId, GroupId, IdGen, ProfileId, SplitId, TabId, WindowId};
 use crate::model::{Frame, Millis, Orientation, PageEngine, PageKind, TabLayout, TabPage, TabPin};
@@ -27,6 +27,7 @@ mod action;
 mod bookmarks_edit;
 mod changes;
 mod closing;
+mod folder_looks;
 mod group_moves;
 mod group_ops;
 mod library;
@@ -48,7 +49,7 @@ mod top_app_mirror;
 mod window_ops;
 
 use crate::omnibox::url::same_page;
-pub use action::{Action, GroupPatch, NewTab, PageUpdate, ProfileLane, ProfilePatch};
+pub use action::{Action, GroupPatch, GroupPlace, NewTab, PageUpdate, ProfileLane, ProfilePatch};
 use changes::push_unique;
 pub(crate) use changes::settle_cast_popovers;
 pub use changes::{ChangeSet, Topics};
@@ -299,6 +300,37 @@ impl<'a> Tx<'a> {
         }
     }
 
+    fn note_profiles_left(&mut self, prev: &BrowserState) {
+        if Arc::ptr_eq(&self.s.windows, &prev.windows) {
+            return;
+        }
+        let left: Vec<(WindowId, ProfileId, bool)> = self
+            .s
+            .windows
+            .iter()
+            .filter_map(|(id, w)| {
+                let was = prev.windows.get(id)?;
+                (was.profile_id != w.profile_id).then(|| {
+                    (
+                        id.clone(),
+                        was.profile_id.clone(),
+                        !w.emptied_profiles.is_empty()
+                            && w.emptied_profiles == was.emptied_profiles,
+                    )
+                })
+            })
+            .collect();
+        let now = self.now;
+        for (window, profile, stale) in left {
+            if let Some(w) = self.window_mut(&window) {
+                w.profiles_left_at.insert(profile, now);
+                if stale {
+                    w.emptied_profiles.clear();
+                }
+            }
+        }
+    }
+
     fn settle_windows(&mut self) {
         let touched: Vec<WindowId> = self
             .out
@@ -443,6 +475,10 @@ impl<'a> Tx<'a> {
                     t.extra
                         .insert("historyTransient".into(), serde_json::Value::Bool(true));
                 }
+                Ok(())
+            }
+            Action::CloseTabsClosedElsewhere { tabs } => {
+                self.close_tabs_closed_elsewhere(&tabs);
                 Ok(())
             }
             Action::ForgetTabs { tabs } => {
@@ -663,7 +699,8 @@ impl<'a> Tx<'a> {
                 group,
                 profile,
                 background,
-            } => self.move_group_to_profile(&group, &profile, background),
+                place,
+            } => self.move_group_to_profile(&group, &profile, background, place.as_ref()),
             Action::SplitTabs { tabs, orientation } => {
                 self.split_tabs(&tabs, orientation).map(|_| ())
             }
@@ -710,6 +747,10 @@ impl<'a> Tx<'a> {
             } => self
                 .create_profile(&name, color, icon, Some(&id))
                 .map(|_| ()),
+            Action::RememberFolderLooks { looks } => {
+                self.remember_folder_looks(looks);
+                Ok(())
+            }
             Action::SetSyncMark { mark } => {
                 self.set_sync_mark(mark);
                 Ok(())
@@ -1037,6 +1078,7 @@ impl BrowserState {
         tx.unshare_tabs(prev);
         tx.pinned_tabs_leave_live(prev);
         tx.expand_pins_on_pin(prev);
+        tx.note_profiles_left(prev);
         let mut out = std::mem::take(&mut tx.out);
         let next = &mut self;
         if crate::auto_clean_up::settle(next, prev, now) {

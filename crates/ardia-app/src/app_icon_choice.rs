@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULTS_KEY: &str = "ACAppIcon";
@@ -297,7 +297,19 @@ pub fn set(id: &str, apply: bool) {
     platform::announce(canonical);
 }
 
+static SCRATCH_INSTANCE: AtomicBool = AtomicBool::new(false);
+static REGISTERS_WITH_LAUNCH_SERVICES: AtomicBool = AtomicBool::new(false);
+
+pub fn note_instance(scratch: bool) {
+    SCRATCH_INSTANCE.store(scratch, Ordering::Relaxed);
+}
+
+fn changes_the_bundle() -> bool {
+    crate::bundle_icon::bundle_changes_allowed(SCRATCH_INSTANCE.load(Ordering::Relaxed))
+}
+
 pub fn restore() {
+    REGISTERS_WITH_LAUNCH_SERVICES.store(changes_the_bundle(), Ordering::Relaxed);
     platform::note_launch();
     platform::watch_icon_style();
     invalidate_current_cache();
@@ -330,7 +342,9 @@ mod platform {
     use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString};
 
     use super::{DEFAULTS_KEY, PREVIEW_PIXELS, VARIANTS};
-    use crate::bundle_icon::{BundleIconWriter, IconDisk, IconProbe, WRITTEN_KEY};
+    use crate::bundle_icon::{
+        BundleIconWriter, BundleIdentity, IconDisk, IconProbe, Registration, WRITTEN_KEY,
+    };
 
     fn defaults() -> Option<Retained<AnyObject>> {
         unsafe { msg_send![class!(NSUserDefaults), standardUserDefaults] }
@@ -425,10 +439,40 @@ mod platform {
         let _: () = unsafe { msg_send![&*app, setApplicationIconImage: shown] };
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BundleKind {
+        App,
+        AlertHelper,
+        #[cfg(test)]
+        Unregistered,
+    }
+
     struct BundleDisk {
         path: PathBuf,
+        identity: Option<BundleIdentity>,
         written_key: String,
-        reregisters: bool,
+        kind: BundleKind,
+    }
+
+    impl BundleDisk {
+        fn pending_key(&self) -> Option<Retained<NSString>> {
+            #[cfg(test)]
+            if self.kind == BundleKind::Unregistered {
+                return None;
+            }
+            Some(NSString::from_str(
+                &crate::bundle_icon::refresh_pending_key(&self.written_key),
+            ))
+        }
+
+        fn new(path: PathBuf, written_key: String, kind: BundleKind) -> Self {
+            BundleDisk {
+                identity: crate::bundle_icon::bundle_identity(&path),
+                path,
+                written_key,
+                kind,
+            }
+        }
     }
 
     #[link(name = "CoreServices", kind = "framework")]
@@ -436,14 +480,17 @@ mod platform {
         fn LSRegisterURL(url: *const c_void, update: u8) -> i32;
     }
 
-    fn reregister(path: &std::path::Path) -> bool {
+    fn register_with_launch_services(path: &std::path::Path) -> bool {
         let url = objc2_foundation::NSURL::fileURLWithPath_isDirectory(
             &NSString::from_str(&path.to_string_lossy()),
             true,
         );
         let status = unsafe { LSRegisterURL(Retained::as_ptr(&url).cast(), 1) };
         if status != 0 {
-            log::debug!("[app-icon] LaunchServices didn't take the helper's icon: {status}");
+            log::debug!(
+                "[app-icon] LaunchServices didn't take the icon of {}: {status}",
+                path.display()
+            );
         }
         status == 0
     }
@@ -547,20 +594,63 @@ mod platform {
                 let done: Bool = unsafe {
                     msg_send![&*workspace, setIcon: shown, forFile: &*path, options: 0usize]
                 };
-                if self.reregisters {
-                    if done.as_bool() {
-                        ardia_telemetry::counts::count("app_icon_alert_helper_writes");
-                        if !reregister(&self.path) {
-                            ardia_telemetry::counts::count(
-                                "app_icon_alert_helper_refresh_failures",
-                            );
-                        }
+                if self.kind == BundleKind::AlertHelper {
+                    ardia_telemetry::counts::count(if done.as_bool() {
+                        "app_icon_alert_helper_writes"
                     } else {
-                        ardia_telemetry::counts::count("app_icon_alert_helper_write_failures");
-                    }
+                        "app_icon_alert_helper_write_failures"
+                    });
                 }
                 done.as_bool()
             })
+        }
+
+        fn reregister(&self) -> Registration {
+            let failure = match self.kind {
+                BundleKind::App => "app_icon_bundle_refresh_failures",
+                BundleKind::AlertHelper => "app_icon_alert_helper_refresh_failures",
+                #[cfg(test)]
+                BundleKind::Unregistered => return Registration::Registered,
+            };
+            if !super::REGISTERS_WITH_LAUNCH_SERVICES.load(Ordering::Relaxed) {
+                return Registration::Skipped;
+            }
+            if !crate::bundle_icon::still_names(&self.path, self.identity) {
+                log::debug!(
+                    "[app-icon] {} is no longer the bundle Ardia started from; not registering it",
+                    self.path.display()
+                );
+                return Registration::Skipped;
+            }
+            if register_with_launch_services(&self.path) {
+                Registration::Registered
+            } else {
+                ardia_telemetry::counts::count(failure);
+                Registration::Refused
+            }
+        }
+
+        fn refresh_pending(&self) -> bool {
+            autoreleasepool(|_| {
+                let (Some(defaults), Some(key)) = (defaults(), self.pending_key()) else {
+                    return false;
+                };
+                let pending: Bool = unsafe { msg_send![&*defaults, boolForKey: &*key] };
+                pending.as_bool()
+            })
+        }
+
+        fn set_refresh_pending(&self, pending: bool) {
+            autoreleasepool(|_| {
+                let (Some(defaults), Some(key)) = (defaults(), self.pending_key()) else {
+                    return;
+                };
+                if pending {
+                    let _: () = unsafe { msg_send![&*defaults, setBool: Bool::YES, forKey: &*key] };
+                } else {
+                    let _: () = unsafe { msg_send![&*defaults, removeObjectForKey: &*key] };
+                }
+            });
         }
     }
 
@@ -569,11 +659,11 @@ mod platform {
         WRITER
             .get_or_init(|| {
                 bundle_path().map(|path| {
-                    BundleIconWriter::new(Arc::new(BundleDisk {
+                    BundleIconWriter::new(Arc::new(BundleDisk::new(
                         path,
-                        written_key: WRITTEN_KEY.to_owned(),
-                        reregisters: false,
-                    }))
+                        WRITTEN_KEY.to_owned(),
+                        BundleKind::App,
+                    )))
                 })
             })
             .as_ref()
@@ -587,17 +677,19 @@ mod platform {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|path| {
-                    BundleIconWriter::new(Arc::new(BundleDisk {
-                        written_key: crate::bundle_icon::helper_written_key(&path),
+                    let written_key = crate::bundle_icon::helper_written_key(&path);
+                    BundleIconWriter::new(Arc::new(BundleDisk::new(
                         path,
-                        reregisters: true,
-                    }))
+                        written_key,
+                        BundleKind::AlertHelper,
+                    )))
                 })
                 .collect()
         })
     }
 
     static LAUNCHED_WITH_CUSTOM_ICON: AtomicBool = AtomicBool::new(false);
+    static APPLIED_CUSTOM_ICON: AtomicBool = AtomicBool::new(false);
 
     pub const ICON_THEME_KEY: &str = "AppleIconAppearanceTheme";
 
@@ -695,15 +787,30 @@ mod platform {
         }
     }
 
+    pub(super) fn should_restore_default_icon(
+        chosen: bool,
+        launched_custom: bool,
+        applied_custom: bool,
+    ) -> bool {
+        chosen || launched_custom || applied_custom
+    }
+
     pub fn apply(id: &str, chosen: bool) {
         if id == "default" {
-            let restored = LAUNCHED_WITH_CUSTOM_ICON
-                .load(Ordering::Relaxed)
-                .then(resource_icon)
-                .flatten();
-            set_app_icon(restored.as_deref());
+            let launched_custom = LAUNCHED_WITH_CUSTOM_ICON.load(Ordering::Relaxed);
+            let applied_custom = APPLIED_CUSTOM_ICON.load(Ordering::Relaxed);
+            if should_restore_default_icon(chosen, launched_custom, applied_custom) {
+                let restored = launched_custom.then(resource_icon).flatten();
+                set_app_icon(restored.as_deref());
+                APPLIED_CUSTOM_ICON.store(false, Ordering::Relaxed);
+            }
         } else {
-            set_app_icon(image_of(id).as_deref());
+            let image = image_of(id);
+            set_app_icon(image.as_deref());
+            APPLIED_CUSTOM_ICON.store(image.is_some(), Ordering::Relaxed);
+        }
+        if !super::changes_the_bundle() {
+            return;
         }
         if let Some(writer) = writer() {
             writer.sync(id, chosen);
@@ -746,11 +853,11 @@ mod platform {
 
     #[cfg(test)]
     pub fn test_writer(path: PathBuf, written_key: String) -> Arc<BundleIconWriter> {
-        BundleIconWriter::new(Arc::new(BundleDisk {
+        BundleIconWriter::new(Arc::new(BundleDisk::new(
             path,
             written_key,
-            reregisters: false,
-        }))
+            BundleKind::Unregistered,
+        )))
     }
 
     fn rasterize(image: &AnyObject, pixels: isize) -> Option<Vec<u8>> {
@@ -919,6 +1026,15 @@ mod tests {
         let flat_img = preview("default-flat").expect("default-flat preview");
         assert_ne!(default_img.bytes, plum_img.bytes);
         assert_ne!(default_img.bytes, flat_img.bytes);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restyle_reverts_custom_icon_applied_earlier_in_session() {
+        assert!(!platform::should_restore_default_icon(false, false, false));
+        assert!(platform::should_restore_default_icon(true, false, false));
+        assert!(platform::should_restore_default_icon(false, true, false));
+        assert!(platform::should_restore_default_icon(false, false, true));
     }
 
     #[cfg(target_os = "macos")]

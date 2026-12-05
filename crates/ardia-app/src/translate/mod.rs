@@ -30,7 +30,7 @@ pub const PROGRESS_AFTER_MS: u64 = 1200;
 const PAGE_CALL_DEADLINE: Duration = Duration::from_secs(10);
 const SAMPLE_CHARS: usize = 3000;
 const TOAST_MS: i64 = 4000;
-const PROGRESS_TOAST_ID: u64 = u64::MAX - 0x7472;
+pub const PROGRESS_TOAST_ID: u64 = u64::MAX - 0x7472;
 const TRANSLATE_ICON: &str = "translate";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +121,7 @@ pub struct TranslateBook {
     supported: Option<Vec<String>>,
     loading_supported: bool,
     worlds: HashMap<TabId, i64>,
+    progress_owners: HashMap<WindowId, TabId>,
 }
 
 impl Default for TranslateBook {
@@ -142,7 +143,24 @@ impl TranslateBook {
             supported: None,
             loading_supported: false,
             worlds: HashMap::new(),
+            progress_owners: HashMap::new(),
         }
+    }
+
+    fn note_progress(&mut self, window: WindowId, tab: TabId) {
+        self.progress_owners.insert(window, tab);
+    }
+
+    fn take_progress(&mut self, tab: &TabId) -> Vec<WindowId> {
+        let mut windows: Vec<WindowId> = self
+            .progress_owners
+            .iter()
+            .filter(|(_, owner)| *owner == tab)
+            .map(|(window, _)| window.clone())
+            .collect();
+        self.progress_owners.retain(|_, owner| owner != tab);
+        windows.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        windows
     }
 
     pub fn state(&self, tab: &TabId) -> TranslateState {
@@ -797,16 +815,14 @@ impl AppCoordinator {
         };
         let now = ardia_state::store::now_ms();
         let id = if progress {
+            self.bridge
+                .lock()
+                .translate
+                .note_progress(window.clone(), tab.clone());
             PROGRESS_TOAST_ID
         } else {
             now.max(0) as u64
         };
-        if progress {
-            self.dispatch_quietly(Action::DismissToast {
-                window: window.clone(),
-                id,
-            });
-        }
         self.dispatch_quietly(Action::PushToast {
             window,
             toast: Toast {
@@ -824,11 +840,14 @@ impl AppCoordinator {
         });
     }
 
-    fn hide_progress_toast(&self, window: &WindowId) {
-        self.dispatch_quietly(Action::DismissToast {
-            window: window.clone(),
-            id: PROGRESS_TOAST_ID,
-        });
+    fn hide_progress_toast(&self, tab: &TabId) {
+        let windows = self.bridge.lock().translate.take_progress(tab);
+        for window in windows {
+            self.dispatch_quietly(Action::DismissToast {
+                window,
+                id: PROGRESS_TOAST_ID,
+            });
+        }
     }
 
     pub(crate) fn language_name(&self, language: &str) -> String {
@@ -992,7 +1011,7 @@ impl AppCoordinator {
         let consent = crate::counted::token();
         let translator = self.translator();
         let window = self.window_of(tab);
-        let (Some(window), true, Some(_)) = (window, translator.available(), self.engine_tab(tab))
+        let (Some(_), true, Some(_)) = (window, translator.available(), self.engine_tab(tab))
         else {
             return;
         };
@@ -1022,18 +1041,10 @@ impl AppCoordinator {
                 false,
             );
         }
-        let shown = Rc::new(Cell::new(false));
         let mut token: Option<String> = None;
         let watch = FirstPassWatch::default();
         let outcome = self
-            .run_translation(
-                tab,
-                &source,
-                &target,
-                &mut token,
-                Rc::clone(&shown),
-                watch.clone(),
-            )
+            .run_translation(tab, &source, &target, &mut token, watch.clone())
             .await;
         let progress = &watch.progress;
         if let Some(started) = watch.started.get() {
@@ -1060,6 +1071,7 @@ impl AppCoordinator {
             Ok(true) => {
                 let mine = token.unwrap_or_default();
                 if self.translate_holds(tab, &mine) {
+                    self.hide_progress_toast(tab);
                     self.set_translate_state(
                         tab,
                         TranslateState::Translated {
@@ -1081,16 +1093,16 @@ impl AppCoordinator {
                 {
                     self.translate_to_idle(tab);
                 }
-                if shown.get() && self.translate_state(tab).is_idle() {
-                    self.hide_progress_toast(&window);
+                if self.translate_state(tab).is_idle() {
+                    self.hide_progress_toast(tab);
                 }
             }
             Err(error) => {
                 let replaced = token
                     .as_deref()
                     .is_some_and(|mine| !self.translate_holds(tab, mine));
-                if shown.get() && (!replaced || self.translate_state(tab).is_idle()) {
-                    self.hide_progress_toast(&window);
+                if !replaced || self.translate_state(tab).is_idle() {
+                    self.hide_progress_toast(tab);
                 }
                 if replaced {
                     return;
@@ -1114,7 +1126,6 @@ impl AppCoordinator {
         source: &str,
         target: &str,
         token: &mut Option<String>,
-        shown: Rc<Cell<bool>>,
         watch: FirstPassWatch,
     ) -> Result<bool, String> {
         let translator = self.translator();
@@ -1159,7 +1170,6 @@ impl AppCoordinator {
             if started_at.elapsed() < Duration::from_millis(PROGRESS_AFTER_MS) || total == 0 {
                 return;
             }
-            shown.set(true);
             if let Some(app) = weak.upgrade() {
                 let percent = ((done as f64 / total as f64) * 100.0).round().min(99.0) as u32;
                 app.translate_toast(
@@ -1184,7 +1194,9 @@ impl AppCoordinator {
 
     async fn follow(self: &Arc<Self>, tab: &TabId, token: &str) {
         loop {
-            let _ = sleep(Duration::from_millis(FOLLOW_MS)).await;
+            if sleep(Duration::from_millis(FOLLOW_MS)).await.is_err() {
+                return;
+            }
             let current = self.translate_state(tab);
             if !matches!(current, TranslateState::Translated { .. })
                 || current.token() != Some(token)
@@ -1344,7 +1356,12 @@ impl AppCoordinator {
                     me.translate_to_idle(&tab);
                     break;
                 }
-                let _ = sleep(Duration::from_millis(DOCUMENT_POLL_MS)).await;
+                if sleep(Duration::from_millis(DOCUMENT_POLL_MS))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             if current(&me) {
                 me.bridge.lock().translate.watching.remove(&tab);
@@ -1364,6 +1381,42 @@ impl AppCoordinator {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_tab_that_showed_a_window_s_progress_toast_takes_it_away() {
+        let mut book = TranslateBook::with(Arc::new(native::NoTranslator));
+        let window = WindowId::new("w1");
+        let (a, b) = (TabId::new("a"), TabId::new("b"));
+        book.note_progress(window.clone(), a.clone());
+        assert_eq!(
+            book.take_progress(&b),
+            Vec::<WindowId>::new(),
+            "B failing before its first progress leaves A's toast up"
+        );
+        assert_eq!(
+            book.take_progress(&a),
+            vec![window.clone()],
+            "a run on A, even a restarted one, takes A's toast away"
+        );
+        assert_eq!(book.take_progress(&a), Vec::<WindowId>::new());
+        book.note_progress(window.clone(), a.clone());
+        book.note_progress(window.clone(), b.clone());
+        assert_eq!(
+            book.take_progress(&a),
+            Vec::<WindowId>::new(),
+            "once B's progress took the window's toast over, A ending leaves it"
+        );
+        assert_eq!(book.take_progress(&b), vec![window.clone()]);
+        let other = WindowId::new("w2");
+        book.note_progress(window.clone(), a.clone());
+        book.note_progress(other.clone(), a.clone());
+        assert_eq!(
+            book.take_progress(&a),
+            vec![window, other],
+            "a tab moved to another window mid-run takes its toast away from both"
+        );
+        assert!(book.progress_owners.is_empty());
+    }
 
     #[test]
     fn base_languages_fold_regions_and_chinese_scripts() {

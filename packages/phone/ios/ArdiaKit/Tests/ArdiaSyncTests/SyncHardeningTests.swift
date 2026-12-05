@@ -17,20 +17,22 @@ import Testing
     let device: String
   }
 
-  func makeService(_ sandbox: Sandbox, source: FakeSource, clock: TestClock, timeout: TimeInterval = 20) -> SyncService {
+  func makeService(_ sandbox: Sandbox, source: FakeSource, clock: TestClock, timeout: TimeInterval = 20, schedule: SyncCoordination.Schedule? = nil) -> SyncService {
     let service = SyncService(directory: sandbox.state, keyStore: FileKeyStore(directory: sandbox.keys), coordinationTimeout: timeout, now: { clock.now })
+    service.coordinationSchedule = schedule
+    service.withoutWallClockDeadline()
     service.source = source
     return service
   }
 
-  func joined(timeout: TimeInterval = 20) async throws -> Joined {
+  func joined(timeout: TimeInterval = 20, schedule: SyncCoordination.Schedule? = nil) async throws -> Joined {
     let sandbox = try Sandbox()
     let entropy = RecoveryPhrase.generateEntropy()
-    let mac = try SyncEndToEndTests().seededMac(sandbox, entropy: entropy)
+    let mac = try await SyncEndToEndTests().seededMac(sandbox, entropy: entropy)
     let source = FakeSource()
     source.tabs = [LocalTabRecord(url: "https://phone.example/", title: "Phone", lastActive: .now, profileSyncId: nil)]
     let clock = TestClock()
-    let service = makeService(sandbox, source: source, clock: clock, timeout: timeout)
+    let service = makeService(sandbox, source: source, clock: clock, timeout: timeout, schedule: schedule)
     let result = await service.connect(phrase: RecoveryPhrase.words(for: entropy).joined(separator: " "), folder: sandbox.root)
     try #require(result == .connected)
     await service.syncNow()
@@ -55,14 +57,14 @@ import Testing
     #expect(j.sandbox.contents(j.sandbox.state).contains { $0.hasPrefix("sync-state.previous") })
     #expect(await relaunched.addBookmark(url: URL(string: "https://after.example/")!, title: "After") == .pinned)
     await relaunched.syncNow()
-    try j.mac.sync([Self.scope])
-    #expect(try j.mac.store(Self.scope).values.contains { ($0 as? [String: Any])?["u"] as? String == "https://after.example/" })
+    try await j.mac.sync([Self.scope])
+    #expect(try await j.mac.store(Self.scope).values.contains { ($0 as? [String: Any])?["u"] as? String == "https://after.example/" })
     #expect(j.mac.logs(Self.scope, device: fresh).map(\.seq) == Array(1...j.mac.logs(Self.scope, device: fresh).count))
     j.clock.advance(15)
     await relaunched.syncNow()
-    try j.mac.sync(["app", Self.scope])
-    #expect(try j.mac.store("app")["dev:\(j.device)"] == nil)
-    #expect(try j.mac.store(Self.scope)["tabs:\(j.device)"] == nil)
+    try await j.mac.sync(["app", Self.scope])
+    #expect(try await j.mac.store("app")["dev:\(j.device)"] == nil)
+    #expect(try await j.mac.store(Self.scope)["tabs:\(j.device)"] == nil)
     await relaunched.stopSyncing()
   }
 
@@ -165,15 +167,15 @@ import Testing
     defer { j.sandbox.remove() }
     await j.service.close()
     try Data(repeating: 9, count: 4096).write(to: stateFile(j.sandbox))
-    let keysBefore = j.sandbox.contents(j.sandbox.keys).count
+    let keysBefore = Set(j.sandbox.contents(j.sandbox.keys))
 
     let relaunched = makeService(j.sandbox, source: j.source, clock: j.clock)
+    let asked = relaunched.transitionsAskedFor
     relaunched.start()
-    let deadline = ContinuousClock.now + .seconds(10)
-    while j.sandbox.contents(j.sandbox.keys).count <= keysBefore, ContinuousClock.now < deadline {
-      await Task.yield()
-    }
-    try #require(j.sandbox.contents(j.sandbox.keys).count > keysBefore)
+    try #require(await Checkpoint.reached("the unreadable state queued a start-over") { relaunched.transitionsAskedFor > asked })
+    await relaunched.transitionsSettled()
+    let replaced = try #require(relaunched.deviceIdNow)
+    try #require(replaced != j.device && Set(j.sandbox.contents(j.sandbox.keys)) != keysBefore, "start-over replaced the device and its key")
     await relaunched.stopSyncing()
     for _ in 0..<500 { await Task.yield() }
     #expect(relaunched.phase == .off)
@@ -210,12 +212,18 @@ import Testing
     let j = try await joined()
     defer { j.sandbox.remove() }
     let gate = Gate()
+    defer { gate.open() }
     j.service.holdFolderCheck = { await gate.wait() }
     let change = Task { await j.service.changeFolder(j.sandbox.root) }
     while gate.arrived == 0 { await Task.yield() }
-    await j.service.stopSyncing()
+    let asked = j.service.transitionsAskedFor
+    let stop = Task { await j.service.stopSyncing() }
+    let since = ContinuousClock.now
+    while j.service.transitionsAskedFor == asked, ContinuousClock.now - since < .seconds(30) { await Task.yield() }
+    try #require(j.service.transitionsAskedFor == asked + 1, "Stop entered the queue while the first transition was held")
     gate.open()
-    #expect(await change.value != .connected)
+    #expect(await change.value == .connected, "Change Folder finishes before Stop starts")
+    await stop.value
     for _ in 0..<200 { await Task.yield() }
     expectOffAndReady(j.service)
   }
@@ -224,13 +232,19 @@ import Testing
     let j = try await joined()
     defer { j.sandbox.remove() }
     let gate = Gate()
+    defer { gate.open() }
     j.service.holdFolderCheck = { await gate.wait() }
     let words = RecoveryPhrase.words(for: j.entropy).joined(separator: " ")
     let connect = Task { await j.service.connect(phrase: words, folder: j.sandbox.root) }
     while gate.arrived == 0 { await Task.yield() }
-    await j.service.stopSyncing()
+    let asked = j.service.transitionsAskedFor
+    let stop = Task { await j.service.stopSyncing() }
+    let since = ContinuousClock.now
+    while j.service.transitionsAskedFor == asked, ContinuousClock.now - since < .seconds(30) { await Task.yield() }
+    try #require(j.service.transitionsAskedFor == asked + 1, "Stop entered the queue while the first transition was held")
     gate.open()
-    #expect(await connect.value != .connected)
+    #expect(await connect.value == .connected, "the phrase finishes connecting before Stop starts")
+    await stop.value
     for _ in 0..<200 { await Task.yield() }
     expectOffAndReady(j.service)
   }
@@ -278,11 +292,11 @@ import Testing
     await relaunched.stopSyncing()
   }
 
-  @Test func thereIsOnlyEverOneEngineForADevice() throws {
+  @Test func thereIsOnlyEverOneEngineForADevice() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let entropy = RecoveryPhrase.generateEntropy()
-    _ = try FakeMac(folder: sandbox.folder, entropy: entropy)
+    _ = try await FakeMac(folder: sandbox.folder, entropy: entropy)
     let (grant, _) = try SyncFolderAccess.grant(picked: sandbox.folder)
     let first = try SyncEngine(directory: sandbox.state, deviceId: "onlyone00000000000000000000", entropy: entropy, folder: grant)
     #expect(throws: SyncError.self) {
@@ -308,21 +322,63 @@ import Testing
     #expect(j.service.phase == .reset)
     #expect(!j.sandbox.contents(j.sandbox.keys).isEmpty)
     #expect(j.sandbox.contents(j.sandbox.state).contains { $0.hasPrefix("sync-state.") && $0 != "sync-state.nns" })
-    j.service.acknowledgeReset()
+    await j.service.acknowledgeReset()
     #expect(j.service.phase == .off)
     #expect(j.sandbox.contents(j.sandbox.keys).isEmpty)
   }
 
+  @Test func review3_aMissingResultFromTheOldFolderNeverResetsTheFolderChangedTo() async throws {
+    let j = try await joined()
+    defer { j.sandbox.remove() }
+    let second = try Sandbox()
+    defer { second.remove() }
+    try FileManager.default.removeItem(at: second.folder)
+    try FileManager.default.copyItem(at: j.sandbox.folder, to: second.folder)
+    try FileManager.default.removeItem(at: j.mac.vault.chainURL)
+    try FileManager.default.createDirectory(at: j.sandbox.folder.appendingPathComponent(String(repeating: "b", count: 26)), withIntermediateDirectories: true)
+    await j.service.syncNow()
+    #expect(j.service.phase != .reset)
+    j.clock.advance(65)
+    let confirming = Gate()
+    defer { confirming.open() }
+    let cycles = Counter()
+    j.service.cycleReturned = {
+      if cycles.next() == 0 { await confirming.wait() }
+    }
+    let cycle = Task { await j.service.syncNow() }
+    try #require(await Checkpoint.reached("the confirming cycle returned from the old folder") { confirming.arrived == 1 })
+    let checking = Gate()
+    defer { checking.open() }
+    j.service.holdFolderCheck = { await checking.wait() }
+    let asked = j.service.transitionsAskedFor
+    let changing = Task { await j.service.changeFolder(second.root) }
+    try #require(await Checkpoint.reached("Change Folder is checking the new folder") { checking.arrived == 1 })
+    confirming.open()
+    try #require(await Checkpoint.reached("the old folder's missing result queued a reset behind Change Folder") { j.service.transitionsAskedFor == asked + 2 })
+    checking.open()
+    #expect(await changing.value == .connected)
+    await cycle.value
+    await j.service.transitionsSettled()
+    #expect(j.service.phase != .reset && j.service.isEnabled, "\(j.service.phase)")
+    await j.service.syncNow()
+    #expect(j.service.phase == .updated, "\(j.service.phase)")
+    await j.service.stopSyncing()
+  }
+
   @Test func aCoordinatedReadThatNeverFinishesEndsTheCycleAsOffline() async throws {
-    let j = try await joined(timeout: 0.3)
+    let timers = CoordinationTimers()
+    let j = try await joined(timeout: 0.3, schedule: timers.schedule)
     defer { j.sandbox.remove() }
     let scopeFolder = j.mac.scopeFolder(Self.scope)
     let held = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
+    defer { release.signal() }
+    let holderLetGo = Counter()
     Thread.detachNewThread {
       NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: scopeFolder, options: .forReplacing, error: nil) { _ in
         held.signal()
-        _ = release.wait(timeout: .now() + 10)
+        _ = release.wait(timeout: .now() + 60)
+        _ = holderLetGo.next()
       }
     }
     await withCheckedContinuation { continuation in
@@ -331,9 +387,11 @@ import Testing
         continuation.resume()
       }
     }
-    let started = Date.now
+    timers.forget()
     await j.service.syncNow()
-    #expect(Date.now.timeIntervalSince(started) < 3)
+    let armed = timers.delays
+    #expect(!armed.isEmpty && armed.allSatisfy { $0 == 0.3 }, "the cycle's reads gave up on the service's own 0.3 s timeout: \(armed)")
+    #expect(holderLetGo.value == 0, "the cycle ended while the coordinated write still held the folder")
     #expect(j.service.phase == .offline)
     release.signal()
     await j.service.syncNow()
@@ -345,6 +403,7 @@ import Testing
     let j = try await joined()
     defer { j.sandbox.remove() }
     #expect(await j.service.changeFolder(j.sandbox.root) == .connected)
+    await j.service.syncNow()
     #expect(await j.service.addBookmark(url: URL(string: "https://moved.example/")!, title: "Moved") == .pinned)
     j.source.tabs.append(LocalTabRecord(url: "https://second.example/", title: "Second", lastActive: .now, profileSyncId: nil))
     j.service.localDidChange()
@@ -352,8 +411,8 @@ import Testing
     #expect(j.service.phase == .updated)
     let seqs = j.mac.logs(Self.scope, device: j.device).map(\.seq)
     #expect(seqs == Array(1...seqs.count))
-    try j.mac.sync([Self.scope])
-    #expect(try j.mac.store(Self.scope).values.contains { ($0 as? [String: Any])?["u"] as? String == "https://moved.example/" })
+    try await j.mac.sync([Self.scope])
+    #expect(try await j.mac.store(Self.scope).values.contains { ($0 as? [String: Any])?["u"] as? String == "https://moved.example/" })
     await j.service.stopSyncing()
   }
 
@@ -379,16 +438,16 @@ import Testing
     j.clock.advance(61)
     await j.service.syncNow()
     #expect(j.service.phase == .reset)
-    j.service.acknowledgeReset()
+    await j.service.acknowledgeReset()
 
-    let mac = try SyncEndToEndTests().seededMac(j.sandbox, entropy: j.entropy)
+    let mac = try await SyncEndToEndTests().seededMac(j.sandbox, entropy: j.entropy)
     #expect(await j.service.connect(phrase: RecoveryPhrase.words(for: j.entropy).joined(separator: " "), folder: j.sandbox.root) == .connected)
     await j.service.syncNow()
     let device = try #require(j.service.snapshot.devices.first { $0.isCurrent }).id
     #expect(device != j.device)
-    try mac.sync(["app", Self.scope])
-    #expect(try mac.store("app")["dev:\(device)"] != nil)
-    #expect(try mac.store(Self.scope)["tabs:\(device)"] != nil)
+    try await mac.sync(["app", Self.scope])
+    #expect(try await mac.store("app")["dev:\(device)"] != nil)
+    #expect(try await mac.store(Self.scope)["tabs:\(device)"] != nil)
     await j.service.stopSyncing()
   }
 
@@ -411,7 +470,7 @@ import Testing
     let sandbox = try Sandbox()
     defer { sandbox.remove() }
     let entropy = RecoveryPhrase.generateEntropy()
-    _ = try SyncEndToEndTests().seededMac(sandbox, entropy: entropy)
+    _ = try await SyncEndToEndTests().seededMac(sandbox, entropy: entropy)
     let (grant, _) = try SyncFolderAccess.grant(picked: sandbox.folder)
     try SyncEngine.prepareFresh(directory: sandbox.state, deviceId: "retired0000000000000000000", ghosts: [])
     let engine = try SyncEngine(directory: sandbox.state, deviceId: "retired0000000000000000000", entropy: entropy, folder: grant)
@@ -461,14 +520,24 @@ import Testing
     await relaunched.stopSyncing()
   }
 
-  @Test func connectingWhileAStopIsRunningIsRefused() async throws {
+  @Test func aConnectAndAStopAskedForTogetherRunOneAfterTheOtherAndTheStopWins() async throws {
     let j = try await joined()
     defer { j.sandbox.remove() }
     let service = j.service
+    let gate = Gate()
+    defer { gate.open() }
+    service.holdFolderCheck = { await gate.wait() }
+    let connecting = Task { await service.connect(phrase: RecoveryPhrase.words(for: j.entropy).joined(separator: " "), folder: j.sandbox.root) }
+    let held = ContinuousClock.now
+    while gate.arrived == 0, ContinuousClock.now - held < .seconds(30) { await Task.yield() }
+    try #require(gate.arrived == 1, "Connect is held at its folder check")
+    let asked = service.transitionsAskedFor
     let stopped = Task { await service.stopSyncing() }
-    let result = await service.connect(phrase: RecoveryPhrase.words(for: j.entropy).joined(separator: " "), folder: j.sandbox.root)
+    while service.transitionsAskedFor == asked, ContinuousClock.now - held < .seconds(30) { await Task.yield() }
+    try #require(service.transitionsAskedFor == asked + 1, "Stop entered the queue while Connect was held")
+    gate.open()
+    #expect(await connecting.value == .connected)
     await stopped.value
-    #expect(result == .busy)
     #expect(j.service.phase == .off)
     #expect(j.sandbox.contents(j.sandbox.keys).isEmpty)
   }
@@ -480,10 +549,10 @@ import Testing
     j.source.visits = [LocalVisitRecord(url: url, title: "Gone", visitedAt: [j.clock.now], profileSyncId: nil)]
     j.service.localDidChange()
     await j.service.syncNow()
-    try j.mac.sync([Self.scope])
-    #expect(try j.mac.store(Self.scope)["h:\(url)"] != nil)
-    try j.mac.delete(Self.scope, "h:\(url)")
-    try j.mac.sync([Self.scope])
+    try await j.mac.sync([Self.scope])
+    #expect(try await j.mac.store(Self.scope)["h:\(url)"] != nil)
+    try await j.mac.delete(Self.scope, "h:\(url)")
+    try await j.mac.sync([Self.scope])
     await j.service.syncNow()
     let removals = j.source.removed.filter { $0.urls.contains(url) }
     #expect(removals.map(\.profile) == [SyncEndToEndTests.profile, nil])
@@ -499,9 +568,9 @@ import Testing
     j.source.visits = [LocalVisitRecord(url: url, title: "Kept", visitedAt: [j.clock.now], profileSyncId: nil)]
     j.service.localDidChange()
     await j.service.syncNow()
-    try j.mac.sync([Self.scope])
-    try j.mac.delete(Self.scope, "h:\(url)")
-    try j.mac.sync([Self.scope])
+    try await j.mac.sync([Self.scope])
+    try await j.mac.delete(Self.scope, "h:\(url)")
+    try await j.mac.sync([Self.scope])
     j.source.failsRemovals = true
     await j.service.syncNow()
     #expect(j.service.phase == .stalled(SyncService.localWriteMessage))
@@ -531,16 +600,16 @@ import Testing
     #expect(relaunched.phase == .stalled(SyncService.localNotReadyMessage))
     #expect(importing.reads == 0)
     #expect(j.mac.logs(Self.scope, device: j.device).map(\.seq) == seqs)
-    try j.mac.sync([Self.scope])
-    let held = try #require(try j.mac.store(Self.scope)["tabs:\(j.device)"] as? [String: Any])
+    try await j.mac.sync([Self.scope])
+    let held = try #require(try await j.mac.store(Self.scope)["tabs:\(j.device)"] as? [String: Any])
     #expect((held["tabs"] as? [[String: String]])?.map { $0["u"] } == ["https://before.example/"])
 
     importing.tabs = j.source.tabs + [LocalTabRecord(url: "https://imported.example/", title: "Imported", lastActive: j.clock.now, profileSyncId: nil)]
     importing.ready = true
     await relaunched.syncNow()
     #expect(relaunched.phase == .updated)
-    try j.mac.sync([Self.scope])
-    let published = try #require(try j.mac.store(Self.scope)["tabs:\(j.device)"] as? [String: Any])
+    try await j.mac.sync([Self.scope])
+    let published = try #require(try await j.mac.store(Self.scope)["tabs:\(j.device)"] as? [String: Any])
     #expect((published["tabs"] as? [[String: String]])?.map { $0["u"] } == ["https://before.example/", "https://imported.example/"])
     await relaunched.stopSyncing()
   }
@@ -554,13 +623,13 @@ import Testing
     j.service.localDidChange()
     await j.service.syncNow()
     let theirs = Int(mine.addingTimeInterval(20).millisecondsSince1970)
-    try j.mac.put(Self.scope, "h:\(url)", #"{"t":"Shared","n":1,"vt":[\#(theirs)]}"#)
-    try j.mac.sync([Self.scope])
+    try await j.mac.put(Self.scope, "h:\(url)", #"{"t":"Shared","n":1,"vt":[\#(theirs)]}"#)
+    try await j.mac.sync([Self.scope])
     j.clock.advance(30)
     await j.service.syncNow()
     #expect(j.source.urlFetches.last == [url])
-    try j.mac.sync([Self.scope])
-    let record = try #require(try j.mac.store(Self.scope)["h:\(url)"] as? [String: Any])
+    try await j.mac.sync([Self.scope])
+    let record = try #require(try await j.mac.store(Self.scope)["h:\(url)"] as? [String: Any])
     #expect((record["vt"] as? [Double])?.contains(mine.millisecondsSince1970) == true)
     await j.service.stopSyncing()
   }
@@ -578,9 +647,9 @@ import Testing
     relaunched.start()
     await relaunched.syncNow()
     #expect(relaunched.phase == .off)
-    try j.mac.sync(["app", Self.scope])
-    #expect(try j.mac.store("app")["dev:\(j.device)"] == nil)
-    #expect(try j.mac.store(Self.scope)["tabs:\(j.device)"] == nil)
+    try await j.mac.sync(["app", Self.scope])
+    #expect(try await j.mac.store("app")["dev:\(j.device)"] == nil)
+    #expect(try await j.mac.store(Self.scope)["tabs:\(j.device)"] == nil)
     #expect(j.sandbox.contents(j.sandbox.keys).isEmpty)
   }
 
@@ -589,8 +658,8 @@ import Testing
     defer { j.sandbox.remove() }
     let fetches = j.source.visitFetches.count
     for _ in 0..<3 {
-      try j.mac.put(Self.scope, "bm:remote\(UUID().uuidString.prefix(4))", #"{"k":"u","p":"other","t":"Remote","u":"https://remote.example/","a":1,"pos":"9"}"#)
-      try j.mac.sync([Self.scope])
+      try await j.mac.put(Self.scope, "bm:remote\(UUID().uuidString.prefix(4))", #"{"k":"u","p":"other","t":"Remote","u":"https://remote.example/","a":1,"pos":"9"}"#)
+      try await j.mac.sync([Self.scope])
       j.clock.advance(15)
       await j.service.syncNow()
     }

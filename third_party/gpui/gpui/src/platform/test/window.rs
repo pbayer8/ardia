@@ -36,6 +36,8 @@ pub(crate) struct TestWindowState {
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
+    woken_native_views: Vec<(NativeViewId, NativeViewId)>,
+    refuses_native_view_wakes: bool,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
@@ -153,6 +155,8 @@ impl TestWindow {
             appearance_change_callback: None,
             attached_native_views: Rc::new(Cell::new(0)),
             focused_native_view: None,
+            woken_native_views: Vec::new(),
+            refuses_native_view_wakes: false,
             hit_test_native_view_callback: None,
             native_view_focused_callback: None,
             key_down_before_native_view_callback: None,
@@ -216,6 +220,16 @@ impl TestWindow {
 
     pub fn take_commit_draw_requests(&self) -> usize {
         std::mem::take(&mut self.0.lock().commit_draw_requests)
+    }
+
+    #[allow(missing_docs)]
+    pub fn take_woken_native_views(&self) -> Vec<(NativeViewId, NativeViewId)> {
+        std::mem::take(&mut self.0.lock().woken_native_views)
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_refuses_native_view_wakes(&self, refuses: bool) {
+        self.0.lock().refuses_native_view_wakes = refuses;
     }
 
     pub fn take_presents(&self) -> usize {
@@ -668,6 +682,15 @@ impl PlatformWindow for TestWindow {
         self.0.lock().native_view_corner_radii.push((id, radii));
     }
 
+    fn wake_native_view_behind(&self, id: NativeViewId, behind: NativeViewId) -> bool {
+        let mut state = self.0.lock();
+        if state.refuses_native_view_wakes {
+            return false;
+        }
+        state.woken_native_views.push((id, behind));
+        true
+    }
+
     fn set_edited(&mut self, edited: bool) {
         self.0.lock().edited = edited;
     }
@@ -811,6 +834,23 @@ impl PlatformWindow for TestWindow {
 
     fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
         self.0.lock().key_down_before_native_view_callback = Some(callback);
+    }
+
+    fn set_deep_color(&self, deep_color: bool) {
+        let deep_color = cfg!(target_os = "macos") && deep_color;
+        let mut state = self.0.lock();
+        if state.deep_color == deep_color {
+            return;
+        }
+        if let Some(renderer) = &mut state.renderer
+            && let Err(error) = renderer.set_deep_color(deep_color)
+        {
+            log::error!(
+                "failed to switch the test renderer's deep color to {deep_color}: {error:#}"
+            );
+            return;
+        }
+        state.deep_color = deep_color;
     }
 
     fn on_hit_test_native_view(

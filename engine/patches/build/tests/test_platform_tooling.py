@@ -32,6 +32,7 @@ ARDIA_THEME = REPO / 'engine/chromium/src/chrome/app/theme'
 LINUX_LOGOS = {f'chrome/app/theme/chromium/linux/product_logo_{size}.png': ARDIA_THEME / f'chromium/product_logo_{size}.png' for size in (24, 48, 64, 128, 256)}
 LINUX_LOGOS.update({f'chrome/app/theme/default_100_percent/chromium/linux/product_logo_{size}.png': ARDIA_THEME / f'default_100_percent/chromium/product_logo_{size}.png' for size in (16, 32)})
 packaging = module('packaging', REPO / 'scripts/linux/package.py')
+elf_fixture = module('elf_fixture', REPO / 'scripts/linux/elf_fixture.py')
 formats = packaging.linux_formats
 
 
@@ -363,12 +364,11 @@ class HeliumTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
-    def test_packaged_ui_sits_beside_binary_and_runtime_files_survive(self):
+    def test_packaged_gpui_library_sits_beside_binary_and_runtime_files_survive(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = pathlib.Path(scratch)
-            output, ui = root / 'out', root / 'ui'
+            output = root / 'out'
             output.mkdir()
-            ui.mkdir()
             for name in packaging.REQUIRED:
                 if name == 'locales':
                     (output / name).mkdir()
@@ -377,11 +377,18 @@ class PackagingTests(unittest.TestCase):
                     (output / name).write_bytes(b'runtime')
             (output / 'chrome').chmod(0o755)
             (output / 'libEGL.so').write_bytes(b'library')
-            (ui / 'index.html').write_text('<html></html>')
-            archive = packaging.package(output, ui, root / 'ardia.tar.xz')
+            app_lib = root / 'libardia_app_host.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            plugin_host = root / 'ardia-plugin-host'
+            plugin_host.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            plugin_host.chmod(0o755)
+            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz', plugin_host=plugin_host)
             with tarfile.open(archive) as packed:
-                self.assertIn('ardia/lib/ardia/ardia-ui/index.html', packed.getnames())
-                self.assertIn('ardia/lib/ardia/libEGL.so', packed.getnames())
+                names = packed.getnames()
+                self.assertIn('ardia/lib/ardia/libardia_app.so', names)
+                self.assertIn('ardia/lib/ardia/ardia-plugin-host', names)
+                self.assertIn('ardia/lib/ardia/libEGL.so', names)
+                self.assertFalse(any('ardia-ui' in name for name in names))
                 self.assertNotIn('--no-sandbox', packed.extractfile('ardia/bin/ardia').read().decode())
                 policy = packed.extractfile('ardia/share/polkit-1/actions/dev.ardia.linux.policy').read().decode()
                 self.assertIn('<action id="dev.ardia.linux.reauthenticate">', policy)
@@ -395,14 +402,16 @@ class PackagingTests(unittest.TestCase):
                 self.assertNotIn('auth_self_keep', policy)
                 self.assertNotIn('<!--', policy)
             with self.assertRaises(ValueError):
-                packaging.package(output, ui, archive)
+                packaging.package(output, app_lib, archive)
+            (output / 'ardia-ui').mkdir()
+            with self.assertRaisesRegex(ValueError, 'retired ardia-ui'):
+                packaging.package(output, app_lib, root / 'retired.tar.xz')
 
-    def test_content_blocker_ships_beside_the_binary_with_its_bridge_page(self):
+    def test_content_blocker_ships_under_resources_extensions_with_fingerprint(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = pathlib.Path(scratch)
-            output, ui, ubo = root / 'out', root / 'ui', root / 'ubo'
+            output, ubo = root / 'out', root / 'ubo'
             output.mkdir()
-            ui.mkdir()
             (ubo / 'js').mkdir(parents=True)
             (ubo / '_metadata').mkdir()
             (ubo / '_metadata/verified_contents.json').write_text('{}')
@@ -412,30 +421,27 @@ class PackagingTests(unittest.TestCase):
                 else:
                     (output / name).write_bytes(b'runtime')
             (output / 'chrome').chmod(0o755)
-            (ui / 'index.html').write_text('<html></html>')
-            for name in packaging.BRIDGE_SCRIPTS:
-                (ubo / name).write_text('')
-            (ubo / 'manifest.json').write_text('{"manifest_version": 2, "key": "k", "version": "1.75.0.22"}')
-            archive = packaging.package(output, ui, root / 'ardia.tar.xz', ubo)
+            app_lib = root / 'libardia_app_host.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            (ubo / 'js/background.js').write_text('ok')
+            (ubo / 'manifest.json').write_text('{"manifest_version": 2, "key": "k", "version": "1.77.2.33"}')
+            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz', ubo)
             with tarfile.open(archive) as packed:
                 names = packed.getnames()
-                for name in ['manifest.json', 'js/vapi-client.js', 'ardia-linux-bridge.html', 'ardia-linux-bridge.js']:
-                    self.assertIn(f'ardia/lib/ardia/extensions/ublock/{name}', names)
+                for name in ['manifest.json', 'js/background.js']:
+                    self.assertIn(f'ardia/lib/ardia/Resources/Extensions/ublock/{name}', names)
+                self.assertIn('ardia/lib/ardia/Resources/Extensions/ublock.fingerprint', names)
+                fingerprint = packed.extractfile('ardia/lib/ardia/Resources/Extensions/ublock.fingerprint').read().decode().strip()
+                self.assertRegex(fingerprint, r'^[0-9a-f]{64}$')
                 self.assertFalse(any('_metadata' in name for name in names))
-                bridge = packed.extractfile('ardia/lib/ardia/extensions/ublock/ardia-linux-bridge.js').read()
-                self.assertEqual(bridge, (packaging.BRIDGE / 'ardia-linux-bridge.js').read_bytes())
-            (ubo / 'js/vapi-client.js').unlink()
-            with self.assertRaisesRegex(ValueError, 'vapi-client'):
-                packaging.package(output, ui, root / 'missing.tar.xz', ubo)
-            (ubo / 'js/vapi-client.js').write_text('')
+                self.assertFalse(any('extensions/ublock' in name for name in names))
             (ubo / 'manifest.json').write_text('{"manifest_version": 3}')
             with self.assertRaisesRegex(ValueError, 'keyed uBlock Origin'):
-                packaging.package(output, ui, root / 'unkeyed.tar.xz', ubo)
+                packaging.package(output, app_lib, root / 'unkeyed.tar.xz', ubo)
 
     def fake_package(self, root, sandbox=False, **formats):
-        output, ui = root / 'out', root / 'ui'
+        output = root / 'out'
         output.mkdir()
-        ui.mkdir()
         if sandbox:
             (output / 'chrome_sandbox').write_bytes(b'helper')
             (output / 'chrome_sandbox').chmod(0o755)
@@ -446,13 +452,14 @@ class PackagingTests(unittest.TestCase):
             else:
                 (output / name).write_bytes(b'runtime')
         (output / 'chrome').chmod(0o755)
-        (ui / 'index.html').write_text('<html></html>')
-        archive = packaging.package(output, ui, root / 'ardia.tar.xz', version=formats.get('version'), deb=formats.get('deb'), appimage=formats.get('appimage'))
+        app_lib = root / 'libardia_app_host.so'
+        app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+        archive = packaging.package(output, app_lib, root / 'ardia.tar.xz', version=formats.get('version'), deb=formats.get('deb'), appimage=formats.get('appimage'))
         extracted = root / 'extracted'
         with tarfile.open(archive) as packed:
             self.assertIn('ardia/install.sh', packed.getnames())
             self.assertTrue(packed.getmember('ardia/install.sh').mode & 0o111)
-            packed.extractall(extracted, filter='tar')
+            packed.extractall(extracted, **({'filter': 'tar'} if hasattr(tarfile, 'tar_filter') else {}))
         return archive, extracted / 'ardia'
 
     def test_installer_puts_the_polkit_policy_where_polkit_reads_it(self):
@@ -483,7 +490,8 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual([path.name for path in (installed / 'lib').iterdir()], ['ardia'])
                 self.assertTrue((installed / 'lib/ardia/chrome').is_file())
                 self.assertTrue(os.access(installed / 'lib/ardia/chrome', os.X_OK))
-                self.assertTrue((installed / 'lib/ardia/ardia-ui/index.html').is_file())
+                self.assertTrue((installed / 'lib/ardia/libardia_app.so').is_file())
+                self.assertFalse((installed / 'lib/ardia/ardia-ui').exists())
                 launcher = (installed / 'bin/ardia').read_text()
                 self.assertIn(f'exec "{prefix}/lib/ardia/ardia-launch" "$@"', launcher)
                 self.assertTrue(os.access(installed / 'lib/ardia/ardia-launch', os.X_OK))
@@ -510,8 +518,7 @@ class PackagingTests(unittest.TestCase):
             with tarfile.open(archive) as packed:
                 modes = {member.name: member.mode & 0o7777 for member in packed.getmembers() if not member.issym()}
             self.assertEqual({name: oct(mode) for name, mode in modes.items() if mode not in (0o644, 0o755)}, {})
-            self.assertEqual(modes['ardia/lib/ardia/ardia-ui/index.html'], 0o644)
-            self.assertEqual(modes['ardia/lib/ardia/ardia-ui'], 0o755)
+            self.assertEqual(modes['ardia/lib/ardia/libardia_app.so'], 0o755)
             self.assertEqual(modes['ardia/lib/ardia/chrome'], 0o755)
             self.assertEqual(modes['ardia/install.sh'], 0o755)
 

@@ -710,6 +710,7 @@ const METADATA_SCRIPTS = {
   "land.yml": {
     evaluate: [[metadataScript("gate", "land/gate", "run", ", sha: process.env.LAND_SHA, numbers: process.env.LAND_NUMBERS"), LAND_INPUTS]],
     sweep: [[metadataScript("gate", "land/gate", "run")]],
+    nudge: [[metadataScript("nudge", "land/nudge", "run", ", boardGeneratedAt: process.env.BOARD_GENERATED_AT"), { BOARD_GENERATED_AT: "${{ steps.board.outputs.generated_at }}" }]],
   },
   "cla.yml": { cla: [[metadataScript("cla", "cla/cla", "run")]] },
   "stale.yml": { stale: [[metadataScript("stale", "stale/stale", "run")]] },
@@ -731,6 +732,16 @@ const ENGINE_TOKEN_INPUTS = {
   "permission-contents": "write",
 };
 const ENGINE_STORE_RUN = 'scripts/engine/ci/store-pr-engines.sh --run "$RUN_ID" --attempt "$ATTEMPT" --pr "$PR" --head "$HEAD" --engines "$ENGINES" --work "$RUNNER_TEMP/store"';
+const NUDGE_BOARD_RUN = [
+  'dir="$RUNNER_TEMP/pr-board"',
+  'git -c init.defaultBranch=board init -q "$dir"',
+  'generated_at=""',
+  'if GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$dir" -c credential.helper= fetch -q --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/pr-board; then',
+  '  generated_at=$(git -C "$dir" show FETCH_HEAD:board.json | jq -n -r \'input | .generatedAt | strings | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[0-9TZ:.+-]{0,20}$"))\' 2>/dev/null) || generated_at=""',
+  "fi",
+  'echo "generated_at=$generated_at" >> "$GITHUB_OUTPUT"',
+  "",
+].join("\n");
 const STEP_KEYS = ["id", "name", "if", "env", "uses", "with", "run"];
 const hasOnlyKeys = (value, allowed) => Object.keys(value || {}).every((key) => allowed.includes(key));
 const matchesInputs = (value, expected) => hasOnlyKeys(value, Object.keys(expected)) && Object.entries(expected).every(([key, val]) => value?.[key] === val);
@@ -757,11 +768,13 @@ function privilegeProblems(file, doc) {
     if (job.container || job.services || job.defaults || job.env || job.strategy || !REVIEWED_RUNNERS.includes(job["runs-on"])) flag(name, "changes the execution environment");
     const engineStore = file === "engine-store.yml" && name === "store";
     const vouchManage = file === "vouch-manage.yml" && name === "manage";
+    const landNudge = file === "land.yml" && name === "nudge";
     let trustedCheckout = false;
     for (const [index, step] of (job.steps || []).entries()) {
       const label = step.name || step.id || `step ${index + 1}`;
       if (!hasOnlyKeys(step, STEP_KEYS)) flag(name, `${label} changes how the step executes`);
       if (step.run !== undefined) {
+        if (landNudge && trustedCheckout && step.id === "board" && step.run === NUDGE_BOARD_RUN && hasOnlyKeys(step, ["id", "name", "run"])) continue;
         const storeEnv = ["GH_TOKEN", "ENGINES_TOKEN", "AGE_IDENTITY", "RUN_ID", "ATTEMPT", "PR", "HEAD", "ENGINES"];
         if (!engineStore || !trustedCheckout || step.run !== ENGINE_STORE_RUN || !hasOnlyKeys(step.env, storeEnv) || step.uses || step.with) flag(name, `${label} runs an unreviewed shell command`);
         continue;
@@ -809,6 +822,7 @@ test("every job an event from a pull request, comment, issue, check or another r
     "land.yml": {
       evaluate: { checks: "write", issues: "read", "pull-requests": "read", statuses: "read", contents: "read" },
       sweep: { actions: "write", checks: "read", issues: "write", "pull-requests": "read", statuses: "read", contents: "read" },
+      nudge: { actions: "write", contents: "read" },
     },
     "cla.yml": { cla: { actions: "write", contents: "write", "pull-requests": "write" } },
     "stale.yml": { stale: { contents: "read", issues: "write", "pull-requests": "write" } },
@@ -870,6 +884,13 @@ test("the privilege check catches a head checkout, an unpinned or unknown action
     change(manage.jobs.manage.steps.find(({ id }) => id === "manage"));
     assert.notDeepEqual(privilegeProblems("vouch-manage.yml", manage), []);
   }
+  for (const change of [(step) => (step.run = step.run.replace("refs/heads/pr-board", "refs/pull/1/head")), (step) => (step.env = { BOARD: "${{ github.event.pull_request.title }}" }), (step) => (step.id = "age")]) {
+    const changed = YAML.parse(fs.readFileSync(path.join(WORKFLOWS, "land.yml"), "utf8"));
+    change(changed.jobs.nudge.steps.find(({ run }) => run));
+    assert.match(privilegeProblems("land.yml", changed).join("\n"), /nudge.*unreviewed shell command/);
+  }
+  const boardStep = YAML.parse(fs.readFileSync(path.join(WORKFLOWS, "land.yml"), "utf8")).jobs.nudge.steps.find(({ id }) => id === "board");
+  assert.match(privilegeProblems("land.yml", { permissions: {}, jobs: { sweep: { "runs-on": "blacksmith-2vcpu-ubuntu-2404", steps: [boardStep] } } }).join("\n"), /sweep.*unreviewed shell command/);
   const moved = YAML.parse(fs.readFileSync(path.join(WORKFLOWS, "vouch-manage.yml"), "utf8"));
   assert.match(privilegeProblems("land.yml", { permissions: {}, jobs: { sweep: moved.jobs.manage } }).join("\n"), /list writer outside/);
 });

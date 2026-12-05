@@ -29,7 +29,7 @@ public enum SpokenAnswer {
   }
 
   static func isNonLatinLetter(_ scalar: Unicode.Scalar) -> Bool {
-    CharacterSet.letters.contains(scalar) && scalar.value > 0x24F && !(0x1E00...0x1EFF).contains(scalar.value)
+    spelledLetters.contains(scalar) && scalar.value > 0x24F && !(0x1E00...0x1EFF).contains(scalar.value)
   }
 
   public static func language(of text: String) -> Language {
@@ -37,7 +37,11 @@ public enum SpokenAnswer {
     let recognizer = NLLanguageRecognizer()
     recognizer.processString(text)
     guard let dominant = recognizer.dominantLanguage else { return .undecided }
-    return dominant == .english ? .english : .other(dominant.rawValue)
+    return isEnglish(dominant.rawValue) ? .english : .other(dominant.rawValue)
+  }
+
+  static func isEnglish(_ tag: String) -> Bool {
+    tag.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "-" || $0 == "_" }).first?.lowercased() == "en"
   }
 
   static func block(_ rawLine: String) -> String? {
@@ -66,6 +70,7 @@ public enum SpokenAnswer {
     return ".!?:;…".contains(last) || closers.contains(last) ? text : text + "."
   }
 
+  static let spelledLetters = CharacterSet.letters.subtracting(.nonBaseCharacters)
   static let closers: Set<Character> = ["\"", "'", "”", "’", ")", "]"]
   nonisolated(unsafe) static let listNumberPattern = /\d{1,3}[.)]\s+/
   nonisolated(unsafe) static let linkPattern = /\[([^\]\[]+)\]\([^)\s]*\)/

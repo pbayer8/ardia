@@ -5,9 +5,9 @@ import Animated, { useAnimatedStyle, useSharedValue, withTiming } from "react-na
 import { linearGradientCss } from "../../lib/gradient";
 import { wallpaperColorsEnabled } from "../../lib/material/schemePick";
 import { rainbow } from "../../lib/themeEditor";
-import { BAR_MATCH_WORDS, barMatchOffered, INTERFACE_STYLE_NAMES, INTERFACE_STYLES, offeredScheme, SCHEME_CHOICES, SCHEME_NAMES } from "../../lib/appearance";
+import { BAR_MATCH_WORDS, barMatchOffered, offeredScheme, SCHEME_CHOICES, SCHEME_NAMES } from "../../lib/appearance";
 import { syncOffered } from "../../state/sync/offer";
-import { setBarMatchesPage, setColorChoice, setDynamicColors, setGlassClarity, setInterfaceStyle, setSchemeChoice, settleGlassClarity } from "../../state/settings/actions";
+import { setBarMatchesPage, setColorChoice, setDynamicColors, setGlassClarity, setSchemeChoice, settleGlassClarity } from "../../state/settings/actions";
 import { useAppearanceSummary } from "../../state/settings/appearance";
 import { chooseCustomTheme, resetPresetTheme } from "../../state/settings/customTheme";
 import { selectedSwatch } from "../../state/settings/themeDraft";
@@ -15,7 +15,7 @@ import { usePreferences } from "../../state/settings/hooks";
 import { popSettings, pushSettings } from "../../state/settings/nav";
 import { matchMyMac } from "../../state/sync/actions";
 import { useSyncEnabled } from "../../state/sync/hooks";
-import { capsule, font, materialYouOffered, PROFILE_COLORS, settingsLayout, settingsMotion, settingsTint, space, Symbol, themeEditorLayout, useDesign, useProfileLook, useTheme, type ProfileColor, usePressStyle } from "../ui";
+import { capsule, concentricRadius, font, materialYouOffered, PROFILE_COLORS, settingsLayout, settingsMotion, settingsTint, space, Symbol, themeEditorLayout, useDesign, useProfileLook, useTheme, type ProfileColor, usePressStyle } from "../ui";
 import { MaterialCheckRow, MaterialSettingsLeading } from "./MaterialSettingsKit";
 import { useMaterialYouSwitch } from "./materialYouSwitch";
 import { Divider, Group, IconTile, NavRow, SettingsFormColorsContext, SettingsPage, ToggleRow } from "./SettingsKit";
@@ -23,6 +23,7 @@ import { actionWords } from "../../lib/sharedWords";
 import { GLASS_CLARITY_ENDS, GLASS_CLARITY_WORDS, glassClarityText, useGlassClarityOffer, useSettlesGlassClarity } from "./glassClarity";
 import { ThemeSlider } from "./ThemeControls";
 import { AppIconGroup } from "./AppIconPage";
+import { AppearancePreview, InterfaceStylePictures } from "./AppearancePreview";
 
 const COLORS = Object.keys(PROFILE_COLORS) as ProfileColor[];
 
@@ -41,7 +42,6 @@ export function AppearancePage() {
   const offersSync = syncOffered();
   const material = usePreferences((p) => materialYouOffered() && p.materialYou);
   const wallpaper = usePreferences((p) => material && wallpaperColorsEnabled(p.colorChoice, p.dynamicColors));
-  const style = usePreferences((p) => p.interfaceStyle);
   const scheme = offeredScheme(usePreferences((p) => p.schemeChoice), offersSync);
   const schemeChoices = offersSync ? SCHEME_CHOICES : SCHEME_CHOICES.filter((choice) => choice !== "matchMac");
   const materialSwitch = useRef<ViewInstance>(null);
@@ -50,14 +50,21 @@ export function AppearancePage() {
   const barMatch = barMatchOffered(useDesign());
   return (
     <SettingsPage title="Appearance" onBack={popSettings} revealRef={reveal}>
+      {material ? null : (
+        <Group>
+          <View style={styles.previewBox}>
+            <AppearancePreview radius={PREVIEW_RADIUS} />
+          </View>
+        </Group>
+      )}
       <Group footer={wallpaper ? "Turn off Dynamic Colors to choose a color." : material ? "Custom themes are available with Material You off." : undefined}>
         <ColorRow labelled={false} customAvailable={!material} presetsAvailable={!wallpaper} />
         {syncEnabled ? <MatchMyMac labelled={false} /> : null}
       </Group>
       <Group header="Interface style" footer={material ? "Turn off Material You to use Glass or Classic." : undefined}>
-        {INTERFACE_STYLES.map((choice, index) => (
-          <CheckRow key={choice} title={INTERFACE_STYLE_NAMES[choice]} checked={style === choice} disabled={material} divider={index < INTERFACE_STYLES.length - 1} onPress={() => setInterfaceStyle(choice)} />
-        ))}
+        <View style={styles.picturesBox}>
+          <InterfaceStylePictures disabled={material} />
+        </View>
       </Group>
       {glass === "hidden" ? null : <GlassGroup reduced={glass === "reduced"} />}
       {barMatch ? <BarMatchGroup /> : null}
@@ -249,12 +256,16 @@ function Swatch({ color, selected, grid, disabled }: { color: ProfileColor; sele
   );
 }
 
+const PREVIEW_RADIUS = concentricRadius(settingsLayout.groupRadius, space.m);
+
 const RING = settingsLayout.swatch + (settingsLayout.swatchGap + settingsLayout.swatchRing) * 2;
 
 const PICKED_DISC = (RING - 2 * (2 * (settingsLayout.swatchGap + settingsLayout.swatchRing) - settingsLayout.swatchRing)) / settingsLayout.swatch;
 
 const styles = StyleSheet.create({
   fill: { flex: 1 },
+  previewBox: { padding: space.m },
+  picturesBox: { paddingHorizontal: settingsLayout.rowInset },
   row: { flexDirection: "row", alignItems: "center", gap: space.s, minHeight: settingsLayout.rowMinHeight, paddingHorizontal: settingsLayout.rowInset, paddingVertical: space.s },
   divider: { height: StyleSheet.hairlineWidth, marginLeft: settingsLayout.rowInset },
   dividerPastIcon: { marginLeft: settingsLayout.rowInset + settingsLayout.tile + settingsLayout.labelGap },

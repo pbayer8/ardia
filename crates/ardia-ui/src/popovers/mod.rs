@@ -13,3 +13,4 @@ pub mod side_panel;
 pub mod site_controls;
 pub mod tab_menu_extras;
 pub mod toast;
+pub mod toast_motion;

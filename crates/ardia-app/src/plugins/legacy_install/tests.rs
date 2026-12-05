@@ -111,6 +111,46 @@ fn only_the_old_installers_version_names_count() {
 }
 
 #[test]
+fn a_lock_a_forked_child_still_shares_is_waited_for_not_reported_busy() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let s = scratch();
+    let entry = old_home(&s.root, &["0.6.0"], Some("0.6.0"));
+    let root = os::open_root(&entry).unwrap();
+    let LockState::Acquired(lock) = os::lock_exclusive(&root) else {
+        panic!("the first lock is free");
+    };
+    let mut ends = [0; 2];
+    assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+    let (forked, signal) =
+        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    let signal_fd = signal.as_raw_fd();
+    let spawner = std::thread::spawn(move || {
+        let mut child = unsafe {
+            std::process::Command::new("/usr/bin/true")
+                .pre_exec(move || {
+                    libc::write(signal_fd, b"x".as_ptr().cast(), 1);
+                    libc::usleep(200_000);
+                    Ok(())
+                })
+                .spawn()
+                .unwrap()
+        };
+        child.wait().unwrap();
+        drop(signal);
+    });
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        unsafe { libc::read(forked.as_raw_fd(), byte.as_mut_ptr().cast(), 1) },
+        1
+    );
+    drop(lock);
+    let again = os::lock_exclusive(&root);
+    spawner.join().unwrap();
+    assert!(matches!(again, LockState::Acquired(_)));
+}
+
+#[test]
 fn the_old_install_is_taken_over_its_old_versions_go_and_its_launcher_link_follows() {
     let _started = crate::telemetry::test_client::start(true);
     let s = scratch();
@@ -219,4 +259,55 @@ fn a_home_reached_through_a_link_isnt_adopted() {
     };
     assert!(!installed(&through));
     assert_eq!(lock(&through, Path::new("/x")).outcome, Adoption::None);
+}
+
+#[test]
+fn each_platform_adopts_the_folder_its_old_installer_used() {
+    let home = Path::new("/home/someone");
+    assert_eq!(
+        legacy_root_for("macos", Some(home), None),
+        Some((
+            home.to_path_buf(),
+            "Library/Application Support/Ardia/CLI".to_owned()
+        ))
+    );
+    assert_eq!(
+        legacy_root_for("windows", Some(home), None),
+        Some((home.to_path_buf(), "AppData/Local/Ardia/CLI".to_owned()))
+    );
+    assert_eq!(
+        legacy_root_for("linux", Some(home), None),
+        Some((home.to_path_buf(), ".local/share/ardia/cli".to_owned()))
+    );
+    assert_eq!(
+        legacy_root_for("linux", Some(home), Some(Path::new("/data/someone"))),
+        Some((PathBuf::from("/data/someone"), "ardia/cli".to_owned()))
+    );
+    assert_eq!(
+        legacy_root_for("linux", None, Some(Path::new("/data/someone"))),
+        Some((PathBuf::from("/data/someone"), "ardia/cli".to_owned()))
+    );
+    assert_eq!(
+        legacy_root_for("linux", Some(home), Some(Path::new("relative"))),
+        Some((home.to_path_buf(), ".local/share/ardia/cli".to_owned()))
+    );
+    assert_eq!(
+        legacy_root_for("linux", None, Some(Path::new("relative"))),
+        None
+    );
+    assert_eq!(legacy_root_for("linux", None, None), None);
+    assert_eq!(
+        legacy_root_for("macos", None, Some(Path::new("/data/someone"))),
+        None
+    );
+    let spec = LegacySpec {
+        program: "ardia".into(),
+        root: KNOWN_ROOTS[0].into(),
+        current: "current".into(),
+    };
+    let resolved = resolve("cli", &spec, Some(home), false, None).unwrap();
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let (base, relative) =
+        legacy_root_for(std::env::consts::OS, Some(home), xdg.as_deref()).unwrap();
+    assert_eq!(resolved.folder(), base.join(relative));
 }

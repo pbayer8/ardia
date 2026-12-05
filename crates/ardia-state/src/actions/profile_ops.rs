@@ -333,30 +333,58 @@ impl Tx<'_> {
                 .filter(|key| !was.chosen_here(key) || before.get(key) != settings.get(key));
             meta.stamp_chosen(newly, self.now as f64);
         }
-        if settings == *self.s.settings && meta == *self.s.settings_meta {
-            return;
+        let clear_tab_layouts =
+            (!from_sync && !inferring && applied.keys.iter().any(|key| key == "tabLayout"))
+                || applied.tab_layout_changed;
+        if settings != *self.s.settings || meta != *self.s.settings_meta {
+            if !from_sync {
+                self.out.counts.extend(setting_choice_counts(
+                    &self.s.settings,
+                    &settings,
+                    inferring,
+                ));
+            }
+            self.s.settings = Arc::new(settings);
+            self.s.settings_meta = Arc::new(meta);
+            self.out.changes.note(Topics::SETTINGS, false);
         }
-        if !from_sync {
-            self.out.counts.extend(setting_choice_counts(
-                &self.s.settings,
-                &settings,
-                inferring,
-            ));
-        }
-        self.s.settings = Arc::new(settings);
-        self.s.settings_meta = Arc::new(meta);
-        self.out.changes.note(Topics::SETTINGS, false);
-        if applied.auto_hide_changed {
-            let overridden: Vec<WindowId> = self
-                .s
-                .windows
-                .values()
-                .filter(|w| w.auto_hide_tabs.is_some())
-                .map(|w| w.id.clone())
-                .collect();
-            for id in overridden {
-                if let Some(w) = self.window_mut(&id) {
+        self.drop_window_overrides(applied.auto_hide_changed, clear_tab_layouts);
+    }
+
+    fn drop_window_overrides(&mut self, auto_hide: bool, tab_layout: bool) {
+        let overrides = |hides: &Option<bool>, layout: &Option<TabLayout>| {
+            (auto_hide && hides.is_some()) || (tab_layout && layout.is_some())
+        };
+        let overridden: Vec<WindowId> = self
+            .s
+            .windows
+            .values()
+            .filter(|w| overrides(&w.auto_hide_tabs, &w.tab_layout))
+            .map(|w| w.id.clone())
+            .collect();
+        for id in overridden {
+            if let Some(w) = self.window_mut(&id) {
+                if auto_hide {
                     w.auto_hide_tabs = None;
+                }
+                if tab_layout {
+                    w.tab_layout = None;
+                }
+            }
+        }
+        let saved = self
+            .s
+            .closed
+            .windows
+            .iter()
+            .any(|c| overrides(&c.window.auto_hide_tabs, &c.window.tab_layout));
+        if saved {
+            for entry in &mut self.closed_mut().windows {
+                if auto_hide {
+                    entry.window.auto_hide_tabs = None;
+                }
+                if tab_layout {
+                    entry.window.tab_layout = None;
                 }
             }
         }

@@ -158,5 +158,23 @@ class ScopeTest(unittest.TestCase):
             self.assertTrue(scope["desktop"])
 
 
+class MacosCasesTest(unittest.TestCase):
+    def test_the_macos_only_shortcut_rebind_tests_run_in_the_macos_lane(self):
+        for name in (
+            "a_rebound_search_tabs_runs_on_its_new_keys_and_not_its_old_ones",
+            "cmd_d_duplicates_once_bookmark_lets_it_go",
+            "cmd_d_still_duplicates_after_reopening_from_saved_settings",
+            "copy_url_copies_the_peek_from_the_chrome",
+            "copy_url_copies_the_peek_while_its_page_has_the_keyboard",
+        ):
+            with self.subTest(name):
+                test = f"tests::shortcut_rebinds::{name}"
+                self.assertEqual(gpui.owner("ardia-ui", "ardia_ui", test), "macos")
+
+    def test_a_portable_ui_test_stays_in_the_ui_lane(self):
+        test = "tests::strip_reveal::opening_a_wide_group_reveals_the_selected_member_not_the_group_start"
+        self.assertEqual(gpui.owner("ardia-ui", "ardia_ui", test), "ui")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1039,3 +1039,131 @@ fn adding_a_dependent_never_recreates_an_owner_deleted_here_before_sync_took_the
         "Work, deleted here, isn't brought back to share its data"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn a_profile_from_another_device_is_neither_added_nor_removed_while_sync_stops_or_once_marked_for_removal()
+ {
+    let folder = tempfile::tempdir().unwrap();
+    let mut a = mac("remote-guards-a");
+    let work = a.create_profile("Work");
+    turn_on(&a, &folder);
+    let work_sync = a.sync_id(&work).unwrap();
+    a.relaunch(without(&a.session(), &work), "remote-guards-2");
+    a.cycle();
+    assert!(
+        a.remote_names().contains(&"Work".to_owned()),
+        "Work is offered"
+    );
+    a.engine
+        .stopping
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        a.engine.add_remote_profile(&work_sync),
+        None,
+        "no add while sync stops"
+    );
+    assert_eq!(
+        a.engine.remove_remote_profile_saved(&work_sync),
+        None,
+        "no removal while sync stops"
+    );
+    a.engine
+        .stopping
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        a.engine.remove_remote_profile_saved(&work_sync),
+        Some(true),
+        "the removal mark is saved"
+    );
+    assert_eq!(
+        a.engine.add_remote_profile(&work_sync),
+        None,
+        "a profile marked for removal isn't added back"
+    );
+    assert!(!a.remote_names().contains(&"Work".to_owned()));
+}
+
+#[test]
+#[cfg(unix)]
+fn turning_sync_off_waits_for_a_profile_edit_from_another_device_already_under_way() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut a = mac("remote-edit-stop-a");
+    let work = a.create_profile("Work");
+    turn_on(&a, &folder);
+    let work_sync = a.sync_id(&work).unwrap();
+    a.relaunch(without(&a.session(), &work), "remote-edit-stop-2");
+    a.cycle();
+    let in_flight = a.engine.remote_edits.lock();
+    let engine = a.engine.clone();
+    let stopping = std::thread::spawn(move || engine.stop_checked(false));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !a.engine.stopping() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(a.engine.stopping(), "the stop began");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        a.engine.enabled() && !stopping.is_finished(),
+        "the stop waits for the edit before it retires the document"
+    );
+    drop(in_flight);
+    stopping.join().unwrap().unwrap();
+    assert!(!a.engine.enabled());
+    assert_eq!(
+        a.engine.remove_remote_profile_saved(&work_sync),
+        None,
+        "no removal lands once sync is off"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_add_queued_behind_another_profile_edit_checks_its_request_only_once_it_may_write() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut a = mac("remote-edit-queued-a");
+    let work = a.create_profile("Work");
+    turn_on(&a, &folder);
+    let work_sync = a.sync_id(&work).unwrap();
+    a.relaunch(without(&a.session(), &work), "remote-edit-queued-2");
+    a.cycle();
+    let wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let in_flight = a.engine.remote_edits.lock();
+    let engine = a.engine.clone();
+    let asked = wanted.clone();
+    let queued = std::thread::spawn(move || {
+        engine.add_remote_profile_if(&work_sync, move || asked.load(Ordering::Acquire))
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !queued.is_finished(),
+        "the add waits for the edit under way"
+    );
+    wanted.store(false, Ordering::Release);
+    drop(in_flight);
+    assert_eq!(
+        queued.join().unwrap(),
+        None,
+        "a request that ran out while it waited adds nothing"
+    );
+    assert!(
+        a.remote_names().contains(&"Work".to_owned()),
+        "Work is still offered"
+    );
+    let doc = a.engine.doc.clone();
+    let work_sync = a
+        .engine
+        .published()
+        .view
+        .remote_profiles
+        .iter()
+        .find(|p| p.name == "Work")
+        .map(|p| p.sync_id.clone())
+        .unwrap();
+    assert!(
+        a.engine
+            .add_remote_profile_if(&work_sync, || doc.try_lock().is_none())
+            .is_some(),
+        "the add goes, and it asks whether it's still wanted only with the document held"
+    );
+}

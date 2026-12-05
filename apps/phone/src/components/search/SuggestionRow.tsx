@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { Pressable, StyleSheet, Text, useWindowDimensions, View, type TextStyle } from "react-native";
-import { Pressable as GesturePressable } from "react-native-gesture-handler";
+import { GesturePressable } from "../ui/GesturePressable";
 import { queryPrefixLength, type TrayRow } from "../../state/search/omnibox";
 import { countRender } from "../../state/app/interactionPerf";
 import type { Design } from "../../lib/design";

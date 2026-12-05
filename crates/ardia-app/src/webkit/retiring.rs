@@ -1,5 +1,7 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, ThreadId};
 
 use ardia_engine::{EngineTabId, NativeView};
 use ardia_state::TabId;
@@ -51,39 +53,151 @@ pub fn hold_decision(
     }
 }
 
+pub fn hides_until_painted(peek: bool, old_page_held: bool) -> bool {
+    !peek || old_page_held
+}
+
 pub fn web_view_visible(url: &str, new_tab_shown: bool) -> bool {
     !new_tab_shown && !url.is_empty() && !url.to_ascii_lowercase().starts_with("ardia://newtab")
 }
 
-static RETIRED: Mutex<Option<HashMap<TabId, Retired>>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldPage {
+    owner: u64,
+    retired: Retired,
+}
+
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_owner() -> u64 {
+    NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
+}
+
+static RETIRED: Mutex<Option<HashMap<TabId, HeldPage>>> = Mutex::new(None);
 
 thread_local! {
     static CHROMIUM_VIEWS: RefCell<HashMap<TabId, NativeView>> = RefCell::new(HashMap::new());
 }
 
-fn with_retired<T>(run: impl FnOnce(&mut HashMap<TabId, Retired>) -> T) -> T {
+fn with_retired<T>(run: impl FnOnce(&mut HashMap<TabId, HeldPage>) -> T) -> T {
     let mut guard = RETIRED.lock();
     run(guard.get_or_insert_with(HashMap::new))
 }
 
 pub fn retired_of(tab: &TabId) -> Option<Retired> {
-    with_retired(|retired| retired.get(tab).copied())
+    with_retired(|retired| retired.get(tab).map(|held| held.retired))
 }
 
 pub fn retired_tabs() -> Vec<TabId> {
     with_retired(|retired| retired.keys().cloned().collect())
 }
 
+fn retired_tabs_of(owner: u64) -> Vec<TabId> {
+    with_retired(|retired| {
+        retired
+            .iter()
+            .filter(|(_, held)| held.owner == owner)
+            .map(|(tab, _)| tab.clone())
+            .collect()
+    })
+}
+
+fn drop_chromium_view(tab: &TabId) {
+    let view = CHROMIUM_VIEWS.with(|views| views.borrow_mut().remove(tab));
+    drop(view);
+}
+
+fn release_views(drained: Vec<(TabId, Retired)>) {
+    for (tab, retired) in drained {
+        match retired {
+            Retired::Webkit => page::release_retiring(&tab),
+            Retired::Chromium(_) => drop_chromium_view(&tab),
+        }
+    }
+}
+
+pub(crate) fn release_orphans_here() {
+    let held: HashSet<TabId> = with_retired(|held| held.keys().cloned().collect());
+    let orphaned = |tab: &TabId| !held.contains(tab);
+    let chromium: Vec<TabId> = CHROMIUM_VIEWS.with(|views| {
+        views
+            .borrow()
+            .keys()
+            .filter(|tab| orphaned(tab))
+            .cloned()
+            .collect()
+    });
+    for tab in chromium {
+        drop_chromium_view(&tab);
+    }
+    for tab in page::retiring_tabs().into_iter().filter(orphaned) {
+        page::release_retiring(&tab);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn holds_view(tab: &TabId) -> bool {
+    CHROMIUM_VIEWS.with(|views| views.borrow().contains_key(tab))
+}
+
+pub(crate) fn drain_owner(owner: u64, owning_thread: ThreadId) {
+    let drained: Vec<(TabId, Retired)> = with_retired(|held| {
+        let mine: Vec<(TabId, Retired)> = held
+            .iter()
+            .filter(|(_, page)| page.owner == owner)
+            .map(|(tab, page)| (tab.clone(), page.retired))
+            .collect();
+        for (tab, _) in &mine {
+            held.remove(tab);
+        }
+        mine
+    });
+    if thread::current().id() == owning_thread {
+        release_views(drained);
+    } else {
+        schedule_orphan_sweep(!drained.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn schedule_orphan_sweep(has_drained: bool) {
+    if has_drained {
+        crate::counted::main_queue::later_under(
+            crate::counted::token(),
+            std::time::Duration::ZERO,
+            release_orphans_here,
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn schedule_orphan_sweep(_has_drained: bool) {}
+
+pub(crate) fn retired_webkit_tabs_of(owner: u64) -> Vec<TabId> {
+    with_retired(|held| {
+        held.iter()
+            .filter(|(_, page)| page.owner == owner && page.retired == Retired::Webkit)
+            .map(|(tab, _)| tab.clone())
+            .collect()
+    })
+}
+
 pub fn is_retired_engine_tab(engine_tab: EngineTabId) -> bool {
     with_retired(|retired| {
         retired
             .values()
-            .any(|r| *r == Retired::Chromium(engine_tab))
+            .any(|held| held.retired == Retired::Chromium(engine_tab))
     })
 }
 
 impl AppCoordinator {
+    pub(crate) fn keep_retired(&self, tab: &TabId, retired: Retired) {
+        let owner = self.retiring_owner;
+        with_retired(|held| held.insert(tab.clone(), HeldPage { owner, retired }));
+    }
+
     pub(crate) fn retire_for_swap(&self, tab: &TabId) {
+        release_orphans_here();
         let live = if page::has(tab) {
             Some(Retired::Webkit)
         } else {
@@ -104,7 +218,7 @@ impl AppCoordinator {
             Hold::Kept(Retired::Webkit) => {
                 self.forget_webkit_page(tab);
                 if page::hold_retiring(tab).is_some() {
-                    with_retired(|retired| retired.insert(tab.clone(), Retired::Webkit));
+                    self.keep_retired(tab, Retired::Webkit);
                 }
             }
             Hold::Kept(Retired::Chromium(engine_tab)) => {
@@ -119,14 +233,14 @@ impl AppCoordinator {
                 if let Some(view) = view {
                     CHROMIUM_VIEWS.with(|views| views.borrow_mut().insert(tab.clone(), view));
                 }
-                with_retired(|retired| retired.insert(tab.clone(), Retired::Chromium(engine_tab)));
+                self.keep_retired(tab, Retired::Chromium(engine_tab));
             }
         }
         self.mark_dirty();
     }
 
     pub(crate) fn release_retiring(&self, tab: &TabId) {
-        let Some(retired) = with_retired(|retired| retired.remove(tab)) else {
+        let Some(HeldPage { retired, .. }) = with_retired(|held| held.remove(tab)) else {
             return;
         };
         log::debug!("{tab} lets its old {:?} page go", retired.engine());
@@ -146,6 +260,9 @@ impl AppCoordinator {
             }
         }
         if let Some(listed) = self.store().snapshot().tab(tab.as_str()) {
+            if !hides_until_painted(listed.live.peek, false) {
+                page::show_unpainted(tab);
+            }
             self.touch(listed.window_id.clone());
         }
         self.mark_dirty();
@@ -163,7 +280,8 @@ impl AppCoordinator {
     }
 
     pub(crate) fn settle_retiring(&self) {
-        for tab in retired_tabs() {
+        release_orphans_here();
+        for tab in retired_tabs_of(self.retiring_owner) {
             let gone = self.store().snapshot().tab(tab.as_str()).is_none();
             if gone || !swap::swapping(&tab) || !self.retiring_visible(&tab) {
                 self.release_retiring(&tab);
@@ -197,6 +315,14 @@ mod tests {
         assert!(!web_view_visible("https://example.com/", true));
         assert!(!web_view_visible("", false));
         assert!(!web_view_visible("ARDIA://newtab", false));
+    }
+
+    #[test]
+    fn a_peek_page_hides_before_its_first_paint_only_behind_a_held_old_page() {
+        assert!(hides_until_painted(false, false));
+        assert!(hides_until_painted(false, true));
+        assert!(hides_until_painted(true, true));
+        assert!(!hides_until_painted(true, false));
     }
 
     #[test]

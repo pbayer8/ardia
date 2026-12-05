@@ -66,6 +66,7 @@ export type Tab = {
   reopenAtPinnedUrl?: boolean;
   page: TabPage;
   openerId: string | null;
+  closeReturnTo?: string;
   linkOpenerId?: string;
   liveItem?: { folderId: string; itemId: string; completed?: true };
   pinKey?: string;

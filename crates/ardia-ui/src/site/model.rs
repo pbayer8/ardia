@@ -458,6 +458,7 @@ pub enum PopupsAnswer {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SiteAnswer {
     ExternalApp {
+        id: String,
         open: bool,
         remember: bool,
     },

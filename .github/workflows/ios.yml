@@ -155,6 +155,8 @@ jobs:
       - name: The JavaScriptCore bundles match their TypeScript
         run: node apps/phone/scripts/bundle-shared.mjs --check
       - name: ArdiaKit tests
+        env:
+          LIBDISPATCH_COOPERATIVE_POOL_STRICT: "1"
         run: swift test --package-path packages/phone/ios/ArdiaKit --scratch-path "$SCRATCH/ardiakit"
       - name: The phone's Swift tests
         run: |

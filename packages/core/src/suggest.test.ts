@@ -826,6 +826,18 @@ test("two renamed tabs on one page take one leading slot, so a third matching ta
   assert.ok(listed.indexOf(`tab:${url("other")}`) >= 0 && listed.indexOf(`tab:${url("other")}`) < firstRemote, listed.join(", "));
 });
 
+test("in a bar that opens a new tab, a matching open tab on the completed site comes before opening it again", () => {
+  const tabs = [{ id: "dc", url: "https://discord.com/channels/@me", title: "Discord | Friends", favicon: null }];
+  const visited = [...history, { url: "https://discord.com/channels/@me", title: "Discord | Friends", favicon: null, visits: 30, lastVisit: now - 9000 }];
+  for (const typed of ["disc", "Discord"]) {
+    const r = buildSuggestions(typed, { tabs, history: visited }, { now, switchToOpenTab: true });
+    assert.equal(rows(r.items)[0], "tab:https://discord.com/channels/@me", typed);
+    assert.equal(r.via?.[suggestionKey(r.items[0]!)], "matching_tab", typed);
+    assert.equal(r.completion, typed === "disc" ? "ord.com" : ".com", `${typed}: the completion stays`);
+    assert.equal(rows(buildSuggestions(typed, { tabs, history: visited }, { now }).items)[0], "https://discord.com/", `${typed}: the address bar still opens what it completed`);
+  }
+});
+
 test("a typed address switched to keeps its open_tab tag and the address as typed, even with a renamed tab on it", () => {
   const tabs = [{ id: "t1", url: "https://example.com/#old", title: "Example", favicon: null, customTitle: "My example" }];
   const visited = [...history, { url: "https://example.com/", title: "Example", favicon: null, visits: 3, lastVisit: now - 1000 }];

@@ -1,4 +1,4 @@
-use super::is_macos_version_at_least;
+use super::{is_macos_version_at_least, visual_effect::set_triangle_path};
 use gpui::{
     BackdropAppearance, Bounds, DrawOrder, LiquidGlassRegion, LiquidGlassStyle, Rgba, ScaledPixels,
 };
@@ -347,6 +347,7 @@ pub(super) struct GlassPlacement {
     pub(super) alpha: f64,
     pub(super) holes: Vec<[f64; 4]>,
     pub(super) backing: Option<GlassBacking>,
+    pub(super) triangle: Option<[[f64; 2]; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -429,6 +430,9 @@ impl GlassPlacement {
             },
             holes: Vec::new(),
             backing: None,
+            triangle: region.triangle.map(|corners| {
+                corners.map(|[x, y]| [width * f64::from(x), height * (1. - f64::from(y))])
+            }),
         }
     }
 
@@ -613,13 +617,16 @@ impl GlassLayout {
                 runs.close_under(&bounds, None);
             }
             let visible = region.visible_bounds();
-            let group = region.group_id.filter(|_| groups_available).map(|group| {
-                (
-                    group,
-                    native_alpha(region).to_bits(),
-                    clip_frame(region.content_mask, scale_factor, gpui_frame),
-                )
-            });
+            let group = region
+                .group_id
+                .filter(|_| groups_available && region.triangle.is_none())
+                .map(|group| {
+                    (
+                        group,
+                        native_alpha(region).to_bits(),
+                        clip_frame(region.content_mask, scale_factor, gpui_frame),
+                    )
+                });
             runs.close_under(&visible, group);
             let group = group.map(|group| runs.join(group, visible));
             if let Some(group) = group {
@@ -892,6 +899,7 @@ impl GlassHost {
                         || prev.clip != next.clip
                         || prev.holes != next.holes
                         || prev.group != next.group
+                        || prev.triangle != next.triangle
                 })
             || group_member_orders(layout).iter().any(|(group, members)| {
                 self.group_orders
@@ -1218,7 +1226,11 @@ impl PoolOps<Retained<NSView>, GlassPlacement> for GlassOps<'_> {
         if previous.is_none_or(|previous| {
             previous.clip != placement.clip
                 || previous.holes != placement.holes
-                || ((placement.clip.is_some() || !placement.holes.is_empty()) && size_changed)
+                || previous.triangle != placement.triangle
+                || ((placement.clip.is_some()
+                    || !placement.holes.is_empty()
+                    || placement.triangle.is_some())
+                    && size_changed)
         }) {
             note("clip");
             mutated = true;
@@ -1460,30 +1472,63 @@ fn layer_of(view: &NSView) -> Option<Retained<AnyObject>> {
     unsafe { msg_send![view, layer] }
 }
 
-fn set_clip(view: &NSView, placement: &GlassPlacement) {
-    let Some(layer) = layer_of(view) else {
-        return;
-    };
-    let clip = placement.clip;
+fn clip_mask(placement: &GlassPlacement) -> Option<Retained<AnyObject>> {
     if !placement.holes.is_empty() {
         let [_, _, width, height] = placement.frame;
         let pieces = placement.shown_pieces();
         let path = pieces_path(&pieces);
-        unsafe {
+        return Some(unsafe {
             let path: *const CGPath = &**path;
             let mask: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
             let _: () = msg_send![&*mask, setFrame: rect([0., 0., width, height])];
             let _: () = msg_send![&*mask, setPath: path];
-            let _: () = msg_send![&*layer, setMask: &*mask];
-        }
-        return;
+            mask
+        });
     }
+    placement.clip.map(|clip| unsafe {
+        let mask = new_layer();
+        let _: () = msg_send![&*mask, setFrame: rect(clip)];
+        set_layer_color(&mask, Some(&NSColor::blackColor()));
+        mask
+    })
+}
+
+fn triangle_mask(placement: &GlassPlacement, corners: [[f64; 2]; 3]) -> Retained<AnyObject> {
+    let [_, _, width, height] = placement.frame;
+    let [left, bottom, right, top] = placement.shown();
     unsafe {
-        match clip {
-            Some(clip) => {
-                let mask = new_layer();
-                let _: () = msg_send![&*mask, setFrame: rect(clip)];
-                set_layer_color(&mask, Some(&NSColor::blackColor()));
+        let container = new_layer();
+        let _: () =
+            msg_send![&*container, setFrame: rect([left, bottom, right - left, top - bottom])];
+        let _: () = msg_send![&*container, setMasksToBounds: Bool::YES];
+        let shape: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
+        let _: () = msg_send![&*shape, setFrame: rect([-left, -bottom, width, height])];
+        set_triangle_path(&shape, corners);
+        if !placement.holes.is_empty() {
+            let pieces = placement.shown_pieces();
+            let path = pieces_path(&pieces);
+            let path: *const CGPath = &**path;
+            let cut: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
+            let _: () = msg_send![&*cut, setFrame: rect([0., 0., width, height])];
+            let _: () = msg_send![&*cut, setPath: path];
+            let _: () = msg_send![&*shape, setMask: &*cut];
+        }
+        let _: () = msg_send![&*container, addSublayer: &*shape];
+        container
+    }
+}
+
+fn set_clip(view: &NSView, placement: &GlassPlacement) {
+    let Some(layer) = layer_of(view) else {
+        return;
+    };
+    let mask = match placement.triangle {
+        Some(corners) => Some(triangle_mask(placement, corners)),
+        None => clip_mask(placement),
+    };
+    unsafe {
+        match mask {
+            Some(mask) => {
                 let _: () = msg_send![&*layer, setMask: &*mask];
             }
             None => {
@@ -1884,6 +1929,7 @@ mod tests {
             style: LiquidGlassStyle::Regular,
             group_id,
             alpha: 1.,
+            triangle: None,
         }
     }
 
@@ -2285,6 +2331,59 @@ mod tests {
         assert!(mask.is_none());
     }
 
+    #[test]
+    fn a_triangular_glass_view_shows_its_glass_only_inside_the_triangle() {
+        let mut caret = region(1, 3, 40., None);
+        caret.triangle = Some([[0., 1.], [0.5, 0.], [1., 1.]]);
+        let left_half = Bounds {
+            origin: point(ScaledPixels(40.), ScaledPixels(40.)),
+            size: size(ScaledPixels(50.), ScaledPixels(60.)),
+        };
+        let layout = GlassLayout::new(&[caret], [], 2., [0., 0., 400., 300.], None).with_holes(
+            &[(3, left_half)],
+            2.,
+            [0., 0., 400., 300.],
+        );
+        let placement = layout.regions[0].2.clone();
+        assert_eq!(
+            placement.triangle,
+            Some([[0., 0.], [25., 30.], [50., 0.]]),
+            "the corners are flipped into the view's points"
+        );
+
+        let view: Retained<NSView> = unsafe {
+            msg_send![
+                msg_send![class!(NSView), alloc],
+                initWithFrame: rect(placement.frame)
+            ]
+        };
+        view.setWantsLayer(true);
+        set_clip(&view, &placement);
+        let layer = layer_of(&view).expect("a layer");
+        let mask: Option<Retained<AnyObject>> = unsafe { msg_send![&*layer, mask] };
+        let mask = mask.expect("a triangular mask");
+        let contains = |layer: &AnyObject, x: f64, y: f64| unsafe {
+            let path: *const CGPath = msg_send![layer, path];
+            CGPath::contains_point(
+                path.as_ref(),
+                ptr::null(),
+                objc2_core_foundation::CGPoint::new(x, y),
+                false,
+            )
+        };
+        let sublayers: Retained<objc2_foundation::NSArray<AnyObject>> =
+            unsafe { msg_send![&*mask, sublayers] };
+        let shape = sublayers.firstObject().expect("the triangle");
+        assert!(contains(&shape, 25., 5.), "glass near the wide edge");
+        assert!(contains(&shape, 25., 28.), "glass near the tip");
+        assert!(!contains(&shape, 3., 28.), "no glass beside the tip");
+        assert!(!contains(&shape, 47., 28.), "no glass beside the tip");
+        let cut: Option<Retained<AnyObject>> = unsafe { msg_send![&*shape, mask] };
+        let cut = cut.expect("the opaque hole cuts the triangle too");
+        assert!(!contains(&cut, 12., 5.), "no glass under the opaque half");
+        assert!(contains(&cut, 37., 5.), "glass beside it");
+    }
+
     fn mask_shows(placement: &GlassPlacement) -> impl Fn(f64, f64) -> bool {
         let view: Retained<NSView> = unsafe {
             msg_send![
@@ -2370,6 +2469,32 @@ mod tests {
             );
         }
         assert!(shows(68., 15.) && shows(77., 15.));
+    }
+
+    #[test]
+    fn a_glass_view_that_only_changes_its_triangle_changes_what_is_shown() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(400., 300.));
+        let (host, gpui_view): (Retained<NSView>, Retained<NSView>) = unsafe {
+            (
+                msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame],
+                msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame],
+            )
+        };
+        host.addSubview(&gpui_view);
+        let mut glass = GlassHost::default();
+        let layout = |triangle| {
+            let region = LiquidGlassRegion {
+                triangle,
+                ..region(1, 1, 0., None)
+            };
+            GlassLayout::new(&[region], [], 2., [0., 0., 400., 300.], None)
+        };
+        let up = Some([[0., 1.], [0.5, 0.], [1., 1.]]);
+        let down = Some([[0., 0.], [0.5, 1.], [1., 0.]]);
+        with_disabled_actions(|| glass.sync(&layout(up), &host, &gpui_view));
+        assert!(!glass.changes_shown(&layout(up)));
+        assert!(glass.changes_shown(&layout(down)));
+        assert!(glass.changes_shown(&layout(None)));
     }
 
     #[test]

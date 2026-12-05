@@ -62,12 +62,13 @@ final class FakeSource: LocalBrowsingSource {
   }
 }
 
-final class FakeMac {
+final class FakeMac: @unchecked Sendable {
   let device = "macbookpro0000000000000000"
   let vault: SyncVault
   let keys: SyncKeys
   var clock: TestClock?
   private let script: ScriptEngine
+  private let queue: DispatchQueue
 
   static let source = """
   (() => {
@@ -109,38 +110,51 @@ final class FakeMac {
   })();
   """
 
-  init(folder: URL, entropy: Data) throws {
-    keys = SyncKeys(entropy: entropy)
-    vault = SyncVault(folder: folder, keys: keys)
-    try vault.createChain()
-    script = try ScriptEngine(scripts: [.sync], extra: [Self.source])
-    let vault = vault
-    script.register("read") { arguments in
-      try SyncHost.listingJSON(vault.read(scope: arguments[0], skipping: Set(JSONDecoder().decode([String].self, from: Data(arguments[1].utf8)))))
+  init(folder: URL, entropy: Data) async throws {
+    let keys = SyncKeys(entropy: entropy)
+    let vault = SyncVault(folder: folder, keys: keys)
+    let queue = DispatchQueue(label: "FakeMac")
+    let shared = UncheckedBox(vault)
+    let made = try await OffMain.run(on: queue) { () -> UncheckedBox<ScriptEngine> in
+      let vault = shared.value
+      try vault.createChain()
+      let script = try ScriptEngine(scripts: [.sync], extra: [Self.source])
+      script.register("read") { arguments in
+        try SyncHost.listingJSON(vault.read(scope: arguments[0], skipping: Set(JSONDecoder().decode([String].self, from: Data(arguments[1].utf8)))))
+      }
+      script.register("write") { arguments in try vault.write(scope: arguments[0], payload: Data(arguments[1].utf8)) }
+      script.register("remove") { arguments in
+        try vault.remove(scope: arguments[0], ids: JSONDecoder().decode([String].self, from: Data(arguments[1].utf8)))
+        return ""
+      }
+      return UncheckedBox(script)
     }
-    script.register("write") { arguments in try vault.write(scope: arguments[0], payload: Data(arguments[1].utf8)) }
-    script.register("remove") { arguments in
-      try vault.remove(scope: arguments[0], ids: JSONDecoder().decode([String].self, from: Data(arguments[1].utf8)))
-      return ""
-    }
+    self.keys = keys
+    self.vault = vault
+    self.queue = queue
+    self.script = made.value
   }
 
-  func put(_ scope: String, _ key: String, _ valueJSON: String) throws {
-    _ = try script.call(.sync, "macPut", json: [#"{"scope":\#(json(scope)),"key":\#(json(key)),"value":\#(valueJSON)}"#])
+  func put(_ scope: String, _ key: String, _ valueJSON: String) async throws {
+    let argument = #"{"scope":\#(json(scope)),"key":\#(json(key)),"value":\#(valueJSON)}"#
+    try await OffMain.run(on: queue) { _ = try self.script.call(.sync, "macPut", json: [argument]) }
   }
 
-  func delete(_ scope: String, _ key: String) throws {
-    _ = try script.call(.sync, "macDelete", json: [#"{"scope":\#(json(scope)),"key":\#(json(key))}"#])
+  func delete(_ scope: String, _ key: String) async throws {
+    let argument = #"{"scope":\#(json(scope)),"key":\#(json(key))}"#
+    try await OffMain.run(on: queue) { _ = try self.script.call(.sync, "macDelete", json: [argument]) }
   }
 
-  func sync(_ scopes: [String]) throws {
+  func sync(_ scopes: [String]) async throws {
     let list = String(decoding: try JSONEncoder().encode(scopes), as: UTF8.self)
     let at = clock.map { String(Int($0.now.millisecondsSince1970)) } ?? "null"
-    _ = try script.callAsync(.sync, "macSync", json: [#"{"device":\#(json(device)),"scopes":\#(list),"at":\#(at)}"#])
+    let argument = #"{"device":\#(json(device)),"scopes":\#(list),"at":\#(at)}"#
+    try await OffMain.run(on: queue) { _ = try self.script.callAsync(.sync, "macSync", json: [argument]) }
   }
 
-  func store(_ scope: String) throws -> [String: Any] {
-    let text = try script.call(.sync, "macStore", json: [#"{"scope":\#(json(scope))}"#])
+  func store(_ scope: String) async throws -> [String: Any] {
+    let argument = #"{"scope":\#(json(scope))}"#
+    let text = try await OffMain.run(on: queue) { try self.script.call(.sync, "macStore", json: [argument]) }
     return try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] ?? [:]
   }
 

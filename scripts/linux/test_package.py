@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+import pathlib
+import sys
+import tarfile
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import elf_fixture
+import glibc_baseline
+import linux_formats
+import package
+
+
+def make_fake_engine(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in package.REQUIRED:
+        if name == 'locales':
+            (directory / name).mkdir(exist_ok=True)
+            (directory / name / 'en-US.pak').write_bytes(b'locale')
+        else:
+            (directory / name).write_bytes(b'runtime')
+    (directory / 'chrome').chmod(0o755)
+    return directory
+
+
+class LinuxGpuiPackageTests(unittest.TestCase):
+    def test_packages_libardia_app_plugin_host_and_ublock_without_legacy_ui(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            app_lib = root / 'libardia_app_host.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            plugin_host = root / 'ardia-plugin-host'
+            plugin_host.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            plugin_host.chmod(0o755)
+            ubo = root / 'ubo'
+            (ubo / 'js').mkdir(parents=True)
+            (ubo / '_metadata').mkdir()
+            (ubo / '_metadata/verified_contents.json').write_text('{}')
+            (ubo / 'manifest.json').write_text('{"manifest_version": 2, "key": "testkey", "version": "1.77.2.33"}')
+            (ubo / 'js/background.js').write_text('ok')
+            archive = package.package(
+                engine,
+                app_lib,
+                root / 'Ardia-0.2.50-linux-x64.tar.xz',
+                content_blocker=ubo,
+                version='0.2.50',
+                plugin_host=plugin_host,
+            )
+            with tarfile.open(archive) as packed:
+                names = set(packed.getnames())
+                self.assertIn('ardia/lib/ardia/libardia_app.so', names)
+                self.assertIn('ardia/lib/ardia/ardia-plugin-host', names)
+                self.assertIn('ardia/lib/ardia/Resources/Extensions/ublock/manifest.json', names)
+                self.assertIn('ardia/lib/ardia/Resources/Extensions/ublock.fingerprint', names)
+                self.assertIn('ardia/lib/ardia/VERSION', names)
+                self.assertFalse(any('ardia-ui' in name for name in names))
+                self.assertFalse(any('_metadata' in name for name in names))
+                self.assertFalse(any('extensions/ublock' in name for name in names))
+
+    def test_refuses_missing_app_lib_or_retired_ui_or_non_executable_plugin_host(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            empty_lib = root / 'empty.so'
+            empty_lib.write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'no GPUI app library'):
+                package.package(engine, empty_lib, root / 'empty.tar.xz')
+            app_lib = root / 'libardia_app_host.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            bad_host = root / 'ardia-plugin-host'
+            bad_host.write_bytes(b'not-exec')
+            bad_host.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'no executable ardia-plugin-host'):
+                package.package(engine, app_lib, root / 'badhost.tar.xz', plugin_host=bad_host)
+            (engine / 'ardia-ui').mkdir()
+            with self.assertRaisesRegex(ValueError, 'retired ardia-ui'):
+                package.package(engine, app_lib, root / 'legacy.tar.xz')
+
+    def test_refuses_an_app_library_or_plugin_host_that_needs_a_newer_glibc(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            new_glibc = root / 'libardia_app_host.so'
+            new_glibc.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.39'))
+            with self.assertRaisesRegex(ValueError, 'needs glibc 2.39, newer than the 2.28'):
+                package.package(engine, new_glibc, root / 'new.tar.xz')
+            old_glibc = root / 'old.so'
+            old_glibc.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            host = root / 'ardia-plugin-host'
+            host.write_bytes(elf_fixture.elf_needing('GLIBC_2.34'))
+            host.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'ardia-plugin-host needs glibc 2.34'):
+                package.package(engine, old_glibc, root / 'host.tar.xz', plugin_host=host)
+
+    def test_refuses_glibc_tags_that_are_not_plain_versions_and_files_that_are_not_elf(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            relr = root / 'libardia_app_host.so'
+            relr.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_ABI_DT_RELR'))
+            with self.assertRaisesRegex(ValueError, 'needs GLIBC_ABI_DT_RELR, which glibc 2.28 does not provide'):
+                package.package(engine, relr, root / 'relr.tar.xz')
+            app_lib = root / 'old.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            host = root / 'ardia-plugin-host'
+            host.write_bytes(elf_fixture.elf_needing('GLIBC_2.17', 'GLIBC_PRIVATE', library='ld-linux-x86-64.so.2'))
+            host.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'ardia-plugin-host needs GLIBC_PRIVATE'):
+                package.package(engine, app_lib, root / 'private.tar.xz', plugin_host=host)
+            text = root / 'text.so'
+            text.write_bytes(b'GLIBC_2.2.5\x00')
+            with self.assertRaisesRegex(ValueError, 'not a 64-bit little-endian ELF file'):
+                package.package(engine, text, root / 'text.tar.xz')
+            truncated = root / 'truncated.so'
+            truncated.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5')[:-40])
+            with self.assertRaisesRegex(ValueError, 'malformed ELF version table'):
+                package.package(engine, truncated, root / 'truncated.tar.xz')
+            self.assertEqual(glibc_baseline.version_needs(app_lib),
+                             [('libc.so.6', 'GLIBC_2.2.5'), ('libc.so.6', 'GLIBC_2.28')])
+
+    def test_refuses_version_table_offsets_outside_their_sections_even_inside_the_file(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            cases = {
+                'short-verneed': (elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.39', verneed_size=32), 'outside the section'),
+                'short-strings': (elf_fixture.elf_needing('GLIBC_2.2.5', strings_size=1), 'past the 1-byte string table'),
+                'cut-string': (elf_fixture.elf_needing('GLIBC_2.2.5', strings_size=14), 'runs past the end of its string table'),
+                'wrong-link': (elf_fixture.elf_needing('GLIBC_2.2.5', link=2), 'not a string table'),
+                'aux-inside-header': (elf_fixture.elf_needing('GLIBC_2.39', first_aux=0), 'first auxiliary entry 0 bytes in, inside itself'),
+                'aux-chain-goes-on': (elf_fixture.elf_needing('GLIBC_2.2.5', last_aux_next=16, verneed_size=48), 'last auxiliary entry links 16 bytes on'),
+                'aux-chain-runs-out': (elf_fixture.elf_needing('GLIBC_2.2.5', last_aux_next=16), 'last auxiliary entry links 16 bytes on'),
+                'need-chain-goes-on': (elf_fixture.elf_needing('GLIBC_2.2.5', verneed_next=64), 'last version requirement links 64 bytes on'),
+                'need-over-aux': (elf_fixture.elf_needing('GLIBC_2.2.5', verneed_next=16, need_count=2), r'record at \d+ overlaps the one at \d+'),
+            }
+            for name, (contents, reason) in cases.items():
+                with self.subTest(name):
+                    library = root / f'{name}.so'
+                    library.write_bytes(contents)
+                    with self.assertRaisesRegex(ValueError, f'malformed ELF version table: .*{reason}'):
+                        glibc_baseline.check(library)
+
+    def test_gpui_sonames_are_mapped_for_deb_depends(self):
+        for soname in (
+            'libfontconfig.so.1',
+            'libfreetype.so.6',
+            'libX11-xcb.so.1',
+            'libxkbcommon-x11.so.0',
+            'libvulkan.so.1',
+            'libssl.so.3',
+            'libcrypto.so.3',
+            'libwayland-client.so.0',
+        ):
+            self.assertIn(soname, linux_formats.SONAME_PACKAGES)
+
+
+    def test_every_known_soname_has_an_arch_package_and_the_pkgbuild_lists_the_gpui_ones(self):
+        self.assertEqual(set(linux_formats.SONAME_ARCH_PACKAGES), set(linux_formats.SONAME_PACKAGES))
+        declared = linux_formats.pkgbuild_depends()
+        for soname in ('libxkbcommon.so.0', 'libxkbcommon-x11.so.0', 'libX11-xcb.so.1', 'libfontconfig.so.1', 'libfreetype.so.6',
+                       'libvulkan.so.1', 'libssl.so.3', 'libwayland-client.so.0'):
+            self.assertIn(linux_formats.SONAME_ARCH_PACKAGES[soname], declared, soname)
+        self.assertLessEqual(set(linux_formats.ARCH_ALWAYS), declared)
+        self.assertEqual({linux_formats.SONAME_ARCH_PACKAGES[name] for name in ('libssl.so.3', 'libcrypto.so.3')}, {'openssl-3'})
+        self.assertLessEqual({'openssl', 'openssl-3'}, declared)
+
+    def test_a_pkgbuild_that_misses_a_library_the_build_needs_is_reported(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            pkgbuild = root / 'PKGBUILD'
+            pkgbuild.write_text("pkgname=ardia-bin\ndepends=(\n  'curl' 'gtk3' 'libxkbcommon'\n  'openssl' 'ttf-liberation' 'xdg-utils'\n)\n")
+            original = linux_formats.system_libraries
+            linux_formats.system_libraries = lambda runtime: (['libxkbcommon.so.0', 'libxkbcommon-x11.so.0'], {'2.17'})
+            try:
+                self.assertEqual(linux_formats.arch_missing_depends(root, pkgbuild), ['libxkbcommon-x11'])
+                linux_formats.system_libraries = lambda runtime: (['libmystery.so.9'], {'2.17'})
+                with self.assertRaisesRegex(ValueError, 'no Arch package known for libmystery.so.9'):
+                    linux_formats.arch_missing_depends(root, pkgbuild)
+            finally:
+                linux_formats.system_libraries = original
+
+if __name__ == '__main__':
+    unittest.main()

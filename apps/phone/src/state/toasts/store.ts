@@ -37,6 +37,12 @@ export type Toast = {
   spoken: string;
 };
 
+export const useToastRoom = create<{ room: number }>()(() => ({ room: 0 }));
+
+export const noteToastRoom = (room: number) => {
+  if (useToastRoom.getState().room !== room) useToastRoom.setState({ room });
+};
+
 export const TOAST_DURATION_MS = 2400;
 export const TOAST_LONG_DURATION_MS = 3200;
 export const TOAST_ACTION_DURATION_MS = 5000;

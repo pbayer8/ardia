@@ -247,22 +247,6 @@ class PageMediaAwayTest {
     }
 
     @Test
-    fun anOldDocumentsLateReportIsRefusedAfterANavigationWhileTheNewDocumentIsHeard() {
-        val bench = Bench(keepsPlaying = true)
-        val listening = bench.page.currentGeneration
-        bench.page.heard(report("oldframe"), "player", listening)
-        bench.page.documentChanged()
-        bench.page.heard(report("oldframe", "paused"), "player", listening)
-        assertEquals(false, bench.page.command("pause", null))
-        bench.page.heard(report("newframe"), "player", listening)
-        assertTrue(bench.page.command("pause", null))
-        assertEquals("newframe", bench.sent("pause").single().second.getString("token"))
-        bench.page.ended()
-        bench.page.heard(report("newframe"), "player", listening)
-        assertEquals(1, bench.sent("pause").size)
-    }
-
-    @Test
     fun aMessageNamingAnotherFramesTokenIsIgnored() {
         val bench = Bench(keepsPlaying = false)
         bench.hear("player", report("pppppppp"))

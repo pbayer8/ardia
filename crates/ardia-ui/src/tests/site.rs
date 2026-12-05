@@ -135,8 +135,9 @@ fn autofill_external_app_and_engine_offer_answer(cx: &mut TestAppContext) {
     browser.click(cx, "engine-offer-stay");
     let answers = answers(&browser);
     assert!(answers.contains(&SiteAnswer::ExternalApp {
+        id: "x1".into(),
         open: true,
-        remember: true
+        remember: true,
     }));
     assert!(answers.contains(&SiteAnswer::EngineOffer {
         accept: false,
@@ -518,6 +519,40 @@ fn zoom_bubble_opens_with_the_address_field_in_the_sidebar(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_zoom_reset_at_100_percent_still_reaches_the_page(cx: &mut TestAppContext) {
+    let (browser, tab) = web_browser(cx);
+    let resets = |browser: &Browser| {
+        browser
+            .host
+            .calls()
+            .into_iter()
+            .filter(|call| {
+                *call
+                    == HostCall::ZoomStep {
+                        tab: tab.clone(),
+                        direction: 0,
+                    }
+            })
+            .count()
+    };
+    assert_eq!(browser.state().tab(tab.as_str()).expect("tab").zoom, 1.0);
+    browser.keys(cx, "cmd-0");
+    assert_eq!(
+        resets(&browser),
+        1,
+        "⌘0 at 100% still resets the page, which is what clears a trackpad pinch"
+    );
+    send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
+    browser.click(cx, "site-more");
+    browser.click(cx, "site-zoom-reset");
+    assert_eq!(
+        resets(&browser),
+        2,
+        "Site Controls' Reset at 100% resets the page too"
+    );
+}
+
+#[gpui::test]
 fn a_menu_zoom_handed_to_the_window_zooms_once_and_shows_the_bubble(cx: &mut TestAppContext) {
     let (browser, tab) = web_browser(cx);
     let zooms = |browser: &Browser| {
@@ -525,7 +560,7 @@ fn a_menu_zoom_handed_to_the_window_zooms_once_and_shows_the_bubble(cx: &mut Tes
             .host
             .calls()
             .into_iter()
-            .filter(|call| matches!(call, HostCall::Zoom { tab: t, .. } if *t == tab))
+            .filter(|call| matches!(call, HostCall::ZoomStep { tab: t, .. } if *t == tab))
             .count()
     };
     let before = zooms(&browser);

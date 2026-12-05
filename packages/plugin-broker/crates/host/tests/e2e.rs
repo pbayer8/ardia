@@ -8,7 +8,10 @@ const WAIT: Duration = Duration::from_secs(5);
 
 fn count_nodes(value: &Value) -> usize {
     match value {
-        Value::Object(map) => usize::from(map.contains_key("type") && map.contains_key("props")) + map.values().map(count_nodes).sum::<usize>(),
+        Value::Object(map) => {
+            usize::from(map.contains_key("type") && map.contains_key("props"))
+                + map.values().map(count_nodes).sum::<usize>()
+        }
         Value::Array(items) => items.iter().map(count_nodes).sum(),
         _ => 0,
     }
@@ -30,7 +33,10 @@ fn find_handler(value: &Value) -> Option<String> {
 fn render_for(host: &mut Host, surface: &str) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
-        let render = host.request("surface.render", deadline.saturating_duration_since(Instant::now()));
+        let render = host.request(
+            "surface.render",
+            deadline.saturating_duration_since(Instant::now()),
+        );
         host.reply(&render, Value::Null);
         if render["params"]["surfaceId"] == surface {
             return render;
@@ -48,9 +54,20 @@ fn the_v2_showcase_runs_hello_activate_command_render_and_stop() {
     assert_eq!(toolbar["params"]["itemId"], "showcase");
     host.reply(&toolbar, Value::Null);
     let ready = host.request("ready", WAIT);
-    let commands: Vec<&str> = ready["params"]["commands"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(commands.contains(&"open-sidecar") && commands.contains(&"pick-tab"), "{ready}");
-    assert_eq!(ready["params"]["views"], json!(["sidebar", "toolbar-popover", "repo-browser"]));
+    let commands: Vec<&str> = ready["params"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        commands.contains(&"open-sidecar") && commands.contains(&"pick-tab"),
+        "{ready}"
+    );
+    assert_eq!(
+        ready["params"]["views"],
+        json!(["sidebar", "toolbar-popover", "repo-browser"])
+    );
     assert_eq!(ready["params"]["omnibox"], true);
     host.reply(&ready, Value::Null);
 
@@ -63,7 +80,9 @@ fn the_v2_showcase_runs_hello_activate_command_render_and_stop() {
     assert_eq!(result["params"]["result"]["ok"], true);
     host.reply(&result, Value::Null);
 
-    host.send(&json!({ "surface": "mount", "surfaceId": "s1", "viewId": "sidebar", "kind": "sidebar" }));
+    host.send(
+        &json!({ "surface": "mount", "surfaceId": "s1", "viewId": "sidebar", "kind": "sidebar" }),
+    );
     let render = render_for(&mut host, "s1");
     let tree = render["params"]["tree"].to_string();
     assert!(tree.contains("\"SidebarView\""), "{tree}");
@@ -91,22 +110,31 @@ fn the_sdk_bench_commits_a_cap_sized_tree_updates_a_thousand_rows_and_deactivate
 
     host.send(&json!({ "call": "p1", "kind": "command", "name": "ping", "input": 5 }));
     let pong = host.request("result", WAIT);
-    assert_eq!(pong["params"], json!({ "call": "p1", "result": { "pong": 5 } }));
+    assert_eq!(
+        pong["params"],
+        json!({ "call": "p1", "result": { "pong": 5 } })
+    );
     host.reply(&pong, Value::Null);
 
     let started = Instant::now();
-    host.send(&json!({ "surface": "mount", "surfaceId": "cap", "viewId": "cap", "kind": "sidebar" }));
+    host.send(
+        &json!({ "surface": "mount", "surfaceId": "cap", "viewId": "cap", "kind": "sidebar" }),
+    );
     let cap = render_for(&mut host, "cap");
     let cap_commit = started.elapsed();
     assert_eq!(count_nodes(&cap["params"]["tree"]), 1 + 39 + 39 * 50);
 
-    host.send(&json!({ "surface": "mount", "surfaceId": "rows", "viewId": "rows", "kind": "sidebar" }));
+    host.send(
+        &json!({ "surface": "mount", "surfaceId": "rows", "viewId": "rows", "kind": "sidebar" }),
+    );
     let rows = render_for(&mut host, "rows");
     let tree = &rows["params"]["tree"];
     assert!(tree.to_string().contains("Row 999 · generation 0"));
     let handler = find_handler(tree).expect("the Bump button's handler");
     let started = Instant::now();
-    host.send(&json!({ "surface": "event", "surfaceId": "rows", "handlerId": handler, "args": [] }));
+    host.send(
+        &json!({ "surface": "event", "surfaceId": "rows", "handlerId": handler, "args": [] }),
+    );
     let updated = render_for(&mut host, "rows");
     let row_update = started.elapsed();
     let text = updated["params"]["tree"].to_string();
@@ -118,7 +146,10 @@ fn the_sdk_bench_commits_a_cap_sized_tree_updates_a_thousand_rows_and_deactivate
     let deactivated = host.request("storage.set", WAIT);
     let stop_latency = started.elapsed();
     assert_eq!(deactivated["params"]["key"], "deactivated");
-    assert!(stop_latency <= Duration::from_millis(120), "deactivate took {stop_latency:?}");
+    assert!(
+        stop_latency <= Duration::from_millis(120),
+        "deactivate took {stop_latency:?}"
+    );
     host.reply(&deactivated, Value::Null);
     host.close();
     let ended = host.end(WAIT);
@@ -126,6 +157,7 @@ fn the_sdk_bench_commits_a_cap_sized_tree_updates_a_thousand_rows_and_deactivate
     eprintln!("sdk-bench (test profile): cold start {cold_start:?}, cap commit {cap_commit:?}, 1000-row update {row_update:?}, stopping to deactivate {stop_latency:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_ends_the_host_normally_even_mid_turn() {
     let mut host = Host::spawn(&sdk_bench(), "dist/index.js", &[]);
@@ -136,9 +168,14 @@ fn sigterm_ends_the_host_normally_even_mid_turn() {
     host.signal(libc::SIGTERM);
     let ended = host.end(WAIT);
     assert_eq!(ended.code, Some(0), "{}", ended.stderr);
-    assert!(sent.elapsed() < Duration::from_millis(500), "took {:?}", sent.elapsed());
+    assert!(
+        sent.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        sent.elapsed()
+    );
 }
 
+#[cfg(unix)]
 fn handshake_with_activation(host: &mut Host) {
     let hello = host.request("hello", WAIT);
     host.reply(&hello, json!({ "app": "Ardia", "version": "test", "protocol": 2, "plugin": "sdk-bench", "values": {} }));

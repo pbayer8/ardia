@@ -12,6 +12,7 @@ import { syncOffered } from "../../state/sync/offer";
 import { browseForMeOffered } from "../../state/browseForMe/store";
 import { pageSummariesSwitchable } from "../../state/pageSummary/enabled";
 import { destinationWords } from "../../lib/sharedWords";
+import { usePasswordsOffered } from "../../state/settings/passwords";
 
 type SettingsPaneRoute = Extract<SettingsRoute["page"], "general" | "tabs" | "pictureInPicture" | "appearance" | "search" | "siteSettings" | "experimental">;
 
@@ -35,6 +36,7 @@ const experimentalOffered = () => browseForMeOffered() || pageSummariesSwitchabl
 const paneShown = (pane: PaneLook) => (pane.page === "experimental" ? experimentalOffered() : pane.page === "pictureInPicture" ? settingsRouteOffered({ page: "pictureInPicture" }) : true);
 
 export function ExpoSettingsRoot() {
+  const passwords = usePasswordsOffered();
   return (
     <ExpoSettingsDone>
       <Form modifiers={modifierList(navigationTitle(destinationWords.settings), navigationBarTitleDisplayMode("inline"), tint(PlatformColor("systemBlue")), settingsChrome(), neverBounces(), contentMargins({ edges: "top", length: settingsLayout.expoListTop }))}>
@@ -42,6 +44,13 @@ export function ExpoSettingsRoot() {
           <Section modifiers={[listSectionSpacing(TOP_SECTION_SPACING)]}>
             <NavigationLink value={settingsRouteKey({ page: "sync" })}>
               <SyncRow />
+            </NavigationLink>
+          </Section>
+        ) : null}
+        {passwords ? (
+          <Section>
+            <NavigationLink value={settingsRouteKey({ page: "passwords" })}>
+              <ExpoPaneLabel title="Passwords" systemImage="key.fill" tint="green" />
             </NavigationLink>
           </Section>
         ) : null}

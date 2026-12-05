@@ -4,26 +4,18 @@ use std::sync::atomic::Ordering;
 use ardia_engine::{EngineEvent, TabCommand};
 use ardia_state::{TabId, WindowId};
 use ardia_ui::host_data::HostTopics;
-use ardia_ui::window::page_overlays::{
-    NavigationStep, NewTabNotice, PageOverlay, hover_status, status_at_top,
-};
+use ardia_ui::window::page_overlays::{NavigationStep, PageOverlay, hover_status, status_at_top};
 
 use crate::coordinator::AppCoordinator;
 
 #[derive(Debug, Default)]
 pub struct PageOverlayBook {
     pages: HashMap<TabId, PageOverlay>,
-    notices: HashMap<WindowId, NewTabNotice>,
-    next_notice: u64,
 }
 
 impl PageOverlayBook {
     pub fn overlay(&self, tab: &TabId) -> PageOverlay {
         self.pages.get(tab).cloned().unwrap_or_default()
-    }
-
-    pub fn notice(&self, window: &WindowId) -> Option<NewTabNotice> {
-        self.notices.get(window).cloned()
     }
 
     fn edit(&mut self, tab: &TabId, change: impl FnOnce(&mut PageOverlay)) -> bool {
@@ -67,30 +59,13 @@ impl PageOverlayBook {
             EngineEvent::LoadingChanged { loading: true, .. } => {
                 self.edit(tab, |page| page.crashed = false)
             }
-            EngineEvent::TabWillClose { .. } => {
-                let notices = self.notices.len();
-                self.notices
-                    .retain(|_, notice| &notice.tab != tab && &notice.source != tab);
-                self.pages.remove(tab).is_some() || notices != self.notices.len()
-            }
+            EngineEvent::TabWillClose { .. } => self.pages.remove(tab).is_some(),
             _ => false,
         }
     }
 
     pub fn clear(&mut self, tab: &TabId, change: impl FnOnce(&mut PageOverlay)) -> bool {
         self.edit(tab, change)
-    }
-
-    pub fn note_background_tab(&mut self, window: WindowId, tab: TabId, source: TabId) {
-        self.next_notice += 1;
-        self.notices.insert(
-            window,
-            NewTabNotice {
-                id: self.next_notice,
-                tab,
-                source,
-            },
-        );
     }
 }
 
@@ -181,20 +156,20 @@ impl AppCoordinator {
         if opened_as_pane {
             return;
         }
-        self.bridge
-            .lock()
-            .page_overlays
-            .note_background_tab(window.clone(), tab.clone(), source);
-        ardia_telemetry::counts::count("new_tab_notices_shown");
-        self.signal.emit(HostTopics::PAGE);
+        let toast = ardia_ui::popovers::toast::new_tab_toast(tab, ardia_state::store::now_ms());
+        if self
+            .dispatch_quietly(ardia_state::Action::PushToast {
+                window: window.clone(),
+                toast,
+            })
+            .is_some()
+        {
+            ardia_telemetry::counts::count("new_tab_notices_shown");
+        }
     }
 
     pub(crate) fn page_overlay_of(&self, tab: &TabId) -> PageOverlay {
         self.bridge.lock().page_overlays.overlay(tab)
-    }
-
-    pub(crate) fn new_tab_notice_of(&self, window: &WindowId) -> Option<NewTabNotice> {
-        self.bridge.lock().page_overlays.notice(window)
     }
 
     pub(crate) fn navigation_steps_of(&self, tab: &TabId) -> Vec<NavigationStep> {
@@ -371,18 +346,9 @@ mod tests {
     }
 
     #[test]
-    fn background_tabs_leave_one_notice_per_window_until_either_tab_closes() {
-        let mut book = PageOverlayBook::default();
-        let window = WindowId::new("w");
-        book.note_background_tab(window.clone(), TabId::new("b"), TabId::new("a"));
-        book.note_background_tab(window.clone(), TabId::new("c"), TabId::new("a"));
-        let notice = book.notice(&window).expect("a notice");
-        assert_eq!(notice.tab, TabId::new("c"));
-        assert_eq!(notice.id, 2);
-        let closing = EngineEvent::TabWillClose { tab: engine_tab() };
-        assert!(book.apply(&TabId::new("a"), &closing, false, None));
-        assert!(book.notice(&window).is_none());
+    fn only_background_dispositions_count_as_opened_behind() {
         assert!(opened_behind("background_tab"));
+        assert!(opened_behind("background"));
         assert!(!opened_behind("foreground_tab"));
     }
 
@@ -447,7 +413,7 @@ mod tests {
         });
         app.pump();
         assert!(
-            app.new_tab_notice_of(&window).is_none(),
+            new_tab_toast_of(&app, &window).is_none(),
             "Chromium names an opener for tabs the app restores behind the active one, but no page opened them"
         );
         let link = mock
@@ -464,10 +430,29 @@ mod tests {
             url: "https://linked.example/".into(),
         });
         app.pump();
-        let notice = app
-            .new_tab_notice_of(&window)
-            .expect("a page opened a tab behind");
-        assert_eq!(Some(notice.tab), app.state_tab(link));
-        assert_eq!(notice.source, active);
+        let toast = new_tab_toast_of(&app, &window).expect("a page opened a tab behind");
+        assert_eq!(
+            ardia_ui::popovers::toast::opened_tab(&toast),
+            app.state_tab(link).as_ref().map(TabId::as_str)
+        );
+        assert_eq!(toast.message, ardia_ui::popovers::toast::NEW_TAB_TITLE);
+        assert_eq!(
+            toast.icon.as_deref(),
+            Some(ardia_ui::popovers::toast::NEW_TAB_ICON)
+        );
+    }
+
+    fn new_tab_toast_of(
+        app: &crate::AppCoordinator,
+        window: &WindowId,
+    ) -> Option<ardia_state::windows::Toast> {
+        app.store()
+            .snapshot()
+            .window(window.as_str())?
+            .chrome
+            .toasts
+            .iter()
+            .find(|toast| ardia_ui::popovers::toast::opened_tab(toast).is_some())
+            .cloned()
     }
 }

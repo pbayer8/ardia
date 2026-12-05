@@ -305,7 +305,6 @@ mod mac {
     thread_local! {
         static COOKIE_LISTS: RefCell<HashMap<String, Retained<WKContentRuleList>>> = RefCell::new(HashMap::new());
         static ATTACHED: RefCell<HashMap<usize, CookieBlocks>> = RefCell::new(HashMap::new());
-        static GUARDS: RefCell<HashMap<usize, Retained<WKUserScript>>> = RefCell::new(HashMap::new());
         static RULE_STORE: RefCell<Option<Retained<WKContentRuleListStore>>> = const { RefCell::new(None) };
     }
 
@@ -397,39 +396,31 @@ mod mac {
     }
 
     fn set_clipboard_guard(controller: &WKUserContentController, on: bool) {
-        let key = controller as *const WKUserContentController as usize;
-        GUARDS.with(|guards| {
-            let mut guards = guards.borrow_mut();
-            let installed = guards.contains_key(&key);
-            if installed == on {
-                return;
-            }
-            if on {
-                let mtm = MainThreadMarker::from(controller);
-                let script = unsafe {
-                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                        WKUserScript::alloc(mtm),
-                        &NSString::from_str(CLIPBOARD_GUARD),
-                        WKUserScriptInjectionTime::AtDocumentStart,
-                        false,
-                    )
-                };
-                unsafe { controller.addUserScript(&script) };
-                guards.insert(key, script);
-                return;
-            }
-            let Some(guard) = guards.remove(&key) else {
-                return;
+        let guard = NSString::from_str(CLIPBOARD_GUARD);
+        let is_guard = |script: &WKUserScript| unsafe { script.source() }.isEqualToString(&guard);
+        let scripts = unsafe { controller.userScripts() };
+        if scripts.iter().any(|script| is_guard(&script)) == on {
+            return;
+        }
+        if on {
+            let mtm = MainThreadMarker::from(controller);
+            let script = unsafe {
+                WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    WKUserScript::alloc(mtm),
+                    &guard,
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                )
             };
-            let kept: Vec<Retained<WKUserScript>> = unsafe { controller.userScripts() }
-                .iter()
-                .filter(|script| !std::ptr::eq(&**script, &*guard))
-                .collect();
-            unsafe { controller.removeAllUserScripts() };
-            for script in kept {
-                unsafe { controller.addUserScript(&script) };
-            }
-        });
+            unsafe { controller.addUserScript(&script) };
+            return;
+        }
+        let kept: Vec<Retained<WKUserScript>> =
+            scripts.iter().filter(|script| !is_guard(script)).collect();
+        unsafe { controller.removeAllUserScripts() };
+        for script in kept {
+            unsafe { controller.addUserScript(&script) };
+        }
     }
 
     fn with_cookie_list(

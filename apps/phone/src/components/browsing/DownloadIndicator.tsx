@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Platform, Pressable, StyleSheet, View } from "react-native";
-import { Pressable as GesturePressable } from "react-native-gesture-handler";
+import { GesturePressable } from "../ui/GesturePressable";
 import Animated, { cancelAnimation, Easing, FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withRepeat, withTiming } from "react-native-reanimated";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
 import { inkChannels, plateLuminance } from "../../lib/readableInk";

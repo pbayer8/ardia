@@ -1,4 +1,5 @@
 import { materialColorSource } from "../../lib/material/schemePick";
+import { syncLoaded } from "../sync/loaded";
 import { useDynamicScheme } from "../app/dynamicScheme";
 import { themeFixesScheme, useAppearanceDesign } from "../settings/appearance";
 import { AppState, Platform } from "react-native";
@@ -19,6 +20,9 @@ import { pages } from "../../platform/pages";
 import { appIcon } from "../../platform/appIcon";
 import { appIconSettingProps, offeredAppIcons } from "../../lib/appIcons";
 import { syncData } from "../sync/store";
+import { passwordsTelemetry } from "../../lib/passwords";
+import { PASSWORDS_COUNTED } from "../../lib/passwordsTelemetry";
+import { refreshPasswords } from "../settings/passwords";
 
 const DAILY_CHECK_MS = 60 * 60_000;
 
@@ -130,12 +134,20 @@ export function countUsage(field: Counted) {
 
 export const usageCountingWindow = (): ((field: Counted) => void) => (isDemoSession() ? () => undefined : gate.countingWindow());
 
+type LaunchCapture = ReturnType<ReturnType<typeof createGate>["capturingWindow"]>;
+
+const withPasswordsLaunchFields =
+  (send: LaunchCapture, fields: ReturnType<typeof passwordsTelemetry>): LaunchCapture =>
+  (event, props) =>
+    send(event, event === "app_launched" ? { ...props, ...fields } : props);
+
 let reported = false;
 
 export async function reportLaunch(firstScreenAt: number) {
+  await syncLoaded();
   if (reported || !gate.isSharing()) return;
   reported = true;
-  const send = gate.capturingWindow();
+  const send = withPasswordsLaunchFields(gate.capturingWindow(), passwordsTelemetry(await refreshPasswords(), syncData().status.isEnabled));
   const boot = useBoot.getState();
   const look = lookBudget.mode(await systemLook());
   const appIconSetting = await launchAppIconSetting();
@@ -206,6 +218,6 @@ export function reportSearchSuggest(localMs: number, remoteMs: number) {
 export function usageToday(): { day: string | null; counts: Partial<Record<Counted, number>>; sharing: boolean } {
   const daily = parseDaily(readPreference(browserDatabase(), DAILY_KEY));
   const counts: Partial<Record<Counted, number>> = {};
-  if (daily) for (const field of COUNTED) if (daily[field] > 0) counts[field] = daily[field];
+  if (daily) for (const field of [...COUNTED, ...PASSWORDS_COUNTED]) if ((daily[field] ?? 0) > 0) counts[field] = daily[field];
   return { day: daily?.day ?? null, counts, sharing: gate.isSharing() };
 }

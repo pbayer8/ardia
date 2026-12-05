@@ -53,6 +53,7 @@ pub const LIST_GAP: f32 = 10.0;
 pub const LIST_INSET: f32 = 10.0;
 pub const LIST_LINE_GAP: f32 = 1.0;
 pub const STALE_AFTER_MS: Millis = 12 * 60 * 60 * 1000;
+pub const PICTURE_LOOK_AHEAD: usize = 2;
 
 pub fn keys_held(binding: Modifiers, control: bool, command: bool, option: bool) -> bool {
     (binding.control && control) || (binding.command && command) || (binding.option && option)
@@ -403,6 +404,7 @@ pub struct Switcher {
     pub revealed: Option<(usize, f32)>,
     pub wheeled: bool,
     pub pictured: Option<HashSet<TabId>>,
+    pub asked_at_show: HashSet<TabId>,
     pub late: HashSet<TabId>,
 }
 
@@ -436,6 +438,51 @@ impl Switcher {
             n * CARD + (n - 1.0).max(0.0) * GAP
         }
     }
+}
+
+pub fn pictured_range(
+    count: usize,
+    offset: f32,
+    viewport: f32,
+    stride: f32,
+) -> std::ops::Range<usize> {
+    if count == 0 || stride <= 0.0 {
+        return 0..0;
+    }
+    let offset = if offset.is_finite() {
+        offset.max(0.0)
+    } else {
+        0.0
+    };
+    let first = ((offset / stride).floor() as usize).min(count);
+    let end = (((offset + viewport.max(0.0)) / stride).ceil() as usize).max(first + 1);
+    first.saturating_sub(PICTURE_LOOK_AHEAD)..(end + PICTURE_LOOK_AHEAD).min(count)
+}
+
+fn pictures_for(c: &Chrome, ids: &[TabId]) -> HashMap<TabId, std::sync::Arc<gpui::RenderImage>> {
+    ids.iter()
+        .filter_map(|id| c.host.tab_picture(id).map(|picture| (id.clone(), picture)))
+        .collect()
+}
+
+fn retired_picture_sweep(c: &Chrome) -> Option<AnyElement> {
+    if !c.host.has_retired_tab_pictures() {
+        return None;
+    }
+    let host = std::sync::Arc::clone(c.host);
+    Some(
+        gpui::canvas(
+            move |_, window, cx| {
+                for image in host.take_retired_tab_pictures() {
+                    cx.drop_image(image, Some(window));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+        .into_any_element(),
+    )
 }
 
 pub fn scrolled_offset(offset: f32, delta: f32, content: f32, viewport: f32) -> f32 {
@@ -547,7 +594,22 @@ pub fn note_closed_after_asking(state: &BrowserState, window: &str) {
     });
 }
 
-pub fn note_late_pictures(window: &str, pictured: impl Iterator<Item = TabId>) {
+pub fn late_pictures(
+    at_show: &HashSet<TabId>,
+    asked_at_show: &HashSet<TabId>,
+    already_late: &HashSet<TabId>,
+    pictured: &HashSet<TabId>,
+) -> Vec<TabId> {
+    pictured
+        .iter()
+        .filter(|id| {
+            asked_at_show.contains(*id) && !at_show.contains(*id) && !already_late.contains(*id)
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn note_late_pictures(window: &str, asked: &[TabId], pictured: impl Iterator<Item = TabId>) {
     SWITCHERS.with(|s| {
         let mut s = s.borrow_mut();
         let Some(open) = s.get_mut(window) else {
@@ -556,14 +618,10 @@ pub fn note_late_pictures(window: &str, pictured: impl Iterator<Item = TabId>) {
         let pictured: HashSet<TabId> = pictured.collect();
         let Some(at_show) = open.pictured.as_ref() else {
             open.pictured = Some(pictured);
+            open.asked_at_show = asked.iter().cloned().collect();
             return;
         };
-        let late: Vec<TabId> = pictured
-            .iter()
-            .filter(|id| !at_show.contains(*id) && !open.late.contains(*id))
-            .cloned()
-            .collect();
-        for id in late {
+        for id in late_pictures(at_show, &open.asked_at_show, &open.late, &pictured) {
             ardia_telemetry::counts::count("tab_switcher_pictures_late");
             open.late.insert(id);
         }
@@ -688,6 +746,7 @@ pub fn step(state: &BrowserState, window: &str, backward: bool, now: Instant) ->
                 revealed: None,
                 wheeled: false,
                 pictured: None,
+                asked_at_show: HashSet::new(),
                 late: HashSet::new(),
             },
         )
@@ -1180,20 +1239,33 @@ fn list_row(c: &Chrome, tab: &Tab, pick: Pick, colors: &SwitcherColors) -> AnyEl
 pub fn overlay(c: &Chrome) -> Option<AnyElement> {
     let key = c.window.id.as_str().to_owned();
     sync_tabs(c.state, &key);
+    let sweep = retired_picture_sweep(c);
     let now = Instant::now();
-    let open = SWITCHERS.with(|s| s.borrow().get(&key).cloned())?;
+    let Some(open) = SWITCHERS.with(|s| s.borrow().get(&key).cloned()) else {
+        return sweep;
+    };
     let visible = open.visible(now);
     let watcher = Watcher {
         window: key.clone(),
         emit: c.emit.clone(),
         animate: !visible && open.view != TabSwitcherView::None,
     };
-    if !visible {
-        return Some(div().child(watcher).into_any_element());
-    }
     let list = open.view == TabSwitcherView::CompactList;
     let (width, height) = (c.layout.width, c.layout.height);
     let size = panel_size(list, open.ids.len(), width, height);
+    if !visible {
+        if open.view == TabSwitcherView::Thumbnails {
+            let start = if open.offset.is_nan() {
+                0.0
+            } else {
+                open.offset
+            };
+            let offset = revealed_offset(open.index, start, size.viewport, CARD, CARD + GAP);
+            let early = pictured_range(open.ids.len(), offset, size.viewport, CARD + GAP);
+            pictures_for(c, &open.ids[early]);
+        }
+        return Some(div().child(watcher).children(sweep).into_any_element());
+    }
     let overflows = size.count < open.ids.len();
     if !open.shown_counted {
         SWITCHERS.with(|s| {
@@ -1231,15 +1303,13 @@ pub fn overlay(c: &Chrome) -> Option<AnyElement> {
             }
         });
     }
-    let pictures: HashMap<TabId, std::sync::Arc<gpui::RenderImage>> = if list {
-        HashMap::new()
+    let asked: &[TabId] = if list {
+        &[]
     } else {
-        open.ids
-            .iter()
-            .filter_map(|id| c.host.tab_picture(id).map(|picture| (id.clone(), picture)))
-            .collect()
+        &open.ids[pictured_range(open.ids.len(), offset, size.viewport, stride)]
     };
-    note_late_pictures(&key, pictures.keys().cloned());
+    let pictures = pictures_for(c, asked);
+    note_late_pictures(&key, asked, pictures.keys().cloned());
     let items: Vec<AnyElement> = open
         .ids
         .iter()
@@ -1293,6 +1363,7 @@ pub fn overlay(c: &Chrome) -> Option<AnyElement> {
                 }
             })
             .child(watcher)
+            .children(sweep)
             .child(
                 div()
                     .absolute()
@@ -1364,6 +1435,33 @@ mod tests {
             Some("tab_switcher_shown_compact_list")
         );
         assert_eq!(shown_field(TabSwitcherView::None), None);
+    }
+
+    #[test]
+    fn only_cards_asked_for_at_open_count_as_late() {
+        let id = |name: &str| TabId::new(name);
+        let set = |names: &[&str]| names.iter().map(|name| id(name)).collect::<HashSet<_>>();
+        let at_show = set(&["a"]);
+        let asked_at_show = set(&["a", "b"]);
+        let pictured = set(&["a", "b", "far"]);
+        assert_eq!(
+            late_pictures(&at_show, &asked_at_show, &HashSet::new(), &pictured),
+            vec![id("b")],
+            "a card revealed later by scrolling isn't late"
+        );
+        assert!(late_pictures(&at_show, &asked_at_show, &set(&["b"]), &pictured).is_empty());
+    }
+
+    #[test]
+    fn pictures_are_asked_for_the_shown_cards_and_two_either_side() {
+        let stride = CARD + GAP;
+        let viewport = 7.0 * CARD + 6.0 * GAP;
+        assert_eq!(pictured_range(30, 0.0, viewport, stride), 0..9);
+        assert_eq!(pictured_range(30, 10.0 * stride, viewport, stride), 8..19);
+        assert_eq!(pictured_range(30, 23.0 * stride, viewport, stride), 21..30);
+        assert_eq!(pictured_range(4, 0.0, viewport, stride), 0..4);
+        assert_eq!(pictured_range(0, 0.0, viewport, stride), 0..0);
+        assert_eq!(pictured_range(30, f32::NAN, viewport, stride), 0..9);
     }
 
     #[test]

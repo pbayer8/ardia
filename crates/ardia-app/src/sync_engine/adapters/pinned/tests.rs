@@ -1062,3 +1062,262 @@ fn moving_an_ancestor_toward_the_root_keeps_a_phones_folded_pinned_nest() {
         "the pin keeps its deep group"
     );
 }
+
+fn idle_tabs_on_both(folder: &Folder, a: &mut Device, b: &mut Device, ids: &[String]) {
+    const HOUR: i64 = 60 * 60 * 1000;
+    for id in ids {
+        add_regular(a, "wA", id, &format!("https://{id}.example/"));
+    }
+    a.edit(|s| {
+        for id in ids {
+            let tab = Arc::make_mut(&mut s.tabs).get_mut(id.as_str()).unwrap();
+            Arc::make_mut(tab).last_active_at = NOW - 13 * HOUR;
+        }
+    });
+    for _ in 0..2 {
+        a.sync(folder);
+        b.sync(folder);
+    }
+    for id in ids {
+        assert!(b.state().tabs.contains_key(id.as_str()), "{id} reached B");
+    }
+}
+
+fn send_closes_made_since(d: &Device, before: &BrowserState) -> usize {
+    let closes = closed_open_tabs(before, &d.state(), false);
+    crate::sync_engine::adapters::tabs::record_open_tab_closes(&mut d.cx.doc.lock(), &closes);
+    closes.len()
+}
+
+fn open_at(d: &Device, url: &str) -> usize {
+    d.state().tabs.values().filter(|t| t.url == url).count()
+}
+
+fn retitle(d: &Device, id: &str, title: &str) {
+    d.edit(|s| {
+        let tab = Arc::make_mut(&mut s.tabs).get_mut(id).unwrap();
+        Arc::make_mut(tab).title = title.to_owned();
+    });
+}
+
+fn reopenable(d: &Device, id: &str) -> bool {
+    let url = format!("https://{id}.example/");
+    let s = d.state();
+    s.closed
+        .tabs
+        .iter()
+        .chain(s.closed.cleaned_tabs.iter())
+        .any(|c| c.tab.url == url)
+}
+
+#[test]
+fn another_macs_automatic_clean_up_does_not_wipe_open_tabs_on_this_mac() {
+    let folder = Folder::default();
+    let mut a = open_tabs_device("devA", "wA");
+    let mut b = open_tabs_device("devB", "wB");
+    let ids: Vec<String> = (1..=6).map(|n| format!("w{n}")).collect();
+    idle_tabs_on_both(&folder, &mut a, &mut b, &ids);
+
+    let before_sweep = b.state();
+    let _timer = crate::auto_clean_up::start_with(&b.store, Box::new(|| NOW))
+        .expect("B's automatic clean-up starts");
+    b.store
+        .dispatch(ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new()
+                .set("cleanUpInactiveTabsAfterMinutes", 720.0),
+            from_sync: false,
+        })
+        .expect("B turns on clean-up after 12 hours");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ids
+        .iter()
+        .any(|id| b.state().tabs.contains_key(id.as_str()))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B's timer never swept the idle tabs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        ids.iter().all(|id| reopenable(&b, id)),
+        "B keeps them in Recently Cleaned"
+    );
+    assert_eq!(
+        send_closes_made_since(&b, &before_sweep),
+        0,
+        "a clean-up isn't a close for other Macs"
+    );
+    for _ in 0..2 {
+        b.sync(&folder);
+        a.sync(&folder);
+    }
+    let a_state = a.state();
+    let wiped: Vec<&String> = ids
+        .iter()
+        .filter(|id| !a_state.tabs.contains_key(id.as_str()))
+        .collect();
+    assert!(
+        wiped.is_empty(),
+        "B's automatic clean-up closed {wiped:?} on A, in a profile A never left"
+    );
+    retitle(&a, "w1", "edited on A");
+    for _ in 0..2 {
+        a.sync(&folder);
+        b.sync(&folder);
+    }
+    let back: Vec<&String> = ids
+        .iter()
+        .filter(|id| {
+            b.state()
+                .tabs
+                .values()
+                .any(|t| t.url == format!("https://{id}.example/"))
+        })
+        .collect();
+    assert!(back.is_empty(), "B reopened {back:?} it had cleaned up");
+
+    let url = "https://w2.example/";
+    let moved = "https://w2.example/moved-on-a";
+    a.edit(|s| {
+        let tab = Arc::make_mut(&mut s.tabs).get_mut("w2").unwrap();
+        Arc::make_mut(tab).url = moved.to_owned();
+    });
+    for _ in 0..2 {
+        a.sync(&folder);
+        b.sync(&folder);
+    }
+    let entry = b
+        .state()
+        .closed
+        .cleaned_tabs
+        .iter()
+        .find(|c| c.tab.url == url)
+        .map(|c| c.id.clone())
+        .expect("w2 is in B's Recently Cleaned");
+    b.store
+        .dispatch(ardia_state::Action::RestoreClosed {
+            id: entry,
+            window: Some(WindowId::new("wB")),
+        })
+        .expect("B brings w2 back from Recently Cleaned");
+    for _ in 0..2 {
+        b.sync(&folder);
+        a.sync(&folder);
+    }
+    let keyed = |d: &Device| {
+        d.state()
+            .tabs
+            .values()
+            .filter(|t| t.pin_key() == "w2")
+            .count()
+    };
+    let either = |d: &Device| open_at(d, url) + open_at(d, moved);
+    assert_eq!(keyed(&b), 1, "B's restored w2 takes back its sync key");
+    assert_eq!(either(&b), 1, "B has one w2");
+    assert_eq!(keyed(&a), 1, "A keeps its w2");
+    assert_eq!(either(&a), 1, "A has one w2, not a copy");
+    assert_eq!(open_at(&a, moved), 1, "A's newer page is kept");
+}
+
+#[test]
+fn a_close_from_another_mac_can_be_reopened_here() {
+    let folder = Folder::default();
+    let mut a = open_tabs_device("devA", "wA");
+    let mut b = open_tabs_device("devB", "wB");
+    let ids: Vec<String> = (1..=6).map(|n| format!("c{n}")).collect();
+    idle_tabs_on_both(&folder, &mut a, &mut b, &ids);
+
+    let before = b.state();
+    b.store
+        .dispatch(ardia_state::Action::CloseTabs {
+            tabs: ids.iter().map(|id| TabId::new(id.as_str())).collect(),
+            last_closes_window: false,
+        })
+        .unwrap();
+    assert_eq!(send_closes_made_since(&b, &before), ids.len());
+    for _ in 0..2 {
+        b.sync(&folder);
+        a.sync(&folder);
+    }
+    let a_state = a.state();
+    assert!(
+        ids.iter().all(|id| !a_state.tabs.contains_key(id.as_str())),
+        "a real close still closes the tab on A"
+    );
+    let lost: Vec<&String> = ids.iter().filter(|id| !reopenable(&a, id)).collect();
+    assert!(
+        lost.is_empty(),
+        "A can't reopen {lost:?} from Recently Closed"
+    );
+
+    let url = "https://c1.example/";
+    let entry = a
+        .state()
+        .closed
+        .tabs
+        .iter()
+        .find(|c| c.tab.url == url)
+        .map(|c| c.id.clone())
+        .expect("c1 is in A's Recently Closed");
+    a.store
+        .dispatch(ardia_state::Action::RestoreClosed {
+            id: entry,
+            window: Some(WindowId::new("wA")),
+        })
+        .expect("A reopens c1");
+    let reopened = a
+        .state()
+        .tabs
+        .values()
+        .find(|t| t.url == url)
+        .map(|t| t.pin_key().to_owned())
+        .expect("c1 is open on A again");
+    assert_ne!(reopened, "c1", "the reopened tab syncs under a new key");
+    for _ in 0..2 {
+        a.sync(&folder);
+        b.sync(&folder);
+    }
+    assert!(
+        b.state().tabs.values().any(|t| t.url == url),
+        "the tab A reopened reaches B"
+    );
+}
+
+#[test]
+fn cleaning_up_a_tab_shared_across_windows_sends_no_close_for_its_other_copy() {
+    let a = open_tabs_device("devA", "wA");
+    let dispatch = |action| a.store.dispatch(action).expect("action");
+    dispatch(ardia_state::Action::OpenWindow {
+        kind: WindowKind::Main,
+        profile: Some(profile()),
+        url: None,
+        frame: None,
+    });
+    add_regular(&a, "wA", "s1", "https://shared.example/");
+    dispatch(ardia_state::Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("shareTabsAcrossWindows", true),
+        from_sync: false,
+    });
+    let copies: Vec<TabId> = a
+        .state()
+        .tabs
+        .values()
+        .filter(|t| t.pin_key() == "s1")
+        .map(|t| t.id.clone())
+        .collect();
+    assert!(copies.len() >= 2, "every window lists s1: {copies:?}");
+    let before = a.state();
+    dispatch(ardia_state::Action::CleanUpTabs {
+        tabs: vec![TabId::new("s1")],
+    });
+    assert!(
+        !a.state().tabs.values().any(|t| t.pin_key() == "s1"),
+        "the sweep took every copy"
+    );
+    assert_eq!(
+        closed_open_tabs(&before, &a.state(), false),
+        Vec::<(ProfileId, String)>::new(),
+        "no copy of a cleaned-up tab goes out as a close"
+    );
+}

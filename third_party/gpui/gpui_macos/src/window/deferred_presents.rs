@@ -14,6 +14,7 @@ use std::{
 
 pub(super) trait Pending {
     fn is_ready(&self) -> bool;
+    fn is_stale(&self) -> bool;
 }
 
 pub(super) trait Supersedes {
@@ -24,10 +25,15 @@ impl Pending for DeferredPresent {
     fn is_ready(&self) -> bool {
         DeferredPresent::is_ready(self)
     }
+
+    fn is_stale(&self) -> bool {
+        DeferredPresent::is_stale(self)
+    }
 }
 
 pub(super) struct DeferredPresents<P, L> {
     pending: VecDeque<(P, L)>,
+    carried: Option<L>,
     presented: u64,
     superseded: u64,
 }
@@ -36,6 +42,7 @@ impl<P, L> Default for DeferredPresents<P, L> {
     fn default() -> Self {
         Self {
             pending: VecDeque::new(),
+            carried: None,
             presented: 0,
             superseded: 0,
         }
@@ -45,6 +52,39 @@ impl<P, L> Default for DeferredPresents<P, L> {
 impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
     pub(super) fn is_empty(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    pub(super) fn holds_layouts(&self) -> bool {
+        !self.pending.is_empty() || self.carried.is_some()
+    }
+
+    pub(super) fn release_stale(&mut self) {
+        while let Some(index) = self
+            .pending
+            .iter()
+            .position(|(present, _)| present.is_stale())
+        {
+            let Some((present, layout)) = self.pending.remove(index) else {
+                break;
+            };
+            drop(present);
+            self.carry(layout);
+            self.superseded += 1;
+        }
+    }
+
+    fn carry(&mut self, layout: L) {
+        self.carried = Some(match self.carried.take() {
+            Some(older) => layout.over(older),
+            None => layout,
+        });
+    }
+
+    fn with_carried(&mut self, layout: L) -> L {
+        match self.carried.take() {
+            Some(older) => layout.over(older),
+            None => layout,
+        }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -64,10 +104,11 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
     }
 
     pub(super) fn take_ready(&mut self) -> Option<(P, L)> {
+        self.release_stale();
         let newest = self
             .pending
             .iter()
-            .rposition(|(present, _)| present.is_ready())?;
+            .rposition(|(present, _)| present.is_ready() && !present.is_stale())?;
         let mut taken = self.pending.drain(..=newest);
         let (mut present, mut layout) = taken.next()?;
         for (newer_present, newer_layout) in taken {
@@ -76,11 +117,12 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
             self.superseded += 1;
         }
         self.presented += 1;
+        let layout = self.with_carried(layout);
         Some((present, layout))
     }
 
     pub(super) fn supersede_all(&mut self, layout: L) -> L {
-        let mut older: Option<L> = None;
+        let mut older: Option<L> = self.carried.take();
         for (present, pending_layout) in self.pending.drain(..) {
             drop(present);
             older = Some(match older {
@@ -97,12 +139,12 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
 
     pub(super) fn clear(&mut self) {
         self.pending.clear();
+        self.carried = None;
     }
 }
 
 pub(super) struct DeferredPresentDelivery {
     source: DispatchRetained<DispatchSource>,
-    window_state: *const Mutex<MacWindowState>,
 }
 
 impl DeferredPresentDelivery {
@@ -117,13 +159,11 @@ impl DeferredPresentDelivery {
             );
             source.set_context(window_state as *mut c_void);
             source.set_event_handler_f(present_ready_frame);
+            source.set_cancel_handler_f(release_delivery_context);
             source.resume();
             source
         };
-        Self {
-            source,
-            window_state,
-        }
+        Self { source }
     }
 
     pub(super) fn ready(&self) -> DeferredPresentReady {
@@ -135,8 +175,11 @@ impl DeferredPresentDelivery {
 impl Drop for DeferredPresentDelivery {
     fn drop(&mut self) {
         self.source.cancel();
-        drop(unsafe { Weak::from_raw(self.window_state) });
     }
+}
+
+extern "C" fn release_delivery_context(context: *mut c_void) {
+    drop(unsafe { Weak::from_raw(context as *const Mutex<MacWindowState>) });
 }
 
 extern "C" fn present_ready_frame(context: *mut c_void) {
@@ -181,6 +224,13 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
             lock.unpresented_frames = 1;
             lock.foreground_executor.clone()
         });
+        if executor.is_none()
+            && !in_gesture
+            && !lock.in_frame_callback
+            && lock.deferred_presents.is_empty()
+        {
+            lock.flush_pending_traffic_light();
+        }
         (metal_frames, in_gesture, executor)
     };
     if let (Some(metal_frames), Some(started)) = (&metal_frames, gesture_started) {
@@ -219,6 +269,7 @@ mod tests {
     struct Frame {
         number: u32,
         ready: Rc<Cell<bool>>,
+        stale: Rc<Cell<bool>>,
         presented: Rc<Cell<Vec<u32>>>,
     }
 
@@ -233,6 +284,10 @@ mod tests {
     impl Pending for Frame {
         fn is_ready(&self) -> bool {
             self.ready.get()
+        }
+
+        fn is_stale(&self) -> bool {
+            self.stale.get()
         }
     }
 
@@ -261,6 +316,7 @@ mod tests {
             .map(|(index, ready)| Frame {
                 number: index as u32 + 1,
                 ready: ready.clone(),
+                stale: Rc::new(Cell::new(false)),
                 presented: presented.clone(),
             })
             .collect();
@@ -329,5 +385,63 @@ mod tests {
         }
         assert!(queue.take_ready().is_none());
         assert!(presented.take().is_empty());
+    }
+
+    #[test]
+    fn a_frame_drawn_before_a_format_change_never_presents_and_hands_its_layout_on() {
+        let (frames, readies, presented) = frames(2);
+        let stale = frames[0].stale.clone();
+        let mut queue = DeferredPresents::default();
+        for frame in frames {
+            let number = frame.number;
+            queue.push(frame, Placements(vec![number]));
+        }
+        stale.set(true);
+        readies[0].set(true);
+        assert!(
+            queue.take_ready().is_none(),
+            "the old-format frame is ready but must not present"
+        );
+        assert_eq!(queue.len(), 1, "the old-format frame is released at once");
+        readies[1].set(true);
+        let (frame, layout) = queue.take_ready().expect("the new-format frame");
+        assert_eq!(frame.number, 2);
+        assert_eq!(layout, Placements(vec![1, 2]));
+        frame.present();
+        assert!(!queue.holds_layouts());
+        assert_eq!(presented.take(), vec![2]);
+        assert_eq!((queue.presented(), queue.superseded()), (1, 1));
+    }
+
+    #[test]
+    fn released_stale_frames_stop_blocking_the_next_drawable_and_keep_their_layouts() {
+        let (frames, _readies, presented) = frames(2);
+        let stales: Vec<_> = frames.iter().map(|frame| frame.stale.clone()).collect();
+        let mut queue = DeferredPresents::default();
+        for frame in frames {
+            let number = frame.number;
+            queue.push(frame, Placements(vec![number]));
+        }
+        assert!(
+            !queue.is_empty(),
+            "a queued frame holds back the next drawable"
+        );
+        for stale in &stales {
+            stale.set(true);
+        }
+        queue.release_stale();
+        assert!(
+            queue.is_empty(),
+            "no stale frame is left to hold back the replacement drawable"
+        );
+        assert!(
+            queue.holds_layouts(),
+            "their layouts still wait to be placed"
+        );
+        let layout = queue.supersede_all(Placements(vec![3]));
+        assert_eq!(layout, Placements(vec![1, 2, 3]));
+        assert!(!queue.holds_layouts());
+        assert!(presented.take().is_empty());
+        assert_eq!((queue.presented(), queue.superseded()), (0, 2));
     }
 }

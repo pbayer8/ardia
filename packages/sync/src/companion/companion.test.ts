@@ -5,7 +5,8 @@ import { Clock } from "../hlc.ts";
 import { compact, syncScope, visible } from "../scope.ts";
 import { emptyScope, type Adapter, type SyncRecord, type Listing, type LogFile, type ScopeState, type Transport } from "../scopeState.ts";
 import { companionAcknowledge, companionAddBookmark, companionRemoveBookmark, companionRemovalsDone, companionSend, runCompanionCycle, type CycleInput } from "./cycle.ts";
-import { companionLoad, companionUnload, type CompanionState, type Host } from "./state.ts";
+import { companionChangeFolder, companionForgetView, companionLoad, companionUnload, loaded, type CompanionState, type Host } from "./state.ts";
+import { escapedBytes, fillableOrigin, INDEX_HEADER_BYTES, LONGEST_OWNER_ESCAPED_BYTES, LONGEST_PROFILE_ESCAPED_BYTES, LONGEST_SEALED, LONGEST_USERNAME, MOST_INDEX_BYTES, MOST_LOGIN_BYTES, MOST_LOGINS, ROW_OVERHEAD } from "./logins.ts";
 import { buildView, type ViewBookmark } from "./view.ts";
 import type { LocalTab, LocalVisit } from "./adapters.ts";
 
@@ -257,7 +258,7 @@ function seedMac(mac: Mac) {
   mac.put(s1, "bm:c1", { k: "f", p: "c2", t: "Loop A", a: 5, pos: "1" });
   mac.put(s1, "bm:c2", { k: "f", p: "c1", t: "Loop B", a: 6, pos: "1" });
   mac.put(s1, "bm:legacy", { k: "u", p: "bar", t: "Game", u: "netnyahoo://yahu", a: 7, pos: "2" });
-  mac.put(s1, "pws:https://bank.example\nluke", { o: "https://bank.example", u: "luke", s: "sealed-login" });
+  mac.put(s1, "pws:https://bank.example\nluke", { o: "https://bank.example", u: "luke", s: "c2VhbGVkLWxvZ2lu" });
   mac.put(s1, "ext:abc", { on: true, inc: false, pin: true });
   mac.visit(s1, "https://read.example/", "Reading", START - 2 * DAY);
   mac.put(s2, `tabs:${MAC}`, { n: "MacBook Pro", tabs: [{ u: "https://work.example/", t: "Work" }] });
@@ -276,6 +277,30 @@ async function joined() {
 
 const recordsWithout = (scopes: Record<string, ScopeState>, keys: string[]) =>
   canonical(Object.fromEntries(Object.entries(scopes).map(([scope, s]) => [scope, Object.fromEntries(Object.entries(s.records).filter(([k]) => !keys.includes(k)))])));
+
+test("Drive cycles report the kinds of oversized records until a smaller version syncs", async () => {
+  const { folder, phone } = await joined();
+  const options = { drivePayloadBytes: 2048 };
+  await phone.cycle(options);
+  phone.tabs = [{ u: "https://phone.example/", t: "x".repeat(4096), at: START }];
+  folder.now += 1000;
+  const skipped = await phone.cycle(options);
+  assert.equal(skipped.oversized, 1);
+  assert.deepEqual(skipped.skippedOversized, { "tab list": 1 });
+
+  phone.launch();
+  folder.now += 1000;
+  const unchanged = await phone.cycle(options);
+  assert.equal(unchanged.status, "ok");
+  assert.equal(unchanged.oversized, undefined);
+  assert.deepEqual(unchanged.skippedOversized, { "tab list": 1 });
+
+  phone.tabs = [{ u: "https://phone.example/", t: "Shorter", at: START }];
+  folder.now += 1000;
+  const recovered = await phone.cycle(options);
+  assert.equal(recovered.skippedOversized, undefined);
+  assert.equal(recovered.published, 1);
+});
 
 test("the iPhone never tombstones or rewrites a record it doesn't own", async () => {
   const { folder, mac, phone } = await joined();
@@ -657,6 +682,98 @@ test("the iPhone joins a folder that already has a Mac snapshot and logs", async
   assert.equal(personal.deviceTabs[0]!.tabs.length, 2);
 });
 
+test("a phone that forgets the view it last emitted gets the next one even when nothing changed", async () => {
+  const { phone } = await joined();
+  let first = await phone.cycle();
+  for (let i = 0; i < 5 && !first.view; i++) first = await phone.cycle();
+  assert.ok(first.view, "a first view");
+  assert.equal((await phone.cycle()).view, undefined, "an identical view is not sent twice");
+  companionForgetView();
+  const again = await phone.cycle();
+  assert.ok(again.view, "after the phone forgets, the same view is sent again");
+  assert.deepEqual(again.view.profiles.map((p) => p.syncId), first.view.profiles.map((p) => p.syncId));
+});
+
+test("R1 changing the phone's folder forgets remote records while preserving its pending writes", async () => {
+  const { folder, phone } = await joined();
+  const first = await phone.cycle();
+  assert.equal(first.view!.logins.flatMap((owner) => owner.logins).length, 1);
+  const next = new Folder();
+  for (const [id, data] of folder.scope("app")) next.scope("app").set(id, data);
+  next.counter = folder.counter;
+  next.now = folder.now + 1000;
+  assert.equal(next.scope(s1).size, 0);
+  const freshPhone = new Phone(next, "other000000000000000000000").launch();
+  assert.equal((await freshPhone.cycle()).view!.logins.flatMap((owner) => owner.logins).length, 0);
+  phone.launch();
+  const originalState = phone.stateJSON;
+  for (const throwing of [false, true]) {
+    assert.equal((await phone.cycle()).view!.logins.flatMap((owner) => owner.logins).length, 1);
+    const original = loaded();
+    const originalScopes = original.scopes;
+    const unavailable = { ...phone.host(), saveState: () => {
+      if (throwing) throw new Error("disk full");
+      return "failed";
+    } };
+    (globalThis as { __host?: Host }).__host = unavailable;
+    if (throwing) assert.throws(() => companionChangeFolder({ folder: "new-folder" }), /disk full/);
+    else assert.deepEqual(companionChangeFolder({ folder: "new-folder" }), { saved: false });
+    const continued = loaded();
+    const continuedCycle = await phone.cycle();
+    const oldFolderState = phone.state();
+    Object.assign(phone, { folder: next });
+    (globalThis as { __host?: Host }).__host = phone.host();
+    companionLoad({ device: phone.id, folder: "new-folder", state: oldFolderState });
+    const restarted = await phone.cycle();
+    assert.equal(restarted.view!.logins.flatMap((owner) => owner.logins).length, 0);
+    assert.equal(continuedCycle.view, undefined);
+    assert.equal(continued, original);
+    assert.equal(continued.scopes, originalScopes);
+    assert.equal(original.folder, undefined);
+    Object.assign(phone, { folder });
+    phone.stateJSON = originalState;
+    phone.launch();
+  }
+  companionSend({ profile: P1, key: "pending-folder-send", u: "https://pending.example/", t: "Pending", to: MAC, at: folder.now });
+  phone.failWrite = "before";
+  await assert.rejects(phone.cycle());
+  const durable = structuredClone(phone.journal);
+  assert.ok(Object.keys(durable).length > 0);
+  const device = phone.state().device;
+  const clock = phone.state().clock;
+  const previous = { ...phone.state(), folder: "old-folder" };
+  const seqs = Object.fromEntries(Object.entries(phone.state().scopes).map(([name, state]) => [name, state.seq]));
+  assert.deepEqual(companionChangeFolder({ folder: "new-folder" }), { saved: true });
+  assert.equal(phone.state().device, device);
+  assert.ok(phone.state().clock! >= clock!);
+  for (const [name, seq] of Object.entries(seqs)) assert.ok(phone.state().scopes[name]!.seq >= seq);
+  const invalidated = phone.state();
+  Object.assign(phone, { folder: next });
+  phone.failWrite = null;
+  phone.launch();
+  const after = await phone.cycle();
+  assert.equal(after.status, "ok");
+  assert.equal(after.view!.logins.flatMap((owner) => owner.logins).length, 0);
+  assert.ok(Object.values(invalidated.scopes).every((state) => !Object.keys(state.records).some((key) => key.startsWith("pws:")) && !Object.keys(state.files).length));
+  assert.deepEqual(after.view!.profiles.find((profile) => profile.syncId === P1)!.bookmarks, []);
+  for (const [scope, batches] of Object.entries(durable)) for (const batch of batches) assert.ok([...next.scope(scope).values()].some((entry) => entry.payload === JSON.stringify(batch)));
+  const writes = next.logs(PHONE).flatMap((batch) => batch.ops);
+  assert.ok(writes.some((op) => op.k === "send:pending-folder-send"));
+  assert.ok(writes.every((op) => !op.k.startsWith("pws:") && !op.k.startsWith("set:") && !op.k.startsWith("prof:")));
+  for (const identity of ["old-folder", undefined]) {
+    companionLoad({ device, folder: "new-folder", state: { ...structuredClone(previous), folder: identity }, journal: durable });
+    assert.equal(phone.state().folder, "new-folder");
+    const relaunched = await phone.cycle();
+    assert.equal(relaunched.status, "ok");
+    assert.equal(relaunched.view!.logins.flatMap((owner) => owner.logins).length, 0);
+  }
+  for (const saveState of [() => "failed", () => { throw new Error("state unavailable"); }]) {
+    (globalThis as { __host?: Host }).__host = { ...phone.host(), saveState };
+    assert.equal(companionLoad({ device, folder: "new-folder", state: structuredClone(previous), journal: durable }).saved, false);
+    assert.equal(loaded().folder, previous.folder);
+  }
+});
+
 test("a damaged file is not applied until it is whole", async () => {
   const { folder, mac, phone } = await joined();
   await phone.cycle();
@@ -768,6 +885,7 @@ test("stopping removes the iPhone's device and tabs from the Mac's view", async 
   await mac.sync();
   assert.ok(mac.store.app!.has(`dev:${PHONE}`));
   folder.now += 1000;
+  companionChangeFolder({ folder: "same-folder-resolved-again" });
   await phone.cycle({ retiring: true });
   await mac.sync();
   assert.equal(mac.store.app!.has(`dev:${PHONE}`), false);
@@ -1240,6 +1358,206 @@ test("a 20,000-deep folder chain, and folders named like the roots, give the pho
   assert.deepEqual(bookmarks.map((b) => b.title), ["D0"]);
   assert.ok(JSON.stringify(bookmarks).length > 0);
   assert.ok(performance.now() - started < 5_000, `${Math.round(performance.now() - started)} ms`);
+});
+
+test("the view lists each owner's logins once: only the sealed ones a phone may open", async () => {
+  const app = emptyScope();
+  app.records[`prof:${P1}`] = { h: "a", v: { n: "Personal", c: "blue", i: null, d: true }, o: ["x", 1] };
+  const scope = emptyScope();
+  const put = (key: string, v: unknown) => (scope.records[key] = { h: "a", v, o: ["x", 1] });
+  put("pws:https://shop.example\nzed", { o: "https://shop.example", u: "zed", s: "c2VhbGVkLXplZA==" });
+  put("pws:https://shop.example\nada", { o: "https://shop.example", u: "ada", s: "c2VhbGVkLWFkYQ==" });
+  put("pws:https://bank.example:8443\n", { o: "https://bank.example:8443", u: "", s: "c2VhbGVkLWJsYW5rLXVzZXI=" });
+  put("pws:https://big.example\nada", { o: "https://big.example", u: "ada", s: "s".repeat(LONGEST_SEALED + 1) });
+  put("pws:https://empty.example\nada", { o: "https://empty.example", u: "ada", s: "" });
+  put("pws:https://nulled.example\nada", { o: "https://nulled.example", u: "ada", s: null });
+  put("pws:https://keyless.example\nada", { o: "https://keyless.example", u: "ada", passwordless: true });
+  put("pws:https://numbered.example\nada", { o: "https://numbered.example", u: "ada", s: 7 });
+  put("pws:http://plain.example\nada", { o: "http://plain.example", u: "ada", s: "c2VhbGVkLXBsYWlu" });
+  put("pws:https://moved.example\nada", { o: "https://other.example", u: "ada", s: "c2VhbGVkLW1vdmVk" });
+  put("pws:https://path.example/login\nada", { o: "https://path.example/login", u: "ada", s: "c2VhbGVkLXBhdGg=" });
+  put("pws:javascript:alert(1)\nada", { o: "javascript:alert(1)", u: "ada", s: "c2VhbGVkLXNjcmlwdA==" });
+  put("pws:https://shape.example\nada", { o: "https://shape.example", u: 7, s: "c2VhbGVkLXNoYXBl" });
+  put("pws:https://text.example\nada", "c2VhbGVkLXRleHQ=");
+  put("pws:https://gone.example\nada", null);
+  put("pw:https://old.example\nada", { o: "https://old.example", u: "ada", p: "plain" });
+  const view = buildView({ app, [`p:${P1}`]: scope }, PHONE);
+  assert.equal(view.profiles[0]!.loginsOwner, P1);
+  assert.equal("logins" in view.profiles[0]!, false, "logins sit once per owner, not on each profile");
+  assert.deepEqual(view.logins, [
+    {
+      owner: P1,
+      logins: [
+        { origin: "https://bank.example:8443", username: "", sealed: "c2VhbGVkLWJsYW5rLXVzZXI=" },
+        { origin: "https://shop.example", username: "ada", sealed: "c2VhbGVkLWFkYQ==" },
+        { origin: "https://shop.example", username: "zed", sealed: "c2VhbGVkLXplZA==" },
+      ],
+    },
+  ]);
+  assert.equal(view.loginsTruncated, false);
+  assert.equal(JSON.stringify(view).includes("plain"), false, "a legacy pw: record never reaches the view");
+  const { phone } = await joined();
+  let synced: ReturnType<typeof buildView> | undefined;
+  for (let i = 0; i < 10 && !synced?.logins.some((o) => o.logins.length); i++) synced = (await phone.cycle()).view ?? synced;
+  assert.deepEqual(synced?.logins.find((o) => o.owner === P1)?.logins, [{ origin: "https://bank.example", username: "luke", sealed: "c2VhbGVkLWxvZ2lu" }]);
+});
+
+test("one budget across owners bounds the logins a phone gets, and says when it cut any", () => {
+  const app = emptyScope();
+  const put = (scope: ScopeState, key: string, v: unknown) => (scope.records[key] = { h: "a", v, o: ["x", 1] });
+  put(app, `prof:${P1}`, { n: "Personal", c: "blue", i: null, d: true });
+  put(app, `prof:${P2}`, { n: "Work", c: "red", i: null, d: false });
+  const first = emptyScope();
+  const second = emptyScope();
+  for (let i = 0; i < MOST_LOGINS - 2; i++) put(first, `pws:https://site${i}.example\nu`, { o: `https://site${i}.example`, u: "u", s: Buffer.from(`sealed-${i}`).toString("base64") });
+  for (let i = 0; i < 5; i++) put(second, `pws:https://work${i}.example\nu`, { o: `https://work${i}.example`, u: "u", s: Buffer.from(`sealed-w${i}`).toString("base64") });
+  const [a, z] = [P1, P2].sort();
+  const view = buildView({ app, [`p:${a}`]: a === P1 ? first : second, [`p:${z}`]: z === P1 ? first : second }, PHONE);
+  assert.equal(view.logins.reduce((sum, owner) => sum + owner.logins.length, 0), MOST_LOGINS);
+  assert.equal(view.loginsTruncated, true);
+  const small = buildView({ app, [`p:${P1}`]: second }, PHONE);
+  assert.equal(small.loginsTruncated, false);
+  const heavy = emptyScope();
+  const seal = "A".repeat(LONGEST_SEALED);
+  const fits = Math.floor(MOST_LOGIN_BYTES / (LONGEST_SEALED + escapedBytes("https://big0000.example") + 1));
+  for (let i = 0; i < fits + 3; i++) put(heavy, `pws:https://big${String(i).padStart(4, "0")}.example\nu`, { o: `https://big${String(i).padStart(4, "0")}.example`, u: "u", s: seal });
+  const bytes = buildView({ app, [`p:${P1}`]: heavy }, PHONE);
+  assert.equal(bytes.logins.find((o) => o.owner === P1)?.logins.length, fits);
+  assert.equal(bytes.loginsTruncated, true);
+  const longOwner = "0" + '"'.repeat(LONGEST_OWNER_ESCAPED_BYTES / 2);
+  put(app, `prof:${longOwner}`, { n: "Long", c: "green", i: null, d: false });
+  const capped = buildView({ app, [`p:${longOwner}`]: first, [`p:${P1}`]: second }, PHONE);
+  assert.deepEqual(capped.logins.find((o) => o.owner === longOwner)?.logins, [], "the phone refuses an owner over its cap, so it costs nothing here");
+  assert.equal(capped.logins.find((o) => o.owner === P1)?.logins.length, 5);
+  assert.equal(capped.loginsTruncated, false);
+  const atCap = '"'.repeat(LONGEST_OWNER_ESCAPED_BYTES / 2);
+  put(app, `prof:${atCap}`, { n: "At cap", c: "green", i: null, d: false });
+  assert.equal(buildView({ app, [`p:${atCap}`]: second }, PHONE).logins.find((o) => o.owner === atCap)?.logins.length, 5);
+});
+
+test("only Base64 seals are offered, and origin, username and seal are charged by their JSON-escaped UTF-8 bytes", () => {
+  const app = emptyScope();
+  const put = (scope: ScopeState, key: string, v: unknown) => (scope.records[key] = { h: "a", v, o: ["x", 1] });
+  put(app, `prof:${P1}`, { n: "Personal", c: "blue", i: null, d: true });
+  const scope = emptyScope();
+  const escaped = ['"'.repeat(4000), "\u0001".repeat(4000), "\\".repeat(4000), "QUJD\n", "QUJD=", "QU JD", "QUJ", "QUJD===", "=QUJ", "QUJD!", "4pyT"];
+  escaped.forEach((s, i) => put(scope, `pws:https://e${i}.example\nu`, { o: `https://e${i}.example`, u: "u", s }));
+  const quotes = (n: number) => '"'.repeat(n);
+  put(scope, "pws:https://long.example\n" + quotes(LONGEST_USERNAME / 2 + 1), { o: "https://long.example", u: quotes(LONGEST_USERNAME / 2 + 1), s: "QUJD" });
+  put(scope, "pws:https://fits.example\n" + quotes(LONGEST_USERNAME / 2), { o: "https://fits.example", u: quotes(LONGEST_USERNAME / 2), s: "QUJD" });
+  const owner = buildView({ app, [`p:${P1}`]: scope }, PHONE).logins[0]!;
+  assert.deepEqual(owner.logins.map((l) => l.origin), ["https://e10.example", "https://fits.example"], "a username is bounded by its escaped bytes");
+  for (const text of ["é😀a", '"\\/', "\u0000\u001f\n\t\b", "\u2028\u2029", "\ud800", "x\udc00y", "\u{1F600}", "plain", ""]) {
+    assert.ok(escapedBytes(text) >= Buffer.byteLength(JSON.stringify(text)) - 2, JSON.stringify(text));
+    assert.ok(escapedBytes(text) >= Buffer.byteLength(JSON.stringify(text).replaceAll("/", "\\/")) - 2, `${JSON.stringify(text)} with escaped slashes`);
+  }
+  assert.equal(escapedBytes("é😀a"), 7);
+  assert.equal(escapedBytes('"\\/'), 6);
+  const charged = emptyScope();
+  const name = "ü".repeat(200);
+  const perRow = escapedBytes(`https://site0000.example`) + escapedBytes(name) + 8192;
+  for (let i = 0; i < Math.floor(MOST_LOGIN_BYTES / perRow) + 2; i++) put(charged, `pws:https://site${String(i).padStart(4, "0")}.example\n${name}`, { o: `https://site${String(i).padStart(4, "0")}.example`, u: name, s: "A".repeat(8192) });
+  const cut = buildView({ app, [`p:${P1}`]: charged }, PHONE);
+  assert.equal(cut.logins[0]!.logins.length, Math.floor(MOST_LOGIN_BYTES / perRow), "escaped bytes, not UTF-16 units, fill the budget");
+  assert.equal(cut.loginsTruncated, true);
+});
+
+test("the worst list the companion can emit fits the phone's index file, with room for every row's own fields", () => {
+  const app = emptyScope();
+  const put = (scope: ScopeState, key: string, v: unknown) => (scope.records[key] = { h: "a", v, o: ["x", 1] });
+  put(app, `prof:${P1}`, { n: "Personal", c: "blue", i: null, d: true });
+  const username = '"'.repeat(LONGEST_USERNAME / 2);
+  const origin = (i: number) => `https://w${String(i).padStart(4, "0")}.example`;
+  const perLogin = MOST_LOGIN_BYTES / MOST_LOGINS;
+  const written = (text: string) => Buffer.byteLength(text.replaceAll("/", "\\/"));
+  const profile = '"'.repeat(LONGEST_PROFILE_ESCAPED_BYTES / 2);
+  const header = written(JSON.stringify({ activation: "0".repeat(36), connection: "/".repeat(128), truncated: false, entries: [] })) + 28;
+  assert.ok(header <= INDEX_HEADER_BYTES, `${header}`);
+  assert.equal(MOST_INDEX_BYTES, MOST_LOGIN_BYTES + MOST_LOGINS * ROW_OVERHEAD + INDEX_HEADER_BYTES);
+  const emitted = (sealLength: number) => {
+    const scope = emptyScope();
+    const seal = "/".repeat(sealLength);
+    for (let i = 0; i < MOST_LOGINS; i++) put(scope, `pws:${origin(i)}\n${username}`, { o: origin(i), u: username, s: seal });
+    const view = buildView({ app, [`p:${P1}`]: scope }, PHONE);
+    const logins = view.logins.flatMap((o) => o.logins);
+    const charged = logins.reduce((sum, l) => sum + escapedBytes(l.origin) + escapedBytes(l.username) + escapedBytes(l.sealed), 0);
+    assert.ok(charged <= MOST_LOGIN_BYTES && charged > MOST_LOGIN_BYTES * 0.95, `${charged}`);
+    const rows = logins.map((l) => written(JSON.stringify({ id: Buffer.alloc(16, 0xff).toString("base64url"), owner: "\"".repeat(LONGEST_OWNER_ESCAPED_BYTES / 2), profile, origin: l.origin, username: l.username, sealed: l.sealed })) + 1);
+    for (const [i, row] of rows.entries()) assert.ok(row <= escapedBytes(logins[i]!.origin) + escapedBytes(logins[i]!.username) + escapedBytes(logins[i]!.sealed) + ROW_OVERHEAD, `row ${i}: ${row}`);
+    assert.ok(rows.reduce((a, b) => a + b, 0) + header <= MOST_INDEX_BYTES, `${logins.length} rows`);
+    return { count: logins.length, truncated: view.loginsTruncated };
+  };
+  const atTheLimits = emitted(Math.floor((perLogin - escapedBytes(origin(0)) - escapedBytes(username)) / 8) * 4);
+  assert.deepEqual(atTheLimits, { count: MOST_LOGINS, truncated: false });
+  const sizedByRawBytes = emitted(Math.floor((perLogin - origin(0).length - username.length) / 4) * 4);
+  assert.ok(sizedByRawBytes.truncated && sizedByRawBytes.count < MOST_LOGINS, `${sizedByRawBytes.count}`);
+});
+
+test("a linked profile names its owner, and the owner's logins appear once", () => {
+  const app = emptyScope();
+  const put = (scope: ScopeState, key: string, v: unknown) => (scope.records[key] = { h: "a", v, o: ["x", 1] });
+  put(app, `prof:${P1}`, { n: "Personal", c: "blue", i: null, d: true });
+  put(app, `prof:${P2}`, { n: "Work", c: "red", i: null, d: false });
+  put(app, `share:${P2}`, { o: P1 });
+  const owner = emptyScope();
+  put(owner, "pws:https://shop.example\nada", { o: "https://shop.example", u: "ada", s: "c2VhbGVkLWFkYQ==" });
+  const view = buildView({ app, [`p:${P1}`]: owner, [`p:${P2}`]: emptyScope() }, PHONE);
+  const byId = new Map(view.profiles.map((p) => [p.syncId, p]));
+  assert.equal(byId.get(P1)?.loginsOwner, P1);
+  assert.equal(byId.get(P2)?.loginsOwner, P1);
+  assert.deepEqual(view.logins.map((o) => [o.owner, o.logins.length]), [[P1, 1]]);
+});
+
+test("an owner with no logins is listed empty", () => {
+  const app = emptyScope();
+  app.records[`prof:${P1}`] = { h: "a", v: { n: "Personal", c: "blue", i: null, d: true }, o: ["x", 1] };
+  assert.deepEqual(buildView({ app, [`p:${P1}`]: emptyScope() }, PHONE).logins, [{ owner: P1, logins: [] }]);
+  assert.deepEqual(buildView({ app }, PHONE).logins, [{ owner: P1, logins: [] }]);
+});
+
+test("only an origin a browser would write back unchanged, over https, can be filled", () => {
+  const fine = ["https://shop.example", "https://shop.example:8443", "https://a.b-c.shop.example", "https://xn--bcher-kva.example", "https://my_host.example", "https://shop.example.", "https://192.168.1.10", "https://192.168.1.10:8443", "https://localhost", "https://shop.0xg", "https://0xcafe.example", "https://a.0x-ray"];
+  const refused = [
+    "http://shop.example",
+    "https://shop.example/",
+    "https://shop.example:443",
+    "https://shop.example:0",
+    "https://shop.example:65536",
+    "https://shop.example:08443",
+    "https://Shop.example",
+    "https://user@shop.example",
+    "https://user:pass@shop.example",
+    "https://shop.example?next=https://evil.example",
+    "https://shop.example#frag",
+    "https://shop.example\\evil.example",
+    "https://shop.example\u0000.evil.example",
+    "https://shop%2eexample",
+    "https://b\u00fccher.example",
+    "https://shop..example",
+    "https://-shop.example",
+    "https://shop-.example",
+    "https://.shop.example",
+    "https://[::1]",
+    "https://2130706433",
+    "https://0x7f.0.0.1",
+    "https://a.0x",
+    "https://a.0x1f",
+    "https://a.0XFF",
+    "https://127.1",
+    "https://127.0.0.01",
+    "https://256.1.1.1",
+    "https://1.2.3.4.5",
+    "https://shop.example\n",
+    " https://shop.example",
+    "https://",
+    "https://:8443",
+    "ftp://shop.example",
+    "javascript:alert(1)",
+    `https://${"a".repeat(64)}.example`,
+    `https://${Array(130).fill("a").join(".")}`,
+  ];
+  assert.deepEqual(fine.filter((o) => !fillableOrigin(o)), []);
+  assert.deepEqual(refused.filter((o) => fillableOrigin(o)), []);
 });
 
 test("a record holding one time many times over keeps its other times when the phone adds a visit", async () => {

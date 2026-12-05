@@ -22,9 +22,10 @@ import { ExpoSearchEnginePage } from "./ExpoSearchEnginePage";
 import { ExpoBrowseForMePage } from "./ExpoBrowseForMePage";
 import { ExpoFilterListPage, ExpoFilterListsPage, ExpoMyFiltersPage, ExpoTrustedSitesPage } from "./ExpoBlockingPages";
 import { ExpoClearDataPage } from "./ExpoClearDataPage";
-import { ExpoAboutPage, ExpoLicensesPage } from "./ExpoAboutPages";
+import { ExpoAboutPage, ExpoLicensesPage, ExpoTalkToMeNoticesPage } from "./ExpoAboutPages";
 import { ExpoDefaultBrowserPage, ExpoWhatsSentPage } from "./ExpoInfoPages";
 import { ExpoSettingsRoot } from "./ExpoSettingsRoot";
+import { ExpoPasswordsPage } from "./ExpoPasswordsPage";
 import { ExpoExperimentalPane, ExpoGeneralPane, ExpoPictureInPicturePane, ExpoSearchPane, ExpoTabsPane } from "./ExpoSettingsPanes";
 import { PICTURE_IN_PICTURE_COPY } from "../../state/media/copy";
 import { ExpoSettingsDone } from "./ExpoSettingsDone";
@@ -52,8 +53,10 @@ const CONVERTED: Partial<Record<SettingsRoute["page"], (props: { route: Settings
   myFilters: ExpoMyFiltersPage,
   clearData: ExpoClearDataPage,
   defaultBrowser: ExpoDefaultBrowserPage,
+  passwords: ExpoPasswordsPage,
   about: ExpoAboutPage,
   licenses: ExpoLicensesPage,
+  talkToMeNotices: ExpoTalkToMeNoticesPage,
   whatsSent: ExpoWhatsSentPage,
 };
 
@@ -78,6 +81,7 @@ const TITLES: Record<SettingsRoute["page"], string> = {
   clearData: "Clear Browsing Data",
   sync: destinationWords.sync,
   defaultBrowser: "Default Browser",
+  passwords: "Passwords",
   syncConnect: syncWords.connect,
   syncWords: syncWords.enterRecoveryPhrase,
   syncScan: syncWords.scanCode,
@@ -175,7 +179,7 @@ export const HERO_TITLED = new Set<SettingsRoute["page"]>(["sync", "syncConnect"
 
 export const placeholderTitle = (page: SettingsRoute["page"]) => (HERO_TITLED.has(page) ? "" : TITLES[page]);
 
-const HELD_UNTIL_PUSHED = new Set<SettingsRoute["page"]>(["sync", "syncConnect", "syncWords", "clearData", "trustedSites", "myFilters"]);
+const HELD_UNTIL_PUSHED = new Set<SettingsRoute["page"]>(["sync", "syncConnect", "syncWords", "clearData", "trustedSites", "myFilters", "talkToMeNotices"]);
 
 export const drawnBeforePush = (page: SettingsRoute["page"]) => CONVERTED[page] !== undefined && !HELD_UNTIL_PUSHED.has(page);
 

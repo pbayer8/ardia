@@ -643,7 +643,7 @@ for top, relative in ([] if PRE_PUSH or CHANGE_BASE else old_agent_scripts()[:1]
 
 PUSH_VALUE_OPTIONS = ("--repo", "-o", "--push-option", "--receive-pack", "--exec")
 PUSH_SKIPS = ("--delete", "-d", "--tags", "--dry-run", "-n", "--help", "-h")
-CHECK_COMMAND = "scripts/gpui-checks.sh --touched fmt clippy test schema"
+CHECK_COMMAND = "scripts/gpui-checks.sh --touched fmt clippy test"
 SKIP_VARIABLE = "ARDIA_SKIP_PUSH_CHECKS"
 FALLBACK_INPUTS = ("crates", "third_party/gpui", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml")
 
@@ -774,12 +774,63 @@ def main_touches_context(before, checked, after):
     )
 
 
-def same_own_changes(directory, recorded, recorded_base, pushed, pushed_base):
-    if recorded == pushed:
+def landed_in_base(directory, base, paths_to_blobs):
+    if not paths_to_blobs:
         return True
+    if not base:
+        return False
+    entries = {}
+    paths = list(paths_to_blobs)
+    for start in range(0, len(paths), 500):
+        found = git_in(directory, "--literal-pathspecs", "ls-tree", "-z", base, "--", *paths[start : start + 500])
+        if found.returncode != 0:
+            return False
+        for entry in found.stdout.split("\0"):
+            if not entry:
+                continue
+            meta, _, path = entry.partition("\t")
+            fields = meta.split()
+            if len(fields) == 3 and fields[1] != "tree":
+                entries[path] = (fields[1], fields[2])
+    for path, blob in paths_to_blobs.items():
+        if set(blob) == {"0"}:
+            if path in entries:
+                return False
+        elif entries.get(path) != ("blob", blob):
+            return False
+    return True
+
+
+def base_changes_preserved(directory, inputs, recorded_base, recorded_blobs, pushed_base, pushed_blobs):
+    if recorded_base == pushed_base or contains_base(directory, pushed_base, recorded_base):
+        return True
+    common = EMPTY_TREE if EMPTY_TREE in (recorded_base, pushed_base) else (output_of(directory, "merge-base", recorded_base, pushed_base) or EMPTY_TREE)
+    try:
+        base_diff = own_changes(directory, recorded_base, inputs, common)
+    except RuntimeError:
+        return False
+    required = {
+        path: blob
+        for change in base_diff
+        for _, blob, path in [change.split(" ", 2)]
+        if path not in recorded_blobs or (path in pushed_blobs and pushed_blobs[path] != recorded_blobs[path])
+    }
+    return landed_in_base(directory, pushed_base, required)
+
+
+def same_own_changes(directory, inputs, recorded, recorded_base, pushed, pushed_base):
+    if not recorded_base:
+        return recorded == pushed
     recorded_blobs = {change.split(" ", 2)[2]: change.split(" ", 2)[1] for change in recorded}
     pushed_blobs = {change.split(" ", 2)[2]: change.split(" ", 2)[1] for change in pushed}
-    if set(recorded_blobs) != set(pushed_blobs) or not recorded_base:
+    if not base_changes_preserved(directory, inputs, recorded_base, recorded_blobs, pushed_base, pushed_blobs):
+        return False
+    if recorded == pushed:
+        return True
+    if not set(pushed_blobs).issubset(recorded_blobs):
+        return False
+    extra = {path: recorded_blobs[path] for path in recorded_blobs if path not in pushed_blobs}
+    if extra and (pushed_base == recorded_base or not landed_in_base(directory, pushed_base, extra)):
         return False
     return all(
         pushed_blobs[path] == recorded_blobs[path]
@@ -813,6 +864,7 @@ CI_WORKFLOW = ".github/workflows/agent-check.yml"
 CI_TITLE = re.compile(r"^agent-check ([0-9a-f]{40}) [A-Za-z0-9._-]+: (?:\./)?scripts/gpui-checks\.sh((?: (?:[A-Za-z0-9_=-]|\\?,)+)*)$")
 
 
+CI_RECORD_LINE = re.compile(r"^run ([0-9]{1,15})(?: base ([0-9a-f]{40}(?:[0-9a-f]{24})?))?$")
 CI_RUNS_CACHE = "gpui-checks-ci-runs.json"
 RATE_LIMITED = re.compile(r"rate limit|secondary rate|abuse detection", re.I)
 
@@ -963,7 +1015,8 @@ def write_run_cache(path, runs):
         pass
 
 
-CI_STEPS = ("fmt", "check", "lint", "clippy", "test", "schema", "bundle")
+CI_STEPS = ("fmt", "check", "lint", "clippy", "test", "bundle")
+RETIRED_CI_STEPS = ("schema",)
 
 
 def ci_run_scope(words):
@@ -982,7 +1035,7 @@ def ci_run_scope(words):
         else:
             return None
     steps = words[index:]
-    if any(step not in CI_STEPS for step in steps):
+    if any(step not in CI_STEPS + RETIRED_CI_STEPS for step in steps):
         return None
     return crates, steps or list(CI_STEPS)
 
@@ -991,10 +1044,13 @@ def ci_checked(top, offline=False):
     git_dir = output_of(top, "rev-parse", "--path-format=absolute", "--git-dir")
     try:
         with open(os.path.join(git_dir, "gpui-checks-ci")) as record:
-            ids = [line.split()[1] for line in record.read().split("\n") if re.match(r"^run [0-9]{1,15}$", line)]
+            lines = [found for found in map(CI_RECORD_LINE.match, record.read().split("\n")) if found]
     except (OSError, TypeError):
         return [], False, None
-    ids = list(dict.fromkeys(reversed(ids[-5:])))
+    recorded_bases = {}
+    for found in reversed(lines[-5:]):
+        recorded_bases.setdefault(found.group(1), found.group(2))
+    ids = list(recorded_bases)
     cache_path = os.path.join(git_dir, CI_RUNS_CACHE)
     cached = read_run_cache(cache_path)
     runs = {run_id: cached[run_id] for run_id in ids if run_id in cached}
@@ -1032,7 +1088,7 @@ def ci_checked(top, offline=False):
         tested = set()
         if "test" in steps:
             tested = {"all"} if crates == "all" else set() if crates in ("none", None) else set(crates.split(","))
-        found.append((tested, sha))
+        found.append((tested, sha, recorded_bases[run_id]))
     unanswered = [] if offline else [run_id for run_id in ids if run_id not in runs]
     unreachable = [detail for problem, detail in LOOKUP_PROBLEMS if problem == "unreachable"] if unanswered else []
     return found, limited and len(found) < len(ids), unreachable[-1] if unreachable else None
@@ -1135,6 +1191,27 @@ def contains_base(top, commit, recorded_base):
     return recorded_base == EMPTY_TREE or is_ancestor(top, recorded_base, commit)
 
 
+def ci_run_changes(top, inputs, commit, sha, recorded_base, recomputed_base, pushed_base):
+    if not recorded_base:
+        if not recomputed_base or not contains_base(top, commit, recomputed_base):
+            return None, None
+        return recomputed_base, own_changes(top, sha, inputs, recomputed_base)
+    if not contains_base(top, sha, recorded_base):
+        return None, None
+    if recomputed_base and contains_base(top, recomputed_base, recorded_base):
+        if not contains_base(top, commit, recomputed_base):
+            return None, None
+        return recomputed_base, own_changes(top, sha, inputs, recomputed_base)
+    if contains_base(top, commit, recorded_base):
+        return recorded_base, own_changes(top, sha, inputs, recorded_base)
+    if recomputed_base and contains_base(top, commit, recomputed_base) and contains_base(top, recorded_base, recomputed_base):
+        changes = own_changes(top, sha, inputs, recomputed_base)
+        if pushed_base != recomputed_base:
+            changes = sorted(set(changes) | set(own_changes(top, sha, inputs, recorded_base)))
+        return recomputed_base, changes
+    return None, None
+
+
 def records_cover(top, inputs, commit, measures, offline=False):
     marker = checked_marker(top)
     if marker is not None:
@@ -1143,22 +1220,21 @@ def records_cover(top, inputs, commit, measures, offline=False):
             if (
                 not untested(tested, changed_paths(pushed))
                 and contains_base(top, commit, recorded_base)
-                and same_own_changes(top, changes, recorded_base, pushed, base)
+                and same_own_changes(top, inputs, changes, recorded_base, pushed, base)
             ):
                 return True, False, None
     ci_runs, rate_limited, unreachable = ci_checked(top, offline)
-    for tested, sha in ci_runs:
+    for tested, sha, recorded_base in ci_runs:
         for base_of, base, pushed in measures:
             if untested(tested, changed_paths(pushed)):
                 continue
-            run_base = base_of(sha)
-            if not run_base or not contains_base(top, commit, run_base):
-                continue
             try:
-                changes = own_changes(top, sha, inputs, run_base)
+                run_base, changes = ci_run_changes(top, inputs, commit, sha, recorded_base, base_of(sha), base)
             except RuntimeError:
                 continue
-            if same_own_changes(top, changes, run_base, pushed, base):
+            if not run_base:
+                continue
+            if same_own_changes(top, inputs, changes, run_base, pushed, base):
                 return True, False, None
     return False, rate_limited, unreachable
 
@@ -1254,7 +1330,7 @@ def judge_commit(top, commit, inputs, branch=None):
             f"the last passing gpui-checks run was made on top of {marker[2][:10]}, which the pushed commit does not contain, "
             "so its Rust changes were checked against code this push lacks"
         )
-    if not same_own_changes(top, marker[1], marker[2], pushed, pushed_base):
+    if not same_own_changes(top, inputs, marker[1], marker[2], pushed, pushed_base):
         return touched, against, "the last passing gpui-checks run checked a different set of Rust changes than this push carries"
     missing_tests = untested(marker[0], touched)
     names = "every crate" if "all" in missing_tests else ", ".join(sorted(missing_tests))
@@ -1470,7 +1546,7 @@ def conventions_verdict(top, commit, pushed, branch=None):
         what = f"{path} now has fewer {rule} violations than conventions-baseline.json lists ({detail.split(',')[0]}){more}. Lower its entry with `node {CONVENTIONS['checker']} --write-baseline`"
     else:
         shown = f" (`node {CONVENTIONS['checker']} --show {path}` lists them)" if rule == "comments" else ""
-        what = f"a new {rule} violation in {path} ({detail}){more}{shown}. Fix it (docs/conventions.md, `{rule}`)"
+        what = f"a new {rule} violation in {path} ({detail}){more}{shown}. Fix it (.agents/guides/conventions.md, `{rule}`)"
     return f"Blocked: the pushed commit {commit[:10]} breaks the house conventions: {what}, commit, then push again. `node {CONVENTIONS['checker']} --report` prints every finding.{borrowed}"
 
 

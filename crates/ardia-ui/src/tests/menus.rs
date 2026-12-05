@@ -504,6 +504,7 @@ fn the_group_profile_menu_moves_the_whole_group(cx: &mut TestAppContext) {
                 group,
                 profile: work,
                 background: false,
+                place: None,
             })]
         ),
         other => panic!("{other:?}"),

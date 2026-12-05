@@ -83,6 +83,8 @@ public final class PhoneSyncHost {
 
   public func sceneBecameActive() {
     service.appBecameActive()
+    PhoneLogins.shared.takeExtensionCounts()
+    PhoneLogins.shared.refresh()
   }
 
   public func sceneWillResignActive() {
@@ -126,11 +128,14 @@ public final class PhoneSyncHost {
     Task { await service.syncNow() }
   }
 
-  func stopSyncing() async {
-    await ready().stopSyncing()
+  @discardableResult
+  func stopSyncing() async -> Bool {
+    let loginsRevoked = await ready().stopSyncing()
     announced = []
     incoming = []
     listener?(.incoming)
+    if !loginsRevoked { NSLog("Stop Syncing couldn't delete the AutoFill items; fills stay denied and every pass retries") }
+    return loginsRevoked
   }
 
   func clearIncoming() {
@@ -149,6 +154,50 @@ public final class PhoneSyncHost {
     let current = generation
     trackStatus(current)
     trackView(current)
+    if isDemo { PhoneLogins.shared.drive(nil) } else { PhoneLogins.shared.drive(service) }
+    scheduleLabStop()
+  }
+
+  private var labScheduled = false
+
+  private func scheduleLabStop() {
+    guard !isDemo, !labScheduled else { return }
+    labScheduled = true
+    let seconds: (String) -> Double? = { key in
+      let value = PhoneTestBuild.launchArguments[key]
+      return ((value as? String).flatMap(Double.init) ?? (value as? Double)).flatMap { $0.isFinite && $0 > 0 && $0 <= 3600 ? $0 : nil }
+    }
+    if let slow = seconds("ArdiaLabSlowFolderCheck") {
+      service.labFolderCheckDelay = .seconds(slow)
+      NSLog("PAGELAB lab folder checks wait %.0f s", slow)
+    }
+    let scheduledFor = ObjectIdentifier(service)
+    if let after = seconds("ArdiaLabStopSyncingAfter") {
+      DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
+        Task { @MainActor [weak self] in
+          guard let self, !self.isDemo, ObjectIdentifier(self.service) == scheduledFor else {
+            NSLog("PAGELAB lab stop syncing skipped: the service changed")
+            return
+          }
+          NSLog("PAGELAB lab stop syncing begins")
+          let removed = await self.stopSyncing()
+          NSLog("PAGELAB lab stop syncing done removed=%@", removed ? "yes" : "no")
+        }
+      }
+    }
+    if let after = seconds("ArdiaLabSyncNowAfter") {
+      DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
+        Task { @MainActor [weak self] in
+          guard let self, !self.isDemo, ObjectIdentifier(self.service) == scheduledFor else {
+            NSLog("PAGELAB lab sync now skipped: the service changed")
+            return
+          }
+          NSLog("PAGELAB lab sync now begins")
+          await self.service.syncNow()
+          NSLog("PAGELAB lab sync now done")
+        }
+      }
+    }
   }
 
   private func trackStatus(_ current: Int) {

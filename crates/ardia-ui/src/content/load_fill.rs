@@ -77,6 +77,62 @@ pub fn fading_past(body: f32, front: f32, falloff: &[f32]) -> Vec<Stop> {
         .collect()
 }
 
+pub const EDGE_GLOW_SAMPLES: usize = 12;
+
+pub fn edge_glow_falloff(depth: f32) -> f32 {
+    (1.0 - depth.clamp(0.0, 1.0)).powi(3)
+}
+
+pub fn edge_side_falloff(inward: f32) -> f32 {
+    let x = inward.clamp(0.0, 1.0);
+    let smooth = x * x * (3.0 - 2.0 * x);
+    smooth * smooth
+}
+
+pub fn edge_glow(height: f32) -> Vec<Stop> {
+    let line = if height > 0.0 {
+        (LINE / height).min(1.0)
+    } else {
+        1.0
+    };
+    let peak = GLOW.last().map_or(0.0, |stop| stop.1);
+    let samples = EDGE_GLOW_SAMPLES as f32;
+    [(0.0, 1.0), (line, 1.0)]
+        .into_iter()
+        .chain((0..=EDGE_GLOW_SAMPLES).map(|i| {
+            let depth = i as f32 / samples;
+            (line + depth * (1.0 - line), peak * edge_glow_falloff(depth))
+        }))
+        .collect()
+}
+
+pub fn centred_fade(edge_share: f32) -> Vec<Stop> {
+    let edge = edge_share.clamp(0.0, 0.5);
+    let samples = EDGE_GLOW_SAMPLES as f32;
+    let rising = (0..=EDGE_GLOW_SAMPLES).map(|i| {
+        let inward = i as f32 / samples;
+        (edge * inward, edge_side_falloff(inward))
+    });
+    let falling = (0..=EDGE_GLOW_SAMPLES).rev().map(|i| {
+        let inward = i as f32 / samples;
+        (1.0 - edge * inward, edge_side_falloff(inward))
+    });
+    rising.chain(falling).collect()
+}
+
+pub fn pulse_since(since: Instant, now: Instant) -> f32 {
+    let start = since + PULSE_WAIT;
+    if now < start {
+        return 0.0;
+    }
+    let t = now.saturating_duration_since(start).as_secs_f32() / PULSE_PERIOD.as_secs_f32();
+    (1.0 - (std::f32::consts::TAU * t.fract()).cos()) / 2.0
+}
+
+pub fn pulse_brightness(pulse: f32) -> f32 {
+    1.0 - (1.0 - PULSE_LOW) * pulse
+}
+
 fn lined(glow: &[Stop], height: f32) -> Vec<Stop> {
     let line_top = if height > 0.0 {
         1.0 - LINE / height
@@ -103,16 +159,48 @@ pub struct Plates {
     pub comet: Plate,
 }
 
+pub fn tail_part(glow: &[Stop]) -> Vec<Stop> {
+    glow.iter()
+        .map(|(at, a)| (*at, a.min(TAIL_CEILING)))
+        .collect()
+}
+
+pub fn cap_part(glow: &[Stop]) -> Vec<Stop> {
+    glow.iter()
+        .map(|(at, a)| (*at, a - a.min(TAIL_CEILING)))
+        .collect()
+}
+
+pub fn front_fade(plate: &Plate, width: f32, travel: f32, side: &[Stop]) -> Vec<Stop> {
+    let plate_w = width + plate.extra;
+    if width <= 0.0 || plate_w <= 0.0 {
+        return vec![(0.0, 0.0), (1.0, 0.0)];
+    }
+    let mut at: Vec<f32> = plate
+        .fade
+        .iter()
+        .map(|(x, _)| (travel + x * plate_w) / width)
+        .chain(side.iter().map(|(x, _)| *x))
+        .chain([0.0, 1.0])
+        .filter(|x| x.is_finite())
+        .map(|x| x.clamp(0.0, 1.0))
+        .collect();
+    at.sort_by(f32::total_cmp);
+    at.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    at.into_iter()
+        .map(|x| {
+            (
+                x,
+                stop_at(&plate.fade, (x * width - travel) / plate_w) * stop_at(side, x),
+            )
+        })
+        .collect()
+}
+
 pub fn plates(width: f32, height: f32) -> Plates {
     let front = front_of(width);
-    let tail_glow: Vec<Stop> = GLOW
-        .iter()
-        .map(|(at, a)| (*at, a.min(TAIL_CEILING)))
-        .collect();
-    let cap_glow: Vec<Stop> = GLOW
-        .iter()
-        .map(|(at, a)| (*at, a - a.min(TAIL_CEILING)))
-        .collect();
+    let tail_glow = tail_part(&GLOW);
+    let cap_glow = cap_part(&GLOW);
     let cap_fade = fading_past(width, front.cap, &CAP_FADE);
     let mut comet_fade = cap_fade.clone();
     if let Some(first) = comet_fade.first_mut() {
@@ -249,6 +337,7 @@ pub struct LoadFill {
     progress: Option<f32>,
     waiting_since: Option<Instant>,
     width: f32,
+    shows: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -260,6 +349,10 @@ pub struct LoadFrame {
 
 impl LoadFill {
     pub fn new(now: Instant) -> Self {
+        Self::counting(now, "loading_field_shows")
+    }
+
+    pub fn counting(now: Instant, shows: &'static str) -> Self {
         LoadFill {
             phase: Phase::Idle,
             loading_since: None,
@@ -270,11 +363,12 @@ impl LoadFill {
             progress: None,
             waiting_since: None,
             width: 0.0,
+            shows,
         }
     }
 
     fn show(&mut self, progress: f32, now: Instant, still: bool) {
-        ardia_telemetry::counts::count("loading_field_shows");
+        ardia_telemetry::counts::count(self.shows);
         self.phase = Phase::Loading;
         self.filled.set(0.0, now);
         self.comet.set(0.0, now);
@@ -354,16 +448,11 @@ impl LoadFill {
         let Some(since) = self.waiting_since.filter(|_| self.phase == Phase::Loading) else {
             return 0.0;
         };
-        let start = since + PULSE_WAIT;
-        if now < start {
-            return 0.0;
-        }
-        let t = now.saturating_duration_since(start).as_secs_f32() / PULSE_PERIOD.as_secs_f32();
-        (1.0 - (std::f32::consts::TAU * t.fract()).cos()) / 2.0
+        pulse_since(since, now)
     }
 
     pub fn frame(&self, now: Instant) -> LoadFrame {
-        let brightness = 1.0 - (1.0 - PULSE_LOW) * self.pulse(now);
+        let brightness = pulse_brightness(self.pulse(now));
         LoadFrame {
             filled: self.filled.value(now),
             opacity: self.opacity.value(now) * brightness,
@@ -540,6 +629,37 @@ pub fn layers(frame: LoadFrame, color: Hsla, width: f32, height: f32, radius: f3
         .child(rim_layer(color, &shapes.comet, width, height, corner, travel).opacity(frame.comet))
 }
 
+pub fn edge_layers(
+    frame: LoadFrame,
+    color: Hsla,
+    width: f32,
+    height: f32,
+    side: &[Stop],
+) -> gpui::Div {
+    let shapes = plates(width, height);
+    let travel = -width * (1.0 - frame.filled);
+    let steady = 1.0 - frame.comet;
+    let glow = edge_glow(height);
+    let layer = |stops: &[Stop], plate: &Plate, opacity: f32| {
+        div()
+            .absolute()
+            .inset_0()
+            .opacity(opacity)
+            .child(gradient_fill(color, stops).fade(&front_fade(plate, width, travel, side)))
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .opacity(frame.opacity)
+        .when(steady > 0.0, |this| {
+            this.child(layer(&tail_part(&glow), &shapes.tail, steady))
+                .child(layer(&cap_part(&glow), &shapes.cap, steady))
+        })
+        .when(frame.comet > 0.0, |this| {
+            this.child(layer(&glow, &shapes.comet, frame.comet))
+        })
+}
+
 #[derive(IntoElement)]
 pub struct FieldLoadFill {
     pub id: ElementId,
@@ -669,6 +789,83 @@ mod tests {
         still.sync(true, 0.4, 500.0, t0, true);
         still.sync(true, 0.4, 500.0, t0 + LASTING_AFTER, true);
         assert_eq!(still.pulse(t0 + Duration::from_secs(5)), 0.0);
+    }
+
+    #[test]
+    fn the_edge_glow_hangs_from_a_full_line_and_dies_out_well_before_its_bottom() {
+        let height = 48.0;
+        let stops = edge_glow(height);
+        assert_eq!(stops[0], (0.0, 1.0));
+        assert_eq!(stops[1], (LINE / height, 1.0));
+        assert!((stops[2].1 - GLOW[GLOW.len() - 1].1).abs() < 1e-6);
+        assert_eq!(stops.last(), Some(&(1.0, 0.0)));
+        assert!(stops.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        assert!(stops[2..].windows(2).all(|pair| pair[0].1 >= pair[1].1));
+        for at in [0.75, 0.8, 0.9, 0.95] {
+            assert!(stop_at(&stops, at) < 0.02, "alpha {at} too strong");
+        }
+        let tail = &stops[stops.len() - 2..];
+        let slope_per_pt = (tail[0].1 - tail[1].1) / ((tail[1].0 - tail[0].0) * height);
+        assert!(slope_per_pt < 0.001, "bottom slope {slope_per_pt}");
+        assert_eq!(edge_glow(0.0)[1], (1.0, 1.0));
+    }
+
+    #[test]
+    fn the_centred_fade_dies_out_softly_at_both_sides_and_is_full_in_the_middle() {
+        let width = 280.0;
+        let edge = 0.4;
+        let fade = centred_fade(edge);
+        assert_eq!(fade.first(), Some(&(0.0, 0.0)));
+        assert_eq!(fade.last(), Some(&(1.0, 0.0)));
+        assert!((stop_at(&fade, 0.5) - 1.0).abs() < 1e-6);
+        assert!((stop_at(&fade, 0.2) - stop_at(&fade, 0.8)).abs() < 1e-5);
+        assert!(fade.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        for at in [0.03, 0.06, 0.94, 0.97] {
+            assert!(stop_at(&fade, at) < 0.01, "side alpha at {at} too strong");
+        }
+        let outer = (fade[1].1 - fade[0].1) / ((fade[1].0 - fade[0].0) * width);
+        assert!(outer < 0.001, "side slope {outer}");
+    }
+
+    #[test]
+    fn the_edge_front_travels_with_the_fill_inside_the_softened_sides() {
+        let width = 280.0;
+        let side = centred_fade(0.4);
+        let shapes = plates(width, 48.0);
+        let lit = |filled: f32, at: f32| {
+            stop_at(
+                &front_fade(&shapes.cap, width, -width * (1.0 - filled), &side),
+                at,
+            )
+        };
+        assert!(lit(0.3, 0.6) < 0.05);
+        assert!(lit(0.6, 0.6) > 0.5);
+        assert!(lit(0.3, 0.45) < lit(0.6, 0.45));
+        for filled in [0.1, 0.3, 0.6, 1.0] {
+            let fade = front_fade(&shapes.cap, width, -width * (1.0 - filled), &side);
+            assert_eq!(fade.first().map(|s| s.0), Some(0.0));
+            assert_eq!(fade.last().map(|s| s.0), Some(1.0));
+            assert!(fade.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            for at in [0.0, 0.03, 0.2, 0.5, 0.8, 0.97, 1.0] {
+                assert!(stop_at(&fade, at) <= stop_at(&side, at) + 1e-5);
+            }
+        }
+        let swept = front_fade(&shapes.comet, width, 0.0, &side);
+        assert!(stop_at(&swept, 0.5) > 0.0);
+        assert_eq!(stop_at(&swept, 0.0), 0.0);
+        assert_eq!(
+            front_fade(&shapes.cap, 0.0, 0.0, &side),
+            vec![(0.0, 0.0), (1.0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn the_tail_and_cap_parts_add_back_to_the_glow() {
+        let glow = edge_glow(48.0);
+        for ((tail, cap), whole) in tail_part(&glow).iter().zip(cap_part(&glow)).zip(&glow) {
+            assert!(tail.1 <= TAIL_CEILING);
+            assert!((tail.1 + cap.1 - whole.1).abs() < 1e-6);
+        }
     }
 
     #[test]

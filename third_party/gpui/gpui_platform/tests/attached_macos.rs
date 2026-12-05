@@ -128,6 +128,7 @@ mod macos {
         hosted_window_can_be_replaced_at_once();
         own_window_tears_down_with_its_glass();
         own_window_presents_material_changes_with_the_transaction();
+        own_window_presents_native_view_motion_with_the_transaction();
         own_window_shows_fading_materials_at_their_own_alpha();
         own_window_fades_a_material_and_its_content_as_one_layer();
         a_frame_without_the_fade_hides_its_layer_while_a_later_fade_waits();
@@ -360,6 +361,15 @@ mod macos {
                 "attached_macos: the frame tap (deep color {deep_color}) logged {logged} frames in {:?}",
                 filming.elapsed()
             );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let ticks_at_close = ticks.get();
+            let _: () = unsafe { msg_send![ns_window, close] };
+            run_main_queue(0.3);
+            assert_eq!(
+                ticks.get(),
+                ticks_at_close,
+                "no display link tick, queued before the close or after it, runs a frame callback once the window closes"
+            );
         } else {
             assert_eq!(ticked, 0, "a hidden window runs no display link: {state}");
         }
@@ -476,6 +486,7 @@ mod macos {
             style: LiquidGlassStyle::Regular,
             group_id,
             alpha: 1.,
+            triangle: None,
         }
     }
 
@@ -810,6 +821,7 @@ mod macos {
                 display_p3: true,
             })),
             alpha,
+            triangle: None,
         }
     }
 
@@ -2014,15 +2026,25 @@ mod macos {
         );
         assert!((bounds.width - frame.width * 2.).abs() < 1e-6);
         assert!((bounds.height - frame.height * 2.).abs() < 1e-6);
-        let untransformed_layer = || {
+        let layer_transforms = || {
             let layer = layer();
-            layer.is_null() || {
+            if layer.is_null() {
+                None
+            } else {
                 let sublayer: Transform3D = unsafe { msg_send![layer, sublayerTransform] };
                 let own: Transform3D = unsafe { msg_send![layer, transform] };
-                (sublayer, own) == (IDENTITY, IDENTITY)
+                Some((sublayer, own))
             }
         };
-        assert!(untransformed_layer(), "the page is scaled, never turned");
+        let half_scale = Transform3D([
+            0.5, 0., 0., 0., 0., 0.5, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ]);
+        assert!(
+            layer_transforms().is_none_or(|(sublayer, own)| {
+                sublayer == IDENTITY && (own == IDENTITY || own == half_scale)
+            }),
+            "the page is scaled, never turned"
+        );
 
         let hit_at = |x: f64, y: f64| -> *mut AnyObject {
             unsafe {
@@ -2051,7 +2073,7 @@ mod macos {
             (frame.width, frame.height),
             "the page is back to exactly unscaled"
         );
-        assert!(untransformed_layer());
+        assert!(layer_transforms().is_none_or(|pair| pair == (IDENTITY, IDENTITY)));
         assert!(ptr::eq(hit_at(500., 300.), &*renderer));
 
         drop(attachment);
@@ -3064,6 +3086,52 @@ mod macos {
             assert_eq!(presents(&*window), count, "{step}");
         }
         drop(window);
+        run_main_queue(0.2);
+    }
+
+    fn own_window_presents_native_view_motion_with_the_transaction() {
+        let platform = MacPlatform::new_attached();
+        let handle = WindowHandle::<Blank>::new(WindowId::from(64)).into();
+        let window = platform
+            .open_window(handle, window_params(None))
+            .expect("a GPUI window of its own");
+        let page: Retained<AnyObject> = unsafe { msg_send![class!(NSView), new] };
+        let page_id = NativeViewId::for_test(11);
+        let attachment =
+            unsafe { window.attach_native_view(page_id, NonNull::from(&*page).cast::<c_void>()) }
+                .expect("native views attach to a GPUI window");
+        let presents = |window: &dyn PlatformWindow| {
+            let state = window.debug_state();
+            assert_eq!(state["renderer"]["presents_with_transaction"], false);
+            state["renderer"]["material_change_presents"]
+                .as_u64()
+                .expect("the window counts its material change presents")
+        };
+        let draw_at = |x: Option<f32>| {
+            let mut scene = Scene::default();
+            if let Some(x) = x {
+                scene.insert_primitive(page_view(11, scaled(x, 40., 600. - x, 500.)));
+            }
+            scene.finish();
+            window.draw(&scene);
+        };
+        let before = presents(&*window);
+        let steps: [(&str, Option<f32>, u64); 6] = [
+            ("native view appears", Some(190.), 1),
+            ("stationary native view", Some(190.), 0),
+            ("sidebar slides halfway", Some(100.), 1),
+            ("sidebar closes", Some(9.), 1),
+            ("stationary closed", Some(9.), 0),
+            ("native view hides", None, 1),
+        ];
+        let mut count = before;
+        for (step, x, added) in steps {
+            draw_at(x);
+            count += added;
+            assert_eq!(presents(&*window), count, "{step}");
+        }
+        drop(window);
+        drop(attachment);
         run_main_queue(0.2);
     }
 

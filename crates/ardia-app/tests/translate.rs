@@ -20,6 +20,7 @@ struct Model {
     opened: Mutex<Vec<String>>,
     cancelled: Mutex<Vec<String>>,
     broken: bool,
+    slow: bool,
 }
 
 struct FakeTranslator(Arc<Model>);
@@ -67,8 +68,14 @@ impl Translator for FakeTranslator {
         _owner: &str,
     ) -> Answer<Blocks> {
         let broken = self.0.broken;
+        let slow = self.0.slow;
         let target = target.to_owned();
         Box::pin(async move {
+            if slow {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    ardia_app::translate::PROGRESS_AFTER_MS + 100,
+                ));
+            }
             if broken {
                 return Err("model down".to_owned());
             }
@@ -113,6 +120,10 @@ struct Harness {
 
 impl Harness {
     fn new(broken: bool) -> Self {
+        Self::with(broken, false)
+    }
+
+    fn with(broken: bool, slow: bool) -> Self {
         let store = Arc::new(BrowserStore::in_memory(
             BrowserState::from_session(
                 SessionData::fresh(LoadOptions::default()),
@@ -127,6 +138,7 @@ impl Harness {
         app.start();
         let model = Arc::new(Model {
             broken,
+            slow,
             ..Model::default()
         });
         app.set_translator(Arc::new(FakeTranslator(Arc::clone(&model))));
@@ -276,6 +288,33 @@ fn a_foreign_page_is_detected_translated_and_reverted() {
     assert_eq!(h.page.lock().reverted, 2);
     assert_eq!(h.model.cancelled.lock().len(), 1);
     assert!(h.toasts().iter().any(|t| t == "Translated back to French"));
+}
+
+#[test]
+fn a_finished_translation_takes_its_progress_toast_away() {
+    let h = Harness::with(false, true);
+    let tab = h.open("https://lemonde.fr/");
+    h.loaded(&tab);
+    let shown = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&shown);
+    h.app.store().on_commit(move |state| {
+        let progress = state.window_order.iter().any(|id| {
+            state.window(id.as_str()).is_some_and(|w| {
+                w.chrome
+                    .toasts
+                    .iter()
+                    .any(|t| t.id == ardia_app::translate::PROGRESS_TOAST_ID)
+            })
+        });
+        if progress {
+            *seen.lock() = true;
+        }
+    });
+    h.app.site_answer(tab.clone(), SiteAnswer::Translate);
+    h.pump();
+    assert!(h.app.translate_view(&tab).translated);
+    assert!(*shown.lock(), "a slow model shows the progress toast");
+    assert_eq!(h.toasts(), vec!["Translated to English".to_owned()]);
 }
 
 #[test]

@@ -8,7 +8,71 @@ use super::super::official_update::{PromptReason, UpdateVerdict, update_within};
 use super::super::records::{AutoUpdate, MAX_UPDATE_LINES, write_records};
 use super::{PluginService, State};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Candidate,
+    Listing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Basis {
+    approved: String,
+    source: Source,
+    folder_id: String,
+    hash: String,
+    listed: Option<(String, Option<String>)>,
+}
+
+impl Basis {
+    pub(super) fn of(approved: &str, source: Source, listing: &Listing) -> Option<Self> {
+        Some(Self {
+            approved: approved.to_owned(),
+            source,
+            folder_id: listing.folder_id.clone(),
+            hash: listing.hash.clone()?,
+            listed: (source == Source::Listing)
+                .then(|| (listing.folder_id.clone(), listing.hash.clone())),
+        })
+    }
+
+    pub(super) fn with_listed(mut self, listed: Option<&Listing>) -> Self {
+        self.listed = listed.map(|l| (l.folder_id.clone(), l.hash.clone()));
+        self
+    }
+
+    fn holds(&self, state: &State, name: &str) -> bool {
+        let current = match self.source {
+            Source::Candidate => state.candidates.get(name),
+            Source::Listing => state.listings.get(name),
+        };
+        let same_copy = current.is_some_and(|listing| {
+            listing.official
+                && listing.folder_id == self.folder_id
+                && listing.hash.as_deref() == Some(self.hash.as_str())
+        });
+        let listing_official = state.listings.get(name).is_none_or(|l| l.official);
+        let baseline_same = state
+            .listings
+            .get(name)
+            .map(|l| (l.folder_id.clone(), l.hash.clone()))
+            == self.listed;
+        let record_same = state.records.get(name).is_some_and(|record| {
+            record.enabled && record.approved.as_deref() == Some(self.approved.as_str())
+        });
+        !state.stopped
+            && same_copy
+            && listing_official
+            && baseline_same
+            && record_same
+            && !state.consent.as_ref().is_some_and(|c| c.name == name)
+            && !state.installs.contains_key(name)
+            && !state.update_retries.fetching.contains(name)
+    }
+}
+
 pub const FIRST_RETRY: Duration = Duration::from_secs(10 * 60);
+const FIRST_SAVE_RETRY: Duration = Duration::from_secs(1);
+const SAVE_RETRIES: u32 = 4;
 pub const LAST_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Debug, Default)]
@@ -19,6 +83,16 @@ pub struct UpdateRetries {
     pub waiting_noted: std::collections::HashSet<String>,
     pub auto_noted: std::collections::HashSet<String>,
     pub reconciling: bool,
+    pub reconcile_again: bool,
+    pub unsaved: std::collections::HashMap<String, (String, u32)>,
+    #[cfg(test)]
+    pub passes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static RECONCILE_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub fn prompt_count(reason: PromptReason) -> &'static str {
@@ -126,23 +200,69 @@ impl PluginService {
         let pin = self.folders.pin.clone();
         {
             let mut state = self.state.lock();
-            if state.update_retries.reconciling || state.stopped {
+            if state.stopped {
+                return;
+            }
+            if state.update_retries.reconciling {
+                state.update_retries.reconcile_again = true;
                 return;
             }
             state.update_retries.reconciling = true;
         }
-        for entry in &pin {
-            self.reconcile_one(entry);
+        loop {
+            for entry in &pin {
+                self.reconcile_one(entry);
+            }
+            #[cfg(test)]
+            {
+                self.state.lock().update_retries.passes += 1;
+                RECONCILE_CHECKPOINT.with(|checkpoint| {
+                    if let Some(hook) = checkpoint.borrow_mut().as_mut() {
+                        hook();
+                    }
+                });
+            }
+            let mut state = self.state.lock();
+            if state.update_retries.reconcile_again && !state.stopped {
+                state.update_retries.reconcile_again = false;
+                continue;
+            }
+            state.update_retries.reconcile_again = false;
+            state.update_retries.reconciling = false;
+            break;
         }
-        self.state.lock().update_retries.reconciling = false;
+    }
+
+    fn retry_unsaved(&self, state: &mut State, name: &str, basis: &Basis) {
+        let decision = format!("{}|{}|{}", basis.approved, basis.folder_id, basis.hash);
+        let (decided, attempts) = state
+            .update_retries
+            .unsaved
+            .entry(name.to_owned())
+            .or_insert_with(|| (decision.clone(), 0));
+        if *decided != decision {
+            *decided = decision;
+            *attempts = 0;
+        }
+        if *attempts >= SAVE_RETRIES {
+            log::warn!(
+                "[plugins] stopped retrying {name}'s approval after {attempts} failed saves"
+            );
+            return;
+        }
+        *attempts += 1;
+        let wait = FIRST_SAVE_RETRY.saturating_mul(1u32 << (*attempts - 1).min(16));
+        ardia_telemetry::counts::count("official_approval_saves_retried");
+        self.retry_later(wait);
     }
 
     fn reconcile_one(&self, entry: &PinEntry) {
         let name = entry.name.as_str();
         enum Step {
-            Migrate(Option<Listing>, String),
+            Migrate(Option<Listing>, String, bool, Basis),
+            CheckActiveDrift(Listing, String),
             Promote(Listing, String),
-            Approve(Listing, AutoUpdate),
+            Approve(Listing, AutoUpdate, Basis),
             Waiting(String, PromptReason),
             Fetch,
             Nothing,
@@ -167,21 +287,32 @@ impl PluginService {
                     && listing.hash.as_deref().is_some_and(|hash| hash != approved)
                     && listing.legacy_hash.as_deref() == Some(approved.as_str())
             };
+            let listed = state.listings.get(name);
             let candidate = state
                 .candidates
                 .get(name)
-                .filter(|c| c.read.manifest.is_some() && c.hash.is_some());
-            let active = state
-                .listings
-                .get(name)
-                .filter(|l| l.folder_id == pinned_folder(entry));
+                .filter(|c| c.read.manifest.is_some() && c.hash.is_some())
+                .filter(|c| {
+                    !listed.is_some_and(|l| l.folder_id == c.folder_id && l.hash == c.hash)
+                });
+            let active = listed.filter(|l| l.folder_id == pinned_folder(entry));
+            let migrate = |listing: &Listing, source: Source, keep: bool, follow_up: bool| {
+                Basis::of(&approved, source, listing).map(|basis| {
+                    let basis = basis.with_listed(listed);
+                    Step::Migrate(
+                        keep.then(|| listing.clone()),
+                        basis.hash.clone(),
+                        follow_up,
+                        basis,
+                    )
+                })
+            };
             if let Some(candidate) = candidate.filter(|c| migrated(c)) {
-                Step::Migrate(
-                    Some(candidate.clone()),
-                    candidate.hash.clone().unwrap_or_default(),
-                )
+                migrate(candidate, Source::Candidate, true, false).unwrap_or(Step::Nothing)
             } else if let Some(active) = active.filter(|l| candidate.is_none() && migrated(l)) {
-                Step::Migrate(None, active.hash.clone().unwrap_or_default())
+                migrate(active, Source::Listing, false, false).unwrap_or(Step::Nothing)
+            } else if let Some(current) = listed.filter(|l| migrated(l)) {
+                migrate(current, Source::Listing, false, true).unwrap_or(Step::Nothing)
             } else {
                 match candidate {
                     Some(candidate) => {
@@ -201,47 +332,72 @@ impl PluginService {
                             Step::Nothing
                         } else {
                             match update_verdict(&state, entry, candidate) {
-                                Some(UpdateVerdict::Within { added, runtime }) => Step::Approve(
-                                    candidate.clone(),
-                                    AutoUpdate {
-                                        from: state
-                                            .listings
-                                            .get(name)
-                                            .and_then(|l| l.read.manifest.as_ref())
-                                            .and_then(|m| m.version.clone()),
-                                        to: candidate
-                                            .read
-                                            .manifest
-                                            .as_ref()
-                                            .and_then(|m| m.version.clone()),
-                                        added: added.into_iter().take(MAX_UPDATE_LINES).collect(),
-                                        runtime,
-                                    },
-                                ),
+                                Some(UpdateVerdict::Within { added, runtime }) => {
+                                    let Some(basis) =
+                                        Basis::of(&approved, Source::Candidate, candidate).map(
+                                            |basis| basis.with_listed(state.listings.get(name)),
+                                        )
+                                    else {
+                                        return;
+                                    };
+                                    Step::Approve(
+                                        candidate.clone(),
+                                        AutoUpdate {
+                                            from: state
+                                                .listings
+                                                .get(name)
+                                                .and_then(|l| l.read.manifest.as_ref())
+                                                .and_then(|m| m.version.clone()),
+                                            to: candidate
+                                                .read
+                                                .manifest
+                                                .as_ref()
+                                                .and_then(|m| m.version.clone()),
+                                            added: added
+                                                .into_iter()
+                                                .take(MAX_UPDATE_LINES)
+                                                .collect(),
+                                            runtime,
+                                        },
+                                        basis,
+                                    )
+                                }
                                 Some(UpdateVerdict::Prompt(reason)) => Step::Waiting(hash, reason),
                                 None => Step::Waiting(hash, PromptReason::Baseline),
                             }
                         }
                     }
                     None => {
-                        let backoff = state.update_retries.fetch.get(name);
-                        if needs_fetch(&state, entry)
-                            && backoff.is_none_or(|(at, _)| Instant::now() >= *at)
-                        {
-                            Step::Fetch
+                        if let Some(active) = active.filter(|l| {
+                            l.official
+                                && l.read.manifest.is_some()
+                                && l.read.problems.is_empty()
+                                && l.hash.as_deref().is_some_and(|h| {
+                                    h != approved && record.previous.as_deref() != Some(h)
+                                })
+                                && !state.consent.as_ref().is_some_and(|c| c.name == name)
+                        }) {
+                            Step::CheckActiveDrift(active.clone(), approved)
                         } else {
-                            Step::Nothing
+                            let backoff = state.update_retries.fetch.get(name);
+                            if needs_fetch(&state, entry)
+                                && backoff.is_none_or(|(at, _)| Instant::now() >= *at)
+                            {
+                                Step::Fetch
+                            } else {
+                                Step::Nothing
+                            }
                         }
                     }
                 }
             }
         };
         match step {
-            Step::Migrate(candidate, hash) => {
-                ardia_telemetry::counts::count("official_migrations_kept");
-                if !self.adopt_exact_approval(name, &hash) {
+            Step::Migrate(candidate, hash, follow_up, basis) => {
+                if !self.adopt_exact_approval(name, &hash, &basis) {
                     return;
                 }
+                ardia_telemetry::counts::count("official_migrations_kept");
                 match candidate {
                     Some(candidate) => self.promote_update(&candidate, &hash),
                     None => {
@@ -255,12 +411,18 @@ impl PluginService {
                         }
                         self.reconcile_programs();
                         self.env.notify();
+                        if follow_up {
+                            self.reconcile_one(entry);
+                        }
                     }
                 }
             }
+            Step::CheckActiveDrift(active, approved) => {
+                self.reconcile_active_drift(entry, &active, &approved);
+            }
             Step::Promote(candidate, hash) => self.promote_update(&candidate, &hash),
-            Step::Approve(candidate, updated) => {
-                if self.approve_update(name, &candidate, updated)
+            Step::Approve(candidate, updated, basis) => {
+                if self.approve_update(name, &candidate, updated, &basis)
                     && let Some(hash) = candidate.hash.clone()
                 {
                     self.promote_update(&candidate, &hash);
@@ -278,8 +440,114 @@ impl PluginService {
         }
     }
 
-    fn adopt_exact_approval(&self, name: &str, hash: &str) -> bool {
+    fn reconcile_active_drift(&self, entry: &PinEntry, active: &Listing, approved: &str) {
+        let name = entry.name.as_str();
+        let Some(next) = active
+            .read
+            .manifest
+            .as_ref()
+            .filter(|m| m.official && m.name == name)
+        else {
+            return;
+        };
+        let Some(active_hash) = active.hash.as_deref() else {
+            return;
+        };
+        let Some(basis) = Basis::of(approved, Source::Listing, active) else {
+            return;
+        };
+        let exclude = official::sha_of_folder_id(&active.folder_id);
+        let Some(baseline) = self.folders.trusted_baseline(entry, approved, exclude) else {
+            return;
+        };
+        let Some(before) = baseline
+            .read
+            .manifest
+            .as_ref()
+            .filter(|m| m.official && m.name == name)
+        else {
+            return;
+        };
+        match update_within(before, next, entry.example.as_deref()) {
+            UpdateVerdict::Within { added, runtime } => {
+                let updated = AutoUpdate {
+                    from: before.version.clone(),
+                    to: next.version.clone(),
+                    added: added.into_iter().take(MAX_UPDATE_LINES).collect(),
+                    runtime,
+                };
+                if !self.approve_update(name, active, updated, &basis) {
+                    return;
+                }
+                self.note_auto_update(name, active_hash);
+                let eager = self
+                    .state
+                    .lock()
+                    .active(name)
+                    .is_some_and(super::super::manifest::PluginManifest::runs_eagerly);
+                if eager {
+                    self.supervise(name);
+                }
+                self.reconcile_programs();
+                self.env.notify();
+            }
+            UpdateVerdict::Prompt(reason) => {
+                let first = self
+                    .state
+                    .lock()
+                    .update_retries
+                    .waiting_noted
+                    .insert(active_hash.to_owned());
+                if first {
+                    ardia_telemetry::counts::count("official_updates_waiting");
+                    ardia_telemetry::counts::count(prompt_count(reason));
+                }
+                self.hold_for_review(entry, active, &baseline, &basis);
+            }
+        }
+    }
+
+    fn hold_for_review(
+        &self,
+        entry: &PinEntry,
+        active: &Listing,
+        baseline: &Listing,
+        basis: &Basis,
+    ) {
+        let name = entry.name.as_str();
+        let (Some(baseline_sha), Some(held_sha)) = (
+            official::sha_of_folder_id(&baseline.folder_id),
+            official::sha_of_folder_id(&active.folder_id),
+        ) else {
+            return;
+        };
+        if !basis.holds(&self.state.lock(), name) {
+            return;
+        }
+        if !self.official_store().activate(name, baseline_sha) {
+            log::warn!("[plugins] {name}'s approved copy couldn't be switched back to");
+            return;
+        }
+        let held = self.folders.candidate_listing(entry, held_sha);
+        {
+            let mut state = self.state.lock();
+            if held.read.manifest.is_some()
+                && held.hash.is_some()
+                && !state.installs.contains_key(name)
+            {
+                state.candidates.insert(name.to_owned(), held);
+            }
+        }
+        ardia_telemetry::counts::count("official_updates_held_for_review");
+        self.rescan();
+    }
+
+    fn adopt_exact_approval(&self, name: &str, hash: &str, basis: &Basis) -> bool {
         let mut state = self.state.lock();
+        if basis.hash != hash || !basis.holds(&state, name) {
+            ardia_telemetry::counts::count("official_approvals_superseded");
+            return false;
+        }
         let Some(record) = state.records.get_mut(name) else {
             return false;
         };
@@ -295,16 +563,28 @@ impl PluginService {
         if let Err(error) = write_records(&self.folders.data_dir, &state.records) {
             log::warn!("[plugins] couldn't save plugins.json: {error}");
             state.records.insert(name.to_owned(), before);
+            self.retry_unsaved(&mut state, name, basis);
             return false;
         }
+        state.update_retries.unsaved.remove(name);
         true
     }
 
-    fn approve_update(&self, name: &str, candidate: &Listing, updated: AutoUpdate) -> bool {
+    pub(super) fn approve_update(
+        &self,
+        name: &str,
+        candidate: &Listing,
+        updated: AutoUpdate,
+        basis: &Basis,
+    ) -> bool {
         let mut state = self.state.lock();
         let Some(hash) = candidate.hash.clone() else {
             return false;
         };
+        if basis.hash != hash || !basis.holds(&state, name) {
+            ardia_telemetry::counts::count("official_approvals_superseded");
+            return false;
+        }
         let Some(record) = state.records.get_mut(name) else {
             return false;
         };
@@ -321,8 +601,10 @@ impl PluginService {
         if let Err(error) = write_records(&self.folders.data_dir, &state.records) {
             log::warn!("[plugins] couldn't save plugins.json: {error}");
             state.records.insert(name.to_owned(), before);
+            self.retry_unsaved(&mut state, name, basis);
             return false;
         }
+        state.update_retries.unsaved.remove(name);
         true
     }
 
@@ -456,7 +738,7 @@ impl PluginService {
         }
     }
 
-    fn retry_later(&self, wait: Duration) {
+    pub(super) fn retry_later(&self, wait: Duration) {
         let me = self.me.clone();
         let carried = crate::counted::carried();
         let _ = std::thread::Builder::new()

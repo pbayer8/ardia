@@ -2,9 +2,17 @@ package com.ardia.design
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.ardia.research.ResearchAddressPolicy
+import com.ardia.research.ResearchDns
+import com.ardia.research.ResearchFetch
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import javax.net.SocketFactory
+import kotlinx.coroutines.CancellationException
+import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
+import okhttp3.Response
 
 enum class FaviconTone {
     Opaque,
@@ -49,41 +57,47 @@ enum class FaviconTone {
     }
 }
 
-fun interface FaviconFetcher {
-    fun fetch(url: String): ByteArray?
-}
+class HttpFaviconFetcher(
+    private val userAgent: String = DEFAULT_USER_AGENT,
+    names: Dns = Dns.SYSTEM,
+    sockets: SocketFactory? = null,
+) {
+    private val publicWeb = ResearchFetch(ResearchDns(names), sockets)
 
-class HttpFaviconFetcher(private val userAgent: String = DEFAULT_USER_AGENT) : FaviconFetcher {
-    override fun fetch(url: String): ByteArray? {
-        val connection = runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull() ?: return null
+    suspend fun fetch(url: String): ByteArray? {
+        val icon = runCatching { url.toHttpUrlOrNull() }.getOrNull() ?: return null
+        val request = runCatching { Request.Builder().url(icon).header("User-Agent", userAgent).header("Accept", "image/*").build() }.getOrNull() ?: return null
         return try {
-            connection.connectTimeout = TIMEOUT_MILLIS
-            connection.readTimeout = TIMEOUT_MILLIS
-            connection.instanceFollowRedirects = true
-            connection.useCaches = true
-            connection.setRequestProperty("User-Agent", userAgent)
-            connection.setRequestProperty("Accept", "image/*")
-            if (connection.responseCode !in 200..299) return null
-            connection.inputStream.use { input ->
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    output.write(buffer, 0, read)
-                    if (output.size() > MAX_BYTES) return null
-                }
-                output.toByteArray()
-            }
+            publicWeb.exchange(request, TIMEOUT_MILLIS, ::isPublicWeb, ::bytes)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
-        } finally {
-            connection.disconnect()
+        }
+    }
+
+    private fun isPublicWeb(url: HttpUrl): Boolean =
+        (url.scheme == "http" || url.scheme == "https") && url.username.isEmpty() && url.password.isEmpty() && ResearchAddressPolicy.allowsHost(url.host)
+
+    private fun bytes(response: Response): ByteArray? {
+        if (!response.isSuccessful) return null
+        val body = response.body ?: return null
+        if (body.contentLength() > MAX_BYTES) return null
+        return body.byteStream().use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                output.write(buffer, 0, read)
+                if (output.size() > MAX_BYTES) return null
+            }
+            output.toByteArray()
         }
     }
 
     companion object {
-        const val TIMEOUT_MILLIS = 8_000
+        const val TIMEOUT_MILLIS = 8_000L
         const val MAX_BYTES = 1_048_576
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Mobile Safari/537.36"
@@ -98,7 +112,7 @@ object FaviconPixels {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth < MINIMUM_SIDE || bounds.outHeight <= 0) return null
         var sample = 1
-        while (bounds.outWidth / (sample * 2) >= preparedSide && bounds.outHeight / (sample * 2) >= preparedSide) sample *= 2
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= preparedSide) sample *= 2
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
         val longest = maxOf(decoded.width, decoded.height)
         if (longest <= preparedSide) return decoded

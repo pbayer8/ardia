@@ -7,8 +7,12 @@ import android.net.Uri
 open class AndroidSyncFolderAccess(
     protected val resolver: ContentResolver,
     protected val timeoutMs: Long = ResolverDocumentTree.DEFAULT_TIMEOUT_MS,
+    private val app: android.content.Context? = null,
 ) : LocalFolderAccess() {
+    private val drive get() = app?.let(GoogleDriveAuthorization::forApp)
+
     override fun open(pick: SyncFolderPick): SyncFolderGrant? {
+        if (pick is SyncFolderPick.Drive) return resolve(SyncFolderLocation.Drive(pick.account))
         val tree = (pick as? SyncFolderPick.Tree)?.let { tree(it.treeUri) } ?: return super.open(pick)
         return try {
             val subfolder = DocumentTreeStorage.locate(tree)
@@ -21,6 +25,10 @@ open class AndroidSyncFolderAccess(
     }
 
     override fun resolve(location: SyncFolderLocation): SyncFolderGrant? {
+        if (location is SyncFolderLocation.Drive) {
+            if (!GoogleDriveAuthorization.configured || !GoogleDriveClient.validId(location.account)) return null
+            return drive?.storage(location.account)?.let { SyncFolderGrant(it, location) }
+        }
         if (location !is SyncFolderLocation.Tree) return super.resolve(location)
         val tree = tree(location.treeUri) ?: return null
         if (!tree.hasPersistedAccess()) return null
@@ -28,11 +36,13 @@ open class AndroidSyncFolderAccess(
     }
 
     override fun hasAccess(location: SyncFolderLocation): Boolean {
+        if (location is SyncFolderLocation.Drive) return drive?.hasAccess(location.account) == true
         if (location !is SyncFolderLocation.Tree) return super.hasAccess(location)
         return tree(location.treeUri)?.hasPersistedAccess() == true
     }
 
     override fun keep(location: SyncFolderLocation): Boolean {
+        if (location is SyncFolderLocation.Drive) return hasAccess(location)
         if (location !is SyncFolderLocation.Tree) return super.keep(location)
         return try {
             resolver.takePersistableUriPermission(Uri.parse(location.treeUri), READ_AND_WRITE)
@@ -43,6 +53,10 @@ open class AndroidSyncFolderAccess(
     }
 
     override fun release(location: SyncFolderLocation, keeping: SyncFolderLocation?) {
+        if (location is SyncFolderLocation.Drive) {
+            if ((keeping as? SyncFolderLocation.Drive)?.account != location.account) drive?.disconnect(location.account)
+            return
+        }
         if (location !is SyncFolderLocation.Tree) return
         if ((keeping as? SyncFolderLocation.Tree)?.treeUri == location.treeUri) return
         try {

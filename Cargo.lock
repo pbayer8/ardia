@@ -286,6 +286,7 @@ dependencies = [
  "anyhow",
  "ardia-engine",
  "ardia-import-core",
+ "ardia-plugin-jail",
  "ardia-profile",
  "ardia-state",
  "ardia-telemetry",
@@ -308,6 +309,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "image",
+ "jiff",
  "libc",
  "libsqlite3-sys",
  "log",
@@ -331,13 +333,13 @@ dependencies = [
  "raw-window-handle",
  "regex",
  "reqwest_client",
- "resvg",
  "security-framework",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "unicode-script",
  "url",
@@ -412,6 +414,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ardia-plugin-jail"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -512,11 +521,13 @@ dependencies = [
  "log",
  "objc2-core-foundation",
  "parking_lot",
+ "resvg",
  "serde",
  "serde_json",
  "smallvec",
  "unicode-normalization",
  "unicode-segmentation",
+ "usvg",
 ]
 
 [[package]]

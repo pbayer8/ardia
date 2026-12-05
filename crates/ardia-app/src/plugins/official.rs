@@ -988,11 +988,25 @@ pub fn tree_payload_digest(root: &Path) -> Option<String> {
     Some(digest_lines(lines))
 }
 
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(unix)]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn walk_tree(root: &Path, visit: &mut dyn FnMut(&Path, &std::fs::Metadata) -> bool) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return false;
     };
-    if meta.is_dir() {
+    if meta.is_dir() && !is_reparse(&meta) {
         let Ok(entries) = std::fs::read_dir(root) else {
             return false;
         };
@@ -1010,7 +1024,7 @@ fn walk_tree(root: &Path, visit: &mut dyn FnMut(&Path, &std::fs::Metadata) -> bo
 
 pub fn seal(root: &Path) -> bool {
     walk_tree(root, &mut |path, meta| {
-        if meta.file_type().is_symlink() {
+        if is_reparse(meta) {
             return false;
         }
         let mode = mode_of(meta) & 0o777;
@@ -1025,7 +1039,7 @@ pub fn seal(root: &Path) -> bool {
 
 pub fn is_sealed(root: &Path) -> bool {
     walk_tree(root, &mut |_, meta| {
-        !meta.file_type().is_symlink() && mode_of(meta) & 0o222 == 0
+        !is_reparse(meta) && mode_of(meta) & 0o222 == 0
     })
 }
 
@@ -1033,6 +1047,9 @@ fn unseal(root: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return;
     };
+    if is_reparse(&meta) {
+        return;
+    }
     if meta.is_dir() {
         let _ = set_mode(root, 0o700);
         if let Ok(entries) = std::fs::read_dir(root) {
@@ -1046,10 +1063,20 @@ fn unseal(root: &Path) {
 }
 
 fn remove_sealed_file(path: &Path) -> std::io::Result<()> {
-    if cfg!(windows) {
-        let _ = set_mode(path, 0o600);
+    #[cfg(windows)]
+    {
+        let Some((parent, name)) = path
+            .parent()
+            .zip(path.file_name().and_then(|name| name.to_str()))
+        else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        Folder::open_read_only(parent)?.delete_sealed(name)
     }
-    std::fs::remove_file(path)
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(path)
+    }
 }
 
 pub fn discard(path: &Path) {
@@ -1071,7 +1098,7 @@ pub fn discard(path: &Path) {
 }
 
 fn is_real_folder(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_reparse(&m))
 }
 
 fn real_folder(path: &Path) -> Option<PathBuf> {
@@ -1278,7 +1305,7 @@ struct WalkedCopy {
     lines: Vec<(String, String)>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn folder_beneath(root: &Folder, relative: &str) -> Result<Folder, CopyProblem> {
     let mut parts = relative.split('/');
     let first = parts.next().ok_or(CopyProblem::Changed)?;
@@ -1313,15 +1340,39 @@ fn hash_at(folder: &Folder, name: &str, seen: &libc::stat) -> Result<String, Cop
     Ok(hex(&hasher.finalize()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl VerifiedCopy {
     pub fn checked_root(&self) -> Result<PathBuf, CopyProblem> {
-        match self.folder {}
+        self.folder
+            .path()
+            .map(super::process::strip_verbatim_path)
+            .map_err(|_| CopyProblem::Unreadable)
     }
 
     pub fn checked_file(&self, relative: &str) -> Result<PathBuf, CopyProblem> {
-        let _ = relative;
-        match self.folder {}
+        let expected = self.pinned.file(relative).ok_or(CopyProblem::Changed)?;
+        let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        let inner = (!parent.is_empty())
+            .then(|| folder_beneath(&self.folder, parent))
+            .transpose()?;
+        let folder = inner.as_ref().unwrap_or(&self.folder);
+        let mut file = folder
+            .open_regular(name)
+            .map_err(|_| CopyProblem::Changed)?;
+        let before = file.metadata().map_err(|_| CopyProblem::Unreadable)?;
+        let mut hashed = PinnedHasher::new(std::io::sink(), expected);
+        std::io::copy(&mut file, &mut hashed).map_err(|_| CopyProblem::Unreadable)?;
+        let after = file.metadata().map_err(|_| CopyProblem::Unreadable)?;
+        if !hashed.matched() || meta_stamp(&before) != meta_stamp(&after) {
+            return Err(CopyProblem::Changed);
+        }
+        let path = super::beneath::file_path(&file)
+            .map(super::process::strip_verbatim_path)
+            .map_err(|_| CopyProblem::Unreadable)?;
+        if path != self.checked_root()?.join(relative.replace('/', "\\")) {
+            return Err(CopyProblem::Changed);
+        }
+        Ok(path)
     }
 }
 
@@ -1344,10 +1395,84 @@ fn meta_stamp(meta: &std::fs::Metadata) -> [u64; 8] {
     ]
 }
 
-#[cfg(not(unix))]
-fn walk_copy(root: &Folder, limits: &Limits, hash: bool) -> Result<WalkedCopy, CopyProblem> {
-    let _ = (limits, hash);
-    match *root {}
+#[cfg(windows)]
+fn walk_copy(
+    root: &Folder,
+    limits: &Limits,
+    pinned: Option<&Pinned>,
+) -> Result<WalkedCopy, CopyProblem> {
+    let mut walked = WalkedCopy::default();
+    let mut pending = vec![String::new()];
+    while let Some(relative) = pending.pop() {
+        let inner = (!relative.is_empty())
+            .then(|| folder_beneath(root, &relative))
+            .transpose()?;
+        let folder = inner.as_ref().unwrap_or(root);
+        let (volume, id) = folder.identity().map_err(|_| CopyProblem::Unreadable)?;
+        walked.stamp.push((
+            relative.clone(),
+            [volume, id as u64, (id >> 64) as u64, 0, 0, 0, 0, 0],
+        ));
+        let names = folder.all_names().map_err(|_| CopyProblem::Unreadable)?;
+        for name in names {
+            let child = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            if walked.stamp.len() + pending.len() > limits.entries
+                || child.split('/').count() >= limits.depth
+            {
+                return Err(CopyProblem::Changed);
+            }
+            let meta = folder
+                .metadata_at(&name)
+                .map_err(|_| CopyProblem::Unreadable)?
+                .ok_or(CopyProblem::Changed)?;
+            if meta.is_dir() {
+                pending.push(child.clone());
+                walked.lines.push((child.clone(), format!("d {child}\n")));
+                continue;
+            }
+            if !meta.is_file() || !meta.permissions().readonly() {
+                return Err(CopyProblem::Changed);
+            }
+            let mut file = folder
+                .open_regular(&name)
+                .map_err(|_| CopyProblem::Changed)?;
+            let before = file.metadata().map_err(|_| CopyProblem::Unreadable)?;
+            let mut stamp = meta_stamp(&before);
+            let (volume, id) =
+                super::beneath::file_identity(&file).map_err(|_| CopyProblem::Unreadable)?;
+            stamp[0] = volume;
+            stamp[1] = id as u64;
+            stamp[5] = (id >> 64) as u64;
+            walked.stamp.push((child.clone(), stamp));
+            if let Some(pinned) = pinned {
+                let known = pinned.file(&child).ok_or(CopyProblem::Changed)?;
+                let mut hashed = PinnedHasher::new(std::io::sink(), known);
+                std::io::copy(
+                    &mut (&mut file).take(limits.expanded.saturating_add(1)),
+                    &mut hashed,
+                )
+                .map_err(|_| CopyProblem::Unreadable)?;
+                if meta_stamp(&before)
+                    != meta_stamp(&file.metadata().map_err(|_| CopyProblem::Unreadable)?)
+                {
+                    return Err(CopyProblem::Changed);
+                }
+                if !hashed.matched() {
+                    return Err(CopyProblem::Changed);
+                }
+                let mode = if known.executable { "755" } else { "644" };
+                walked.lines.push((
+                    child.clone(),
+                    format!("f {mode} {} {child}\n", known.digest),
+                ));
+            }
+        }
+    }
+    Ok(walked)
 }
 
 #[cfg(unix)]
@@ -1520,17 +1645,23 @@ impl Store {
         let archive = self.archive_path(name, sha);
         let archive_meta = std::fs::symlink_metadata(&archive)
             .ok()
-            .filter(std::fs::Metadata::is_file)
+            .filter(|meta| meta.is_file() && !is_reparse(meta))
             .ok_or(CopyProblem::Gone)?;
         let folder = Folder::open(&path).map_err(|_| CopyProblem::Gone)?;
         let identity = folder.id().map_err(|_| CopyProblem::Unreadable)?;
+        #[cfg(unix)]
         let mut stamp = walk_copy(&folder, &self.limits, false)?.stamp;
+        #[cfg(windows)]
+        let mut stamp = walk_copy(&folder, &self.limits, None)?.stamp;
         stamp.push((ARCHIVE_STAMP.to_owned(), meta_stamp(&archive_meta)));
+        #[cfg(unix)]
         let known = VERIFIED_STAMPS
             .lock()
             .get(&path)
             .filter(|known| check == Check::Stamp && known.stamp.as_ref() == Some(&stamp))
             .and_then(|known| known.pinned.clone());
+        #[cfg(windows)]
+        let known: Option<Arc<Pinned>> = None;
         let verified = match known {
             Some(pinned) => Ok(pinned),
             None => self.matches_archive(name, sha, &folder, check != Check::Tree),
@@ -1593,7 +1724,7 @@ impl Store {
         }
         std::fs::symlink_metadata(self.archive_path(name, sha))
             .ok()
-            .filter(std::fs::Metadata::is_file)
+            .filter(|meta| meta.is_file() && !is_reparse(meta))
             .ok_or(CopyProblem::Gone)?;
         let path = self.copy_path(name, sha);
         let folder = Folder::open(&path).map_err(|_| CopyProblem::Gone)?;
@@ -1613,7 +1744,10 @@ impl Store {
         recheck: bool,
     ) -> Result<Arc<Pinned>, CopyProblem> {
         let pinned = self.pinned(name, sha, recheck)?;
+        #[cfg(unix)]
         let found = digest_lines(walk_copy(folder, &self.limits, true)?.lines);
+        #[cfg(windows)]
+        let found = digest_lines(walk_copy(folder, &self.limits, Some(&pinned))?.lines);
         if found == pinned.payload {
             Ok(pinned)
         } else {
@@ -1621,10 +1755,21 @@ impl Store {
         }
     }
 
+    #[cfg(unix)]
     pub fn active_sha(&self, name: &str) -> Option<String> {
         let target = std::fs::read_link(self.plugin_folder(name).join(ACTIVE)).ok()?;
         let sha = target.to_str()?.to_owned();
         is_sha(&sha).then_some(sha)
+    }
+
+    #[cfg(windows)]
+    pub fn active_sha(&self, name: &str) -> Option<String> {
+        if !is_name(name) {
+            return None;
+        }
+        let folder = Folder::open(&self.plugin_folder(name)).ok()?;
+        let text = String::from_utf8(folder.read_bounded(ACTIVE, 64).ok()??).ok()?;
+        is_sha(&text).then_some(text)
     }
 
     pub fn publish(
@@ -1635,13 +1780,6 @@ impl Store {
         sha: &str,
     ) -> Result<PathBuf, FetchFailure> {
         let refused = |cause: FetchCause, reason: String| failed(FetchCode::Failed, cause, reason);
-        if cfg!(windows) {
-            discard(staged);
-            return Err(refused(
-                FetchCause::Other,
-                "official plugins need Ardia on macOS or Linux for now".into(),
-            ));
-        }
         let Some(_held) = self.lock(name) else {
             discard(staged);
             return Err(refused(
@@ -1730,6 +1868,7 @@ impl Store {
         std::fs::symlink_metadata(&folder).is_err()
     }
 
+    #[cfg(unix)]
     pub fn activate(&self, name: &str, sha: &str) -> bool {
         let Some(_held) = self.lock(name) else {
             return false;
@@ -1743,10 +1882,7 @@ impl Store {
             return false;
         }
         let temporary = folder.join(format!(".{ACTIVE}.{}", random_suffix()));
-        #[cfg(unix)]
         let linked = std::os::unix::fs::symlink(sha, &temporary);
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(sha, &temporary);
         if linked.is_err() {
             return false;
         }
@@ -1755,6 +1891,16 @@ impl Store {
             return false;
         }
         true
+    }
+    #[cfg(windows)]
+    pub fn activate(&self, name: &str, sha: &str) -> bool {
+        let Some(_held) = self.lock(name) else {
+            return false;
+        };
+        self.copy(name, sha).is_some()
+            && Folder::open(&self.plugin_folder(name))
+                .and_then(|dir| dir.replace(ACTIVE, sha.as_bytes()))
+                .is_ok()
     }
 }
 
@@ -1784,13 +1930,6 @@ pub fn fetch(
     cancel: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Fetched, FetchFailure> {
-    if cfg!(windows) {
-        return Err(failed(
-            FetchCode::Unsupported,
-            FetchCause::Other,
-            "official plugins need Ardia on macOS or Linux for now".to_owned(),
-        ));
-    }
     let (Some(url), Some(file)) = (entry.url.as_deref(), entry.file.as_deref()) else {
         return Err(failed(
             FetchCode::Unsupported,

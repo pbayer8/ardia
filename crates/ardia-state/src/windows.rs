@@ -118,6 +118,30 @@ pub struct Toast {
 }
 
 pub const MAX_TOASTS: usize = 3;
+pub const NEW_TAB_TOAST_ACTION: &str = "showNewTab:";
+pub const UNDO_CLEAR_TOAST_ACTION: &str = "undoClearTabs";
+
+impl Toast {
+    pub fn is_twin_of(&self, other: &Toast) -> bool {
+        if self.undoes_the_last_clear() && other.undoes_the_last_clear() {
+            return true;
+        }
+        self.kind == other.kind
+            && self.message == other.message
+            && self.icon == other.icon
+            && (self.action == other.action || (self.opens_a_tab() && other.opens_a_tab()))
+    }
+
+    fn undoes_the_last_clear(&self) -> bool {
+        self.kind == ToastKind::Undo && self.action.as_deref() == Some(UNDO_CLEAR_TOAST_ACTION)
+    }
+
+    fn opens_a_tab(&self) -> bool {
+        self.action
+            .as_deref()
+            .is_some_and(|action| action.starts_with(NEW_TAB_TOAST_ACTION))
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WindowChrome {
@@ -194,15 +218,43 @@ pub struct BrowserWindow {
         deserialize_with = "json::lenient"
     )]
     pub opens_behind: Option<WindowId>,
+    #[serde(
+        default,
+        skip_serializing_if = "IndexMap::is_empty",
+        deserialize_with = "json::lenient"
+    )]
+    pub profiles_left_at: IndexMap<ProfileId, Millis>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "json::lenient"
+    )]
+    pub emptied_profiles: Vec<EmptiedProfile>,
     #[serde(skip)]
     pub chrome: WindowChrome,
     #[serde(flatten)]
     pub extra: Fields,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptiedProfile {
+    pub profile_id: ProfileId,
+    pub window_id: WindowId,
+}
+
 pub const LEGACY_WINDOW_KEYS: [&str; 3] = ["incognito", "sidebarOpen", "chromeWindow"];
 
 impl BrowserWindow {
+    pub fn lists_closed_from(&self, profile: &ProfileId, closed_in: Option<&WindowId>) -> bool {
+        *profile == self.profile_id
+            || closed_in.is_some_and(|closed_in| {
+                self.emptied_profiles
+                    .iter()
+                    .any(|e| e.profile_id == *profile && e.window_id == *closed_in)
+            })
+    }
+
     pub fn new(id: WindowId, kind: WindowKind, profile_id: ProfileId, now: Millis) -> Self {
         BrowserWindow {
             id,
@@ -219,6 +271,8 @@ impl BrowserWindow {
             display: None,
             created_at: now,
             opens_behind: None,
+            profiles_left_at: IndexMap::new(),
+            emptied_profiles: Vec::new(),
             chrome: WindowChrome::default(),
             extra: Fields::new(),
         }
@@ -246,6 +300,19 @@ impl BrowserWindow {
     }
 
     pub fn push_toast(&mut self, toast: Toast) {
+        if let Some(shown) = self
+            .chrome
+            .toasts
+            .iter_mut()
+            .find(|shown| shown.id == toast.id)
+        {
+            *shown = Toast {
+                created_at: shown.created_at,
+                ..toast
+            };
+            return;
+        }
+        self.chrome.toasts.retain(|shown| !shown.is_twin_of(&toast));
         self.chrome.toasts.push_back(toast);
         while self.chrome.toasts.len() > MAX_TOASTS {
             self.chrome.toasts.pop_front();
@@ -323,5 +390,125 @@ mod tests {
         );
         assert!(WindowKind::Main.is_saved() && !WindowKind::LittleArdia.is_saved());
         assert_eq!(WindowKind::Incognito.key(), "private");
+    }
+
+    #[test]
+    fn a_toast_like_one_already_shown_replaces_it_at_the_end() {
+        let mut w = BrowserWindow::new(
+            WindowId::new("w"),
+            WindowKind::Main,
+            ProfileId::default_profile(),
+            0,
+        );
+        let toast = |id: u64, message: &str, action: Option<&str>| Toast {
+            id,
+            kind: ToastKind::Info,
+            message: message.into(),
+            action: action.map(str::to_owned),
+            icon: Some("checkmark.circle.fill".into()),
+            created_at: id as i64,
+            expires_at: Some(id as i64 + 2_600),
+        };
+        w.push_toast(toast(1, "Copied Current URL", None));
+        w.push_toast(toast(2, "New Tab Created", Some("showNewTab:a")));
+        w.push_toast(toast(3, "Copied Current URL", None));
+        assert_eq!(
+            w.chrome.toasts.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2, 3],
+            "copying again leaves one Copied toast, the newest, with a fresh timer"
+        );
+        w.push_toast(toast(4, "New Tab Created", Some("showNewTab:b")));
+        assert_eq!(
+            w.chrome
+                .toasts
+                .iter()
+                .map(|t| (t.id, t.action.clone()))
+                .collect::<Vec<_>>(),
+            vec![(3, None), (4, Some("showNewTab:b".into()))],
+            "a second tab opened behind points the one New Tab toast at the newer tab"
+        );
+        w.push_toast(toast(5, "Copied 2 Links", None));
+        assert_eq!(w.chrome.toasts.len(), 3);
+        w.push_toast(toast(6, "Tidied 4 tabs", Some("undoTidy:a")));
+        w.push_toast(toast(7, "Tidied 4 tabs", Some("undoTidy:b")));
+        assert_eq!(
+            w.chrome.toasts.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![5, 6, 7],
+            "two undos of different tidies both stay, so the older one can still be undone"
+        );
+    }
+
+    #[test]
+    fn a_newer_undo_clear_toast_replaces_the_older_whatever_it_says() {
+        let mut w = BrowserWindow::new(
+            WindowId::new("w"),
+            WindowKind::Main,
+            ProfileId::default_profile(),
+            0,
+        );
+        let toast = |id: u64, message: &str, icon: Option<&str>| Toast {
+            id,
+            kind: ToastKind::Undo,
+            message: message.into(),
+            action: Some(UNDO_CLEAR_TOAST_ACTION.into()),
+            icon: icon.map(str::to_owned),
+            created_at: id as i64,
+            expires_at: Some(id as i64 + 4_000),
+        };
+        w.push_toast(toast(1, "Cleared 2 Tabs", None));
+        w.push_toast(toast(2, "Cleared 1 Tab", None));
+        assert_eq!(
+            w.chrome.toasts.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2],
+            "Undo restores only the latest batch, so only the latest clear keeps an Undo"
+        );
+        w.push_toast(toast(3, "Removed Pin", Some("pin.slash")));
+        w.push_toast(toast(
+            4,
+            "Closed 2 Duplicate Tabs",
+            Some("square.on.square"),
+        ));
+        assert_eq!(
+            w.chrome.toasts.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![4]
+        );
+    }
+
+    #[test]
+    fn a_toast_pushed_again_under_its_id_updates_where_it_is() {
+        let mut w = BrowserWindow::new(
+            WindowId::new("w"),
+            WindowKind::Main,
+            ProfileId::default_profile(),
+            0,
+        );
+        let toast = |id: u64, message: &str, at: i64| Toast {
+            id,
+            kind: ToastKind::Info,
+            message: message.into(),
+            action: None,
+            icon: None,
+            created_at: at,
+            expires_at: None,
+        };
+        w.push_toast(toast(9, "Translating to English…\n10%", 100));
+        w.push_toast(toast(1, "Copied Current URL", 200));
+        w.push_toast(toast(9, "Translating to English…\n40%", 900));
+        assert_eq!(
+            w.chrome
+                .toasts
+                .iter()
+                .map(|t| (t.id, t.message.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (9, "Translating to English…\n40%".to_owned()),
+                (1, "Copied Current URL".to_owned())
+            ],
+            "progress updates in place instead of jumping to the bottom"
+        );
+        assert_eq!(
+            w.chrome.toasts[0].created_at, 100,
+            "an update doesn't fade the toast in again"
+        );
     }
 }

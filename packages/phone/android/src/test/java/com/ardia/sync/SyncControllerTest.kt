@@ -225,6 +225,16 @@ class SyncControllerTest {
     }
 
     @Test
+    fun aFolderChangeThatFailsWhileSyncRunsStillSyncsTheOldFolderOnce() {
+        val h = Harness()
+        h.controller.start()
+        val before = h.device.syncs
+        h.device.connectResult = ConnectResult.FolderUnavailable
+        assertEquals(ConnectResult.FolderUnavailable, runBlocking { h.controller.changeFolder(SyncFolderPick.Tree("content://gone")) })
+        assertEquals(before + 1, h.device.syncs)
+    }
+
+    @Test
     fun aFolderThatDoesNotMatchStartsNoLoop() {
         val h = Harness()
         h.device.startsNeedingFolder = true

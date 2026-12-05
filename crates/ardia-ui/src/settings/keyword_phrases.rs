@@ -1733,6 +1733,19 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         "shortcuts.optShiftClickOpensInGroup",
         &["option shift click", "split"],
     ),
+    (
+        "shortcuts.mouseGestures",
+        &[
+            "mouse gesture",
+            "gestures",
+            "right click drag",
+            "right drag",
+            "draw",
+            "edge",
+            "vivaldi",
+            "opera",
+        ],
+    ),
     ("advanced.showFullUrl", &["address", "url", "https"]),
     (
         "advanced.commandScrollZoom",

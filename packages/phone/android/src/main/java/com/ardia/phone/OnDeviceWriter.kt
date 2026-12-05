@@ -14,8 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 internal object OnDeviceWriter {
@@ -31,7 +29,7 @@ internal object OnDeviceWriter {
         WriteFailed("write_failed", "Gemini Nano couldn’t answer this one"),
         ;
 
-        val excerptsNote: String get() = "${reason ?: "Gemini Nano didn’t start"}, so here are the most relevant lines from the pages."
+        val isMomentary: Boolean get() = this == Busy || this == Failed || this == WriteFailed
 
         companion object {
             fun of(status: Int): Availability = when (status) {
@@ -56,7 +54,7 @@ internal object OnDeviceWriter {
 
     sealed class Download {
         data object Idle : Download()
-        data class Running(val fraction: Float?) : Download()
+        data object Running : Download()
         data object Ready : Download()
         data class Stopped(val availability: Availability) : Download()
     }
@@ -74,7 +72,6 @@ internal object OnDeviceWriter {
     private var client: GenerativeModel? = null
     private val background = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val downloadState = MutableStateFlow<Download>(Download.Idle)
-    val download: StateFlow<Download> = downloadState.asStateFlow()
 
     private fun model(): GenerativeModel? = client ?: runCatching { Generation.getClient() }.getOrNull()?.also { client = it }
 
@@ -117,7 +114,7 @@ internal object OnDeviceWriter {
 
     private fun follow(model: GenerativeModel, status: Int) {
         val current = downloadState.value
-        if (current is Download.Running || !downloadState.compareAndSet(current, Download.Running(null))) return
+        if (current is Download.Running || !downloadState.compareAndSet(current, Download.Running)) return
         background.launch {
             downloadState.value = try {
                 if (status == FeatureStatus.DOWNLOADABLE) fetch(model) else await(model)
@@ -130,12 +127,9 @@ internal object OnDeviceWriter {
     }
 
     private suspend fun fetch(model: GenerativeModel): Download {
-        var total = 0L
         var ended: Download? = null
         model.download().collect { step ->
             when (step) {
-                is DownloadStatus.DownloadStarted -> total = step.bytesToDownload
-                is DownloadStatus.DownloadProgress -> downloadState.value = Download.Running(if (total > 0) (step.totalBytesDownloaded.toFloat() / total).coerceIn(0f, 1f) else null)
                 is DownloadStatus.DownloadCompleted -> ended = Download.Ready
                 is DownloadStatus.DownloadFailed -> ended = Download.Stopped(Availability.ofDownload(step.e))
                 else -> Unit

@@ -39,6 +39,8 @@ pub struct SupervisorConfig {
     pub broker_exe: OwnedFd,
     pub bwrap: Option<OwnedFd>,
     pub plugin_parents: Vec<OwnedFd>,
+    pub linked_plugins: Vec<OwnedFd>,
+    pub private_roots: Vec<OwnedFd>,
     pub forbidden: Vec<OwnedFd>,
     pub ready_deadline: Duration,
     pub landlock_abi_cap: u32,
@@ -53,6 +55,8 @@ impl SupervisorConfig {
             broker_exe,
             bwrap,
             plugin_parents: Vec::new(),
+            linked_plugins: Vec::new(),
+            private_roots: Vec::new(),
             forbidden: Vec::new(),
             ready_deadline: READY_DEADLINE,
             landlock_abi_cap: landlock::NEWEST_KNOWN_ABI,
@@ -84,6 +88,7 @@ pub struct Program {
     folder: Option<OwnedFd>,
     path: PathBuf,
     script: bool,
+    in_plugin: bool,
 }
 
 impl Program {
@@ -118,7 +123,31 @@ impl Program {
             folder,
             path,
             script,
+            in_plugin: false,
         })
+    }
+
+    pub fn resolve_beneath(
+        plugin: RawFd,
+        relative: &Path,
+        forbidden: &[OwnedFd],
+    ) -> io::Result<Program> {
+        let file = sys::openat2(
+            plugin,
+            relative,
+            libc::O_PATH | libc::O_NOFOLLOW,
+            sys::RESOLVE_BENEATH
+                | sys::RESOLVE_NO_XDEV
+                | sys::RESOLVE_NO_SYMLINKS
+                | sys::RESOLVE_NO_MAGICLINKS,
+        )?;
+        let mut program = Program::resolve(file, forbidden)?;
+        program.in_plugin = true;
+        Ok(program)
+    }
+
+    pub fn in_plugin(&self) -> bool {
+        self.in_plugin
     }
 
     pub fn is_script(&self) -> bool {
@@ -321,6 +350,7 @@ pub struct SpawnRequest {
     pub channel: OwnedFd,
     pub env: Vec<(String, String)>,
     pub memory_mb: u64,
+    pub network: bool,
 }
 
 pub enum PolicyDelivery {
@@ -608,6 +638,17 @@ struct Prepared {
 
 impl Supervisor {
     pub fn new(config: SupervisorConfig) -> io::Result<Supervisor> {
+        Self::build(config, None)
+    }
+
+    pub fn with_capabilities(
+        config: SupervisorConfig,
+        capabilities: Capabilities,
+    ) -> io::Result<Supervisor> {
+        Self::build(config, Some(capabilities))
+    }
+
+    fn build(config: SupervisorConfig, cached: Option<Capabilities>) -> io::Result<Supervisor> {
         let launcher = elf::linkage(config.broker_exe.as_raw_fd())?;
         if config.require_static_launcher && launcher == Linkage::Dynamic {
             return Err(io::Error::new(
@@ -626,17 +667,26 @@ impl Supervisor {
             .cgroup
             .as_ref()
             .map(|delegate| delegate.path().to_path_buf());
-        let mut supervisor = Supervisor {
-            config,
-            broker_exe,
-            bwrap,
-            capabilities: Capabilities {
+        let needs_probe = cached.is_none();
+        let capabilities = match cached {
+            Some(mut caps) => {
+                caps.launcher = launcher;
+                caps.cgroup = cgroup;
+                caps
+            }
+            None => Capabilities {
                 landlock_abi: landlock::kernel_abi(),
                 full_isolation: Err("not probed".into()),
                 folder_scripts: FolderScripts::Unknown("not probed".into()),
                 launcher,
                 cgroup,
             },
+        };
+        let mut supervisor = Supervisor {
+            config,
+            broker_exe,
+            bwrap,
+            capabilities,
             runs: HashMap::new(),
             stragglers: Vec::new(),
             next_id: 1,
@@ -644,14 +694,16 @@ impl Supervisor {
             spawner: Spawner::start()?,
             devnull,
         };
-        match supervisor.probe_full_isolation() {
-            Ok(folder_scripts) => {
-                supervisor.capabilities.full_isolation = Ok(());
-                supervisor.capabilities.folder_scripts = folder_scripts;
-            }
-            Err(why) => {
-                supervisor.capabilities.folder_scripts = FolderScripts::Unknown(why.clone());
-                supervisor.capabilities.full_isolation = Err(why);
+        if needs_probe {
+            match supervisor.probe_full_isolation() {
+                Ok(folder_scripts) => {
+                    supervisor.capabilities.full_isolation = Ok(());
+                    supervisor.capabilities.folder_scripts = folder_scripts;
+                }
+                Err(why) => {
+                    supervisor.capabilities.folder_scripts = FolderScripts::Unknown(why.clone());
+                    supervisor.capabilities.full_isolation = Err(why);
+                }
             }
         }
         Ok(supervisor)
@@ -716,14 +768,18 @@ impl Supervisor {
         Ok((code, String::from_utf8_lossy(&output).into_owned()))
     }
 
-    fn namespace_flags() -> Vec<OsString> {
-        strings(&[
+    fn namespace_flags(network: bool) -> Vec<OsString> {
+        let mut flags = strings(&[
             "--unshare-user",
             "--unshare-ipc",
             "--unshare-pid",
             "--unshare-uts",
             "--unshare-cgroup",
-            "--unshare-net",
+        ]);
+        if !network {
+            flags.push(OsString::from("--unshare-net"));
+        }
+        flags.extend(strings(&[
             "--disable-userns",
             "--die-with-parent",
             "--new-session",
@@ -734,7 +790,8 @@ impl Supervisor {
             "--cap-add",
             "CAP_SETPCAP",
             "--clearenv",
-        ])
+        ]));
+        flags
     }
 
     fn probe_full_isolation(&mut self) -> Result<FolderScripts, String> {
@@ -756,7 +813,7 @@ impl Supervisor {
             }
         }
         let mut argv = vec![OsString::from("ardia-bwrap")];
-        argv.extend(Self::namespace_flags());
+        argv.extend(Self::namespace_flags(false));
         let mut entries = plan::system_entries(RunKind::Host);
         entries.push(plan::Entry {
             dest: "/proc".into(),
@@ -856,6 +913,7 @@ impl Supervisor {
             ("LANG".into(), "C.UTF-8".into()),
             ("ARDIA_PLUGIN_NAME".into(), request.plugin_name.clone()),
             ("ARDIA_PLUGIN_FD".into(), "3".into()),
+            ("ARDIA_PLUGIN_PROTOCOL".into(), "1".into()),
         ];
         for (name, value) in &request.env {
             if !valid_env_name(name) || value.contains('\0') {
@@ -878,6 +936,11 @@ impl Supervisor {
                 "the plugin's name isn't a folder name".into(),
             ));
         }
+        if matches!(request.work, Work::Host { .. }) && request.network {
+            return Err(SpawnError::Refused(
+                "the extension host is always offline".into(),
+            ));
+        }
         if matches!(request.work, Work::Host { .. }) && !request.env.is_empty() {
             return Err(SpawnError::Refused(
                 "the extension host takes no environment from the request".into(),
@@ -895,6 +958,8 @@ impl Supervisor {
             data: Some(request.data_dir.as_raw_fd()),
             program: program_dir.as_ref().map(|fd| fd.as_raw_fd()),
             plugin_parents: &self.config.plugin_parents,
+            linked_plugins: &self.config.linked_plugins,
+            private_roots: &self.config.private_roots,
             forbidden: &self.config.forbidden,
         })
         .map_err(|refusal| SpawnError::Refused(refusal.0))?;
@@ -902,6 +967,11 @@ impl Supervisor {
         roots::refuse_nested_mounts("the plugin folder", request.plugin_dir.as_raw_fd())
             .map_err(refuse)?;
         if let Work::Sidecar { program, .. } = &request.work {
+            if program.in_plugin && placement != ProgramPlacement::InsidePluginFolder {
+                return Err(SpawnError::Refused(
+                    "the program named inside the plugin folder isn't inside it".into(),
+                ));
+            }
             program
                 .verify_destination(placement, request.plugin_dir.as_raw_fd())
                 .map_err(SpawnError::Refused)?;
@@ -962,6 +1032,7 @@ impl Supervisor {
             mount_checks: Vec::new(),
             expected_mounts: Vec::new(),
             private_mounts: false,
+            network: request.network,
         };
         let plugin_path = sys::fd_path(request.plugin_dir.as_raw_fd())?;
         let mut program_file = None;
@@ -999,8 +1070,12 @@ impl Supervisor {
                         0
                     },
                 });
-                frame.final_filter =
-                    seccomp::to_bytes(&seccomp::compile(&seccomp::sidecar_offline(abi))?);
+                let sidecar_filter = if request.network {
+                    seccomp::sidecar_online(abi)
+                } else {
+                    seccomp::sidecar_offline(abi)
+                };
+                frame.final_filter = seccomp::to_bytes(&seccomp::compile(&sidecar_filter)?);
                 if !pin_with_overlay {
                     frame.expected_mounts.push(jail_path.clone());
                     fds.push((
@@ -1073,6 +1148,7 @@ impl Supervisor {
         fds.push((self.broker_exe.as_raw_fd(), 12));
         let plan = plan::build(&plan::Input {
             kind,
+            network: request.network,
             plugin: 9,
             data,
             program_folder,
@@ -1083,7 +1159,7 @@ impl Supervisor {
         frame.mount_checks = plan.mount_checks();
         frame.private_mounts = true;
         let mut argv = vec![OsString::from("ardia-bwrap")];
-        argv.extend(Self::namespace_flags());
+        argv.extend(Self::namespace_flags(request.network));
         for (name, value) in &launcher_env {
             argv.extend([
                 OsString::from("--setenv"),
@@ -1152,6 +1228,7 @@ impl Supervisor {
         let (policy_r, policy_w) = sys::pipe()?;
         let (ready_r, ready_w) = sys::pipe()?;
         let (log_r, log_w) = sys::pipe()?;
+        sys::set_nonblocking(log_r.as_raw_fd())?;
         let prepared = self.prepare(
             &request,
             level,
@@ -1376,6 +1453,22 @@ impl Supervisor {
         run.main.map(procscan::pss_bytes)
     }
 
+    pub fn signal_stop(&self, id: RunId) -> bool {
+        let Some(run) = self.runs.get(&id) else {
+            return false;
+        };
+        Self::ask_to_stop(run);
+        true
+    }
+
+    pub fn kill_run(&self, id: RunId) -> bool {
+        let Some(run) = self.runs.get(&id) else {
+            return false;
+        };
+        Self::force_kill(run);
+        true
+    }
+
     pub fn stop(&mut self, id: RunId, grace: Duration) -> Option<ExitReport> {
         let run = self.runs.remove(&id)?;
         Some(self.teardown(run, grace))
@@ -1423,6 +1516,8 @@ impl Supervisor {
     fn ask_to_stop(run: &Run) {
         if let Some(main) = &run.main_pidfd {
             let _ = sys::pidfd_signal(main.as_raw_fd(), libc::SIGTERM);
+        } else {
+            let _ = sys::pidfd_signal(run.outer_pidfd.as_raw_fd(), libc::SIGTERM);
         }
     }
 
@@ -1582,6 +1677,34 @@ impl Drop for Supervisor {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_program_named_inside_the_plugin_folder_is_resolved_beneath_it() {
+        let base = std::env::temp_dir().join(format!("jail-beneath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("plugin/bin")).unwrap();
+        std::fs::write(base.join("plugin/bin/helper"), "#!/bin/sh\n").unwrap();
+        std::fs::write(base.join("outside"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("plugin/bin/link")).unwrap();
+        let plugin = sys::open_dir(&base.join("plugin")).unwrap();
+        let program =
+            Program::resolve_beneath(plugin.as_raw_fd(), Path::new("bin/helper"), &[]).unwrap();
+        assert!(program.in_plugin());
+        assert!(program.is_script());
+        assert!(Program::resolve_beneath(plugin.as_raw_fd(), Path::new("bin/link"), &[]).is_err());
+        assert!(
+            Program::resolve_beneath(plugin.as_raw_fd(), Path::new("../outside"), &[]).is_err()
+        );
+        let outside = sys::openat(
+            libc::AT_FDCWD,
+            &base.join("outside"),
+            libc::O_PATH | libc::O_NOFOLLOW,
+            0,
+        )
+        .unwrap();
+        assert!(!Program::resolve(outside, &[]).unwrap().in_plugin());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     fn child(seconds: u32) -> (i32, OwnedFd) {
         let pid = unsafe { libc::fork() };
         if pid == 0 {
@@ -1652,5 +1775,20 @@ mod tests {
         let launcher = Supervisor::launcher_environment("cli");
         assert!(launcher.iter().all(|(name, _)| !name.starts_with("LD_")));
         assert_eq!(launcher.len(), 3);
+        let dir = sys::open_dir(Path::new("/tmp")).unwrap();
+        let (peer, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        let req = SpawnRequest {
+            work: Work::Host { args: Vec::new() },
+            plugin_name: "cli".into(),
+            plugin_dir: dir.try_clone().unwrap(),
+            data_dir: dir,
+            channel: peer.into(),
+            env: vec![("CUSTOM_VAR".into(), "ok".into())],
+            memory_mb: 64,
+            network: false,
+        };
+        let env = Supervisor::sidecar_environment(&req).unwrap();
+        assert!(env.iter().any(|entry| entry == "ARDIA_PLUGIN_PROTOCOL=1"));
+        assert!(env.iter().any(|entry| entry == "CUSTOM_VAR=ok"));
     }
 }

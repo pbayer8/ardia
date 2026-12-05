@@ -1,4 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
+use dispatch2::{
+    _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+};
 use etagere::BucketedAtlasAllocator;
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
@@ -10,9 +13,105 @@ use objc2_metal::{
     MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
-use std::{borrow::Cow, ptr::NonNull};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, VecDeque},
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 pub struct MetalAtlas(Mutex<AtlasState<MetalAtlasTextures>>);
+
+pub(crate) type AtlasReclaimable = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct ReadProgress {
+    outstanding: BTreeSet<u64>,
+    retired: usize,
+}
+
+impl ReadProgress {
+    fn finished_through(&self, serial: u64) -> bool {
+        self.outstanding
+            .first()
+            .is_none_or(|oldest| *oldest > serial)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AtlasGpuReads {
+    submitted: AtomicU64,
+    progress: Mutex<ReadProgress>,
+    on_reclaimable: Mutex<Option<AtlasReclaimable>>,
+}
+
+pub(crate) struct AtlasRead {
+    reads: Arc<AtlasGpuReads>,
+    serial: u64,
+}
+
+impl Drop for AtlasRead {
+    fn drop(&mut self) {
+        self.reads.finish(self.serial);
+    }
+}
+
+impl AtlasGpuReads {
+    pub(crate) fn begin(&self) -> u64 {
+        let mut progress = self.progress.lock();
+        let serial = self.submitted.fetch_add(1, Ordering::AcqRel) + 1;
+        progress.outstanding.insert(serial);
+        serial
+    }
+
+    pub(crate) fn read(self: &Arc<Self>) -> AtlasRead {
+        AtlasRead {
+            serial: self.begin(),
+            reads: self.clone(),
+        }
+    }
+
+    pub(crate) fn finish(&self, serial: u64) {
+        let wake = {
+            let mut progress = self.progress.lock();
+            progress.outstanding.remove(&serial);
+            progress.retired > 0
+        };
+        if !wake {
+            return;
+        }
+        let notify = self.on_reclaimable.lock().clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    pub(crate) fn notify_reclaimable_with(&self, notify: AtlasReclaimable) {
+        *self.on_reclaimable.lock() = Some(notify);
+    }
+
+    pub(crate) fn latest_submitted(&self) -> u64 {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outstanding_reads(&self) -> usize {
+        self.progress.lock().outstanding.len()
+    }
+
+    fn retire_unless_finished(&self, serial: u64) -> bool {
+        let mut progress = self.progress.lock();
+        if progress.finished_through(serial) {
+            return false;
+        }
+        progress.retired += 1;
+        true
+    }
+}
 
 impl MetalAtlas {
     pub(crate) fn new(
@@ -24,7 +123,24 @@ impl MetalAtlas {
             supports_shared_storage,
             monochrome_textures: AtlasTextureList::default(),
             polychrome_textures: AtlasTextureList::default(),
+            gpu_reads: Arc::default(),
+            retired_tiles: VecDeque::new(),
+            #[cfg(test)]
+            retired_tiles_examined: 0,
         })))
+    }
+
+    pub(crate) fn gpu_reads(&self) -> Arc<AtlasGpuReads> {
+        self.0.lock().backend.gpu_reads.clone()
+    }
+
+    pub(crate) fn reclaim_finished_tiles(&self) {
+        self.0.lock().backend.reclaim_finished_tiles();
+    }
+
+    #[cfg(test)]
+    fn retired_tile_count(&self) -> usize {
+        self.0.lock().backend.retired_tiles.len()
     }
 
     /// Returns the GPU texture backing `id`, or `None` once every tile in it
@@ -39,11 +155,76 @@ impl MetalAtlas {
     }
 }
 
+pub(crate) struct AtlasReclaimer {
+    source: DispatchRetained<DispatchSource>,
+    #[cfg(test)]
+    atlas: *const MetalAtlas,
+}
+
+impl AtlasReclaimer {
+    pub(crate) fn new(atlas: &Arc<MetalAtlas>) -> Self {
+        Self::on_queue(atlas, DispatchQueue::main())
+    }
+
+    fn on_queue(atlas: &Arc<MetalAtlas>, queue: &DispatchQueue) -> Self {
+        let context = Weak::into_raw(Arc::downgrade(atlas));
+        let source = unsafe {
+            let source = DispatchSource::new(
+                &raw const _dispatch_source_type_data_add as *mut _,
+                0,
+                0,
+                Some(queue),
+            );
+            source.set_context(context as *mut c_void);
+            source.set_event_handler_f(reclaim_atlas);
+            source.set_cancel_handler_f(release_reclaimer_context);
+            source.resume();
+            source
+        };
+        let notify_source = source.clone();
+        atlas
+            .gpu_reads()
+            .notify_reclaimable_with(Arc::new(move || notify_source.merge_data(1)));
+        Self {
+            source,
+            #[cfg(test)]
+            atlas: context,
+        }
+    }
+
+    #[cfg(test)]
+    fn reclaim_now(&self) {
+        reclaim_atlas(self.atlas as *mut c_void);
+    }
+}
+
+impl Drop for AtlasReclaimer {
+    fn drop(&mut self) {
+        self.source.cancel();
+    }
+}
+
+extern "C" fn reclaim_atlas(context: *mut c_void) {
+    let atlas =
+        std::mem::ManuallyDrop::new(unsafe { Weak::from_raw(context as *const MetalAtlas) });
+    if let Some(atlas) = atlas.upgrade() {
+        atlas.reclaim_finished_tiles();
+    }
+}
+
+extern "C" fn release_reclaimer_context(context: *mut c_void) {
+    drop(unsafe { Weak::from_raw(context as *const MetalAtlas) });
+}
+
 struct MetalAtlasTextures {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     supports_shared_storage: bool,
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    gpu_reads: Arc<AtlasGpuReads>,
+    retired_tiles: VecDeque<(u64, AtlasTile)>,
+    #[cfg(test)]
+    retired_tiles_examined: usize,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -106,6 +287,44 @@ impl AtlasBackend for MetalAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.reclaim_finished_tiles();
+        let serial = self.gpu_reads.latest_submitted();
+        if self.gpu_reads.retire_unless_finished(serial) {
+            self.retired_tiles.push_back((serial, tile));
+        } else {
+            self.release_tile(tile);
+        }
+    }
+}
+
+impl MetalAtlasTextures {
+    fn reclaim_finished_tiles(&mut self) {
+        if self.retired_tiles.is_empty() {
+            return;
+        }
+        let mut finished = Vec::new();
+        {
+            let mut progress = self.gpu_reads.progress.lock();
+            while let Some((serial, _)) = self.retired_tiles.front() {
+                #[cfg(test)]
+                {
+                    self.retired_tiles_examined += 1;
+                }
+                if !progress.finished_through(*serial) {
+                    break;
+                }
+                if let Some((_, tile)) = self.retired_tiles.pop_front() {
+                    finished.push(tile);
+                }
+            }
+            progress.retired = self.retired_tiles.len();
+        }
+        for tile in finished {
+            self.release_tile(tile);
+        }
+    }
+
+    fn release_tile(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
 
         let textures = match id.kind {
@@ -141,6 +360,7 @@ impl MetalAtlasTextures {
         texture_kind: AtlasTextureKind,
         format: MTLPixelFormat,
     ) -> Result<AtlasTile> {
+        self.reclaim_finished_tiles();
         {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -169,17 +389,15 @@ impl MetalAtlasTextures {
         format: MTLPixelFormat,
     ) -> Result<&mut MetalAtlasTexture> {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
+            width: DevicePixels(512),
+            height: DevicePixels(512),
         };
-        // Max texture size on all modern Apple GPUs. Anything bigger than that crashes in validateWithDevice.
         const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
         let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are clamped to the existing 1024..=16384 atlas size limits.
         unsafe {
             texture_descriptor.setWidth(size.width.0 as usize);
             texture_descriptor.setHeight(size.height.0 as usize);
@@ -372,9 +590,11 @@ fn point_from_etagere(value: etagere::Point) -> Point<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dispatch2::DispatchQueueAttr;
     use gpui::{PlatformAtlas, point, size};
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLGPUFamily};
     use std::borrow::Cow;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_remove_clears_stale_keys_from_tiles_by_key() {
@@ -451,8 +671,8 @@ mod tests {
             height: DevicePixels(64),
         };
         let big = Size {
-            width: DevicePixels(700),
-            height: DevicePixels(700),
+            width: DevicePixels(350),
+            height: DevicePixels(350),
         };
 
         let keeper_key = make_image_key(1, 0);
@@ -466,6 +686,231 @@ mod tests {
         atlas.remove(&big_key_a);
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn a_removed_tile_is_not_reused_until_frames_that_read_it_finish() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let big = Size {
+            width: DevicePixels(350),
+            height: DevicePixels(350),
+        };
+        let small = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let keeper = insert_tile(&atlas, make_image_key(1, 0), small);
+        let old_key = make_image_key(2, 0);
+        let old_tile = insert_tile(&atlas, old_key.clone(), big);
+        assert_eq!(old_tile.texture_id, keeper.texture_id);
+
+        let gpu_reads = atlas.gpu_reads();
+        let in_flight = gpu_reads.begin();
+        atlas.remove(&old_key);
+        assert_eq!(atlas.retired_tile_count(), 1);
+        assert!(atlas.metal_texture(old_tile.texture_id).is_some());
+
+        let while_reading = insert_tile(&atlas, make_image_key(3, 0), big);
+        assert_ne!(
+            while_reading.texture_id, old_tile.texture_id,
+            "a frame still reads the old tile, so its space stays allocated"
+        );
+
+        gpu_reads.finish(in_flight);
+        let after_reading = insert_tile(&atlas, make_image_key(4, 0), big);
+        assert_eq!(atlas.retired_tile_count(), 0);
+        assert_eq!(after_reading.texture_id, old_tile.texture_id);
+    }
+
+    #[test]
+    fn finished_frames_free_retired_tiles_without_another_insert() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let atlas = Arc::new(atlas);
+        let reclaimer = AtlasReclaimer::new(&atlas);
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counted = notified.clone();
+        atlas.gpu_reads().notify_reclaimable_with(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        let small = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let first = make_image_key(1, 0);
+        let second = make_image_key(2, 0);
+        let tile = insert_tile(&atlas, first.clone(), small);
+        insert_tile(&atlas, second.clone(), small);
+
+        let gpu_reads = atlas.gpu_reads();
+        let in_flight = gpu_reads.begin();
+        atlas.remove(&first);
+        atlas.remove(&second);
+        assert_eq!(atlas.retired_tile_count(), 2);
+        assert!(atlas.metal_texture(tile.texture_id).is_some());
+
+        gpu_reads.finish(in_flight);
+        assert_eq!(
+            notified.load(Ordering::SeqCst),
+            1,
+            "the finished frame asks for the retired tiles to be reclaimed"
+        );
+        reclaimer.reclaim_now();
+        assert_eq!(atlas.retired_tile_count(), 0);
+        assert!(
+            atlas.metal_texture(tile.texture_id).is_none(),
+            "the emptied texture is released with no further insert"
+        );
+
+        let idle = gpu_reads.begin();
+        gpu_reads.finish(idle);
+        assert_eq!(
+            notified.load(Ordering::SeqCst),
+            1,
+            "frames with nothing retired don't wake the main queue"
+        );
+    }
+
+    #[test]
+    fn a_frame_finishing_while_a_tile_retires_never_strands_the_tile() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let atlas = Arc::new(atlas);
+        let gpu_reads = atlas.gpu_reads();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let counted = woken.clone();
+        gpu_reads.notify_reclaimable_with(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        for round in 0..400 {
+            let key = make_image_key(round + 10, 0);
+            insert_tile(&atlas, key.clone(), small);
+            let serial = gpu_reads.begin();
+            let woken_before = woken.load(Ordering::SeqCst);
+            let finishing = gpu_reads.clone();
+            let finisher = std::thread::spawn(move || finishing.finish(serial));
+            atlas.remove(&key);
+            finisher.join().expect("the finishing thread");
+            assert!(
+                atlas.retired_tile_count() == 0 || woken.load(Ordering::SeqCst) > woken_before,
+                "round {round}: a retired tile was left with no wake to reclaim it"
+            );
+            atlas.reclaim_finished_tiles();
+            assert_eq!(atlas.retired_tile_count(), 0, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_reclaimer_dropped_mid_callback_keeps_its_context_until_the_callback_ends() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let atlas = Arc::new(atlas);
+        let queue = DispatchQueue::new("atlas-reclaim-test", DispatchQueueAttr::SERIAL);
+        let reclaimer = AtlasReclaimer::on_queue(&atlas, &queue);
+        let gpu_reads = atlas.gpu_reads();
+        let held = atlas.0.lock();
+        let notify = gpu_reads
+            .on_reclaimable
+            .lock()
+            .clone()
+            .expect("the reclaimer listens for finished frames");
+        notify();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&atlas) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            Arc::strong_count(&atlas),
+            2,
+            "the callback is running and waits on the atlas"
+        );
+        drop(reclaimer);
+        assert_eq!(
+            Arc::weak_count(&atlas),
+            1,
+            "cancelling doesn't free the context a running callback still reads"
+        );
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::weak_count(&atlas) > 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            Arc::weak_count(&atlas),
+            0,
+            "the cancel handler frees the context once the callback ends"
+        );
+    }
+
+    #[test]
+    fn removing_many_tiles_during_one_frame_checks_the_retired_queue_once_each() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let small = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let keys: Vec<_> = (0..600).map(|id| make_image_key(id + 100, 0)).collect();
+        for key in &keys {
+            insert_tile(&atlas, key.clone(), small);
+        }
+        let gpu_reads = atlas.gpu_reads();
+        let in_flight = gpu_reads.begin();
+        for key in &keys {
+            atlas.remove(key);
+        }
+        let examined = atlas.0.lock().backend.retired_tiles_examined;
+        assert_eq!(atlas.retired_tile_count(), keys.len());
+        assert!(
+            examined <= keys.len(),
+            "{examined} retired-queue checks for {} removals",
+            keys.len()
+        );
+        gpu_reads.finish(in_flight);
+        atlas.reclaim_finished_tiles();
+        assert_eq!(atlas.retired_tile_count(), 0);
+    }
+
+    #[test]
+    fn an_abandoned_read_releases_its_hold_without_finishing_older_reads() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let gpu_reads = atlas.gpu_reads();
+        let older = gpu_reads.begin();
+        let abandoned = gpu_reads.read();
+        let key = make_image_key(1, 0);
+        insert_tile(
+            &atlas,
+            key.clone(),
+            Size {
+                width: DevicePixels(16),
+                height: DevicePixels(16),
+            },
+        );
+        atlas.remove(&key);
+        assert_eq!(atlas.retired_tile_count(), 1);
+        drop(abandoned);
+        atlas.reclaim_finished_tiles();
+        assert_eq!(
+            atlas.retired_tile_count(),
+            1,
+            "the older frame may still read the tile"
+        );
+        gpu_reads.finish(older);
+        atlas.reclaim_finished_tiles();
+        assert_eq!(atlas.retired_tile_count(), 0);
+        assert_eq!(gpu_reads.outstanding_reads(), 0);
     }
 
     #[test]

@@ -160,6 +160,7 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
         return;
     }
     metal_frames.begin_gesture_frame(&drawable);
+    lock.frame_drawable_discarded = false;
     lock.in_frame_callback = true;
     lock.last_present_deferred = false;
     lock.renderer.set_display_link_attached(true);
@@ -175,14 +176,18 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
     frame_drawable::flush_transaction();
     let mut lock = window_state.lock();
     lock.in_frame_callback = false;
+    if lock.deferred_presents.is_empty() {
+        lock.flush_pending_traffic_light();
+    }
     lock.request_frame_callback = Some(callback);
     let deferred = lock.last_present_deferred;
+    let discarded = std::mem::take(&mut lock.frame_drawable_discarded);
     let used_drawable = if metal_frames.is_attached() {
         true
     } else {
-        let used_drawable = lock.renderer.set_frame_drawable(None).is_none();
+        let unused = lock.renderer.set_frame_drawable(None);
         lock.renderer.set_display_link_attached(false);
-        used_drawable
+        !discarded && unused.is_none()
     };
     drop(lock);
     metal_frames.end_gesture_frame(used_drawable, deferred);

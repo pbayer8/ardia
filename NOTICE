@@ -9,7 +9,7 @@ Ardia's own source files are licensed under the Apache License, Version 2.0 (see
 may be combined into a GPL-3.0 work, so they keep that licence on their own.
 
 Corresponding Source: every release's notes on GitHub (https://github.com/ardia-browser/ardia/releases) link the
-repository at that release's tag, with the engine's patch series and build scripts (engine/, docs/engine-build.md),
+repository at that release's tag, with the engine's patch series and build scripts (engine/, spec/engine/build.md),
 and the release's ArdiaCore-<tree>-source.tar.xz, which holds the Helium sources the engine was built from and says
 where Chromium's source is.
 
@@ -44,9 +44,16 @@ Ardia builds on and ships third-party software under its own licenses, including
   of ardia.dev's demo and of the pre-Tahoe Mac app; its glass-layer.tsx mount is adapted in
   packages/demo/src/shims/web/liquidGlass.tsx
 - React Native and React Native macOS (MIT)
+- Design-engineering agent skills by Emil Kowalski (MIT, see .agents/skills/emil-design-eng/LICENSE-emilkowalski-skills),
+  https://github.com/emilkowalski/skills: vendored in .agents/skills/
+- GPUI agent skills by cnwzhu (Apache-2.0, see LICENSE.Apache-2.0), https://github.com/cnwzhu/gpui-skills:
+  vendored in .agents/skills/gpui-*
 - Phonon 31M (Apache-2.0), copyright Gradium, https://huggingface.co/gradium/phonon-31m-en, with its voices from
   https://huggingface.co/gradium/phonon-voices (Apache-2.0), run through Gradium's ptts package (MIT or Apache-2.0),
   https://github.com/gradium-ai/xn-ptts: the iPhone's Talk to Me voice, downloaded from
-  https://github.com/ardia-browser/ardia-voices when Talk to Me is turned on. The Android app carries ptts' C library,
+  https://github.com/ardia-browser/ardia-voices when Talk to Me is turned on. The iPhone app links ptts' compiled core,
+  PhononCore.xcframework; the licence of each Rust crate it is built from is in apps/phone/src/state/settings/
+  phononNotices.json, written by apps/phone/scripts/phonon-notices-ios and shown in the app under Settings › About
+  Ardia › Open Source Licenses › Talk to Me's Engine. The Android app carries ptts' C library,
   libptts_ffi.so, built from source by apps/phone/scripts/build-phonon-android; the licence of each Rust crate linked
   into it is in the APK at assets/phonon/THIRD_PARTY_NOTICES.txt, written by apps/phone/scripts/phonon-notices.py

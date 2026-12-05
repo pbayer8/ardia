@@ -23,6 +23,7 @@ data class SyncMeta(
     val retiringDeviceId: String? = null,
     val visitsSyncedThrough: Long? = null,
     val chainSeen: Boolean = false,
+    val skippedOversized: Map<String, Int> = emptyMap(),
 ) {
     companion object {
         const val DEFAULT_DEVICE_NAME = "Android"

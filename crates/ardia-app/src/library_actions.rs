@@ -629,6 +629,17 @@ impl AppCoordinator {
         self.test_confirm_titled(question, "Cancel")
     }
 
+    pub(crate) fn a_person_can_see_questions(&self) -> bool {
+        let test = std::env::var(crate::control_peer::TEST_ENV).ok();
+        !self.config.background
+            || crate::menu_test::dialog_test_file(
+                self.config.scratch,
+                self.config.data_dir.as_deref(),
+                test.as_deref(),
+            )
+            .is_some()
+    }
+
     fn test_confirm_titled(
         &self,
         question: &Confirmation,
@@ -754,26 +765,7 @@ impl AppCoordinator {
         };
         #[cfg(target_os = "macos")]
         {
-            use ardia_engine::macos::dialogs::Alert;
-            let mut alert = Alert::confirm(
-                &question.title,
-                &question.message,
-                &question.confirm,
-                cancel,
-            );
-            if question.destructive {
-                alert = alert.destructive();
-            }
-            let parent = self
-                .config
-                .hosts_native_windows
-                .then(|| self.engine_window(window))
-                .flatten()
-                .and_then(|engine_window| {
-                    self.engine()
-                        .and_then(|engine| engine.native_window_handle(engine_window).ok())
-                });
-            let shown = alert.show(parent.as_ref());
+            let shown = self.confirm_alert(window, &question, cancel);
             self.spawn_under(crate::counted::token(), async move {
                 let _ = answer.send(shown.await.map_or(unshown, |choice| choice.chose(0)));
             });
@@ -785,6 +777,75 @@ impl AppCoordinator {
             let _ = answer.send(unshown);
         }
         reply
+    }
+
+    pub fn ask_in_window_seen(
+        &self,
+        window: &WindowId,
+        question: Confirmation,
+    ) -> oneshot::Receiver<Option<bool>> {
+        let (answer, reply) = oneshot::channel();
+        let given = self.test_confirm_titled(&question, "Cancel").or_else(|| {
+            let mut bridge = self.bridge.lock();
+            let held = bridge.confirm_hold.as_mut()?;
+            let (said, given) = oneshot::channel();
+            held.push(said);
+            Some(given)
+        });
+        if let Some(given) = given {
+            self.spawn_under(crate::counted::token(), async move {
+                let _ = answer.send(given.await.ok());
+            });
+            return reply;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let shown = self.confirm_alert(window, &question, "Cancel");
+            self.spawn_under(crate::counted::token(), async move {
+                let _ = answer.send(
+                    shown
+                        .await
+                        .ok()
+                        .filter(|choice| choice.shown)
+                        .map(|choice| choice.chose(0)),
+                );
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, question);
+            let _ = answer.send(None);
+        }
+        reply
+    }
+
+    #[cfg(target_os = "macos")]
+    fn confirm_alert(
+        &self,
+        window: &WindowId,
+        question: &Confirmation,
+        cancel: &str,
+    ) -> ardia_engine::Reply<ardia_engine::macos::dialogs::AlertResponse> {
+        use ardia_engine::macos::dialogs::Alert;
+        let mut alert = Alert::confirm(
+            &question.title,
+            &question.message,
+            &question.confirm,
+            cancel,
+        );
+        if question.destructive {
+            alert = alert.destructive();
+        }
+        let parent = self
+            .config
+            .hosts_native_windows
+            .then(|| self.engine_window(window))
+            .flatten()
+            .and_then(|engine_window| {
+                self.engine()
+                    .and_then(|engine| engine.native_window_handle(engine_window).ok())
+            });
+        alert.show(parent.as_ref())
     }
 
     pub fn clear_browsing_data_for(

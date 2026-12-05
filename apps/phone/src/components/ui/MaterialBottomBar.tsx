@@ -1,6 +1,6 @@
 import { useRef, type ComponentProps, type ReactNode } from "react";
 import { StyleSheet, Text, TextInput, View, type ViewInstance } from "react-native";
-import { Pressable } from "react-native-gesture-handler";
+import { GesturePressable as Pressable } from "./GesturePressable";
 import Animated from "react-native-reanimated";
 import { withAlpha } from "../../lib/color";
 import type { MaterialScheme } from "../../lib/material/schemes";

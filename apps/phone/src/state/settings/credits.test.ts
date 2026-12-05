@@ -65,6 +65,17 @@ test("patching a dependency leaves the licenses page's inputs alone, while a new
   assert.notEqual(creditInputsOf(lockfile("58.2.0(react-native@0.88.1)"), ""), plain);
 });
 
+test("the iPhone's Talk to Me crate notices are for the xn-ptts revision ArdiaTalk pins", () => {
+  const resolved = JSON.parse(readFileSync(new URL("../../../../../packages/phone/ios/ArdiaTalk/Package.resolved", import.meta.url), "utf8"));
+  const notices = JSON.parse(readFileSync(new URL("./phononNotices.json", import.meta.url), "utf8"));
+  const manifest = readFileSync(new URL("../../../../../packages/phone/ios/ArdiaTalk/Package.swift", import.meta.url), "utf8");
+  const pinned = resolved.pins.find((pin: { identity: string }) => pin.identity === "xn-ptts").state;
+  assert.equal(/xn-ptts\.git", exact: "([^"]+)"/.exec(manifest)?.[1], pinned.version, "Package.swift and Package.resolved name different xn-ptts versions");
+  assert.deepEqual([notices.revision, notices.version], [pinned.revision, pinned.version], "the xn-ptts pin moved: run apps/phone/scripts/phonon-notices-ios");
+  assert.ok(notices.crates.some((crate: { name: string }) => crate.name === "ptts-coreml"));
+  for (const crate of notices.crates) assert.ok(crate.texts.length > 0 && crate.texts.every((number: number) => Number.isInteger(number) && number >= 1 && number <= notices.texts.length), crate.name);
+});
+
 test("Android credits Phonon's engine and voice for Talk to Me, as iPhone does", () => {
   const source = readFileSync(new URL("./libraryCredits.ts", import.meta.url), "utf8");
   const talk = source.slice(source.indexOf("export const TALK_TO_ME_CREDITS"), source.indexOf("export const IPHONE_NATIVE_CREDITS"));

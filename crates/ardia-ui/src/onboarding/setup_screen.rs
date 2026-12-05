@@ -1,6 +1,5 @@
 use ardia_state::Action;
 use ardia_state::actions::ProfilePatch;
-use ardia_state::model::TabLayout;
 use ardia_state::settings::SettingsPatch;
 use ardia_theme::ProfileColor;
 use ardia_theme::tokens::{radius, space};
@@ -103,16 +102,7 @@ impl OnboardingWindowView {
     }
 
     fn apply_choices(&mut self, choices: &SetupChoices) {
-        let mut settings = choices.settings.clone();
-        if let Some(layout) = settings
-            .remove("tabLayout")
-            .and_then(|v| serde_json::from_value::<TabLayout>(v).ok())
-        {
-            let state = self.host.store().snapshot();
-            for action in crate::settings::panes::choose_tab_layout(&state, layout) {
-                self.host.dispatch(action);
-            }
-        }
+        let settings = choices.settings.clone();
         if !settings.is_empty() {
             self.host.dispatch(Action::UpdateSettings {
                 patch: SettingsPatch(settings.into_iter().collect()),

@@ -36,6 +36,38 @@ impl Browser {
             .open_window(kind, Some("https://example.com/docs/start"))
             .expect("a window");
         prepare(&host);
+        Self::show(cx, host, window)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn reopened(self, cx: &mut TestAppContext) -> Browser {
+        let doc = match self.state().to_session_value() {
+            serde_json::Value::Object(doc) => doc,
+            other => panic!("the saved session is not an object: {other}"),
+        };
+        let (data, dropped) = ardia_state::persistence::session::session_from_doc(
+            doc,
+            ardia_state::persistence::session::LoadOptions::default(),
+        );
+        assert_eq!(dropped, 0, "the saved session dropped rows on reopening");
+        self.handle
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("the window is open");
+        cx.run_until_parked();
+        cx.update(bind_global_keybindings);
+        let restored = BrowserState::from_session(data, ardia_state::store::now_ms());
+        assert!(
+            restored.window(self.window.as_str()).is_some(),
+            "the window comes back"
+        );
+        let host = MockUiHost::new(Arc::new(ardia_state::BrowserStore::in_memory(
+            restored,
+            ardia_state::ids::IdGen::with_launch("reopened"),
+        )));
+        Self::show(cx, host, self.window)
+    }
+
+    fn show(cx: &mut TestAppContext, host: Arc<MockUiHost>, window: WindowId) -> Browser {
         let shared: Arc<dyn UiHost> = host.clone();
         let handle = cx
             .update(|cx| {

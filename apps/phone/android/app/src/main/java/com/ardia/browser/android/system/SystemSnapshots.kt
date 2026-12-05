@@ -2,15 +2,14 @@ package com.ardia.browser.android.system
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import com.ardia.browser.BrowserUrl
+import com.ardia.design.FaviconPixels
+import com.ardia.design.HttpFaviconFetcher
 import com.ardia.sync.SyncSnapshot
 import com.ardia.sync.SyncState
 import com.ardia.sync.SyncedDevice
 import com.ardia.sync.SyncedProfile
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -90,11 +89,12 @@ class SystemSnapshotExporter(private val context: Context, private val store: Sy
 }
 
 object FaviconFetcher {
-    private const val TIMEOUT_MILLIS = 8_000
+    private val fetcher = HttpFaviconFetcher()
 
-    fun png(host: String, side: Int): ByteArray? {
+    suspend fun png(host: String, side: Int): ByteArray? {
         for (path in listOf("/apple-touch-icon.png", "/favicon.ico")) {
-            val bitmap = fetch("https://$host$path") ?: continue
+            val bytes = fetcher.fetch("https://$host$path") ?: continue
+            val bitmap = FaviconPixels.decode(bytes, side) ?: continue
             return render(bitmap, side)
         }
         return null
@@ -107,16 +107,4 @@ object FaviconFetcher {
             out.toByteArray()
         }
     }
-
-    private fun fetch(address: String): Bitmap? = runCatching {
-        val connection = URL(address).openConnection() as HttpURLConnection
-        connection.connectTimeout = TIMEOUT_MILLIS
-        connection.readTimeout = TIMEOUT_MILLIS
-        try {
-            if (connection.responseCode !in 200..299) return null
-            connection.inputStream.use { BitmapFactory.decodeStream(it) }
-        } finally {
-            connection.disconnect()
-        }
-    }.getOrNull()
 }

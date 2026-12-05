@@ -28,6 +28,7 @@ public final class WebEngine {
   @ObservationIgnored public var onOpenLink: (@MainActor (_ url: URL, _ opener: UUID, _ inBackground: Bool) -> Void)?
   @ObservationIgnored public var onPrivateBrowsingEnded: (@MainActor () -> Void)?
   @ObservationIgnored public private(set) var shownTabID: UUID?
+  @ObservationIgnored public private(set) var shownTabGeneration = 0
   @ObservationIgnored public var onPageProcess: (@MainActor (_ tab: UUID, _ outcome: PageProcessOutcome, _ isPrivate: Bool) -> Void)?
   @ObservationIgnored public var omnibox: Omnibox?
   @ObservationIgnored private let pageScriptControllers = NSHashTable<WKUserContentController>.weakObjects()
@@ -231,6 +232,7 @@ public final class WebEngine {
   private func rebuildUserScripts(of controller: WKUserContentController, state: NightShadeBake) {
     controller.removeAllUserScripts()
     blocker.restoreUserScripts(on: controller)
+    PagePasswordFields.install(on: controller)
     controller.addUserScript(WKUserScript(source: PageScripts.nightShade(state), injectionTime: .atDocumentStart, forMainFrameOnly: true, in: ReadableContent.world))
     for script in extraPageScripts { controller.addUserScript(script) }
   }
@@ -279,6 +281,7 @@ public final class WebEngine {
 
   public func show(_ id: UUID?) {
     guard shownTabID != id else { return }
+    shownTabGeneration += 1
     shownTabID = id
     if let id { roster.page(id)?.pageShown() }
   }

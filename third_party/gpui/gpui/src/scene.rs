@@ -531,7 +531,13 @@ impl Scene {
         let content_mask = ContentMask {
             bounds: region.content_mask,
         };
-        for bounds in liquid_glass_cutouts(region.bounds, region.corner_radius) {
+        let cutouts = match region.triangle {
+            Some(corners) => {
+                visual_effect::triangle_cutouts(region.bounds, corners, region.visible_bounds())
+            }
+            None => liquid_glass_cutouts(region.bounds, region.corner_radius),
+        };
+        for bounds in cutouts {
             if bounds.intersects(&region.content_mask) {
                 self.native_views.push(PaintNativeView::cutout(
                     region.order,
@@ -1877,6 +1883,9 @@ pub struct LiquidGlassRegion {
     pub group_id: Option<u64>,
     /// The native glass view's alpha, from 0 to 1. Regions with different alphas never merge.
     pub alpha: f32,
+    /// The corners of a triangle, in the unit space of the bounds, outside
+    /// which the glass is hidden. The corner radius is ignored when it is set.
+    pub triangle: Option<[[f32; 2]; 3]>,
 }
 
 #[allow(missing_docs)]
@@ -2205,6 +2214,7 @@ mod tests {
             style: LiquidGlassStyle::Regular,
             group_id: None,
             alpha: 1.,
+            triangle: None,
         }
     }
 

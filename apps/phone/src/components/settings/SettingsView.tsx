@@ -17,6 +17,7 @@ import { useTabs } from "../../state/tabs/store";
 import { setConnectPhrase } from "../../state/sync/connectDraft";
 import { SyncPage } from "../sync/SyncPage";
 import { DefaultBrowserPage } from "./DefaultBrowserPage";
+import { PasswordsPage } from "./PasswordsPage";
 import { WhatsSentPage } from "./WhatsSentPage";
 import { popSettings, pushSettings, settingsRouteKey } from "../../state/settings/nav";
 import { ExpoSettingsStack } from "./ExpoSettingsStack";
@@ -61,6 +62,8 @@ export function SettingsPageFor({ route }: { route: SettingsRoute }) {
       return <SyncPage />;
     case "defaultBrowser":
       return <DefaultBrowserPage />;
+    case "passwords":
+      return <PasswordsPage />;
     case "syncConnect":
       return <SyncConnect onClose={popSettings} onConnected={popSettings} />;
     case "syncWords":

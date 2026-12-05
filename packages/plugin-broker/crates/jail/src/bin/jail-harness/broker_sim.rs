@@ -323,6 +323,7 @@ pub fn main(args: &[String]) -> i32 {
         channel: theirs,
         env,
         memory_mb: 64,
+        network: get("network") == "1",
     };
     let mut observer = Observer {
         event: event.clone(),

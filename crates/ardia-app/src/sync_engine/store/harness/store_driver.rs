@@ -57,6 +57,7 @@ impl Outside for WorldOutside<'_> {
                     true
                 }
             }
+            Effect::ForgetDrive { .. } => true,
             Effect::ForgetKey { device } => {
                 world.outside("keychain:delete") && {
                     world.keychain.lock().remove(device);

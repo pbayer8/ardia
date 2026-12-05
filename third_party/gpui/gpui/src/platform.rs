@@ -1489,6 +1489,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_keeps_key_appearance(&self, _keeps: bool) {}
     fn set_traffic_light_origin(&self, _origin: Point<Pixels>) {}
     fn set_native_view_corner_radius(&self, _id: crate::NativeViewId, _radii: Corners<Pixels>) {}
+    #[allow(missing_docs)]
+    fn wake_native_view_behind(
+        &self,
+        _id: crate::NativeViewId,
+        _behind: crate::NativeViewId,
+    ) -> bool {
+        false
+    }
     /// Draws `scene`, returning whether a frame was submitted. A platform that
     /// skips the frame, like one with no drawable to draw into, returns false.
     fn draw(&self, scene: &Scene) -> bool;
@@ -1504,6 +1512,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         self.schedule_frame();
     }
     fn awaits_presentation(&self) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn presented_stale_format(&self) -> bool {
         false
     }
     #[allow(missing_docs)]
@@ -1651,6 +1663,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_float_image(&self, _scene: &Scene, _scale: f32) -> Result<image::Rgba32FImage> {
         anyhow::bail!("render_to_float_image not implemented for this platform")
     }
+
+    #[allow(missing_docs)]
+    fn set_deep_color(&self, _deep_color: bool) {}
 }
 
 /// A renderer for headless windows that can produce real rendered output.

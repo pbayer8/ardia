@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type GestureResponderEvent, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
-import { acknowledgeSyncReset, changeSyncFolder, pastedText, setDeviceName, stopSyncing, syncNow } from "../../state/sync/actions";
+import { type GestureResponderEvent, Platform, StyleSheet, Text, TextInput, View, type TextInputInstance } from "react-native";
+import { acknowledgeSyncReset, changeSyncFolder, offersGoogleDrive, pastedText, setDeviceName, stopSyncing, syncNow, useGoogleDrive } from "../../state/sync/actions";
 import { useSyncStatus, useSyncView } from "../../state/sync/hooks";
 import { haptics } from "../../state/app/haptics";
 import { useSync } from "../../state/sync/store";
@@ -10,6 +10,8 @@ import { ActionButton, ConfirmSheet, iconRoles, font, PasteButton, showActionShe
 import { copy } from "../../lib/platformCopy";
 import { destinationWords, syncWords } from "../../lib/sharedWords";
 import { ButtonRow, Divider, Group, IconTile, NavRow, SettingsPage, ValueRow } from "../settings/SettingsKit";
+import { passwordsLeftCopy } from "../../lib/passwords";
+import { removePasswordsFromPhone, usePasswordsStillOnPhone } from "../../state/settings/passwords";
 
 const NAME_SETTLE_MS = 600;
 const DEVICE_ICONS: Record<ReturnType<typeof deviceIcon>, SymbolName> = { phone: "iphone", laptop: "laptop", desktop: "macDesktop", studio: "macStudio", mini: "macMini" };
@@ -108,6 +110,14 @@ export function SyncPage() {
   const view = useSyncView();
   const [syncing, setSyncing] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const passwordsLeft = usePasswordsStillOnPhone();
+  const left = passwordsLeftCopy(Platform.OS === "ios" ? "ios" : "android");
+  const removePasswords = async () => {
+    setRemoving(true);
+    await removePasswordsFromPhone();
+    setRemoving(false);
+  };
   const [folderError, setFolderError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const off = isSyncOff(status);
@@ -116,13 +126,22 @@ export function SyncPage() {
   const devices = orderedDevices(view.devices);
   const noReceivers = sendReceivers(view, shownProfile(view, status)?.syncId ?? null).length === 0;
   const now = Date.now();
+  const [offersDrive] = useState(offersGoogleDrive);
+  const [openingDrive, setOpeningDrive] = useState(false);
   const chooseFolder = async () => setFolderError(connectMessage(await changeSyncFolder()));
+  const chooseDrive = async () => {
+    if (openingDrive) return;
+    setOpeningDrive(true);
+    setFolderError(connectMessage(await useGoogleDrive()));
+    setOpeningDrive(false);
+  };
   const runSyncNow = async () => {
     if (syncing) return;
     setSyncing(true);
     await syncNow();
     setSyncing(false);
-    const feedback = syncNowFeedback(useSync.getState().status.phase);
+    const current = useSync.getState().status;
+    const feedback = syncNowFeedback(current.phase, current.hasOversized);
     if (feedback) haptics[feedback]();
   };
   const stopConfirmation: Confirmation = {
@@ -142,6 +161,11 @@ export function SyncPage() {
       <SyncHero title={destinationWords.sync} subtitle={hero.text} warning={hero.isWarning}>
         {off ? <ActionButton title={syncWords.connect} variant="filled" tone="accent" size="compact" stretch onPress={() => pushSettings({ page: "syncConnect" })} /> : null}
       </SyncHero>
+      {passwordsLeft ? (
+        <Group header={left.title} footer={left.footer}>
+          <ButtonRow title={left.action} destructive enabled={!removing} busy={removing} onPress={() => void removePasswords()} />
+        </Group>
+      ) : null}
       {off ? (
         <Group header="What You Get" footer={copy().syncFeatureFooter}>
           <FeatureRow icon="laptop" title="Your Mac’s Tabs" divider />
@@ -158,7 +182,7 @@ export function SyncPage() {
           </View>
         </Group>
       ) : null}
-      {status.attention === "folder" ? (
+      {status.attention === "folder" && !status.usesGoogleDrive ? (
         <Group footer="Choose the Ardia Sync folder again.">
           <ButtonRow title="Choose Folder…" onPress={() => void chooseFolder()} />
         </Group>
@@ -200,9 +224,10 @@ export function SyncPage() {
             </Group>
           ) : null}
           <DeviceName current={status.deviceName} />
-          <Group header="Sync Folder" footer={folderError ?? "Encrypted so only your devices can read it."}>
-            <ValueRow title="Folder" value={status.folderName ?? "Ardia Sync"} divider />
-            <ButtonRow title="Change Folder…" onPress={() => void chooseFolder()} />
+          <Group header={offersDrive ? "Sync Location" : "Sync Folder"} footer={folderError ?? (status.usesGoogleDrive && status.attention === "folder" ? "Reconnect Google Drive to keep syncing." : "Encrypted so only your devices can read it.")}>
+            <ValueRow title={offersDrive ? "Location" : "Folder"} value={status.folderName ?? "Ardia Sync"} divider />
+            <ButtonRow title={offersDrive ? "Choose Folder…" : "Change Folder…"} enabled={!openingDrive} onPress={() => void chooseFolder()} />
+            {offersDrive ? <ButtonRow title={status.usesGoogleDrive ? "Reconnect Google Drive…" : "Use Google Drive…"} enabled={!openingDrive} busy={openingDrive} onPress={() => void chooseDrive()} /> : null}
           </Group>
           <Group footer={copy().stopSyncingFooter}>
             <ButtonRow title="Stop Syncing…" destructive enabled={!stopping} busy={stopping} onPress={confirmStop} />

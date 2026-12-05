@@ -668,6 +668,7 @@ mod tests {
             style: Default::default(),
             group_id: None,
             alpha: 1.,
+            triangle: None,
         }
     }
 
@@ -788,6 +789,7 @@ mod tests {
             appearance: crate::BackdropAppearance::System,
             layers: None,
             alpha: 1.,
+            triangle: None,
         }
     }
 

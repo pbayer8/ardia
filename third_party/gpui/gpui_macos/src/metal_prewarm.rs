@@ -33,14 +33,11 @@ fn warm() {
     autoreleasepool(|_| {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        for deep_color in [true, false] {
-            let renderer =
-                renderer::new_renderer(renderer::Context::default(), false, true, deep_color);
-            if let Err(problem) = &renderer {
-                log::warn!("Metal prewarm failed: {problem:#}");
-            }
-            drop(renderer);
+        let renderer = renderer::new_renderer(renderer::Context::default(), false, true, false);
+        if let Err(problem) = &renderer {
+            log::warn!("Metal prewarm failed: {problem:#}");
         }
+        drop(renderer);
         CATransaction::commit();
     });
 }

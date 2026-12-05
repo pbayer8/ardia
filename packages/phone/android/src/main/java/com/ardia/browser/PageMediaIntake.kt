@@ -1,7 +1,7 @@
 package com.ardia.browser
 
 class PageMediaIntake<R : Any> {
-    data class Heard<R>(val publish: Boolean, val renewed: Boolean, val frame: PageMediaFrames.Frame<R>?, val message: PageMediaMessage? = null)
+    data class Heard<R>(val publish: Boolean, val renewed: Boolean, val frame: PageMediaFrames.Frame<R>?, val message: PageMediaMessage? = null, val resumeUntil: Long? = null)
 
     val frames = PageMediaFrames<R>()
     private val budget = PageMediaBudget<R>(frames::holds)
@@ -18,8 +18,6 @@ class PageMediaIntake<R : Any> {
         return listOfNotNull(frames, first).minOrNull()
     }
 
-    private val retired = LinkedHashSet<String>()
-
     fun answerExpected(until: Long) {
         answeredUntil = until
     }
@@ -32,7 +30,6 @@ class PageMediaIntake<R : Any> {
             return null
         }
         val message = PageMediaMessage.parse(data) ?: return null
-        if (message.token in retired) return null
         frames.settle(now)
         frames.heard(message, sender, now, wallMs)
         if (message is PageMediaMessage.Report) {
@@ -63,14 +60,17 @@ class PageMediaIntake<R : Any> {
     }
 
     fun end(): Heard<R> {
-        for ((_, token) in frames.knownFrames) {
-            retired -= token
-            retired += token
-        }
-        while (retired.size > RETIRED_TOKENS) retired.remove(retired.first())
         frames.clear()
         owed.clear()
         unheard.clear()
+        answeredUntil = Long.MIN_VALUE
+        return heard(renewed = false, answering = false)
+    }
+
+    fun forget(sender: R): Heard<R> {
+        frames.forget(sender)
+        owed -= sender
+        unheard -= sender
         return heard(renewed = false, answering = false)
     }
 
@@ -84,6 +84,5 @@ class PageMediaIntake<R : Any> {
 
     companion object {
         const val UNHEARD_FRAMES = 16
-        const val RETIRED_TOKENS = 64
     }
 }

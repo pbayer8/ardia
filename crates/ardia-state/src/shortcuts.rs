@@ -529,6 +529,10 @@ impl ShortcutMap {
         self.bindings.get(id).map(Vec::as_slice)
     }
 
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.bindings.keys().map(String::as_str)
+    }
+
     pub fn primary(&self, id: &str) -> Option<&Shortcut> {
         self.bindings(id).first()
     }

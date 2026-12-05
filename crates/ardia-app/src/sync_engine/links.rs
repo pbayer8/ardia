@@ -341,7 +341,10 @@ pub fn add_remote_profile(
 ) -> Option<ProfileId> {
     let state = host.state();
     remote_profile_record(scopes, sync_id)?;
-    if linked_profile_id(doc, &state, sync_id).is_some() || retiring_link(doc, &state, sync_id) {
+    if linked_profile_id(doc, &state, sync_id).is_some()
+        || retiring_link(doc, &state, sync_id)
+        || being_removed(doc, scopes, &state, sync_id)
+    {
         return None;
     }
     let chain = shared_data_chain(doc, scopes, &state, sync_id);

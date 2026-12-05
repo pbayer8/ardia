@@ -28,8 +28,15 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(translate_shim)");
     println!("cargo:rerun-if-changed=swift/translate");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=ARDIA_LINK_CHROMIUM_FRAMEWORK");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
+    }
+    if let Ok(framework) = env::var("ARDIA_LINK_CHROMIUM_FRAMEWORK")
+        && !framework.is_empty()
+        && Path::new(&framework).is_file()
+    {
+        println!("cargo:rustc-link-arg-bin=ardia=-Wl,-weak_library,{framework}");
     }
     let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => "arm64",

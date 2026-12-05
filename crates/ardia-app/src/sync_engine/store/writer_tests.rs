@@ -1474,7 +1474,18 @@ fn a_directory_waiting_for_its_flush_is_listed_once_however_many_steps_wait_on_i
 }
 
 struct SmallReads {
-    cap: u64,
+    cap: std::sync::atomic::AtomicU64,
+}
+
+impl SmallReads {
+    fn new(cap: u64) -> SmallReads {
+        SmallReads {
+            cap: std::sync::atomic::AtomicU64::new(cap),
+        }
+    }
+    fn lower_to(&self, cap: u64) {
+        self.cap.store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Durable for SmallReads {
@@ -1485,7 +1496,7 @@ impl Durable for SmallReads {
         read_regular_capped(path, self.read_cap())
     }
     fn read_cap(&self) -> u64 {
-        self.cap
+        self.cap.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
         RealFs.list(dir)
@@ -1538,7 +1549,13 @@ fn bulky_scope(tag: &str, records: usize) -> ScopeState {
 }
 
 fn small_reads_at(dir: &Path) -> (Arc<SmallReads>, SyncStore) {
-    let fs = Arc::new(SmallReads { cap: SMALL_CAP });
+    small_reads_with(dir, SMALL_CAP)
+}
+
+const ROOMY_CAP: u64 = SMALL_CAP * 4;
+
+fn small_reads_with(dir: &Path, cap: u64) -> (Arc<SmallReads>, SyncStore) {
+    let fs = Arc::new(SmallReads::new(cap));
     let mut store = SyncStore::open(dir, fs.clone()).unwrap();
     store
         .install(Generation {
@@ -1590,10 +1607,11 @@ fn a_snapshot_over_the_read_cap_is_never_published_and_the_last_generation_stays
     let _started = crate::telemetry::test_client::start(true);
     oversized_writes_counted();
     let at = tempfile::tempdir().unwrap();
-    let (fs, mut store) = small_reads_at(at.path());
+    let (fs, mut store) = small_reads_with(at.path(), ROOMY_CAP);
     for scope in ["a", "b", "c"] {
         commit_scope(&mut store, scope, &bulky_scope(scope, 5)).unwrap();
     }
+    fs.lower_to(SMALL_CAP);
     let root = store_root(at.path());
     let current = std::fs::read(root.join(CURRENT)).unwrap();
     let before = store.head().clone();
@@ -1608,6 +1626,7 @@ fn a_snapshot_over_the_read_cap_is_never_published_and_the_last_generation_stays
     assert_eq!(std::fs::read(root.join(CURRENT)).unwrap(), current);
     assert!(root.join(gen_dir(generation)).join(frame_name(3)).exists());
     assert!(!root.join(gen_dir(generation + 1)).exists());
+    fs.lower_to(ROOMY_CAP);
     commit_scope(&mut store, "d", &bulky_scope("d", 1)).unwrap();
     let landed = store.head().clone();
     drop(store);
@@ -1623,10 +1642,11 @@ fn an_oversized_compaction_is_refused_before_any_snapshot_is_built() {
     let _started = crate::telemetry::test_client::start(true);
     oversized_writes_counted();
     let at = tempfile::tempdir().unwrap();
-    let (_fs, mut store) = small_reads_at(at.path());
+    let (fs, mut store) = small_reads_with(at.path(), ROOMY_CAP);
     for scope in ["a", "b", "c"] {
         commit_scope(&mut store, scope, &bulky_scope(scope, 5)).unwrap();
     }
+    fs.lower_to(SMALL_CAP);
     let before = store.head().clone();
     let bodies = || super::fold::SNAPSHOT_BODIES.with(std::cell::Cell::get);
     let built = bodies();
@@ -1689,4 +1709,449 @@ fn a_step_over_the_read_cap_is_never_written_and_the_store_still_opens() {
     let mut again = SyncStore::open(at.path(), fs).unwrap();
     again.unlock(keys()).unwrap();
     assert!(again.head().same_contents(&landed));
+}
+
+fn real_store_at(dir: &Path) -> SyncStore {
+    let mut store = SyncStore::open(dir, Arc::new(RealFs)).unwrap();
+    store
+        .install(Generation {
+            setup: None,
+            device: None,
+            doc: SyncDoc::default(),
+            scopes: Scopes::new(),
+            sgens: BTreeMap::new(),
+            clock: None,
+            effects: Vec::new(),
+            carry_effects: false,
+            keys: None,
+        })
+        .unwrap();
+    let base = store.head().id;
+    store
+        .begin_setup(base, "su-1".into(), "DEV1".into(), on_doc(), keys())
+        .unwrap();
+    store
+}
+
+fn oversized_opens_counted() -> u64 {
+    ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref())
+        .get(super::writer::OVERSIZED_OPENS)
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct Metered {
+    uncapped: Mutex<Vec<PathBuf>>,
+    capped: Mutex<Vec<(PathBuf, u64)>>,
+    returned: std::sync::atomic::AtomicU64,
+}
+
+impl Metered {
+    fn uncapped(&self) -> Vec<PathBuf> {
+        self.uncapped.lock().clone()
+    }
+    fn capped_reads_of(&self, path: &Path) -> Vec<u64> {
+        self.capped
+            .lock()
+            .iter()
+            .filter(|(read, _)| read == path)
+            .map(|(_, cap)| *cap)
+            .collect()
+    }
+    fn returned(&self) -> u64 {
+        self.returned.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn refuse_uncapped(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        self.uncapped.lock().push(path.to_path_buf());
+        Err(std::io::Error::other(format!(
+            "{} was read without a cap",
+            path.display()
+        )))
+    }
+}
+
+impl Durable for Metered {
+    fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        self.refuse_uncapped(path)
+    }
+    fn read_regular(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        self.refuse_uncapped(path)
+    }
+    fn read_up_to(&self, path: &Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+        self.capped.lock().push((path.to_path_buf(), cap));
+        let read = RealFs.read_up_to(path, cap)?;
+        if let Some(bytes) = &read {
+            self.returned
+                .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(read)
+    }
+    fn present(&self, path: &Path) -> std::io::Result<bool> {
+        RealFs.present(path)
+    }
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        RealFs.list(dir)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        RealFs.exists(path)
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.create_dir(path)
+    }
+    fn write_tmp(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        RealFs.write_tmp(path, bytes)
+    }
+    fn fsync(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.fsync(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        RealFs.rename(from, to)
+    }
+    fn fsync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        RealFs.fsync_dir(dir)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFs.remove_dir_all(path)
+    }
+    fn lock(&self, path: &Path) -> std::io::Result<Box<dyn Send + Sync>> {
+        RealFs.lock(path)
+    }
+    fn ubiquitous(&self, _: &Path) -> bool {
+        false
+    }
+}
+
+const BLOATED: u64 = 1_073_741_000;
+
+fn bloat(path: &Path) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap()
+        .set_len(BLOATED)
+        .unwrap();
+}
+
+fn store_with_steps(dir: &Path, steps: usize) -> u64 {
+    let mut store = real_store_at(dir);
+    for step in 0..steps {
+        let scope = format!("s{step}");
+        commit_scope(&mut store, &scope, &bulky_scope(&scope, 1)).unwrap();
+    }
+    store.head().id.generation
+}
+
+#[test]
+fn an_already_oversized_snapshot_on_disk_pauses_sync_without_being_read_or_deleted() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    oversized_opens_counted();
+    let at = tempfile::tempdir().unwrap();
+    let generation = store_with_steps(at.path(), 1);
+    let snapshot = store_root(at.path())
+        .join(gen_dir(generation))
+        .join(super::codec::SNAPSHOT);
+    bloat(&snapshot);
+    let fs = Arc::new(Metered::default());
+    let opened = SyncStore::open(at.path(), fs.clone());
+    let Err(problem @ super::model::OpenError::Oversized(_)) = opened else {
+        panic!("an oversized snapshot pauses sync instead of loading");
+    };
+    assert!(
+        problem.to_string().contains("left on disk unread"),
+        "{problem}"
+    );
+    assert_eq!(fs.uncapped(), Vec::<PathBuf>::new());
+    assert_eq!(
+        fs.capped_reads_of(&snapshot),
+        vec![super::durable::MAX_LOADED_STATE]
+    );
+    assert!(
+        fs.returned() < 4096,
+        "only CURRENT was read, {} bytes",
+        fs.returned()
+    );
+    assert_eq!(oversized_opens_counted(), 1);
+    assert_eq!(std::fs::metadata(&snapshot).unwrap().len(), BLOATED);
+}
+
+#[test]
+fn a_legacy_check_of_an_oversized_head_after_open_counts_nothing_more() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    oversized_opens_counted();
+    let at = tempfile::tempdir().unwrap();
+    let generation = store_with_steps(at.path(), 1);
+    bloat(
+        &store_root(at.path())
+            .join(gen_dir(generation))
+            .join(super::codec::SNAPSHOT),
+    );
+    let fs = Arc::new(Metered::default());
+    assert!(matches!(
+        SyncStore::open(at.path(), fs.clone()),
+        Err(super::model::OpenError::Oversized(_))
+    ));
+    assert!(matches!(
+        read_head_doc(fs.as_ref(), at.path()),
+        Err(super::model::OpenError::Oversized(_))
+    ));
+    assert_eq!(oversized_opens_counted(), 1);
+}
+
+#[test]
+fn an_oversized_step_after_an_unreadable_one_is_probed_by_size_not_read() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    let at = tempfile::tempdir().unwrap();
+    let generation = store_with_steps(at.path(), 3);
+    let dir = store_root(at.path()).join(gen_dir(generation));
+    let torn = dir.join(frame_name(2));
+    let len = std::fs::metadata(&torn).unwrap().len() as usize;
+    std::fs::write(&torn, vec![b'x'; len]).unwrap();
+    let successor = dir.join(frame_name(3));
+    bloat(&successor);
+    let fs = Arc::new(Metered::default());
+    let opened = SyncStore::open(at.path(), fs.clone());
+    let Err(super::model::OpenError::Damaged(problem)) = opened else {
+        panic!("a torn step with later steps pauses sync");
+    };
+    assert!(problem.contains("later steps exist"), "{problem}");
+    assert_eq!(fs.uncapped(), Vec::<PathBuf>::new());
+    assert!(fs.capped_reads_of(&successor).is_empty());
+    assert!(fs.returned() < 65_536, "{} bytes read", fs.returned());
+    assert_eq!(std::fs::metadata(&successor).unwrap().len(), BLOATED);
+}
+
+#[test]
+fn an_oversized_current_is_refused_from_its_size() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    oversized_opens_counted();
+    let at = tempfile::tempdir().unwrap();
+    store_with_steps(at.path(), 1);
+    let current = store_root(at.path()).join(CURRENT);
+    bloat(&current);
+    let fs = Arc::new(Metered::default());
+    let opened = SyncStore::open(at.path(), fs.clone());
+    assert!(
+        matches!(opened, Err(super::model::OpenError::Oversized(_))),
+        "{:?}",
+        opened.err()
+    );
+    assert_eq!(fs.uncapped(), Vec::<PathBuf>::new());
+    assert_eq!(
+        fs.capped_reads_of(&current),
+        vec![super::codec::MAX_CURRENT_BYTES]
+    );
+    assert_eq!(fs.returned(), 0);
+    assert_eq!(oversized_opens_counted(), 1);
+    assert!(matches!(
+        read_head_doc(fs.as_ref(), at.path()),
+        Err(super::model::OpenError::Oversized(_))
+    ));
+    assert_eq!(fs.uncapped(), Vec::<PathBuf>::new());
+    assert_eq!(oversized_opens_counted(), 0);
+}
+
+fn head_generation_bytes(data: &Path, generation: u64) -> u64 {
+    let dir = store_root(data).join(gen_dir(generation));
+    RealFs
+        .list(&dir)
+        .unwrap()
+        .iter()
+        .map(|name| std::fs::metadata(dir.join(name)).unwrap().len())
+        .sum()
+}
+
+#[test]
+fn steps_stop_once_the_saved_state_itself_would_pass_what_a_launch_loads() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    oversized_writes_counted();
+    let at = tempfile::tempdir().unwrap();
+    let (fs, mut store) = small_reads_at(at.path());
+    let mut landed = store.head().clone();
+    let mut refused = None;
+    for step in 0..256 {
+        let scope = format!("s{step}");
+        match commit_scope(&mut store, &scope, &bulky_scope(&scope, 1)) {
+            Ok(()) => landed = store.head().clone(),
+            Err(problem) => {
+                refused = Some(problem);
+                break;
+            }
+        }
+    }
+    assert!(
+        matches!(refused, Some(CommitError::Io(_))),
+        "steps kept landing past the cap: {refused:?}"
+    );
+    assert!(oversized_writes_counted() >= 1);
+    assert_eq!(store.head().id, landed.id);
+    let generation = landed.id.generation;
+    let on_disk = head_generation_bytes(at.path(), generation);
+    assert!(on_disk <= SMALL_CAP, "{on_disk} bytes saved");
+    drop(store);
+    for _ in 0..3 {
+        let mut again = SyncStore::open(at.path(), fs.clone()).unwrap();
+        again.unlock(keys()).unwrap();
+        assert!(again.head().same_contents(&landed));
+        assert!(commit_scope(&mut again, "late", &bulky_scope("late", 1)).is_err());
+    }
+}
+
+#[test]
+fn a_chain_near_the_cap_compacts_and_the_step_lands() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    oversized_writes_counted();
+    let at = tempfile::tempdir().unwrap();
+    let (fs, mut store) = small_reads_at(at.path());
+    let first = store.head().id.generation;
+    for step in 0..8 {
+        commit_scope(&mut store, "a", &bulky_scope(&format!("a{step}"), 1)).unwrap();
+    }
+    drop(store);
+    let mut store = SyncStore::open(at.path(), fs.clone()).unwrap();
+    store.unlock(keys()).unwrap();
+    for step in 8..48 {
+        commit_scope(&mut store, "a", &bulky_scope(&format!("a{step}"), 1))
+            .unwrap_or_else(|problem| panic!("step {step} was refused: {problem:?}"));
+        let generation = store.head().id.generation;
+        let on_disk = head_generation_bytes(at.path(), generation);
+        assert!(on_disk <= SMALL_CAP, "step {step}: {on_disk} bytes saved");
+    }
+    let landed = store.head().clone();
+    assert!(landed.id.generation > first);
+    let counted = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+    let count = |name: &str| counted.get(name).and_then(Value::as_u64).unwrap_or(0);
+    assert!(count(super::writer::COMPACTED_TO_FIT) >= 1, "{counted:?}");
+    assert_eq!(count(OVERSIZED_WRITES), 0, "{counted:?}");
+    drop(store);
+    let mut again = SyncStore::open(at.path(), fs).unwrap();
+    again.unlock(keys()).unwrap();
+    assert!(again.head().same_contents(&landed));
+}
+
+fn acked_chain_at(dir: &Path) -> (Arc<SmallReads>, SyncStore) {
+    let (fs, mut store) = small_reads_with(dir, ROOMY_CAP);
+    for step in 0..4 {
+        commit_scope(&mut store, "a", &bulky_scope(&format!("a{step}"), 1)).unwrap();
+    }
+    let base = store.head().id;
+    store
+        .commit(
+            base,
+            Txn {
+                setup: Some("su-1".into()),
+                effects: (0..200)
+                    .map(|i| Effect::StoreMark {
+                        mark: format!("m{i}"),
+                    })
+                    .collect(),
+                ..Txn::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(store.run_effects(&Log::default(), false), 200);
+    (fs, store)
+}
+
+#[test]
+fn a_step_that_fits_only_once_its_queued_acks_fold_into_the_snapshot_compacts_and_lands() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    let probe = tempfile::tempdir().unwrap();
+    let (_probe_fs, mut probed) = acked_chain_at(probe.path());
+    let base = probed.head().id;
+    let compacted = probed.compact(base).unwrap();
+    commit_scope(&mut probed, "b", &bulky_scope("b", 1)).unwrap();
+    let exact = head_generation_bytes(probe.path(), compacted.generation);
+    let at = tempfile::tempdir().unwrap();
+    let (fs, mut store) = acked_chain_at(at.path());
+    let before = store.head().id;
+    let chain = head_generation_bytes(at.path(), before.generation);
+    assert!(
+        chain > exact,
+        "{chain} saved against {exact} after compaction"
+    );
+    fs.lower_to(exact);
+    commit_scope(&mut store, "b", &bulky_scope("b", 1))
+        .unwrap_or_else(|problem| panic!("refused at the exact fit {exact}: {problem:?}"));
+    let landed = store.head().clone();
+    assert_eq!(landed.id.generation, before.generation + 1);
+    assert_eq!(landed.id.n, 1);
+    assert_eq!(
+        head_generation_bytes(at.path(), landed.id.generation),
+        exact
+    );
+    let tight = tempfile::tempdir().unwrap();
+    let (tight_fs, mut refused) = acked_chain_at(tight.path());
+    let kept = refused.head().id;
+    tight_fs.lower_to(exact - 1);
+    assert!(commit_scope(&mut refused, "b", &bulky_scope("b", 1)).is_err());
+    assert_eq!(
+        refused.head().id,
+        kept,
+        "nothing was rewritten for a step that can't fit"
+    );
+    assert!(
+        !store_root(tight.path())
+            .join(gen_dir(kept.generation + 1))
+            .exists()
+    );
+    drop(store);
+    let mut again = SyncStore::open(at.path(), fs).unwrap();
+    again.unlock(keys()).unwrap();
+    assert!(again.head().same_contents(&landed));
+}
+
+#[test]
+fn an_ack_only_flush_that_fits_as_a_snapshot_alone_compacts_and_writes_no_step() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    let probe = tempfile::tempdir().unwrap();
+    let (_probe_fs, mut probed) = acked_chain_at(probe.path());
+    let base = probed.head().id;
+    let compacted = probed.compact(base).unwrap();
+    let exact = head_generation_bytes(probe.path(), compacted.generation);
+    let at = tempfile::tempdir().unwrap();
+    let (fs, mut store) = acked_chain_at(at.path());
+    let before = store.head().clone();
+    assert!(head_generation_bytes(at.path(), before.id.generation) > exact);
+    fs.lower_to(exact);
+    let flushed = store
+        .flush_acks()
+        .unwrap_or_else(|problem| panic!("refused at the exact fit {exact}: {problem:?}"))
+        .expect("the acks were flushed");
+    assert_eq!(flushed.generation, before.id.generation + 1);
+    assert_eq!(flushed.n, 0, "no step was written after the acks folded in");
+    assert!(store.acks_queued().is_empty());
+    assert_eq!(head_generation_bytes(at.path(), flushed.generation), exact);
+    assert!(store.head().effects.len() < before.effects.len());
+    let landed = store.head().clone();
+    let tight = tempfile::tempdir().unwrap();
+    let (tight_fs, mut refused) = acked_chain_at(tight.path());
+    let kept = refused.head().id;
+    tight_fs.lower_to(exact - 1);
+    assert!(refused.flush_acks().is_err());
+    assert_eq!(refused.head().id, kept, "nothing was rewritten");
+    assert!(
+        !store_root(tight.path())
+            .join(gen_dir(kept.generation + 1))
+            .exists()
+    );
+    drop(store);
+    let mut again = SyncStore::open(at.path(), fs).unwrap();
+    again.unlock(keys()).unwrap();
+    assert!(again.head().same_contents(&landed));
+}
+
+#[test]
+fn a_snapshot_the_store_would_refuse_to_load_is_never_written() {
+    use super::durable::MAX_LOADED_STATE;
+    assert_eq!(super::writer::loaded_state_cap(&RealFs), MAX_LOADED_STATE);
+    assert_eq!(
+        super::writer::loaded_state_cap(&SmallReads::new(SMALL_CAP)),
+        SMALL_CAP
+    );
 }

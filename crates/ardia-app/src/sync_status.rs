@@ -12,6 +12,9 @@ pub fn folder_state(folder: Option<&str>) -> SyncFolderState {
     let Some(folder) = folder.filter(|folder| !folder.trim().is_empty()) else {
         return SyncFolderState::Unset;
     };
+    if ardia_ui::sync_api::google_drive_account(folder).is_some() {
+        return SyncFolderState::Reachable;
+    }
     match std::fs::metadata(folder) {
         Ok(found) if found.is_dir() => SyncFolderState::Reachable,
         Ok(_) => SyncFolderState::Unreadable("not a folder".to_owned()),

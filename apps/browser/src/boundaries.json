@@ -4,6 +4,7 @@
   "frame": "any frame, including cross-origin and sandboxed iframes",
   "main-world": "a value returned from script evaluated in the page's main world, which the page can rewrite (Chromium evaluates there; WebKit uses an isolated world)",
   "sync": "a record from another device that holds the sync key",
+  "sync-drive": "Google Drive metadata, sealed media, upload confirmations, OAuth replies and local OAuth redirects for sync",
   "other-app": "another app on this Mac, through an opened URL, an Apple Event, a notification, or an input event posted while it is in front",
   "plugin": "an approved plugin, within its manifest's permissions",
   "socket": "a same-user process on the control socket while Settings > Advanced > Let programs control Ardia is on",
@@ -921,6 +922,18 @@
    "checks": [
     "apps/browser/src/state/plugins/channelApi.ts#case \"tabs.readActivePage\""
    ]
+  },
+  {
+   "id": "rust-plugin-method:tabs.readActivePage",
+   "source": "main-world",
+   "guard": "GPUI's tabs.readActivePage for a sidecar: on the main thread, right before the page script starts, the run must be live and approved with activePage, the plugin's gesture must still hold (same window, active tab and URL) and the tab's engine document must be the one from the gesture, or the script never runs; the same check runs again on the answer, the page's result counts only when its text is a string, selection and lang are type-checked and lang is cut to 35 characters, and the reply with the page text is queued under the service lock only while the run is still approved with activePage",
+   "checks": [
+    "crates/ardia-app/src/plugins/service.rs#fn page_read_still_granted(",
+    "crates/ardia-app/src/plugins/service.rs#fn reply_while_page_read_granted(",
+    "crates/ardia-app/src/plugins/service.rs#read.filter(|r| r.get(\"text\").is_some_and(Value::is_string))",
+    "crates/ardia-app/src/plugins/mod.rs#if coordinator.on_main_thread()"
+   ],
+   "detected": false
   },
   {
    "id": "plugin-method:tools.call",
@@ -2031,6 +2044,17 @@
    "detected": false
   },
   {
+   "id": "phone-favicons:iconAddresses",
+   "source": "page",
+   "guard": "Android fetches site icons for the tab favicons, the Space tiles and the Mac tabs widget only through HttpFaviconFetcher, which runs every hop through ResearchFetch with manual redirects (max 10), no cookies, no proxy and a 1 MiB cap, and only on the public web: each hop's host must pass ResearchAddressPolicy.allowsHost, which on Android takes an IPv4 literal only in canonical dotted decimal with no trailing dot (OkHttp connects to a numeric host without asking ResearchDns, and Android reads 010.0.0.1 as 10.0.0.1 where the policy would read octal), and ResearchDns refuses a name that resolves to any non-public address, so no icon address, redirect or DNS answer reaches a private, loopback, link-local, CGNAT, ULA or metadata address. The tab favicon shows the PNG made from those checked bytes (FaviconModule returns it as a data address), so React Native's image loader never fetches the icon address itself, and a look without that image shows no icon. iPhone's loaders are not covered yet (#6321)",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/design/FaviconPixels.kt#suspend fun fetch",
+    "packages/phone/android/src/main/java/com/ardia/research/ResearchFetch.kt#class ResearchDns",
+    "packages/phone/android/src/test/java/com/ardia/research/ResearchAddressPolicyTest.kt#faviconsAreFetchedOnlyFromThePublicWeb"
+   ],
+   "detected": false
+  },
+  {
    "id": "phone-page:ardiaBlob",
    "source": "frame",
    "guard": "Android's page downloads that a page builds itself (blob: and data: addresses). Bridge messages from any frame are read only with the ardiaBlob: prefix, under a total length cap checked before anything is split, and in their exact shape with every field's length checked as it is scanned (PageMadeDownloads.parse): request tokens are 128-bit SecureRandom hex made per download, sizes and chunk indexes are bounded digits, a chunk is at most 262,144 base64 characters decoded strictly to at most 192 KiB, MIME types are cleaned to type/subtype tokens and names go through DownloadRules.safeFileName, which also drops bidi, zero-width, separator and lone-surrogate characters. A frame with an opaque origin is never asked; a request goes only to frames whose origin is the blob's own origin, the first that answers is bound and every later chunk must come from that frame for the index native asked for, a frame leaving says bye and is forgotten, a name or type field native cannot read leaves the download without it instead of stopping it, the frame cache holds 128 and evicts the least recently heard iframe of the most crowded origin first, so an origin loses its last frame only once 128 origins are known, the top frame is never evicted, and an evicted frame that sends any message is registered again, and each request queues at most 4 pieces with only its first ending kept, so nothing queues up; a frame that says missing counts once; a blob over 512 MiB, more bytes than declared, a malformed chunk, the frame failing or going away, the tab closing and 5 s without a first answer, 15 s without a chunk or 10 minutes in all end the download as Failed. A file name announced from a page is taken for a blob only from the blob's origin and for a data address only from the top frame, and kept 30 s. Data addresses are decoded natively (DataUrls.parse), with a 1,024-character header and the same size cap. The shared hostile list runs through every guard in PageMadeDownloadsTest",
@@ -2050,7 +2074,7 @@
   {
    "id": "phone-page:sound",
    "source": "frame",
-   "guard": "Android's page sound report, which with the device's own list of active audio players decides when the media session service (PageMediaSessionService, through PageMediaBackground) is up. Bridge messages from any frame are read only with the sound: prefix and change state only when the rest is exactly 1 or 0; anything else is dropped. 1 marks the frame sounding and 0 marks it quiet. A report alone starts nothing: the service starts, only with Keep playing in the background on and Ardia in front, only while a page reports sound and AudioManager lists an active player on the device, so a page that claims sound with nothing playing (a false claim, a stream that never starts or stalls, a player with no audio track) gets no notification, and after real sound the service outlives it by one 30 s grace that nothing a page reports can stretch (SoundHold, SoundHoldTest). That list covers every app and hides the owner, so while another app plays, a page's claim is taken on its own word; then it has to keep claiming, gains only what a page playing a quiet tone gets, and the media controls name it and offer Pause. State is kept per frame reply handle in a map capped at 64 frames, each with the time of its last 1. The page script counts a player as sound while it is unpaused, not ended, without an error, unmuted and above zero volume, in the document or in a shadow tree a script attached. A sounding frame repeats 1 every 5 s and says 0 on pagehide; a frame that has not said 1 for 90 s of real time, sleep included, is forgotten, so a document that went away without saying 0 cannot hold a place under the cap. Which tabs are spared from discarding is the mini player's business (phone-page-media:android-ardiaMedia), not this report's. The background-play count is skipped whenever a private tab is live, since the device's player could be its own. Messages that are not strings are never read (a binary message used to throw in the listener). Native only ever sends sound:pause on this channel, to frames that said 1, when the media controls' Pause is pressed, media3 pauses on task removal or Ardia is left with Keep playing off (after depart), and the page script pauses what it counted as audible and answers 0. Nothing the system media controls send starts playback on either channel, and they offer no Play after a pause (#6269); the native orders that play are the automatic recovery (returned, which resumes only what that frame's own departure paused, and the leave window, which undoes only a pause nobody asked for) and the mini player's play command, a tap in Ardia (phone-page-media:android-ardiaMedia). The page media script's Android transport also reads sound:pause, only that exact string, and closes its leave window in that frame, so the frames that get the pause are the frames that drop their recovery. A sounding page with no playing media record is shown by its tab's own title and host, never anything the reporting frame sends, so a frame inside the page plays under the page's name. The shared hostile list runs through the guard in PageSoundTest",
+   "guard": "Android's page sound report, which with the device's own list of active audio players decides when the media session service (PageMediaSessionService, through PageMediaBackground) is up. Bridge messages from frames admitted by PageMediaDocument are read only with the sound: prefix and change state only when the rest is exactly 1 or 0; anything else is dropped. 1 marks the frame sounding and 0 marks it quiet. A report alone starts nothing: the service starts, only with Keep playing in the background on and Ardia in front, only while a page reports sound and AudioManager lists an active player on the device, so a page that claims sound with nothing playing (a false claim, a stream that never starts or stalls, a player with no audio track) gets no notification, and after real sound the service outlives it by one 30 s grace that nothing a page reports can stretch (SoundHold, SoundHoldTest). That list covers every app and hides the owner, so while another app plays, a page's claim is taken on its own word; then it has to keep claiming, gains only what a page playing a quiet tone gets, and the media controls name it and offer Pause. State is kept per frame reply handle in a map capped at 64 frames, each with the time of its last 1. The page script counts a player as sound while it is unpaused, not ended, without an error, unmuted and above zero volume, in the document or in a shadow tree a script attached. A sounding frame repeats 1 every 5 s and says 0 on pagehide; a frame that has not said 1 for 90 s of real time, sleep included, is forgotten, so a document that went away without saying 0 cannot hold a place under the cap. Which tabs are spared from discarding is the mini player's business (phone-page-media:android-ardiaMedia), not this report's. The background-play count is skipped whenever a private tab is live, since the device's player could be its own. Messages that are not strings are never read (a binary message used to throw in the listener). Native only ever sends sound:pause on this channel, to frames that said 1, when the media controls' Pause is pressed, media3 pauses on task removal or Ardia is left with Keep playing off (after depart), and the page script pauses what it counted as audible and answers 0. Only a checked system Play can resume the exact playback that system Pause paused (#6269, phone-page-media:android-ardiaMedia); other native orders that play are the automatic recovery (returned, which resumes only what that frame's own departure paused, and the leave window, which undoes only a pause nobody asked for) and the mini player's play command, a tap in Ardia (phone-page-media:android-ardiaMedia). The page media script's Android transport also reads sound:pause, only that exact string, and closes its leave window in that frame, so the frames that get the pause are the frames that drop their recovery. A sounding page with no playing media record is shown by its tab's own title and host, never anything the reporting frame sends, so a frame inside the page plays under the page's name. The shared hostile list runs through the guard in PageSoundTest",
    "checks": [
     "packages/phone/android/src/main/java/com/ardia/browser/PageSound.kt#fun heard",
     "packages/phone/android/src/test/java/com/ardia/browser/PageSoundTest.kt#everySharedHostileValueLeavesThePageQuiet"
@@ -2115,8 +2139,13 @@
   {
    "id": "phone-page-media:android-ardiaMedia",
    "source": "main-world",
-   "guard": "Android: the shared page media script (ArdiaShared/Scripts/PageMedia/ardia-page-media.js, with PageMediaScript.transport) posts over the ardiaPage listener from every frame, and the page itself can post on that bridge too, so every field is the page's own claim. Only messages with the ardiaMedia: prefix are read, at most 16,384 characters after it; each message is applied on arrival within a per-page budget (PageMediaBudget): each of the 8 frames holding media may send 20 in any second, all frames holding none share another 20, a frame's first media report has 10 of its own that hellos can't use (classed before parsing by the fixed {\"type\":\"media\",\"token\": head, reading at most 17 characters, PageMediaMessage.firstReportToken), and an asked frame answers on a single-use ticket, 2 a second; a message over budget is dropped before it is parsed, so a page costs at most 192 parses a second, an idle flood never spends a player's budget, and a media frame that lost a message, or up to 16 frames whose first report was refused, are asked to report again by their token once the budget frees (2 asks a second); the pages.media event is coalesced to at most ten a second per page with a trailing send (PageMediaEvents); when the 16 known frames are full, a frame with nothing playing or paused gives way before one that has. PageMediaMessage.parse reads one JSON object and takes only the media, hello, gone, left, undone and answer types with a 6 to 16 character lowercase token and a known state; keepsPlaying is a real boolean or dropped; left takes only the held, resumed or refused outcome and an optional departure that counts only as an exact whole number from 1 to 2^31-1 (else 0); undone takes its generation (1 to 2^31-1) and resumed and refused as whole counts from 0 to 1000 and is dropped when neither counts; answer takes its asked number (1 or more) and value (0 to 1000) through the same whole-count reader; a left, undone or answer message counts only from the frame that holds its token and only against an operation native issued to that frame (PageMediaAway): an answer only matches the depart native asked and is ignored after 500 ms or after Ardia is back, a left counts only for the frame native sent leave in this departure and only when it echoes that departure's number, an undone only for the generation native asked that frame (by frame and token) to undo, a message carrying a token the previous documents were known to hold is refused (PageMediaIntake keeps up to 64 retired tokens), which is best effort and not a document identity: a previous document's late message still gets through with a token native never saw, with one its frame dropped (gone, replaced or evicted) before the navigation, or once 64 newer tokens have pushed its out, and its record then stays shown for that tab while it is live, until another report or event replaces it or the tab is discarded (the keeper's hold lapses, the displayed record doesn't; #6336); a page restored from the back/forward cache keeps its retired token and is not heard (WebView reloaded it on 124 and 157), each outcome at most once a departure and every record dropped when the document changes, so an unsolicited message counts nothing and no comparison on a page-chosen generation can wrap; titles and artists are one 200-character line without control, format (bar a joining ZWJ), separator, surrogate, private-use or unassigned characters; artwork is only a plain https address of printable ASCII with a host and no credentials; durations are clamped to a week, positions to the duration, rates to 16 and play counts to a million, and flags must be real booleans, ended counts only as a real true on a paused report, and playback is an exact whole number from 1 to 2^31-1 or 0; a command for the shown record names its frame token and playback and reaches only that frame, where the script refuses it for another playback; canPictureInPicture and inPictureInPicture are native's own (PictureInPicture.marked), never the page's claim, a video's aspect reaches the Picture in Picture window only through PageMediaFloat.aspect, held inside 1:2.39 to 2.39:1 (checked at that sink in PageMediaMessageTest), isFullscreen (a real boolean: the picked element in WebKit's or the element full screen) only decides whether the page can float (only while its published record is a video in full screen and Ardia hosts that page's full-screen view), and a video's aspect only shapes the window, never whether it floats: one outside that range is dropped to 0 by the parser and the window falls back to 16:9, and the window's play, pause and skip name that record's frame and playback, as the session's do. A message is tied to its page by the WebView whose listener heard it and to its frame by that frame's own reply proxy, never by anything it says: each frame holds one current token, a frame can't report, replace or remove a token another frame holds, and a page keeps at most 8 reporting and 16 known frames. What a page claims keeps it live only within bounds (PageMediaKeeper): the newest two playing pages, each for a minute that only a further report renews (native asks the page to report again every 20 s), the two most recently paused for 10 minutes, and under memory pressure only the newest playing one; a play from the mini player parks a video's WebView for at most 3 s unless a playing report confirms it. Commands go back only to the reporting frame's own proxy as a JSON object native builds from the checked token, a fixed command name (play, pause, skip, previous, next, report, leave, depart, returned, keepPlaying, sync; previous and next only when that frame said the site offers them), an offered skip length of 10, 15 or 30 seconds, and integers native made: the departure generation, Ardia's uptime clock and an asked number. Six animation frames after returned, unless another leave came first, the script on its own seeks at most one video, the latest one the controls' Pause paused while Ardia was away, 1 ms from where it is then, once, and only while it is then paused, not ended, unclaimed, in the document, with a finite duration, and with its position and the target in one seekable range short of the duration; its play, playing, emptied, removal or pagehide drops it. It never plays, so a page that rewrites those values can only cancel that seek or move it by 1 ms within the element's own range. The media session's notification, lock screen and Bluetooth controls show an Incognito tab as Playing in Incognito with no site, title or artwork (PageMediaSessionView), every item's media id is an opaque counter rather than the page id (PageMediaSessionHub), and the session service is not exported and accepts only Ardia's own uid and controllers media3 marks trusted (PageMediaControllers). The shared hostile list runs through the parser into the pages.media event in PageMediaMessageTest",
+   "guard": "Android: the shared page media script (ArdiaShared/Scripts/PageMedia/ardia-page-media.js, with PageMediaScript.transport) posts over the ardiaPage listener from every frame, and the page itself can post on that bridge too, so every field is the page's own claim. Only messages with the ardiaMedia: prefix are read, at most 16,384 characters after it; each message is applied on arrival within a per-page budget (PageMediaBudget): each of the 8 frames holding media may send 20 in any second, all frames holding none share another 20, a frame's first media report has 10 of its own that hellos can't use (classed before parsing by the fixed {\"type\":\"media\",\"token\": head, reading at most 17 characters, PageMediaMessage.firstReportToken), and an asked frame answers on a single-use ticket, 2 a second; a message over budget is dropped before it is parsed, so a page costs at most 192 parses a second, an idle flood never spends a player's budget, and a media frame that lost a message, or up to 16 frames whose first report was refused, are asked to report again by their token once the budget frees (2 asks a second); the pages.media event is coalesced to at most ten a second per page with a trailing send (PageMediaEvents); when the 16 known frames are full, a frame with nothing playing or paused gives way before one that has. PageMediaMessage.parse reads one JSON object and takes only the media, hello, gone, left, undone, answer, controlAnswer, controlConfirmed and controlGone types with a 6 to 16 character lowercase token and a known state; keepsPlaying is a real boolean or dropped; left takes only the held, resumed or refused outcome and an optional departure that counts only as an exact whole number from 1 to 2^31-1 (else 0); undone takes its generation (1 to 2^31-1) and resumed and refused as whole counts from 0 to 1000 and is dropped when neither counts; answer takes its asked number (1 or more) and value (0 to 1000) through the same whole-count reader; a left, undone or answer message counts only from the frame that holds its token and only against an operation native issued to that frame (PageMediaAway): an answer only matches the depart native asked and is ignored after 500 ms or after Ardia is back, a left counts only for the frame native sent leave in this departure and only when it echoes that departure's number, an undone only for the generation native asked that frame (by frame and token) to undo, PageMediaDocument closes admission on a new document and starts it again after WebView reports the commit. A fresh native challenge evaluated in the WebView binds the main frame to its reply proxy. A subframe registers its document on its own reply proxy. A rolling second allows two joins per proxy and 80 per page on the monotonic clock. The proxy keeps its budget even after its document retires. An over-budget join keeps the prior registration and schedules no challenge or retry. PageMediaDocumentTest floods the guard with distinct valid document IDs from one and many proxies, checks both scheduling sinks, and confirms admission after the window expires. Each fresh, one-use challenge is bound to that proxy and delivered through the current top document to the registered iframe window. A shared scheduler keeps one pending challenge per proxy and one scheduled wake per WebView. It dispatches at most eight challenge attempts or expiry actions in one evaluation every 40 ms, oldest due iframe work first. The same cadence covers main and iframe admission, iframe report revalidation, retries, and expiry. A retired document loses its pending challenge. PageMediaDocumentTest checks the batch, wake, proof, and idle recovery at the evaluation, scheduling, and sound sinks. Native requests fresh state after admission and buffers later iframe reports only until that same proxy answers a fresh challenge. A frame departure, replacement, removal observed by the top document, or challenge expiry revokes admission and removes the frame's media and sound state. A frame token only labels a report and its commands. Native sends no challenge to a stale reply proxy, which avoids evicting a cached page. Back/forward cache restores can prove their active reply proxies again, each outcome at most once a departure and every record dropped when the document changes, so an unsolicited message counts nothing and no comparison on a page-chosen generation can wrap; titles and artists are one 200-character line without control, format (bar a joining ZWJ), separator, surrogate, private-use or unassigned characters; artwork is only a plain https address of printable ASCII with a host and no credentials; durations are clamped to a week, positions to the duration, rates to 16 and play counts to a million, and flags must be real booleans, ended counts only as a real true on a paused report, and playback is an exact whole number from 1 to 2^31-1 or 0; a command for the shown record names its frame token and playback and reaches only that frame, where the script refuses it for another playback; canPictureInPicture and inPictureInPicture are native's own (PictureInPicture.marked), never the page's claim, a video's aspect reaches the Picture in Picture window only through PageMediaFloat.aspect, held inside 1:2.39 to 2.39:1 (checked at that sink in PageMediaMessageTest), isFullscreen (a real boolean: the picked element in WebKit's or the element full screen) only decides whether the page can float (only while its published record is a video in full screen and Ardia hosts that page's full-screen view), and a video's aspect only shapes the window, never whether it floats: one outside that range is dropped to 0 by the parser and the window falls back to 16:9, and the window's play, pause and skip name the bound frame, element and window generation. A message is tied to its page by the WebView whose listener heard it and to its frame by that frame's own reply proxy, never by anything it says: each frame holds one current token, a frame can't report, replace or remove a token another frame holds, and a page keeps at most 8 reporting and 16 known frames. What a page claims keeps it live only within bounds (PageMediaKeeper): the newest two playing pages, each for a minute that only a further report renews (native asks the page to report again every 20 s), the two most recently paused for 10 minutes, and under memory pressure only the newest playing one; a play from the mini player parks a video's WebView for at most 3 s unless a playing report confirms it. Commands go back only to the reporting frame's own proxy as a JSON object native builds from the checked token, a fixed command name (play, pause, skip, previous, next, report, leave, depart, returned, keepPlaying, sync, systemPause, systemPlay, confirmSystem, cancelSystem and floating; previous and next only when that frame said the site offers them), an offered skip length of 10, 15 or 30 seconds, and integers native made: the departure generation, Ardia's uptime clock and an asked number. Six animation frames after returned, unless another leave came first, the script on its own seeks at most one video, the latest one the controls' Pause paused while Ardia was away, 1 ms from where it is then, once, and only while it is then paused, not ended, unclaimed, in the document, with a finite duration, and with its position and the target in one seekable range short of the duration; its play, playing, emptied, removal or pagehide drops it. It never plays, so a page that rewrites those values can only cancel that seek or move it by 1 ms within the element's own range. The media session's notification, lock screen and Bluetooth controls show an Incognito tab as Playing in Incognito with no site, title or artwork (PageMediaSessionView), every item's media id is an opaque counter rather than the page id (PageMediaSessionHub), and the session service is not exported and accepts only Ardia's own uid and controllers media3 marks trusted (PageMediaControllers). The shared hostile list runs through the parser into the pages.media event in PageMediaMessageTest. Checked system commands also carry a positive exact request and playback id and a bounded deadline. controlAnswer and controlConfirmed accept only exact positive ids, a real boolean, and a receipt parsed through the same bounded media parser; controlGone names only exact positive request and playback ids. A stable per-element id is also an exact positive count and allows PiP to follow renewed play sessions only for the same page/frame/element; replacing that element clears the target and floating-window generations reject old actions. PageMediaControl matches the admitted reply proxy, token, playback and outstanding request; reports cannot create an offer. Ordinary reports repeat the last revoked Pause request as an exact positive integer. Only its issuing frame and request can withdraw that offer. Accepted issued-command receipts update both control state and the bounded frame cache, including the new identity watermark, so later ordinary reports cannot retire a just-confirmed identity and missing reports cannot restore stale playback state. Only its acknowledged systemPause transition creates one fixed ten-minute offer from the exact receipt; unrelated paused reports cannot displace it. systemPlay consumes it, expires after three seconds, and is cancelled on refusal, timeout, document or identity loss. The page keeps a successful Play cancellable until native confirms its request and receives controlConfirmed. Failed confirmation posts cancel the wait. Tentative playback identities stay suppressed through timeout and rollback; a fresh independent play renews identity before cancelling the previous operation. The native retirement and observed-identity maps are pruned to known frames. After sending controlConfirmed, the renderer keeps one weak rollback receipt for the original request, attempted playback and source; native cancellation still rolls back that attempt after a late or dropped confirmation reply, while a fresh independent identity is preserved. Explicit frame retirement republishes eligibility even when a paused decoy was already the best reporting frame. A matching source-none report revokes the confirmed receipt while preserving unrelated playing frames. A late answer matches nothing. Media3 keeps a pending Play paused and the service notification guard refuses pre-command foreground promotion on Android 12 and 12L. The notification provider routes completed artwork back through that guard rather than the internal asynchronous notification callback; matching regular artwork remains available and Incognito artwork stays absent. Controls never request arbitrary URLs or evaluate page-provided code.",
    "checks": [
+    "packages/phone/android/src/main/java/com/ardia/browser/PageMediaControl.kt#fun start",
+    "packages/phone/android/src/test/java/com/ardia/browser/PageMediaControlBoundaryTest.kt#sharedHostileInputsThroughIntakeCannotCreatePassiveOffersOrUnissuedCompletions",
+    "packages/phone/android/src/test/java/com/ardia/browser/PageMediaControlBoundaryTest.kt#sharedHostileReceiptFieldsStayBoundedWhenAnIssuedPauseCompletes",
+    "packages/phone/android/src/test/java/com/ardia/browser/PageMediaControlTest.kt#onlyTheIssuedPauseAndItsObservedTransitionCreateAnOffer",
+    "packages/phone/android/src/test/java/com/ardia/browser/PageMediaControlTest.kt#wrongFrameOrPlaybackAndLateAnswersCannotCompleteACommand",
     "packages/phone/android/src/main/java/com/ardia/browser/PageMediaMessage.kt#fun parse",
     "packages/phone/android/src/main/java/com/ardia/browser/PageMediaMessage.kt#fun cleanText",
     "packages/phone/android/src/main/java/com/ardia/browser/PageMediaMessage.kt#fun artwork",
@@ -2125,6 +2154,10 @@
     "packages/phone/android/src/main/java/com/ardia/browser/PageMediaBudget.kt#fun allows",
     "packages/phone/android/src/main/java/com/ardia/browser/PageMediaMessage.kt#fun firstReportToken",
     "packages/phone/android/src/main/java/com/ardia/browser/PageMediaKeeper.kt#fun kept",
+    "packages/phone/android/src/main/java/com/ardia/browser/PageMediaDocument.kt#fun heard",
+    "packages/phone/android/src/test/java/com/ardia/browser/PageMediaDocumentTest.kt#hostileMediaAndSoundInputsReachOnlyTheAdmittedSink",
+    "packages/phone/android/src/test/java/com/ardia/browser/PageMediaDocumentTest.kt#iframeJoinFloodsAreBoundedPerProxyAndPerPage",
+    "packages/phone/android/src/test/java/com/ardia/browser/PageMediaDocumentTest.kt#documentChallengesShareBoundedBatchesAndOneWake",
     "packages/phone/android/src/main/java/com/ardia/browser/PageMedia.kt#fun heard",
     "packages/phone/android/src/test/java/com/ardia/browser/PageMediaMessageTest.kt#everySharedHostileValueReachesTheMediaEventCleanOrNotAtAll",
     "packages/phone/android/src/test/java/com/ardia/browser/PageMediaMessageTest.kt#everySharedHostileValueInTheLeaveAndDepartureMessagesSettlesCleanOrNotAtAll",
@@ -2152,7 +2185,7 @@
   {
    "id": "rust-webkit-handler:ardia-app/src/webkit/page.rs",
    "source": "page",
-   "guard": "route_message hands service kinds to webkit::services::route, then takes only a main-frame string of at most 64 KiB that page_message parses as the icons kind; everything else is dropped",
+   "guard": "route_message hands service kinds to webkit::services::route, then takes only a main-frame body of at most 64 KiB (message_json) that page_message parses as the icons kind (http and https links, at most 16) or the theme kind (an uppercase #RRGGBB colour with a meta, header or background source, else the reported theme is cleared), and a theme never from a document committed as an error page; everything else is dropped",
    "checks": [
     "crates/ardia-app/src/webkit/page.rs#fn route_message",
     "crates/ardia-app/src/webkit/page.rs#pub fn page_message"
@@ -2162,7 +2195,7 @@
   {
    "id": "rust-webkit-handler:ardia-app/src/webkit/services.rs",
    "source": "page",
-   "guard": "The autofill and services handler: forward parses the body with json_of and parse_body, takes only OWNED_KINDS unless it came through the autofill world, routes each kind only to the tab that owns the web view (owner_of), and validates pip messages through webkit::media::pip_report so active is a boolean and ended/unloaded are absent or booleans before mutating AutoPip or media.book",
+   "guard": "The autofill and services handler: forward parses the body with message_json (at most 64 KiB) and parse_body, takes only OWNED_KINDS unless it came through the autofill world, routes each kind only to the tab that owns the web view (owner_of), and validates pip messages through webkit::media::pip_report so active is a boolean and ended/unloaded are absent or booleans before mutating AutoPip or media.book",
    "checks": [
     "crates/ardia-app/src/webkit/services.rs#pub fn parse_body",
     "crates/ardia-app/src/webkit/services.rs#pub const OWNED_KINDS",
@@ -2867,15 +2900,16 @@
   {
    "id": "rust-socket-area:sync",
    "source": "socket",
-   "guard": "parse_request caps and parses each line, control_admits refuses a program control isn't on for or that isn't approved, and control_ops::table checks each method's params against the old app's own schema (schema::schema_problem over old_catalog.json) before it runs, refusing wrong types, out-of-range numbers and unknown fields; ids resolve only to tabs, windows and profiles the ardia command may use (kit::tab_of, window_of, profile_arg) and URLs pass openable_url",
+   "guard": "parse_request caps and parses each line, control_admits refuses a program control isn't on for or that isn't approved, and control_ops::table checks each method's params against the old app's own schema (schema::schema_problem over old_catalog.json) before it runs, refusing wrong types, out-of-range numbers and unknown fields; ids resolve only to tabs, windows and profiles the ardia command may use (kit::tab_of, window_of, profile_arg) and URLs pass openable_url; a syncId only ever matches a row of sync.status remoteProfiles (control_ops::sync::offered, checked again after any wait), and sync.removeRemoteProfile asks the user first",
    "checks": [
     "crates/ardia-app/src/control_protocol.rs#pub fn parse_request",
     "crates/ardia-app/src/ipc.rs#pub(crate) fn control_admits",
     "crates/ardia-app/src/control_ops/table.rs#pub fn checked",
     "crates/ardia-app/src/control_ops/schema.rs#hostile_inputs_never_panic_the_schema_check",
-    "crates/ardia-app/src/control_ops.rs#pub fn openable_url"
+    "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
+    "crates/ardia-app/src/control_ops/sync.rs#a_sync_id_finds_only_the_row_it_names_and_every_hostile_value_finds_none"
    ],
-   "count": 7
+   "count": 9
   },
   {
    "id": "rust-socket-area:littleArdia",
@@ -3036,6 +3070,92 @@
    ],
    "detected": false
   },
+ {
+  "id": "phone-sync:loginMirror",
+  "source": "sync",
+  "guard": "A desktop sealed pws record reaching the iPhone's app-private password mirror. The companion read-only view validates canonical HTTPS origins, record keys, bounded usernames/seals/owners and escaped-byte budgets. LoginIndex accepts only a bounded regular no-follow file whose authenticated content, activation, connection and digest match the device-only Keychain state. The new in-app vault service owns exactly state and key accounts; deleting them cannot delete unrelated app credentials. The password key requires user presence and is never synchronized. LoginsPublisher's existing rule table, epochs and locks activate a current view, hold transient unavailable reads, and revoke denied/off/disconnected or replaced state. The app-owned persisted opt-in replaces OS provider lookup, invalidates pending attempts immediately, and prevents refresh after opt-out or Remove Passwords. Keychain state/key cleanup, off markers and failed-delete retries retain the reviewed fail-closed behavior. All sync transitions use the existing serial queue, leases and connection serials; a late or timed-out transition cannot publish for a replaced connection. Stop Syncing revokes before deleting sync state; Change Folder clears read-side scopes and file cursors, retaining only queued app writes, and persists folder identity before granting access. A fresh accepted snapshot and its offered-content digest bind both picker rows and the locked handoff to the current folder. Disabled consent removes the enable marker instead of allocating a replacement file. Index, off marker, lock and opt-in are in one private Application Support directory excluded from backup; no credential-provider extension or shared login access group participates.",
+  "checks": [
+   "packages/sync/src/companion/logins.ts#fillableOrigin",
+   "packages/sync/src/companion/logins.ts#viewLogins",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginOrigin.swift#fillable",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginRecords.swift#offered",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginRecords.swift#isSeal",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginIndex.swift#open",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginsRules.swift#decide",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginsPublisher.swift#revoke",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginsPublisher.swift#deny",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/KeychainLoginStore.swift#deleteAll",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/KeychainLoginStore.swift#kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/VaultLock.swift#held",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/RegularFile.swift#RegularFile",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaSync/SyncService.swift#dropLoginsConnection",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaSync/SyncService.swift#loginsView",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaSync/LoginsDriver.swift#LoginsDriver",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginRecords.swift#escapedBytes",
+   "packages/sync/src/companion/logins.ts#escapedBytes",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaSync/SyncService.swift#folderGeneration",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaSync/SyncService.swift#enqueue",
+   "packages/phone/ios/PhoneLogins.swift#providerState",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaSyncTests/SyncLoginsTransitionTests.swift#round7_blocker1_aConnectPausedBeforeItForgetsARetiredEngineCanNeverDeleteALaterConnectsState",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaSyncTests/SyncLoginsTransitionTests.swift#round7_blocker2b_aDeletionSeenByADiscardedOldFolderCycleStillShowsAfterChangeFolderToACopy",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaPasswordsTests/LoginsRulesTests.swift#round5_everyInputCombinationDecidesByTheFirstTableRowThatMatches",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaPasswordsTests/LoginRecordTests.swift#round6_blocker4_theWorstListAtTheLimitsFitsTheIndexFile",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaPasswordsTests/PublisherTests.swift#round6_blocker1_aRevokeThatCantTakeTheLockDeniesAtOnceAndStaysPendingUntilALockedPass",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaSyncTests/SyncLoginsParityTests.swift#round6_blocker4_theNativeChargeAndNumbersMatchTheShippedCompanion",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaPasswordsTests/LoginOriginTests.swift#noSharedHostileInputBecomesAnOrigin",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaSyncTests/SyncLoginsParityTests.swift#theNativeOriginRuleMatchesTheShippedCompanionBundle"
+  ],
+  "detected": false
+ },
+ {
+  "id": "phone-passwords:pageFill",
+  "source": "page",
+  "guard": "An explicit Fill Password action in Ardia's shown network page, normal or private. A native session binds the live opted-in driver and sync connection, shown-tab generation, host/window/scene, WebView identity, navigation and committed document. Synthetic HTML, loading/failing/insecure pages and background or replaced hosts are refused. A dedicated main-frame WKContentWorld captures an expiring one-use nonce and original document, focused username/current-password nodes, form owner, values and same-origin form action; prepare and commit require both location.origin and globalThis.origin to equal the native canonical HTTPS origin. Detached, hidden, disabled, readonly, replaced, ambiguous, new-password and cross-frame targets are refused. Native picker metadata comes only from the exact-origin encrypted mirror. One LAContext authenticates device ownership and unlocks the device-only Keychain key. Immediately before synchronous WebKit dispatch, the live session and target are rechecked inside LoginsFill.complete's nonwaiting vault lock. The renderer consumes the nonce and validates the original nodes, document, primary action and submit overrides before any write, preflights native value normalization on detached inputs, with structured arguments and no plaintext in React Native, page-world scripts, telemetry or replies. Dispatch is irreversible; later revocation cannot recall it, but it remains confined to the original authorized document and fields. Success is counted only on a boolean DOM acknowledgement, and private attempts never count.",
+  "checks": [
+   "packages/phone/ios/PageViewPasswords.swift#fillPassword",
+   "packages/phone/ios/PageViewPasswords.swift#current",
+   "packages/phone/ios/PhoneLogins.swift#session",
+   "packages/phone/ios/PhoneLogins.swift#dispatch",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Web/PagePasswordFields.swift#prepare",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Web/PagePasswordFields.swift#commit",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Web/WebTab.swift#loadHTML",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/RequestedOrigin.swift#canonical",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/LoginsFill.swift#complete",
+   "packages/phone/ios/ArdiaKit/Sources/ArdiaPasswords/KeychainLoginStore.swift#deleteAll",
+   "packages/phone/ios/ArdiaKit/Tests/ArdiaPasswordsTests/DestinationFillTests.swift#theHandoffRefusesEveryOtherDestination"
+  ],
+  "detected": false
+ },
+  {
+   "id": "android-logins:synced-record",
+   "source": "sync",
+   "guard": "A desktop login reaches the Android in-app fill index only from the native sync view, never through React Native, and only while one owner (LoginStore) allows it by its rule table: the switch is on, the screen lock and this activation's key pair are ready, and the view is the current one for the confirmed sync connection. Nothing is decrypted ahead of time: the index keeps the sealed value as the desktop wrote it. LoginRows.eligible admits a row only when its origin is a canonical https origin that serializes back unchanged (the companion's fillableOrigin rule, driven by the same fixture list as companion.test.ts), its username fits 512 JSON-escaped bytes (any characters the companion emits, so no budgeted row is dropped; the picker shows hidden characters as U+FFFD and the fill message escapes them), its record id matches, and its seal is Base64 of at most 8,192 characters; at most 5,000 rows and 4 MiB of escaped origin, username and seal, in the companion's order (LoginIndexTest runs one mixed list through the companion's own viewLogins and then through Kotlin). The same checks (LoginRows.within) and the content digest run again whenever the index is read back, before a good state is trusted; a damaged index or key file under a good state is revoked and activated again. The shared hostile list runs through the guard and is checked at the index in LoginStoreTest and LoginOriginTest",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginOrigin.kt#parse",
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginIndex.kt#eligible",
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginIndex.kt#within",
+    "packages/phone/android/src/test/java/com/ardia/logins/LoginStoreTest.kt#hostileRecordsNeverReachTheIndex",
+    "packages/phone/android/src/test/java/com/ardia/logins/LoginIndexTest.kt#aRowIsCheckedTheSameWayOnReadAsOnWrite",
+    "packages/phone/android/src/test/java/com/ardia/logins/LoginOriginTest.kt#noHostileStringParsesUnlessItRoundTripsAsAnHttpsOrigin"
+   ],
+   "detected": false
+  },
+  {
+   "id": "android-logins:field-report",
+   "source": "frame",
+   "guard": "Android only fills inside Ardia's tabs; there is no system autofill or credential provider. The fill script and its bridge (ardiaLogins) live in an isolated JavaScript world (WebViewCompat.getExecutionWorld, JS_INJECTION_IN_FRAME_AND_WORLD), so the page's own scripts can't see, call or replace them; where the WebView has no isolated worlds the feature is off. Only the main frame of an https page reports, and native drops any report whose isMainFrame is false. A report is read only as loginField:{\"t\":<32 lowercase hex>,\"f\":<32 lowercase hex>,\"p\":<boolean>} of at most 140 characters (LoginFields.parse); the field id is minted in the isolated world and bound there to that field, never rebound, and the fill message carries it, so the world fills only the elements the user approved. Native checks the main frame, the committed origin and that the page is shown before charging the rate budget, and ignores every report while a fill is in progress; it can only ask for the native Fill password chip. The origin is never taken from the page: it is the tab's committed top-level URL parsed with the storage rule (PageOrigin.ofUrl), and the frame's origin must equal it; only logins saved for exactly that origin are offered, from an in-memory index. Navigation start, redirect, commit, error, tab switch, detach and backgrounding clear the offer and cancel a running device check; the page identity, visibility and committed origin are checked again before the picker and before dispatch, and the final dispatch runs under the store's lock, rereads the state, requires the activation the offer was made in and the picked row in that activation's index, unwraps the password key for this activation and connection only and opens that one record, so a revoke that runs before the native hand-off delivers nothing. A message already posted to the isolated world cannot be recalled: the world checks only its own token, the bound fields and the DOM, not native revocation, so a revoke after postMessage returns does not stop that one write. The isolated world writes only if the bound fields are still connected, in the same document and form, still a current-password field, visible and still focused; it sets both values before dispatching any input or change event, and acknowledges filled or refused; only a filled acknowledgement is counted. The shared hostile list runs through the parser and the origin check in LoginFieldsTest; PageLoginsWorldTest proves the isolation against a hostile page in a real WebView",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginFields.kt#parse",
+    "packages/phone/android/src/main/java/com/ardia/logins/LoginFields.kt#pageOrigin",
+    "packages/phone/android/src/main/java/com/ardia/logins/PageLogins.kt#heard",
+    "packages/phone/android/src/main/java/com/ardia/logins/PageLogins.kt#put",
+    "packages/phone/android/src/main/java/com/ardia/logins/PageLoginScript.kt#install",
+    "packages/phone/android/src/test/java/com/ardia/logins/LoginFieldsTest.kt#hostileReportsAreDropped",
+    "packages/phone/android/src/test/java/com/ardia/logins/LoginFieldsTest.kt#hostileOriginsNeverReachALogin",
+    "packages/phone/android/src/androidTest/java/com/ardia/logins/PageLoginsWorldTest.kt#aFillReachesOnlyTheIsolatedWorldAndTheReportedField"
+   ],
+   "detected": false
+  },
   {
    "id": "rust-webkit-open-panel:ardia-app/src/webkit/file_panel.rs",
    "source": "page",
@@ -3176,6 +3296,159 @@
     "packages/phone/android/src/main/java/com/ardia/talk/TalkVoiceFolder.kt#fun install",
     "packages/phone/android/src/test/java/com/ardia/talk/TalkVoiceDownloadTest.kt#anArchiveThatIsntExactlyThePinnedEntriesIsRefused",
     "packages/phone/android/src/test/java/com/ardia/talk/TalkVoiceDownloadTest.kt#theSharedHostileStringsAsEntryNamesAreRefused"
+   ],
+   "detected": false
+  },
+  {
+   "id": "android-sync-drive:listing",
+   "source": "sync-drive",
+   "guard": "Drive entry names must match the requested prefix or exact name, the known sync namespace and binary MIME. IDs, sizes, timestamps and page tokens are checked. Incomplete pages abort the listing before it reaches the vault or deletion.",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveClient.kt#fun list",
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveClient.kt#fun validId",
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveClient.kt#fun validName"
+   ],
+   "detected": false
+  },
+  {
+   "id": "android-sync-drive:media",
+   "source": "sync-drive",
+   "guard": "Downloads are bounded by the listed size and the transport cap. The vault authenticates each duplicate against the logical chain, scope and file ID before using it.",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveClient.kt#fun download",
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveSyncStorage.kt#fun <T> readOpened",
+    "packages/phone/android/src/main/java/com/ardia/sync/core/SyncVault.kt#storage.readOpened"
+   ],
+   "detected": false
+  },
+  {
+   "id": "android-sync-drive:upload",
+   "source": "sync-drive",
+   "guard": "A conflicting create confirms the pre-generated ID, exact name, size and checksum using the fixed HTTPS Drive API.",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveClient.kt#fun confirm",
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveClient.kt#fun create"
+   ],
+   "detected": false
+  },
+  {
+   "id": "android-sync-drive:authorization",
+   "source": "sync-drive",
+   "guard": "The requested scope must be granted. Drive about returns a bounded account ID, and silent renewal verifies that ID against saved sync metadata before using the token.",
+   "checks": [
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveAuthorization.kt#fun credential",
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveAuthorization.kt#fun verify",
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveAuthorization.kt#fun token",
+    "packages/phone/android/src/main/java/com/ardia/sync/GoogleDriveClient.kt#fun accountId"
+   ],
+   "detected": false
+  },
+  {
+   "id": "mac-sync-drive:listing",
+   "source": "sync-drive",
+   "guard": "Drive listings must complete within the byte, page and cycle bounds. Entries must match the requested sync prefix or name, MIME, and ID, size and timestamp rules before they can reach the vault or deletion.",
+   "checks": [
+    "crates/ardia-app/src/sync_engine/drive.rs#fn list",
+    "crates/ardia-app/src/sync_engine/drive.rs#fn checked",
+    "crates/ardia-app/src/sync_engine/drive.rs#fn valid_name"
+   ],
+   "detected": false
+  },
+  {
+   "id": "mac-sync-drive:media",
+   "source": "sync-drive",
+   "guard": "The download is bounded by its declared size and the transport cap. Each candidate must authenticate against the logical scope and file ID before merge.",
+   "checks": [
+    "crates/ardia-app/src/sync_engine/drive.rs#fn download",
+    "crates/ardia-app/src/sync_engine/vault.rs#fn open_drive_copies"
+   ],
+   "detected": false
+  },
+  {
+   "id": "mac-sync-drive:upload",
+   "source": "sync-drive",
+   "guard": "A conflicting write is checked against the fixed HTTPS Drive API by ID, name, size and checksum.",
+   "checks": [
+    "crates/ardia-app/src/sync_engine/drive.rs#fn create",
+    "crates/ardia-app/src/sync_engine/drive.rs#fn confirm"
+   ],
+   "detected": false
+  },
+  {
+   "id": "mac-sync-drive:authorization",
+   "source": "sync-drive",
+   "guard": "The loopback callback accepts bounded requests to its own host and path with the matching state. PKCE binds the code exchange and the token is accepted only for the required scope and verified Drive account.",
+   "checks": [
+    "crates/ardia-app/src/sync_engine/drive/oauth.rs#fn callback",
+    "crates/ardia-app/src/sync_engine/drive/oauth.rs#fn exchange",
+    "crates/ardia-app/src/sync_engine/drive/oauth.rs#fn read_account",
+    "crates/ardia-app/src/sync_engine/drive/oauth.rs#fn token"
+   ],
+   "detected": false
+  },
+  {
+   "id": "desktop-folder:linux-plugin-launch",
+   "source": "plugin",
+   "guard": "The Linux launch opens executable and folder grants by descriptor through the shared process seam. The shared jail checks the approved parent folders, confines the plugin host before executing a script, keeps script hosts offline, and restricts networked native sidecars to IPv4/IPv6 stream and datagram sockets while denying AF_UNIX and raw sockets.",
+   "checks": [
+    "crates/ardia-app/src/plugins/process.rs#pub fn spawn",
+    "crates/ardia-app/src/plugins/process/linux.rs#pub(super) fn launch",
+    "packages/plugin-broker/crates/jail/src/supervise.rs#pub fn spawn",
+    "packages/plugin-broker/crates/jail/src/seccomp.rs#pub fn sidecar_online",
+    "packages/plugin-broker/crates/integration/src/launcher.rs#fn main"
+   ],
+   "detected": false
+  },
+  {
+   "id": "desktop-folder:windows-plugin-launch",
+   "source": "plugin",
+   "guard": "The Windows launch confines plugins in a per-plugin AppContainer and a Job Object with KILL_ON_JOB_CLOSE and UI restrictions, passes only the overlapped duplex pipe and log handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST, grants filesystem ACLs solely to the approved plugin and program folders, keeps script hosts offline and single-process, and reads script entries via handle-relative NtCreateFile refusing reparse points and alternate data streams.",
+   "checks": [
+    "crates/ardia-app/src/plugins/process/windows.rs#pub(super) fn launch",
+    "crates/ardia-app/src/plugins/process/windows.rs#fn create_job",
+    "packages/plugin-broker/crates/host/src/platform/windows.rs#pub fn read_entry_from_dir"
+   ],
+   "detected": false
+  },
+  {
+   "id": "desktop-folder:windows-legacy-adoption",
+   "source": "plugin",
+   "guard": "Windows legacy CLI adoption opens the known root relative to a held owner-checked Folder, takes a non-blocking exclusive LockFileEx on .lock, checks active process leases with GetProcessTimes, swaps the current pointer atomically, and removes only unleased version folders without following reparse points.",
+   "checks": [
+    "crates/ardia-app/src/plugins/legacy_install.rs#pub fn lock",
+    "crates/ardia-app/src/plugins/legacy_install.rs#pub fn adopt_locked"
+   ],
+   "detected": false
+  },
+  {
+   "id": "desktop-folder:relative-files",
+   "source": "plugin",
+   "guard": "Linux opens descendants beneath a held folder with openat2 and refuses symbolic links and mount crossings. Windows opens plain names relative to a held handle, refuses named streams and every reparse point that can redirect (links, junctions and any tag other than a cloud-file placeholder), reopens a cloud-file placeholder through its own validated handle so reading it hydrates the same file, and applies the same size limits as the other platforms.",
+   "checks": [
+    "crates/ardia-app/src/plugins/beneath.rs#fn open_relative",
+    "crates/ardia-app/src/plugins/beneath_windows.rs#fn entry",
+    "crates/ardia-app/src/plugins/beneath_windows.rs#fn name_utf16"
+   ],
+   "detected": false
+  },
+  {
+   "id": "desktop-folder:windows-shared-roots",
+   "source": "sync",
+   "guard": "Windows checks the approved shared folder by filesystem identity, walks descendants relative to the held directory, and refuses reparse points and malformed names. Scans cap the entry count, depth and bytes.",
+   "checks": [
+    "crates/ardia-app/src/shared_folders/windows.rs#pub(super) fn open_root",
+    "crates/ardia-app/src/shared_folders/windows.rs#pub(super) fn parent_of",
+    "crates/ardia-app/src/shared_folders.rs#fn level"
+   ],
+   "detected": false
+  },
+  {
+   "id": "desktop-folder:windows-dropped-crx",
+   "source": "other-app",
+   "guard": "Windows copies only a bounded regular .crx from an absolute path into a newly created folder beneath the held app staging root. The engine receives the staged copy. Cleanup keeps the folder identity and removes only its marked staging files.",
+   "checks": [
+    "crates/ardia-app/src/extensions.rs#pub fn stage_dropped_crx",
+    "crates/ardia-app/src/extensions.rs#fn reclaim_one"
    ],
    "detected": false
   }

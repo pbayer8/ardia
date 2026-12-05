@@ -8,10 +8,12 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.SettableFuture
 import com.google.common.util.concurrent.ListenableFuture
 
 class PageMediaPlayer(looper: Looper) : SimpleBasePlayer(looper) {
     private val changed: () -> Unit = { invalidateState() }
+    private var pending: SettableFuture<Boolean>? = null
     private var displayed: PageMediaShown? = null
 
     init {
@@ -47,13 +49,28 @@ class PageMediaPlayer(looper: Looper) : SimpleBasePlayer(looper) {
 
     private fun commandsOf(commands: Set<Int>): Player.Commands = Player.Commands.Builder().addAll(*commands.toIntArray()).build()
 
+    override fun getPlaceholderState(suggestedPlaceholderState: State): State = getState().buildUpon().setPlayWhenReady(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST).build()
+
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
-        if (!playWhenReady) pauseEverywhere()
-        return Futures.immediateVoidFuture()
+        if (!playWhenReady) {
+            pauseEverywhere()
+            return Futures.immediateVoidFuture()
+        }
+        val shown = displayed ?: return Futures.immediateVoidFuture()
+        if (shown != PageMediaSessionHub.shown() || PageMediaSessionHub.item?.resumeUntil == null) return Futures.immediateVoidFuture()
+        val future = SettableFuture.create<Boolean>()
+        pending?.set(false)
+        pending = future
+        PageMediaSessionHub.checked(shown, "systemPlay") { accepted ->
+            if (pending === future) pending = null
+            future.set(accepted)
+            invalidateState()
+        }
+        return future
     }
 
     override fun handleStop(): ListenableFuture<*> {
-        pauseEverywhere()
+        PageMediaSessionHub.stopEverywhere(displayed)
         return Futures.immediateVoidFuture()
     }
 
@@ -76,6 +93,9 @@ class PageMediaPlayer(looper: Looper) : SimpleBasePlayer(looper) {
     }
 
     override fun handleRelease(): ListenableFuture<*> {
+        displayed?.let { PageMediaSessionHub.checked(it, "cancelSystem") { } }
+        pending?.set(false)
+        pending = null
         PageMediaSessionHub.unwatch(changed)
         return Futures.immediateVoidFuture()
     }

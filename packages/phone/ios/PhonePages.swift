@@ -103,8 +103,11 @@ final class PhonePages {
 
   private func saveWaitingTabsOnLeave(_ tabs: TabStore) {
     leaveObservers = [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification].map { name in
-      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak tabs] _ in
-        MainActor.assumeIsolated { tabs?.saveWaitingChanges() }
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak tabs] _ in
+        MainActor.assumeIsolated {
+          if name == UIApplication.didEnterBackgroundNotification { self?.setShownPage(nil, isBackground: true) }
+          tabs?.saveWaitingChanges()
+        }
       }
     }
   }
@@ -119,7 +122,8 @@ final class PhonePages {
     if let keeping { _ = activate(keeping) }
   }
 
-  func setShownPage(_ pageID: String?) {
+  func setShownPage(_ pageID: String?, isBackground: Bool = false) {
+    if !isBackground, pageID == nil, let shownPageID, PageView.host(of: shownPageID)?.passwordFill?.keepsShownPageDuringAuthentication == true { return }
     shownPageID = pageID
     engine.show(pageID.flatMap { tabIDs[$0] })
   }
@@ -128,7 +132,7 @@ final class PhonePages {
     guard let base = URL(string: baseURL), ["http", "https"].contains(base.scheme?.lowercased() ?? "") else {
       throw PagePayloads.badArgs("baseUrl must be an http or https address")
     }
-    guard let page = activate(pageID), page.navigate({ $0.loadHTMLString(html, baseURL: base) }) else { throw PagePayloads.error("ERR_NO_PAGE", "No page is open with id \(pageID)") }
+    guard let page = activate(pageID), page.loadHTML(html, baseURL: base) else { throw PagePayloads.error("ERR_NO_PAGE", "No page is open with id \(pageID)") }
   }
 
   func evaluate(_ pageID: String, script: String) async throws -> String? {
@@ -260,7 +264,7 @@ final class PhonePages {
   }
 
   func saveState(_ pageID: String) -> String? {
-    guard let tabID = tabIDs[pageID] else { return nil }
+    guard let tabID = tabIDs[pageID], engine.existingWebTab(tabID)?.hasSyntheticHistory != true else { return nil }
     return PageSession.toSave(from: engine.existingWebTab(tabID)?.webView, stored: engine.tabs.tab(tabID)?.interactionState)?.base64EncodedString()
   }
 

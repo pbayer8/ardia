@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ardia_engine::{
     Adoption, BrowserEngine, EngineBackend, EngineError, EngineEvent, EngineProfileId, EngineTabId,
     EngineWindowId, OpenTab, Rect, Reply, Rgba, TabCommand,
 };
 use ardia_state::actions::{Action, PageUpdate};
-use ardia_state::model::PageKind;
+use ardia_state::model::{PageEngine, PageKind};
 use ardia_state::windows::{BrowserWindow, WindowKind};
 use ardia_state::{BrowserState, ProfileId, TabId, WindowId};
 use ardia_ui::UtilityWindowKind;
@@ -16,6 +17,137 @@ use crate::coordinator::{AppCoordinator, Applied, HostedWindow, ShellEffect};
 
 const PROFILE_ATTEMPTS: u32 = 3;
 const WINDOW_ATTEMPTS: u32 = 2;
+const DEFERRED_ACTIVATE_DEADLINE: std::time::Duration =
+    ardia_ui::window::switch_hold::SWITCH_ACTIVATE_AFTER;
+
+#[cfg(test)]
+thread_local! {
+    static WAKES_SWITCHES_WITHOUT_A_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn ticket_for(
+    bridge: &mut crate::coordinator::Bridge,
+    window_id: &WindowId,
+    tab_id: &TabId,
+) -> crate::coordinator::TabSwitchTicket {
+    if let Some(open) = bridge
+        .tab_switches
+        .get(window_id)
+        .filter(|open| open.tab == *tab_id)
+    {
+        return open.clone();
+    }
+    bridge.tab_switch_generation += 1;
+    let ticket = crate::coordinator::TabSwitchTicket {
+        tab: tab_id.clone(),
+        generation: bridge.tab_switch_generation,
+        released: false,
+    };
+    bridge
+        .tab_switches
+        .insert(window_id.clone(), ticket.clone());
+    ticket
+}
+
+fn ticket_open(
+    bridge: &crate::coordinator::Bridge,
+    window_id: &WindowId,
+    tab_id: &TabId,
+    generation: u64,
+) -> bool {
+    bridge
+        .tab_switches
+        .get(window_id)
+        .is_some_and(|open| open.tab == *tab_id && open.generation == generation)
+}
+
+fn spend_tab_switch(
+    bridge: &mut crate::coordinator::Bridge,
+    window_id: &WindowId,
+    shown: Option<&TabId>,
+    latest: Option<&TabId>,
+) {
+    if bridge
+        .tab_switches
+        .get(window_id)
+        .is_some_and(|open| Some(&open.tab) == shown || Some(&open.tab) != latest)
+    {
+        bridge.tab_switches.remove(window_id);
+    }
+}
+
+const PAGE_SLOT_ATTEMPTS: u32 = 3;
+const PAGE_SLOT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+fn is_still_opening(problem: &EngineError) -> bool {
+    matches!(problem, EngineError::Failed(message) if message.contains("still opening"))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum SlotPlacement {
+    #[default]
+    Hidden,
+    Placed(Rect),
+    Pending {
+        target: Option<Rect>,
+        attempts: u32,
+        retry_at: Instant,
+    },
+}
+
+impl SlotPlacement {
+    pub(crate) fn is_visible(&self) -> bool {
+        matches!(self, Self::Placed(_))
+    }
+
+    pub(crate) fn retry_at(&self) -> Option<Instant> {
+        match *self {
+            Self::Pending {
+                attempts, retry_at, ..
+            } if attempts < PAGE_SLOT_ATTEMPTS => Some(retry_at),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn needs_retry(&self) -> bool {
+        self.retry_at().is_some()
+    }
+
+    pub(crate) fn try_update(
+        &mut self,
+        target: Option<Rect>,
+        now: Instant,
+        apply: impl FnOnce(Option<Rect>) -> Result<(), EngineError>,
+    ) -> Option<Result<(), EngineError>> {
+        let attempts = match *self {
+            Self::Hidden if target.is_none() => return None,
+            Self::Placed(frame) if target == Some(frame) => return None,
+            Self::Pending {
+                target: pending,
+                attempts,
+                retry_at,
+            } if pending == target => {
+                if attempts >= PAGE_SLOT_ATTEMPTS || now < retry_at {
+                    return None;
+                }
+                attempts
+            }
+            _ => 0,
+        };
+        let outcome = apply(target);
+        *self = match (&outcome, target) {
+            (Ok(()), Some(frame)) => Self::Placed(frame),
+            (Ok(()), None) => Self::Hidden,
+            (Err(problem), _) if problem.is_gone() || is_still_opening(problem) => Self::Hidden,
+            (Err(_), _) => Self::Pending {
+                target,
+                attempts: attempts.saturating_add(1),
+                retry_at: now + PAGE_SLOT_RETRY_DELAY,
+            },
+        };
+        Some(outcome)
+    }
+}
 
 pub(crate) enum ExpectedProfile {
     Regular(String),
@@ -26,7 +158,11 @@ pub(crate) enum ExpectedProfile {
     },
 }
 
-fn contents_background(state: &BrowserState, window: &WindowId, system_dark: bool) -> Rgba {
+pub(crate) fn contents_background(
+    state: &BrowserState,
+    window: &WindowId,
+    system_dark: bool,
+) -> Rgba {
     let treatment = state.theme(window.as_str(), system_dark, false).treatment();
     let base = if treatment.dark {
         ardia_theme::RgbaColor::rgb8(36, 36, 36)
@@ -89,6 +225,29 @@ fn utility_kind(kind: WindowKind) -> Option<UtilityWindowKind> {
     }
 }
 
+const PRIMARY_TABS_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowTabs {
+    Started,
+    Waiting,
+    Unreachable,
+}
+
+pub(crate) fn primary_browser_window(state: &BrowserState) -> Option<WindowId> {
+    state
+        .focus_order
+        .iter()
+        .find(|id| state.window(id.as_str()).is_some_and(|w| w.kind.has_tabs()))
+        .or_else(|| {
+            state
+                .window_order
+                .iter()
+                .find(|id| state.window(id.as_str()).is_some_and(|w| w.kind.has_tabs()))
+        })
+        .cloned()
+}
+
 pub fn shown_tabs(state: &BrowserState, window: &BrowserWindow) -> Vec<TabId> {
     let Some(active) = window.active_tab().filter(|tab| {
         state
@@ -145,13 +304,25 @@ impl AppCoordinator {
         }
         let state = self.store().snapshot();
         let requested = self.bridge.lock().gpui_requested.len();
-        self.open_new_windows(&state, &engine);
-        if show_windows_first
+        let shows_before_tabs = show_windows_first
             && self
                 .shows_windows_before_tabs
-                .load(std::sync::atomic::Ordering::Acquire)
-            && self.bridge.lock().gpui_requested.len() > requested
-        {
+                .load(std::sync::atomic::Ordering::Acquire);
+        let primary_tabs_shown = self
+            .first_window_tabs_shown
+            .load(std::sync::atomic::Ordering::Acquire);
+        let holding_for_primary = !primary_tabs_shown
+            && self
+                .shows_windows_before_tabs
+                .load(std::sync::atomic::Ordering::Acquire);
+        let primary = primary_browser_window(&state);
+        let only_window = if holding_for_primary {
+            primary.as_ref()
+        } else {
+            None
+        };
+        self.open_new_windows(&state, &engine, only_window);
+        if shows_before_tabs && self.bridge.lock().gpui_requested.len() > requested {
             self.windows_waiting_to_show
                 .store(true, std::sync::atomic::Ordering::Release);
             self.mark_dirty();
@@ -177,6 +348,7 @@ impl AppCoordinator {
         crate::webkit::context_menu::set_search_engine(&search.id, &search.name);
         self.reconcile_webkit(&self.store().snapshot());
         let state = self.store().snapshot();
+        let mut primary_tabs = None;
         self.bridge.lock().lifecycle.begin_pass();
         for window in state
             .window_order
@@ -184,12 +356,29 @@ impl AppCoordinator {
             .filter_map(|id| state.window(id.as_str()))
         {
             if window.kind.has_tabs() {
-                self.show_window_tabs(&state, window, &engine);
+                let shown = self.show_window_tabs(&state, window, &engine);
+                if primary.as_ref() == Some(&window.id) {
+                    primary_tabs = Some(shown);
+                }
             }
         }
         self.bridge.lock().lifecycle.end_pass();
         self.note_shown_tabs(&state, ardia_state::store::now_ms());
         self.release_closed_hidden_pages();
+        if !primary_tabs_shown && self.primary_tabs_released(primary.is_some(), primary_tabs) {
+            self.first_window_tabs_shown
+                .store(true, std::sync::atomic::Ordering::Release);
+            let state = self.store().snapshot();
+            let before = self.bridge.lock().gpui_requested.len();
+            self.open_new_windows(&state, &engine, None);
+            if self.bridge.lock().gpui_requested.len() > before {
+                if shows_before_tabs {
+                    self.windows_waiting_to_show
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                self.mark_dirty();
+            }
+        }
         let state = self.store().snapshot();
         self.apply_tab_settings(&state, &engine);
         self.apply_auto_pip_for(&state, &engine);
@@ -197,15 +386,73 @@ impl AppCoordinator {
         self.apply_pip_close_pauses_video(state.settings.pip_close_pauses_video, &engine);
         self.sync_global_hotkey();
         self.apply_command_scroll_zoom(state.settings.command_scroll_zoom);
+        self.apply_mouse_gestures(state.settings.mouse_gestures);
         self.apply_page_scroll_bars(state.settings.page_scroll_bars);
     }
 
-    fn open_new_windows(&self, state: &BrowserState, engine: &Arc<dyn BrowserEngine>) {
+    fn primary_tabs_released(&self, has_primary: bool, primary_tabs: Option<WindowTabs>) -> bool {
+        match primary_tabs {
+            Some(WindowTabs::Started | WindowTabs::Unreachable) => true,
+            None if !has_primary => true,
+            _ => self.primary_hold_ran_out(),
+        }
+    }
+
+    fn primary_hold_ran_out(&self) -> bool {
+        let (since, first) = {
+            let mut held = self.first_window_hold_since.lock();
+            let first = held.is_none();
+            (*held.get_or_insert_with(std::time::Instant::now), first)
+        };
+        if first {
+            self.later_under(
+                "first-window-hold",
+                crate::counted::token(),
+                PRIMARY_TABS_HOLD,
+                |coordinator| coordinator.mark_dirty(),
+            );
+        }
+        let ran_out = since.elapsed() >= PRIMARY_TABS_HOLD;
+        if ran_out {
+            log::warn!(
+                "the first window's tabs didn't start within {} ms; opening the other windows",
+                PRIMARY_TABS_HOLD.as_millis()
+            );
+        }
+        ran_out
+    }
+
+    fn profile_unreachable(&self, state: &BrowserState, profile: &ProfileId) -> bool {
+        let original = if profile.is_incognito() {
+            profile.incognito_original()
+        } else {
+            profile.clone()
+        };
+        if !state.profiles.contains_key(&original) {
+            return true;
+        }
+        let bridge = self.bridge.lock();
+        [profile, &original]
+            .into_iter()
+            .any(|id| bridge.profile_failures.get(id).copied().unwrap_or(0) >= PROFILE_ATTEMPTS)
+    }
+
+    fn open_new_windows(
+        &self,
+        state: &BrowserState,
+        engine: &Arc<dyn BrowserEngine>,
+        only_window: Option<&WindowId>,
+    ) {
         for window in state
             .window_order
             .iter()
             .filter_map(|id| state.window(id.as_str()))
         {
+            if let Some(only) = only_window
+                && &window.id != only
+            {
+                continue;
+            }
             if let Some(kind) = utility_kind(window.kind) {
                 let fresh = self.bridge.lock().gpui_requested.insert(window.id.clone());
                 if fresh {
@@ -627,6 +874,9 @@ impl AppCoordinator {
         }
         let mut bridge = self.bridge.lock();
         bridge.forget_closed_tabs(|tab| state.tab(tab.as_str()).is_some());
+        bridge
+            .tab_pictures
+            .release_unpainted(!state.windows.is_empty());
         bridge.pending_restores.retain(|tab, _| {
             state
                 .tab(tab.as_str())
@@ -651,6 +901,154 @@ impl AppCoordinator {
         drop(bridge);
         if !ended.is_empty() {
             self.cancel_translations(ended);
+        }
+    }
+
+    fn reconcile_page_slots(
+        &self,
+        window: &WindowId,
+        engine_window: EngineWindowId,
+        live: &[(TabId, EngineTabId)],
+        engine: &dyn BrowserEngine,
+    ) {
+        let now = self.clock_now();
+        let (frames, mut placed) = {
+            let bridge = self.bridge.lock();
+            (
+                bridge.page_slots.get(window).cloned().unwrap_or_default(),
+                bridge.placed_slots.get(window).cloned().unwrap_or_default(),
+            )
+        };
+        let wanted: HashMap<_, _> = frames
+            .into_iter()
+            .filter_map(|(tab, frame)| {
+                live.iter()
+                    .find(|(id, _)| id == &tab)
+                    .map(|(_, id)| (*id, frame))
+            })
+            .collect();
+        let gone: Vec<_> = placed
+            .keys()
+            .filter(|tab| !wanted.contains_key(tab))
+            .copied()
+            .collect();
+        for tab in gone {
+            let Some(placement) = placed.get_mut(&tab) else {
+                continue;
+            };
+            match placement.try_update(None, now, |frame| {
+                engine.set_tab_slot(engine_window, tab, frame)
+            }) {
+                Some(Ok(())) | None => {}
+                Some(Err(problem)) if problem.is_gone() => {}
+                Some(Err(problem)) => {
+                    log::debug!("{tab} couldn't leave its page slot: {problem}");
+                }
+            }
+            if !placement.is_visible() {
+                let mut bridge = self.bridge.lock();
+                if bridge.engine_active.get(window) == Some(&tab) {
+                    bridge.engine_active.remove(window);
+                }
+            }
+            if *placement == SlotPlacement::Hidden {
+                placed.remove(&tab);
+            }
+        }
+        for &(_, tab) in live {
+            let Some(frame) = wanted.get(&tab).copied() else {
+                continue;
+            };
+            let mut placement = placed.get(&tab).copied().unwrap_or_default();
+            let was_visible = placement.is_visible();
+            match placement.try_update(Some(frame), now, |frame| {
+                engine.set_tab_slot(engine_window, tab, frame)
+            }) {
+                Some(Ok(())) => {
+                    if !was_visible {
+                        self.touch(window.clone());
+                    }
+                }
+                Some(Err(problem)) if problem.is_gone() => {
+                    let mut bridge = self.bridge.lock();
+                    if bridge.engine_active.get(window) == Some(&tab) {
+                        bridge.engine_active.remove(window);
+                    }
+                }
+                Some(Err(problem)) => {
+                    log::debug!("{tab} couldn't take its page slot: {problem}");
+                }
+                None => {}
+            }
+            if placement == SlotPlacement::Hidden {
+                placed.remove(&tab);
+            } else {
+                placed.insert(tab, placement);
+            }
+        }
+        let next_retry = placed.values().filter_map(SlotPlacement::retry_at).min();
+        let mut bridge = self.bridge.lock();
+        if placed.is_empty() {
+            bridge.placed_slots.remove(window);
+        } else {
+            bridge.placed_slots.insert(window.clone(), placed);
+        }
+        if next_retry.is_none() {
+            bridge.page_slot_retries.remove(window);
+        }
+        drop(bridge);
+        if let Some(at) = next_retry {
+            self.schedule_page_slot_retry(window, at, now);
+        }
+    }
+
+    fn schedule_page_slot_retry(&self, window: &WindowId, at: Instant, now: Instant) {
+        let should_schedule = {
+            let mut bridge = self.bridge.lock();
+            if bridge
+                .page_slot_retries
+                .get(window)
+                .is_some_and(|scheduled| *scheduled <= at)
+            {
+                false
+            } else {
+                bridge.page_slot_retries.insert(window.clone(), at);
+                true
+            }
+        };
+        if !should_schedule {
+            return;
+        }
+        let delay = at.saturating_duration_since(now);
+        let retry_window = window.clone();
+        let started = self.later_under(
+            "ardia-page-slot-retry",
+            crate::counted::token(),
+            delay,
+            move |coordinator| {
+                let quitting = coordinator.is_shutting_down();
+                let retry = {
+                    let mut bridge = coordinator.bridge.lock();
+                    if bridge.page_slot_retries.get(&retry_window) != Some(&at) {
+                        false
+                    } else {
+                        bridge.page_slot_retries.remove(&retry_window);
+                        bridge
+                            .placed_slots
+                            .get(&retry_window)
+                            .is_some_and(|slots| slots.values().any(SlotPlacement::needs_retry))
+                    }
+                };
+                if retry && !quitting {
+                    coordinator.mark_dirty();
+                }
+            },
+        );
+        if !started {
+            let mut bridge = self.bridge.lock();
+            if bridge.page_slot_retries.get(window) == Some(&at) {
+                bridge.page_slot_retries.remove(window);
+            }
         }
     }
 
@@ -684,8 +1082,13 @@ impl AppCoordinator {
                     .closing_windows
                     .insert(engine_window, crate::counted::token());
                 bridge.engine_active.remove(&window);
+                bridge.deferred_activate.remove(&window);
+                bridge.tab_switches.remove(&window);
                 bridge.strip_follow.forget(&window);
                 bridge.shown.remove(&window);
+                bridge.page_slots.remove(&window);
+                bridge.placed_slots.remove(&window);
+                bridge.page_slot_retries.remove(&window);
                 bridge.window_profiles.remove(&window);
                 bridge.placeholders.remove(&window);
                 bridge.gpui_requested.remove(&window);
@@ -740,12 +1143,16 @@ impl AppCoordinator {
         state: &BrowserState,
         window: &BrowserWindow,
         engine: &Arc<dyn BrowserEngine>,
-    ) {
+    ) -> WindowTabs {
         let Some(engine_window) = self.engine_window(&window.id) else {
-            return;
+            return WindowTabs::Waiting;
         };
         let Some(profile) = self.resolve_profile(&window.profile_id) else {
-            return;
+            return if self.profile_unreachable(state, &window.profile_id) {
+                WindowTabs::Unreachable
+            } else {
+                WindowTabs::Waiting
+            };
         };
         let set = self.bridge.lock().window_profiles.get(&window.id) != Some(&window.profile_id);
         if set {
@@ -764,7 +1171,7 @@ impl AppCoordinator {
                         &window.profile_id,
                         &problem,
                     ) {
-                        return;
+                        return WindowTabs::Waiting;
                     }
                 }
             }
@@ -781,41 +1188,85 @@ impl AppCoordinator {
                 live.push((tab.clone(), engine_tab));
             }
         }
+        let app_owned = engine.app_owns_windows();
+        if app_owned {
+            self.reconcile_page_slots(&window.id, engine_window, &live, engine.as_ref());
+        }
         let active = window
             .active_tab()
             .and_then(|tab| live.iter().find(|(shown, _)| shown == tab))
-            .map(|(_, engine_tab)| *engine_tab);
+            .map(|(_, engine_tab)| *engine_tab)
+            .filter(|tab| {
+                !app_owned
+                    || self
+                        .bridge
+                        .lock()
+                        .placed_slots
+                        .get(&window.id)
+                        .is_some_and(|slots| slots.get(tab).is_some_and(SlotPlacement::is_visible))
+            });
+        let tabs_shown =
+            if active.is_some() || window.active_tab().is_none_or(crate::webkit::page::has) {
+                WindowTabs::Started
+            } else {
+                WindowTabs::Waiting
+            };
+        self.drop_stale_deferral(&window.id, window.active_tab());
         if let Some(engine_tab) = active {
-            let current = self.bridge.lock().engine_active.get(&window.id).copied();
-            if current != Some(engine_tab) {
+            let (current, already_deferred) = {
+                let bridge = self.bridge.lock();
+                (
+                    bridge.engine_active.get(&window.id).copied(),
+                    bridge
+                        .deferred_activate
+                        .get(&window.id)
+                        .is_some_and(|(_, pending, _, _)| *pending == engine_tab),
+                )
+            };
+            if current == Some(engine_tab) {
+                let latest = self.latest_active_tab(&window.id);
+                let mut bridge = self.bridge.lock();
+                bridge.deferred_activate.remove(&window.id);
+                spend_tab_switch(
+                    &mut bridge,
+                    &window.id,
+                    window.active_tab(),
+                    latest.as_ref(),
+                );
+            } else if !already_deferred {
                 if let Some(previous) = current {
                     self.cancel_scroll_for_engine_tab(previous);
                 }
                 let now = std::time::Instant::now();
-                self.bridge
-                    .lock()
-                    .strip_follow
-                    .sent(&window.id, engine_tab, now);
-                match engine.activate_tab(engine_window, engine_tab) {
-                    Ok(()) => {
-                        {
-                            let mut bridge = self.bridge.lock();
-                            let left = current.and_then(|c| bridge.tabs.by_right(&c).cloned());
-                            bridge.engine_active.insert(window.id.clone(), engine_tab);
-                            if let Some(tab) = window.active_tab() {
-                                bridge
-                                    .strip_follow
-                                    .switched(&window.id, left, tab.clone(), now);
-                            }
-                        }
-                        if let Some(tab) = window.active_tab() {
-                            self.note_front_tab(&window.id, tab);
-                        }
-                    }
-                    Err(problem) => {
-                        ardia_telemetry::counts::count("tab_strip_commands_refused");
-                        log::debug!("{} couldn't show its tab: {problem}", window.id)
-                    }
+                let can_wake = current.is_some()
+                    && window
+                        .active_tab()
+                        .is_some_and(|tab| self.can_wake_into(&window.id, tab));
+                let deferral = window.active_tab().filter(|_| can_wake).and_then(|tab| {
+                    self.defer_tab_switch(&window.id, engine_window, engine_tab, tab)
+                });
+                if let (Some(seq), Some(tab)) = (deferral, window.active_tab()) {
+                    self.note_front_tab(&window.id, tab);
+                    let window_id = window.id.clone();
+                    self.later_under(
+                        "ardia-tab-activate",
+                        crate::counted::token(),
+                        DEFERRED_ACTIVATE_DEADLINE,
+                        move |coordinator| {
+                            coordinator.flush_deferred_activate(&window_id, Some(seq));
+                        },
+                    );
+                } else {
+                    self.bridge.lock().deferred_activate.remove(&window.id);
+                    self.activate_engine_tab(
+                        &window.id,
+                        engine,
+                        engine_window,
+                        engine_tab,
+                        window.active_tab(),
+                        current,
+                        now,
+                    );
                 }
             }
         }
@@ -846,7 +1297,9 @@ impl AppCoordinator {
             self.note_tab_left_screen(tab);
             if let Some(engine_tab) = self.engine_tab(tab) {
                 self.cancel_scroll_for_engine_tab(engine_tab);
-                let _ = engine.note_shown(engine_tab, false);
+                if !app_owned {
+                    let _ = engine.note_shown(engine_tab, false);
+                }
                 let _ =
                     engine.tab_command(engine_tab, ardia_engine::TabCommand::ExitExclusiveAccess);
             }
@@ -865,6 +1318,196 @@ impl AppCoordinator {
                 self.park_hidden_page(engine_window, engine_tab, first);
             }
         }
+        tabs_shown
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_engine_tab(
+        &self,
+        window_id: &WindowId,
+        engine: &Arc<dyn BrowserEngine>,
+        engine_window: EngineWindowId,
+        engine_tab: EngineTabId,
+        active_tab: Option<&TabId>,
+        current: Option<EngineTabId>,
+        now: std::time::Instant,
+    ) {
+        self.bridge
+            .lock()
+            .strip_follow
+            .sent(window_id, engine_tab, now);
+        match engine.activate_tab(engine_window, engine_tab) {
+            Ok(()) => {
+                {
+                    let mut bridge = self.bridge.lock();
+                    let left = current.and_then(|c| bridge.tabs.by_right(&c).cloned());
+                    bridge.engine_active.insert(window_id.clone(), engine_tab);
+                    if let Some(tab) = active_tab {
+                        bridge
+                            .strip_follow
+                            .switched(window_id, left, tab.clone(), now);
+                    }
+                }
+                let latest = self.latest_active_tab(window_id);
+                spend_tab_switch(
+                    &mut self.bridge.lock(),
+                    window_id,
+                    active_tab,
+                    latest.as_ref(),
+                );
+                if let Some(tab) = active_tab {
+                    self.note_front_tab(window_id, tab);
+                }
+            }
+            Err(problem) => {
+                ardia_telemetry::counts::count("tab_strip_commands_refused");
+                log::debug!("{window_id} couldn't show its tab: {problem}")
+            }
+        }
+    }
+
+    fn latest_active_tab(&self, window_id: &WindowId) -> Option<TabId> {
+        self.store()
+            .snapshot()
+            .window(window_id.as_str())
+            .and_then(|window| window.active_tab())
+            .cloned()
+    }
+
+    fn can_wake_into(&self, window_id: &WindowId, tab_id: &TabId) -> bool {
+        #[cfg(test)]
+        if WAKES_SWITCHES_WITHOUT_A_WINDOW.with(std::cell::Cell::get) {
+            return true;
+        }
+        cfg!(target_os = "macos")
+            && self.gpui_window(window_id).is_some()
+            && ardia_ui::UiHost::page_frame(self, tab_id).is_some_and(|frame| frame.widget_hidden)
+    }
+
+    fn drop_stale_deferral(&self, window_id: &WindowId, active: Option<&TabId>) {
+        let mut bridge = self.bridge.lock();
+        let stale =
+            bridge
+                .deferred_activate
+                .get(window_id)
+                .is_some_and(|(_, _, pending, generation)| {
+                    Some(pending) != active
+                        || !ticket_open(&bridge, window_id, pending, *generation)
+                });
+        if !stale {
+            return;
+        }
+        ardia_telemetry::counts::count("tab_switch_stale_deferrals_dropped");
+        let Some((_, _, abandoned, generation)) = bridge.deferred_activate.remove(window_id) else {
+            return;
+        };
+        if Some(&abandoned) != active && ticket_open(&bridge, window_id, &abandoned, generation) {
+            bridge.tab_switches.remove(window_id);
+        }
+    }
+
+    pub(crate) fn tab_switch_ticket_for(&self, window_id: &WindowId, tab_id: &TabId) -> u64 {
+        if self.latest_active_tab(window_id).as_ref() != Some(tab_id) {
+            return 0;
+        }
+        let mut bridge = self.bridge.lock();
+        if bridge.windows.by_left(window_id).is_none() {
+            return 0;
+        }
+        ticket_for(&mut bridge, window_id, tab_id).generation
+    }
+
+    pub(crate) fn defer_tab_switch(
+        &self,
+        window_id: &WindowId,
+        engine_window: EngineWindowId,
+        engine_tab: EngineTabId,
+        tab_id: &TabId,
+    ) -> Option<u64> {
+        let mut bridge = self.bridge.lock();
+        let ticket = ticket_for(&mut bridge, window_id, tab_id);
+        if ticket.released {
+            ardia_telemetry::counts::count("tab_switch_released_before_deferral");
+            return None;
+        }
+        bridge.deferred_activate.insert(
+            window_id.clone(),
+            (engine_window, engine_tab, tab_id.clone(), ticket.generation),
+        );
+        Some(ticket.generation)
+    }
+
+    pub(crate) fn release_tab_switch(&self, window_id: &WindowId, tab_id: &TabId, ticket: u64) {
+        let deferred = {
+            let mut bridge = self.bridge.lock();
+            let deferred = bridge.deferred_activate.get(window_id).is_some_and(
+                |(_, _, pending, generation)| pending == tab_id && *generation == ticket,
+            );
+            let Some(open) = bridge
+                .tab_switches
+                .get_mut(window_id)
+                .filter(|open| open.tab == *tab_id && open.generation == ticket)
+            else {
+                return;
+            };
+            open.released = true;
+            deferred
+        };
+        if deferred {
+            self.flush_deferred_activate(window_id, Some(ticket));
+        }
+    }
+
+    pub(crate) fn flush_deferred_activate(&self, window_id: &WindowId, expected_seq: Option<u64>) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let pending = {
+            let mut bridge = self.bridge.lock();
+            let Some(entry) = bridge.deferred_activate.get(window_id) else {
+                return;
+            };
+            if expected_seq.is_some_and(|seq| entry.3 != seq) {
+                return;
+            }
+            if !ticket_open(&bridge, window_id, &entry.2, entry.3) {
+                bridge.deferred_activate.remove(window_id);
+                return;
+            }
+            let Some((engine_window, engine_tab, tab, _)) =
+                bridge.deferred_activate.remove(window_id)
+            else {
+                return;
+            };
+            let current = bridge.engine_active.get(window_id).copied();
+            if current == Some(engine_tab)
+                || bridge.windows.by_left(window_id) != Some(&engine_window)
+                || bridge.tabs.by_left(&tab) != Some(&engine_tab)
+            {
+                return;
+            }
+            (engine_window, engine_tab, tab, current)
+        };
+        let state = self.store().snapshot();
+        if state
+            .window(window_id.as_str())
+            .and_then(|window| window.active_tab())
+            != Some(&pending.2)
+        {
+            return;
+        }
+        let Some(engine) = self.engine() else {
+            return;
+        };
+        self.activate_engine_tab(
+            window_id,
+            &engine,
+            pending.0,
+            pending.1,
+            Some(&pending.2),
+            pending.3,
+            std::time::Instant::now(),
+        );
     }
 
     pub(crate) fn forget_engine_profile(&self, engine_profile: EngineProfileId) -> Vec<ProfileId> {
@@ -1276,8 +1919,10 @@ impl AppCoordinator {
                 self.note_profile_loaded(profile);
                 self.note_profile_reloaded(profile);
                 self.page_icons_profile_opened();
+                self.sync_user_scripts();
                 #[cfg(target_os = "macos")]
                 self.fetch_extensions(profile);
+                self.push_memory_saver_afresh();
                 return Some(id);
             }
             self.note_profile_reopening(&wanted);
@@ -1346,7 +1991,11 @@ impl AppCoordinator {
         Some(info.path)
     }
 
-    fn release_if_unreferenced_folder(&self, folder: &str, engine_profile: EngineProfileId) {
+    pub(crate) fn release_if_unreferenced_folder(
+        &self,
+        folder: &str,
+        engine_profile: EngineProfileId,
+    ) {
         if !crate::idle_profiles::unloadable(folder) {
             return;
         }
@@ -1367,17 +2016,20 @@ impl AppCoordinator {
             .keys()
             .any(|other| canonical_profile_folder(&state, other) == folder);
         if still_mapped {
-            let mut bridge = self.bridge.lock();
-            bridge
-                .lifecycle
-                .profiles
-                .orphaned
-                .insert(folder.to_owned(), engine_profile);
-            bridge
-                .lifecycle
-                .profiles
-                .had_pages
-                .insert(folder.to_owned());
+            {
+                let mut bridge = self.bridge.lock();
+                bridge
+                    .lifecycle
+                    .profiles
+                    .orphaned
+                    .insert(folder.to_owned(), engine_profile);
+                bridge
+                    .lifecycle
+                    .profiles
+                    .had_pages
+                    .insert(folder.to_owned());
+            }
+            self.wake_lifecycle();
             return;
         }
         let engine = self.engine().filter(|engine| engine.is_started());
@@ -1483,9 +2135,13 @@ impl AppCoordinator {
                 }
                 self.note_recovered_stale_profile(&canonical);
                 self.content_blocker_profile_loaded(profile, id);
+                self.sync_user_scripts();
                 #[cfg(target_os = "macos")]
                 if !profile.is_incognito() {
                     self.fetch_extensions(profile);
+                }
+                if !profile.is_incognito() {
+                    self.push_memory_saver_afresh();
                 }
                 self.mark_dirty();
                 self.note_profile_loaded(profile);
@@ -1554,6 +2210,18 @@ impl AppCoordinator {
             }
         }
         let listed = state.tab(tab.as_str())?;
+        let candidate_url = listed
+            .live
+            .navigation
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .unwrap_or(&listed.url);
+        if self.plugins_discovering()
+            && ardia_ui::InternalPage::of(candidate_url).is_none()
+            && ardia_ui::plugins::overlays::plugin_page_name(candidate_url).is_some()
+        {
+            return None;
+        }
         let profile = self.resolve_profile(&listed.profile_id)?;
         let restore = listed
             .page
@@ -1953,6 +2621,7 @@ impl AppCoordinator {
         if replaced {
             self.end_upload_arms_for_unbound_tab(tab);
             self.clear_page_media(tab);
+            self.drop_page_requests(tab, false);
         }
         if let Some(engine) = engine.as_ref()
             && self.backend() == EngineBackend::Mac
@@ -2055,11 +2724,20 @@ impl AppCoordinator {
                 bridge
                     .engine_active
                     .retain(|_, active| *active != engine_tab);
+                bridge
+                    .deferred_activate
+                    .retain(|_, (_, active, _, _)| *active != engine_tab);
+                bridge.placed_slots.retain(|_, slots| {
+                    slots.remove(&engine_tab);
+                    !slots.is_empty()
+                });
             }
+            bridge.tab_switches.retain(|_, open| open.tab != *tab);
             engine_tab
         };
         if engine_tab.is_some() {
             self.clear_page_media(tab);
+            self.drop_page_requests(tab, false);
         }
         self.end_captures_of_tab(tab);
         if let Some(engine_tab) = engine_tab {
@@ -2093,7 +2771,23 @@ impl AppCoordinator {
 
     pub(crate) fn duplicate_in_engine(&self, source: &TabId, copy: &TabId) {
         let state = self.store().snapshot();
-        let (Some(listed), Some(engine)) = (state.tab(copy.as_str()), self.engine()) else {
+        let Some(listed) = state.tab(copy.as_str()) else {
+            return;
+        };
+        let source =
+            ardia_state::pin_share::holder_of_page(state.tab(source.as_str()).map(|t| &**t))
+                .unwrap_or(source);
+        if self.page_engine_of(&state, copy) == PageEngine::Webkit {
+            if !listed.is_incognito() {
+                crate::webkit::page::copy_history(
+                    copy,
+                    source,
+                    &state.engine_profile(&listed.profile_id),
+                );
+            }
+            return;
+        }
+        let Some(engine) = self.engine() else {
             return;
         };
         let live = ardia_state::pin_share::live_page_of(&state, source);
@@ -2228,6 +2922,7 @@ impl crate::coordinator::Bridge {
         self.hard_reload_on_bind.retain(|tab| open(tab));
         self.site.keep_tabs(&open);
         self.typed_redirects.keep_tabs(&open);
+        self.tab_pictures.retain_open(&open);
     }
 }
 
@@ -2388,6 +3083,348 @@ mod little_frame_tests {
         assert!(dark[1].r < light[0].r);
         app.reconcile();
         assert_eq!(colors(), dark);
+    }
+
+    struct SwitchWorld {
+        app: Arc<AppCoordinator>,
+        engine: Arc<ardia_engine::MockBrowserEngine>,
+        window: WindowId,
+        engine_window: EngineWindowId,
+        tabs: [(TabId, EngineTabId); 3],
+    }
+
+    impl SwitchWorld {
+        fn new() -> SwitchWorld {
+            let (app, engine) = coordinator_with_mock();
+            let window = app.store().snapshot().window_order[0].clone();
+            let first = app
+                .store()
+                .snapshot()
+                .window(window.as_str())
+                .and_then(|browser| browser.active_tab())
+                .cloned()
+                .expect("the window starts with a tab");
+            let mut opened = vec![first];
+            for url in ["https://second.example/", "https://third.example/"] {
+                let tab = app
+                    .dispatch_action(Action::NewTab {
+                        window: window.clone(),
+                        tab: ardia_state::actions::NewTab {
+                            url: Some(url.into()),
+                            ..Default::default()
+                        },
+                    })
+                    .unwrap()
+                    .tab
+                    .unwrap();
+                app.pump();
+                opened.push(tab);
+            }
+            let engine_window = app.engine_window(&window).expect("bound window");
+            let bound = |tab: &TabId| (tab.clone(), app.engine_tab(tab).expect("bound tab"));
+            let tabs = [bound(&opened[0]), bound(&opened[1]), bound(&opened[2])];
+            SwitchWorld {
+                app,
+                engine,
+                window,
+                engine_window,
+                tabs,
+            }
+        }
+
+        fn select(&self, which: usize) {
+            self.app
+                .store()
+                .dispatch(Action::ActivateTab {
+                    tab: self.tabs[which].0.clone(),
+                })
+                .unwrap();
+        }
+
+        fn defer(&self, which: usize) -> Option<u64> {
+            let (tab, engine_tab) = &self.tabs[which];
+            self.app
+                .defer_tab_switch(&self.window, self.engine_window, *engine_tab, tab)
+        }
+
+        fn ticket(&self, which: usize) -> u64 {
+            self.app
+                .tab_switch_ticket_for(&self.window, &self.tabs[which].0)
+        }
+
+        fn release(&self, which: usize, ticket: u64) {
+            self.app
+                .release_tab_switch(&self.window, &self.tabs[which].0, ticket);
+        }
+
+        fn activations(&self, which: usize) -> usize {
+            let shown = self.tabs[which].1;
+            self.engine
+                .calls()
+                .into_iter()
+                .filter(|call| {
+                    matches!(
+                        call,
+                        ardia_engine::mock::MockCall::Window(id, ardia_engine::WindowCommand::ActivateTab { tab })
+                            if *id == self.engine_window && *tab == shown
+                    )
+                })
+                .count()
+        }
+
+        fn shown(&self) -> Option<EngineTabId> {
+            let bridge = self.app.bridge.lock();
+            bridge.engine_active.get(&self.window).copied()
+        }
+
+        fn deferred(&self) -> Option<(TabId, u64)> {
+            let bridge = self.app.bridge.lock();
+            bridge
+                .deferred_activate
+                .get(&self.window)
+                .map(|(_, _, tab, generation)| (tab.clone(), *generation))
+        }
+
+        fn open_ticket(&self) -> Option<crate::coordinator::TabSwitchTicket> {
+            let bridge = self.app.bridge.lock();
+            bridge.tab_switches.get(&self.window).cloned()
+        }
+
+        fn echoes(&self) -> usize {
+            let bridge = self.app.bridge.lock();
+            bridge.strip_follow.pending_echoes(&self.window)
+        }
+    }
+
+    #[test]
+    fn a_newer_switch_released_before_reconcile_is_not_lost_to_an_older_deferral() {
+        let world = SwitchWorld::new();
+        assert_eq!(world.shown(), Some(world.tabs[2].1));
+        world.select(1);
+        let older = world
+            .defer(1)
+            .expect("the switch to the second tab is deferred");
+        world.select(0);
+        let newer = world.ticket(0);
+        assert_ne!(newer, 0);
+        assert_ne!(newer, older);
+        let before = world.activations(1);
+        world.release(0, newer);
+        assert_eq!(
+            world.activations(1),
+            before,
+            "the older deferral isn't flushed"
+        );
+        assert_eq!(
+            world.open_ticket().map(|open| (open.tab, open.released)),
+            Some((world.tabs[0].0.clone(), true))
+        );
+        assert_eq!(
+            world.defer(0),
+            None,
+            "a switch released before reconcile reaches it is never deferred"
+        );
+        world.app.reconcile();
+        assert_eq!(world.shown(), Some(world.tabs[0].1));
+        assert_eq!(world.deferred(), None);
+        assert_eq!(world.open_ticket(), None);
+    }
+
+    #[test]
+    fn a_stale_release_from_an_earlier_switch_to_the_same_tab_leaves_the_newer_one_deferred() {
+        let world = SwitchWorld::new();
+        world.select(1);
+        let first_visit = world.ticket(1);
+        world.select(0);
+        let between = world.ticket(0);
+        world.select(1);
+        let second_visit = world.defer(1).expect("deferred");
+        assert!(first_visit != second_visit && between != second_visit);
+        let before = world.activations(1);
+        world.release(1, first_visit);
+        assert_eq!(
+            world.activations(1),
+            before,
+            "a stale release flushes nothing"
+        );
+        assert_eq!(
+            world.deferred(),
+            Some((world.tabs[1].0.clone(), second_visit))
+        );
+        world.release(1, second_visit);
+        assert_eq!(world.activations(1), before + 1);
+        assert_eq!(world.deferred(), None);
+        assert_eq!(
+            world.open_ticket(),
+            None,
+            "the shown switch spends its ticket"
+        );
+        assert_eq!(world.shown(), Some(world.tabs[1].1));
+    }
+
+    #[test]
+    fn a_release_after_its_window_closed_is_ignored() {
+        let world = SwitchWorld::new();
+        world.select(1);
+        let ticket = world.defer(1).expect("deferred");
+        world.engine.emit(EngineEvent::WindowClosed {
+            window: world.engine_window,
+        });
+        world.app.pump();
+        assert_eq!(world.open_ticket(), None);
+        assert_eq!(world.deferred(), None);
+        let before = world.activations(1);
+        world.release(1, ticket);
+        assert_eq!(world.activations(1), before);
+        assert_eq!(
+            world.open_ticket(),
+            None,
+            "a late release recreates nothing"
+        );
+        assert_eq!(world.ticket(1), 0, "a closed window hands out no tickets");
+    }
+
+    #[test]
+    fn a_later_visit_to_a_tab_is_not_left_to_the_timer_of_an_abandoned_deferral() {
+        let world = SwitchWorld::new();
+        WAKES_SWITCHES_WITHOUT_A_WINDOW.with(|wakes| wakes.set(true));
+        assert_eq!(world.shown(), Some(world.tabs[2].1));
+
+        world.select(1);
+        world.app.reconcile();
+        let (deferred_tab, first_visit) = world
+            .deferred()
+            .expect("reconcile defers the switch to the second tab");
+        assert_eq!(deferred_tab, world.tabs[1].0);
+
+        let restoring = world
+            .app
+            .store()
+            .dispatch(Action::NewTab {
+                window: world.window.clone(),
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://restoring.example/".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        world
+            .app
+            .bridge
+            .lock()
+            .pending_restores
+            .insert(restoring.clone(), 1);
+        world
+            .app
+            .store()
+            .dispatch(Action::ActivateTab {
+                tab: restoring.clone(),
+            })
+            .unwrap();
+        world.app.reconcile();
+        assert_eq!(world.app.engine_tab(&restoring), None);
+        assert_eq!(
+            world.deferred(),
+            None,
+            "switching to a tab with no live page drops the abandoned deferral"
+        );
+        assert_eq!(
+            world.open_ticket(),
+            None,
+            "the abandoned switch's ticket is retired with its deferral"
+        );
+
+        world.select(1);
+        let second_visit = world.ticket(1);
+        assert_ne!(second_visit, first_visit);
+        world.app.reconcile();
+        assert_eq!(
+            world.deferred(),
+            Some((world.tabs[1].0.clone(), second_visit)),
+            "the second visit is deferred under its own ticket"
+        );
+
+        let before = world.activations(1);
+        world
+            .app
+            .flush_deferred_activate(&world.window, Some(first_visit));
+        assert_eq!(
+            world.activations(1),
+            before,
+            "the first visit's timer can't show the second visit"
+        );
+        world.release(1, second_visit);
+        assert_eq!(world.activations(1), before + 1);
+        assert_eq!(world.shown(), Some(world.tabs[1].1));
+    }
+
+    #[test]
+    fn a_new_ticket_for_the_deferred_tab_replaces_its_deferral_and_silences_the_old_timer() {
+        let world = SwitchWorld::new();
+        WAKES_SWITCHES_WITHOUT_A_WINDOW.with(|wakes| wakes.set(true));
+        world.select(1);
+        world.app.reconcile();
+        let (_, first_visit) = world.deferred().expect("deferred");
+
+        world.select(0);
+        assert_ne!(world.ticket(0), 0);
+        world.select(1);
+        let second_visit = world.ticket(1);
+        assert_ne!(second_visit, first_visit);
+        world.app.reconcile();
+        assert_eq!(
+            world.deferred(),
+            Some((world.tabs[1].0.clone(), second_visit)),
+            "reconcile replaces a deferral whose ticket is no longer open"
+        );
+
+        let before = world.activations(1);
+        world
+            .app
+            .flush_deferred_activate(&world.window, Some(first_visit));
+        assert_eq!(world.activations(1), before, "the old timer is silent");
+        world
+            .app
+            .flush_deferred_activate(&world.window, Some(second_visit));
+        assert_eq!(
+            world.activations(1),
+            before + 1,
+            "the current switch's own timer is still its backstop"
+        );
+    }
+
+    #[test]
+    fn a_deferred_switch_expects_its_chromium_echo_only_once_it_is_sent() {
+        let world = SwitchWorld::new();
+        let quiet = world.echoes();
+        world.select(1);
+        let ticket = world.defer(1).expect("deferred");
+        assert_eq!(
+            world.echoes(),
+            quiet,
+            "deferring sends nothing, so it expects no echo"
+        );
+        world.select(2);
+        world.app.reconcile();
+        assert_eq!(world.deferred(), None);
+        assert_eq!(
+            world.echoes(),
+            quiet,
+            "a cancelled deferral leaves no expected echo"
+        );
+        world.select(1);
+        let ticket = world
+            .defer(1)
+            .filter(|next| *next != ticket)
+            .expect("deferred again");
+        world.release(1, ticket);
+        assert_eq!(
+            world.echoes(),
+            quiet + 1,
+            "the release sends one activation and expects one echo"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -2723,6 +3760,553 @@ mod tests {
     use super::*;
     use crate::tab_lifecycle::tests::World;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn page_slot_restores_the_same_frame_after_an_unacknowledged_hide() {
+        let mut placement = SlotPlacement::default();
+        let now = Instant::now();
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        assert_eq!(
+            placement.try_update(Some(frame), now, |_| Ok(())),
+            Some(Ok(()))
+        );
+
+        let error = EngineError::failed("hide applied without acknowledgment");
+        assert_eq!(
+            placement.try_update(None, now, |_| Err(error.clone())),
+            Some(Err(error))
+        );
+        assert!(!placement.is_visible());
+        assert_eq!(
+            placement.try_update(Some(frame), now, |requested| {
+                assert_eq!(requested, Some(frame));
+                Ok(())
+            }),
+            Some(Ok(()))
+        );
+        assert!(placement.is_visible());
+    }
+
+    #[test]
+    fn page_slot_retries_without_a_new_frame_and_stops_after_the_budget() {
+        let mut placement = SlotPlacement::default();
+        let mut now = Instant::now();
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        let error = EngineError::failed("show applied without acknowledgment");
+        for _ in 0..PAGE_SLOT_ATTEMPTS {
+            assert_eq!(
+                placement.try_update(Some(frame), now, |_| Err(error.clone())),
+                Some(Err(error.clone()))
+            );
+            assert_eq!(
+                placement.try_update(Some(frame), now, |_| unreachable!()),
+                None
+            );
+            now += PAGE_SLOT_RETRY_DELAY;
+        }
+        assert!(!placement.needs_retry());
+        assert_eq!(
+            placement.try_update(Some(frame), now, |_| unreachable!()),
+            None
+        );
+        assert_eq!(
+            placement.try_update(None, now, |requested| {
+                assert_eq!(requested, None);
+                Ok(())
+            }),
+            Some(Ok(()))
+        );
+        assert_eq!(placement, SlotPlacement::Hidden);
+    }
+
+    #[test]
+    fn page_slot_retries_an_unacknowledged_hide_without_a_layout_change() {
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        let mut placement = SlotPlacement::Placed(frame);
+        let now = Instant::now();
+        let error = EngineError::failed("temporary hide failure");
+        assert_eq!(
+            placement.try_update(None, now, |_| Err(error.clone())),
+            Some(Err(error))
+        );
+        assert!(placement.needs_retry());
+        assert_eq!(
+            placement.try_update(None, now + PAGE_SLOT_RETRY_DELAY, |_| Ok(())),
+            Some(Ok(()))
+        );
+        assert_eq!(placement, SlotPlacement::Hidden);
+    }
+
+    #[test]
+    fn page_slot_does_not_spend_retry_budget_while_tab_is_still_opening() {
+        let mut placement = SlotPlacement::default();
+        let mut now = Instant::now();
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        let opening = EngineError::failed("that tab is still opening");
+        for _ in 0..(PAGE_SLOT_ATTEMPTS + 2) {
+            assert_eq!(
+                placement.try_update(Some(frame), now, |_| Err(opening.clone())),
+                Some(Err(opening.clone()))
+            );
+            assert!(!placement.needs_retry());
+            assert_eq!(placement, SlotPlacement::Hidden);
+        }
+        let error = EngineError::failed("temporary placement failure");
+        for _ in 0..(PAGE_SLOT_ATTEMPTS - 1) {
+            assert_eq!(
+                placement.try_update(Some(frame), now, |_| Err(error.clone())),
+                Some(Err(error.clone()))
+            );
+            assert!(placement.needs_retry());
+            now += PAGE_SLOT_RETRY_DELAY;
+        }
+        assert_eq!(
+            placement.try_update(Some(frame), now, |requested| {
+                assert_eq!(requested, Some(frame));
+                Ok(())
+            }),
+            Some(Ok(()))
+        );
+        assert_eq!(placement, SlotPlacement::Placed(frame));
+    }
+
+    #[test]
+    fn desktop_reconcile_retries_failed_placements_and_restores_after_failed_hide() {
+        use ardia_engine::NativeWindowHandle;
+        use ardia_engine::desktop::{DesktopEngine, DesktopTransport, Done, Sink};
+        use ardia_engine::services::{SecretValue, ServiceArgs, ServiceName};
+        use ardia_ui::UiHost;
+        use parking_lot::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        struct SlotTransport {
+            calls: Mutex<Vec<(String, Value)>>,
+            fail_shows: Mutex<std::collections::VecDeque<String>>,
+            next_tab: AtomicUsize,
+        }
+
+        impl DesktopTransport for SlotTransport {
+            fn backend(&self) -> EngineBackend {
+                EngineBackend::Linux
+            }
+            fn has_host_calls(&self) -> bool {
+                true
+            }
+            fn host_call(&self, verb: &str, args: &Value, _window: u64, done: Done) {
+                self.calls.lock().push((verb.to_owned(), args.clone()));
+                let reply = match verb {
+                    "tab.create" => json!({
+                        "tab": self.next_tab.fetch_add(1, Ordering::Relaxed) + 1
+                    }),
+                    "tab.show" => match self.fail_shows.lock().pop_front() {
+                        Some(error) => json!({ "error": error }),
+                        None => json!({ "ok": true }),
+                    },
+                    _ => json!({ "ok": true }),
+                };
+                done(Ok(reply));
+            }
+            fn engine_call(
+                &self,
+                _name: &ServiceName,
+                _profile: &str,
+                _args: ServiceArgs,
+            ) -> Reply<Value> {
+                Reply::ready(Ok(json!({})))
+            }
+            fn engine_call_secret(
+                &self,
+                _name: &ServiceName,
+                _profile: &str,
+                _args: ServiceArgs,
+            ) -> Reply<SecretValue> {
+                Reply::ready(Ok(SecretValue::new(json!({}))))
+            }
+            fn install_sink(&self, _sink: Sink) -> ardia_engine::EngineResult<()> {
+                Ok(())
+            }
+            fn abandon_host_calls(&self) {}
+            fn cancel_service_calls(&self) {}
+        }
+
+        let transport = Arc::new(SlotTransport {
+            calls: Mutex::new(Vec::new()),
+            fail_shows: Mutex::new(std::collections::VecDeque::new()),
+            next_tab: AtomicUsize::new(0),
+        });
+        struct SharedTransport(Arc<SlotTransport>);
+        impl DesktopTransport for SharedTransport {
+            fn backend(&self) -> EngineBackend {
+                self.0.backend()
+            }
+            fn has_host_calls(&self) -> bool {
+                self.0.has_host_calls()
+            }
+            fn host_call(&self, verb: &str, args: &Value, window: u64, done: Done) {
+                self.0.host_call(verb, args, window, done);
+            }
+            fn engine_call(
+                &self,
+                name: &ServiceName,
+                profile: &str,
+                args: ServiceArgs,
+            ) -> Reply<Value> {
+                self.0.engine_call(name, profile, args)
+            }
+            fn engine_call_secret(
+                &self,
+                name: &ServiceName,
+                profile: &str,
+                args: ServiceArgs,
+            ) -> Reply<SecretValue> {
+                self.0.engine_call_secret(name, profile, args)
+            }
+            fn install_sink(&self, sink: Sink) -> ardia_engine::EngineResult<()> {
+                self.0.install_sink(sink)
+            }
+            fn abandon_host_calls(&self) {
+                self.0.abandon_host_calls();
+            }
+            fn cancel_service_calls(&self) {
+                self.0.cancel_service_calls();
+            }
+        }
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let engine: Arc<dyn BrowserEngine> =
+            Arc::new(DesktopEngine::new(SharedTransport(transport.clone())).unwrap());
+        engine.run_with_args(&[]).unwrap();
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("slot-reconcile"),
+        ));
+        let app = AppCoordinator::new(
+            store,
+            engine,
+            crate::coordinator::CoordinatorConfig {
+                scratch: true,
+                ..Default::default()
+            },
+        );
+        app.set_waker(|| {});
+        app.start();
+        let window = app.store().snapshot().window_order[0].clone();
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        app.attach_app_window(
+            &window,
+            NativeWindowHandle(std::ptr::dangling_mut::<std::ffi::c_void>()),
+            frame,
+        );
+        let tab = app
+            .dispatch_action(Action::NewTab {
+                window: window.clone(),
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://slot-reconcile.test/".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        let pump_all = || {
+            for _ in 0..8 {
+                if app.pump().rounds == 0 {
+                    break;
+                }
+            }
+        };
+        let show_calls = || {
+            transport
+                .calls
+                .lock()
+                .iter()
+                .filter(|(verb, _)| verb == "tab.show")
+                .map(|(_, args)| args.clone())
+                .collect::<Vec<_>>()
+        };
+
+        app.page_slots(window.clone(), vec![(tab.clone(), frame)]);
+        pump_all();
+        assert_eq!(show_calls().len(), 1);
+        assert_eq!(show_calls()[0]["visible"], json!(true));
+        assert_eq!(show_calls()[0]["width"], json!(700.0));
+
+        transport
+            .fail_shows
+            .lock()
+            .push_back("hide applied without ack".into());
+        app.page_slots(window.clone(), Vec::new());
+        pump_all();
+        assert_eq!(show_calls().len(), 2);
+        assert_eq!(show_calls()[1]["visible"], json!(false));
+        assert!(!app.bridge.lock().engine_active.contains_key(&window));
+
+        app.page_slots(window.clone(), vec![(tab.clone(), frame)]);
+        pump_all();
+        assert_eq!(show_calls().len(), 3);
+        assert_eq!(show_calls()[2]["visible"], json!(true));
+        assert_eq!(show_calls()[2]["width"], json!(700.0));
+        assert!(app.bridge.lock().engine_active.contains_key(&window));
+
+        let resized = Rect::new(240.0, 45.0, 820.0, 610.0);
+        transport
+            .fail_shows
+            .lock()
+            .push_back("temporary resize failure".into());
+        app.page_slots(window.clone(), vec![(tab.clone(), resized)]);
+        pump_all();
+        assert_eq!(show_calls().len(), 4);
+        assert_eq!(show_calls()[3]["width"], json!(820.0));
+        assert!(app.bridge.lock().page_slot_retries.contains_key(&window));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && show_calls().len() < 5 {
+            std::thread::sleep(Duration::from_millis(10));
+            pump_all();
+        }
+        assert_eq!(show_calls().len(), 5);
+        assert_eq!(show_calls()[4]["width"], json!(820.0));
+        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
+
+        let failed = Rect::new(240.0, 45.0, 900.0, 640.0);
+        for _ in 0..(PAGE_SLOT_ATTEMPTS + 2) {
+            transport
+                .fail_shows
+                .lock()
+                .push_back("persistent failure".into());
+        }
+        app.page_slots(window.clone(), vec![(tab.clone(), failed)]);
+        pump_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && app.bridge.lock().page_slot_retries.contains_key(&window)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            pump_all();
+        }
+        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
+        let shown_before_quit = 5 + usize::try_from(PAGE_SLOT_ATTEMPTS).unwrap();
+        assert_eq!(show_calls().len(), shown_before_quit);
+
+        let while_quitting = Rect::new(240.0, 45.0, 760.0, 600.0);
+        transport.fail_shows.lock().clear();
+        transport
+            .fail_shows
+            .lock()
+            .push_back("failure while quitting".into());
+        app.page_slots(window.clone(), vec![(tab.clone(), while_quitting)]);
+        pump_all();
+        assert!(app.bridge.lock().page_slot_retries.contains_key(&window));
+        app.shutting_down.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && app.bridge.lock().page_slot_retries.contains_key(&window)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            pump_all();
+        }
+        assert!(
+            !app.bridge.lock().page_slot_retries.contains_key(&window),
+            "a retry that fires while quitting gives its slot back"
+        );
+        app.shutting_down.store(false, Ordering::Release);
+
+        let after_cancel = Rect::new(240.0, 45.0, 780.0, 620.0);
+        transport
+            .fail_shows
+            .lock()
+            .push_back("failure after the quit was cancelled".into());
+        app.page_slots(window.clone(), vec![(tab, after_cancel)]);
+        pump_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && show_calls().len() < shown_before_quit + 3 {
+            std::thread::sleep(Duration::from_millis(10));
+            pump_all();
+        }
+        let shows = show_calls();
+        assert_eq!(shows.len(), shown_before_quit + 3);
+        assert_eq!(shows[shown_before_quit + 2]["width"], json!(780.0));
+        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
+    }
+
+    #[test]
+    fn desktop_reconcile_places_unchanged_slot_when_opening_tab_becomes_live() {
+        use ardia_engine::NativeWindowHandle;
+        use ardia_engine::desktop::{DesktopEngine, DesktopTransport, Done, Sink};
+        use ardia_engine::services::{SecretValue, ServiceArgs, ServiceName};
+        use ardia_ui::UiHost;
+        use parking_lot::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        struct DeferredOpenTransport {
+            calls: Mutex<Vec<(String, Value)>>,
+            held_creates: Mutex<Vec<Done>>,
+            next_tab: AtomicUsize,
+        }
+
+        impl DesktopTransport for DeferredOpenTransport {
+            fn backend(&self) -> EngineBackend {
+                EngineBackend::Linux
+            }
+            fn has_host_calls(&self) -> bool {
+                true
+            }
+            fn host_call(&self, verb: &str, args: &Value, _window: u64, done: Done) {
+                self.calls.lock().push((verb.to_owned(), args.clone()));
+                if verb == "tab.create" {
+                    self.held_creates.lock().push(done);
+                    return;
+                }
+                done(Ok(json!({ "ok": true })));
+            }
+            fn engine_call(
+                &self,
+                _name: &ServiceName,
+                _profile: &str,
+                _args: ServiceArgs,
+            ) -> Reply<Value> {
+                Reply::ready(Ok(json!({})))
+            }
+            fn engine_call_secret(
+                &self,
+                _name: &ServiceName,
+                _profile: &str,
+                _args: ServiceArgs,
+            ) -> Reply<SecretValue> {
+                Reply::ready(Ok(SecretValue::new(json!({}))))
+            }
+            fn install_sink(&self, _sink: Sink) -> ardia_engine::EngineResult<()> {
+                Ok(())
+            }
+            fn abandon_host_calls(&self) {}
+            fn cancel_service_calls(&self) {}
+        }
+
+        let transport = Arc::new(DeferredOpenTransport {
+            calls: Mutex::new(Vec::new()),
+            held_creates: Mutex::new(Vec::new()),
+            next_tab: AtomicUsize::new(0),
+        });
+        struct SharedTransport(Arc<DeferredOpenTransport>);
+        impl DesktopTransport for SharedTransport {
+            fn backend(&self) -> EngineBackend {
+                self.0.backend()
+            }
+            fn has_host_calls(&self) -> bool {
+                self.0.has_host_calls()
+            }
+            fn host_call(&self, verb: &str, args: &Value, window: u64, done: Done) {
+                self.0.host_call(verb, args, window, done);
+            }
+            fn engine_call(
+                &self,
+                name: &ServiceName,
+                profile: &str,
+                args: ServiceArgs,
+            ) -> Reply<Value> {
+                self.0.engine_call(name, profile, args)
+            }
+            fn engine_call_secret(
+                &self,
+                name: &ServiceName,
+                profile: &str,
+                args: ServiceArgs,
+            ) -> Reply<SecretValue> {
+                self.0.engine_call_secret(name, profile, args)
+            }
+            fn install_sink(&self, sink: Sink) -> ardia_engine::EngineResult<()> {
+                self.0.install_sink(sink)
+            }
+            fn abandon_host_calls(&self) {
+                self.0.abandon_host_calls();
+            }
+            fn cancel_service_calls(&self) {
+                self.0.cancel_service_calls();
+            }
+        }
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let engine: Arc<dyn BrowserEngine> =
+            Arc::new(DesktopEngine::new(SharedTransport(transport.clone())).unwrap());
+        engine.run_with_args(&[]).unwrap();
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("slot-opening"),
+        ));
+        let app = AppCoordinator::new(
+            store,
+            engine,
+            crate::coordinator::CoordinatorConfig {
+                scratch: true,
+                ..Default::default()
+            },
+        );
+        app.set_waker(|| {});
+        app.start();
+        let window = app.store().snapshot().window_order[0].clone();
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        app.attach_app_window(
+            &window,
+            NativeWindowHandle(std::ptr::dangling_mut::<std::ffi::c_void>()),
+            frame,
+        );
+        let tab = app
+            .dispatch_action(Action::NewTab {
+                window: window.clone(),
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://slot-opening.test/".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        let pump_all = || {
+            for _ in 0..8 {
+                if app.pump().rounds == 0 {
+                    break;
+                }
+            }
+        };
+        let show_calls = || {
+            transport
+                .calls
+                .lock()
+                .iter()
+                .filter(|(verb, _)| verb == "tab.show")
+                .map(|(_, args)| args.clone())
+                .collect::<Vec<_>>()
+        };
+
+        app.page_slots(window.clone(), vec![(tab.clone(), frame)]);
+        pump_all();
+        assert_eq!(transport.held_creates.lock().len(), 1);
+        for _ in 0..(PAGE_SLOT_ATTEMPTS + 2) {
+            app.reconcile();
+        }
+        assert!(show_calls().is_empty());
+        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
+        assert!(!app.bridge.lock().engine_active.contains_key(&window));
+
+        let finish_create = transport.held_creates.lock().pop().unwrap();
+        let id = transport.next_tab.fetch_add(1, Ordering::Relaxed) + 1;
+        finish_create(Ok(json!({ "tab": id })));
+        pump_all();
+
+        let shows = show_calls();
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0]["visible"], json!(true));
+        assert_eq!(shows[0]["width"], json!(700.0));
+        assert_eq!(shows[0]["height"], json!(560.0));
+        let live_tab = app.engine_tab(&tab);
+        assert!(live_tab.is_some());
+        let active = app.bridge.lock().engine_active.get(&window).copied();
+        assert_eq!(active, live_tab);
+    }
 
     #[test]
     fn a_restore_from_before_close_cannot_load_a_pins_previous_url() {
