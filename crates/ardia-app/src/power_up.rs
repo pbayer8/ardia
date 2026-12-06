@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use ardia_ui::ntp::power_up::{PowerUpFrame, PowerUpRequest};
@@ -126,8 +126,15 @@ struct Job {
     clip: Arc<Clip>,
 }
 
-static PLAYER: Mutex<Option<Running>> = Mutex::new(None);
-static WORKER: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+#[derive(Default)]
+struct Player {
+    running: Mutex<Option<Running>>,
+    worker: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
+    #[cfg(test)]
+    renderers_made: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+static PLAYER: LazyLock<Player> = LazyLock::new(Player::default);
 
 pub fn oklab([r, g, b, a]: [f32; 4]) -> [f32; 4] {
     let lin = |x: f32| {
@@ -158,77 +165,81 @@ pub fn halo_colors(palette: &[[f32; 4]]) -> [[f32; 4]; 2] {
 }
 
 pub fn frame(request: &PowerUpRequest) -> Option<PowerUpFrame> {
-    frame_at(request, Instant::now())
+    PLAYER.frame_at(request, Instant::now())
 }
 
-#[cfg(test)]
-fn wait_for_next_frame(key: &str, deadline: Instant) -> bool {
-    let clip = PLAYER
-        .lock()
-        .as_ref()
-        .filter(|running| running.key == key)
-        .map(|running| Arc::clone(&running.clip));
-    clip.is_some_and(|clip| clip.wait_for_next_frame(deadline))
-}
+impl Player {
+    #[cfg(test)]
+    fn wait_for_next_frame(&self, key: &str, deadline: Instant) -> bool {
+        let clip = self
+            .running
+            .lock()
+            .as_ref()
+            .filter(|running| running.key == key)
+            .map(|running| Arc::clone(&running.clip));
+        clip.is_some_and(|clip| clip.wait_for_next_frame(deadline))
+    }
 
-fn frame_at(request: &PowerUpRequest, now: Instant) -> Option<PowerUpFrame> {
-    let mut player = PLAYER.lock();
-    let running = match player.take() {
-        Some(running) if running.key == request.key => running,
-        previous => {
-            drop(previous);
-            let clip = Arc::new(Clip::default());
-            if !start(Job {
-                request: request.clone(),
-                clip: Arc::clone(&clip),
-            }) {
-                return None;
+    fn frame_at(&self, request: &PowerUpRequest, now: Instant) -> Option<PowerUpFrame> {
+        let mut player = self.running.lock();
+        let running = match player.take() {
+            Some(running) if running.key == request.key => running,
+            previous => {
+                drop(previous);
+                let clip = Arc::new(Clip::default());
+                if !self.start(Job {
+                    request: request.clone(),
+                    clip: Arc::clone(&clip),
+                }) {
+                    return None;
+                }
+                ardia_telemetry::counts::count("power_up_intros");
+                Running {
+                    key: request.key.clone(),
+                    clip,
+                    consent: ardia_telemetry::counts::consent_in_scope(),
+                }
             }
-            ardia_telemetry::counts::count("power_up_intros");
-            Running {
-                key: request.key.clone(),
-                clip,
-                consent: ardia_telemetry::counts::consent_in_scope(),
-            }
+        };
+        let (shown, late) = running.clip.show(now);
+        if late {
+            ardia_telemetry::counts::add_for(running.consent.as_ref(), "power_up_late_frames", 1);
         }
-    };
-    let (shown, late) = running.clip.show(now);
-    if late {
-        ardia_telemetry::counts::add_for(running.consent.as_ref(), "power_up_late_frames", 1);
+        *player = Some(running);
+        Some(shown)
     }
-    *player = Some(running);
-    Some(shown)
-}
 
-fn start(job: Job) -> bool {
-    let mut worker = WORKER.lock();
-    let job = match worker.as_ref() {
-        Some(jobs) => match jobs.send(job) {
-            Ok(()) => return true,
-            Err(std::sync::mpsc::SendError(job)) => job,
-        },
-        None => job,
-    };
-    let (jobs, inbox) = std::sync::mpsc::channel::<Job>();
-    let spawned = std::thread::Builder::new()
-        .name("ardia-power-up".into())
-        .spawn(move || work(inbox))
-        .is_ok();
-    if !spawned || jobs.send(job).is_err() {
-        return false;
+    fn start(&self, job: Job) -> bool {
+        let mut worker = self.worker.lock();
+        let job = match worker.as_ref() {
+            Some(jobs) => match jobs.send(job) {
+                Ok(()) => return true,
+                Err(std::sync::mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        let (jobs, inbox) = std::sync::mpsc::channel::<Job>();
+        #[cfg(test)]
+        let renderers_made = self.renderers_made.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ardia-power-up".into())
+            .spawn(move || {
+                #[cfg(test)]
+                renderers_made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                work(inbox);
+            })
+            .is_ok();
+        if !spawned || jobs.send(job).is_err() {
+            return false;
+        }
+        *worker = Some(jobs);
+        true
     }
-    *worker = Some(jobs);
-    true
 }
-
-#[cfg(test)]
-static RENDERERS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(target_os = "macos")]
 fn work(inbox: std::sync::mpsc::Receiver<Job>) {
-    #[cfg(test)]
-    RENDERERS_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let renderer = metal::Renderer::new();
+    let renderer = objc2::rc::autoreleasepool(|_| metal::Renderer::new());
     for job in inbox {
         match &renderer {
             Some(renderer) => metal::play(renderer, &job.request, &job.clip),
@@ -254,7 +265,7 @@ mod metal {
         HALO_INSET, HALO_SECONDS, PAGE_SECONDS, PowerUpFrame, PowerUpRequest,
     };
     use gpui::RenderImage;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::ProtocolObject;
     use objc2_foundation::NSString;
     use objc2_metal::{
@@ -638,18 +649,17 @@ mod metal {
                 clip.finish(time);
                 return;
             }
-            let page = page_live
-                .then(|| render_page(renderer, request, &colors, time))
-                .flatten();
-            let halo = halo_live
-                .then(|| render_halo(renderer, request, &halo_colors, time))
-                .flatten();
-            clip.push(PowerUpFrame {
-                page,
-                halo,
+            let frame = autoreleasepool(|_| PowerUpFrame {
+                page: page_live
+                    .then(|| render_page(renderer, request, &colors, time))
+                    .flatten(),
+                halo: halo_live
+                    .then(|| render_halo(renderer, request, &halo_colors, time))
+                    .flatten(),
                 done: false,
                 time,
             });
+            clip.push(frame);
         }
     }
 }
@@ -1276,13 +1286,14 @@ mod rays {
 
     #[test]
     fn the_rays_play_on_the_old_apps_sixtieths() {
-        let _one = super::glow_timing::ONE_PLAYER.lock();
+        let player = Player::default();
         let request = request("rays-timing");
         let start = Instant::now() + Duration::from_secs(1);
         let mut checked = Vec::new();
         for tick in 0..TICKS {
-            let frame =
-                super::frame_at(&request, start + DISPLAY_TICK * tick).expect("the intro runs");
+            let frame = player
+                .frame_at(&request, start + DISPLAY_TICK * tick)
+                .expect("the intro runs");
             if let Some(page) = frame.page.as_ref() {
                 let index = (frame.time / FRAME_SECONDS).round() as u32;
                 if RAY_FRAMES.contains(&index) && !checked.contains(&index) {
@@ -1303,7 +1314,7 @@ mod rays {
                 break;
             }
             assert!(
-                super::wait_for_next_frame(&request.key, Instant::now() + RENDER_DEADLINE),
+                player.wait_for_next_frame(&request.key, Instant::now() + RENDER_DEADLINE),
                 "the worker rendered no next frame within {RENDER_DEADLINE:?}"
             );
         }
@@ -1327,8 +1338,6 @@ mod glow_timing {
     const STALL_AT_TICK: usize = 90;
     const STALL: Duration = Duration::from_millis(150);
     const RENDER_DEADLINE: Duration = Duration::from_secs(60);
-
-    pub(super) static ONE_PLAYER: Mutex<()> = Mutex::new(());
 
     fn request(key: &str) -> PowerUpRequest {
         PowerUpRequest {
@@ -1369,33 +1378,36 @@ mod glow_timing {
         }
     }
 
-    fn rendered_ahead(key: &str) {
+    fn rendered_ahead(player: &Player, key: &str) {
         assert!(
-            super::wait_for_next_frame(key, Instant::now() + RENDER_DEADLINE),
+            player.wait_for_next_frame(key, Instant::now() + RENDER_DEADLINE),
             "{key}: the worker rendered no next frame within {RENDER_DEADLINE:?}"
         );
     }
 
-    fn first_drawn_frame(key: &str) -> Duration {
+    fn first_drawn_frame(player: &Player, key: &str) -> Duration {
         let request = request(key);
         let asked = Instant::now();
-        let _ = super::frame(&request).expect("the intro starts");
-        rendered_ahead(key);
-        let frame = super::frame(&request).expect("the intro runs");
+        let _ = player.frame_at(&request, asked).expect("the intro starts");
+        rendered_ahead(player, key);
+        let frame = player
+            .frame_at(&request, Instant::now())
+            .expect("the intro runs");
         assert!(frame.page.is_some(), "{key} showed no first frame");
         asked.elapsed()
     }
 
     #[test]
     fn the_intro_shows_every_old_app_frame_in_sixtieths_and_pauses_through_a_stall() {
-        let _one = ONE_PLAYER.lock();
+        let player = Player::default();
         let key = "glow-timing";
         let request = request(key);
         let start = Instant::now() + Duration::from_secs(1);
         let mut changes: Vec<(usize, u32)> = Vec::new();
         for tick in 0..2_000 {
-            let frame =
-                super::frame_at(&request, display_tick(start, tick)).expect("the intro runs");
+            let frame = player
+                .frame_at(&request, display_tick(start, tick))
+                .expect("the intro runs");
             if drawn(&frame) {
                 let index = sixtieths(frame.time);
                 if changes.last().is_none_or(|&(_, last)| last != index) {
@@ -1405,7 +1417,7 @@ mod glow_timing {
                     break;
                 }
             }
-            rendered_ahead(key);
+            rendered_ahead(&player, key);
         }
         assert_eq!(changes.first().map(|&(_, index)| index), Some(0));
         for pair in changes.windows(2) {
@@ -1437,9 +1449,9 @@ mod glow_timing {
 
     #[test]
     fn a_second_intro_reuses_the_compiled_shaders() {
-        let _one = ONE_PLAYER.lock();
-        let first = first_drawn_frame("glow-reuse-a");
-        let second = first_drawn_frame("glow-reuse-b");
+        let player = Player::default();
+        let first = first_drawn_frame(&player, "glow-reuse-a");
+        let second = first_drawn_frame(&player, "glow-reuse-b");
         let compile = Instant::now();
         let _ = metal::Renderer::new();
         eprintln!(
@@ -1447,7 +1459,9 @@ mod glow_timing {
             compile.elapsed()
         );
         assert_eq!(
-            RENDERERS_MADE.load(std::sync::atomic::Ordering::SeqCst),
+            player
+                .renderers_made
+                .load(std::sync::atomic::Ordering::SeqCst),
             1,
             "every intro compiled the power-up shaders again"
         );

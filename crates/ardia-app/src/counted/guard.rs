@@ -320,7 +320,7 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
     ("file_coordination.rs PENDING", "no-telemetry"),
     ("import_run.rs Pending", "data"),
     ("plugins/service.rs program_jobs", "token-captured"),
-    ("power_up.rs WORKER", "no-telemetry"),
+    ("power_up.rs worker", "no-telemetry"),
     ("recorder.rs PENDING_CLOSE", "data"),
     ("recorder.rs withheld", "data"),
     ("report.rs draft_saver", "no-telemetry"),
