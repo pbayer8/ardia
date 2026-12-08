@@ -2,6 +2,27 @@ import ArdiaDesign
 import ExpoModulesCore
 import UIKit
 
+final class SearchStagePanelView: ExpoView {
+  var takesTouches = true
+  var onResize: (() -> Void)?
+  private var placedSize: CGSize = .zero
+
+  var content: UIView? {
+    subviews.first { !($0 is UIImageView) }
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    guard bounds.size != placedSize else { return }
+    placedSize = bounds.size
+    onResize?()
+  }
+
+  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    takesTouches ? super.hitTest(point, with: event) : nil
+  }
+}
+
 public final class SearchStageModule: Module {
   public func definition() -> ModuleDefinition {
     Name("ArdiaPhoneSearchStage")

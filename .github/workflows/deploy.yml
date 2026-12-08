@@ -6,8 +6,6 @@ on:
     paths:
       - "infra/site/**"
       - "apps/site/**"
-      - "packages/demo/**"
-      - "apps/browser/src/**"
       - "packages/*/src/**"
       - "packages/*/package.json"
       - "apps/site/src/content/release-notes/**"
@@ -56,8 +54,6 @@ jobs:
             site:
               - "infra/site/**"
               - "apps/site/**"
-              - "packages/demo/**"
-              - "apps/browser/src/**"
               - "packages/*/src/**"
               - "packages/*/package.json"
               - "apps/site/src/content/release-notes/**"

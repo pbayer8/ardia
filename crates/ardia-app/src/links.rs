@@ -32,21 +32,34 @@ impl Batch {
     };
 }
 
+#[derive(Default)]
+struct OpenedInBatch {
+    last: std::collections::HashMap<(WindowId, ProfileId), TabId>,
+    replacements: std::collections::HashMap<WindowId, WindowId>,
+}
+
 #[derive(Clone, Default)]
-pub struct BatchOpened(
-    std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<(WindowId, ProfileId), TabId>>>,
-);
+pub struct BatchOpened(std::sync::Arc<parking_lot::Mutex<OpenedInBatch>>);
 
 impl BatchOpened {
     pub fn last(&self, window: &WindowId, profile: &ProfileId) -> Option<TabId> {
         self.0
             .lock()
+            .last
             .get(&(window.clone(), profile.clone()))
             .cloned()
     }
 
     pub fn remember(&self, window: WindowId, profile: ProfileId, tab: TabId) {
-        self.0.lock().insert((window, profile), tab);
+        self.0.lock().last.insert((window, profile), tab);
+    }
+
+    pub fn replaced(&self, closed: WindowId, by: WindowId) {
+        self.0.lock().replacements.insert(closed, by);
+    }
+
+    pub fn replacement(&self, closed: &WindowId) -> Option<WindowId> {
+        self.0.lock().replacements.get(closed).cloned()
     }
 }
 
@@ -86,12 +99,54 @@ impl LinkBatches {
     }
 }
 
-pub fn plan_link(state: &BrowserState, url: &str, source: &LinkSource, batch: Batch) -> LinkPlan {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontIncognito {
+    pub window: WindowId,
+    pub profile: ProfileId,
+}
+
+pub fn front_incognito(state: &BrowserState) -> Option<FrontIncognito> {
+    state
+        .focus_order
+        .iter()
+        .filter_map(|id| state.windows.get(id))
+        .find(|w| w.kind.shows_sidebar())
+        .filter(|w| w.kind == WindowKind::Incognito && w.profile_id.is_incognito())
+        .map(|w| FrontIncognito {
+            window: w.id.clone(),
+            profile: w.profile_id.clone(),
+        })
+}
+
+fn is_web_link(url: &str) -> bool {
+    let head = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    head.starts_with("http://") || head.starts_with("https://")
+}
+
+pub fn plan_link(
+    state: &BrowserState,
+    url: &str,
+    source: &LinkSource,
+    batch: Batch,
+    front_incognito: Option<&FrontIncognito>,
+) -> LinkPlan {
     let mut decision = state.route_link(url, source);
-    if !matches!(
+    let by_rule = matches!(
         decision.by,
         Some(ardia_state::air_traffic::RoutedBy::Rule(_))
-    ) && decision.open == OpenAs::LittleArdia
+    );
+    if !by_rule
+        && is_web_link(url)
+        && let Some(private) = front_incognito
+    {
+        return LinkPlan::NewTab {
+            window: private.window.clone(),
+            profile: private.profile.clone(),
+            group: None,
+        };
+    }
+    if !by_rule
+        && decision.open == OpenAs::LittleArdia
         && (batch.len != 1 || !ardia_state::engines::is_web_page_url(url))
     {
         decision.open = OpenAs::Tab;
@@ -157,7 +212,7 @@ pub fn plan_link(state: &BrowserState, url: &str, source: &LinkSource, batch: Ba
     }
 }
 
-pub fn revalidated(state: &BrowserState, plan: LinkPlan) -> LinkPlan {
+pub fn revalidated(state: &BrowserState, plan: LinkPlan, opened: &BatchOpened) -> Option<LinkPlan> {
     let known = |profile: ProfileId| {
         if state.profile(profile.as_str()).is_some() {
             profile
@@ -166,6 +221,42 @@ pub fn revalidated(state: &BrowserState, plan: LinkPlan) -> LinkPlan {
         }
     };
     match plan {
+        LinkPlan::NewTab {
+            window, profile, ..
+        } if profile.is_incognito() => {
+            let still_open = state
+                .windows
+                .get(&window)
+                .is_some_and(|w| w.kind == WindowKind::Incognito && w.profile_id == profile);
+            if still_open {
+                return Some(LinkPlan::NewTab {
+                    window,
+                    profile,
+                    group: None,
+                });
+            }
+            let original = profile.incognito_original();
+            if !state.profiles.contains_key(&original) {
+                return None;
+            }
+            let replacement = opened
+                .replacement(&window)
+                .and_then(|id| state.windows.get(&id))
+                .filter(|w| {
+                    w.kind == WindowKind::Incognito && w.profile_id.incognito_original() == original
+                });
+            Some(match replacement {
+                Some(w) => LinkPlan::NewTab {
+                    window: w.id.clone(),
+                    profile: w.profile_id.clone(),
+                    group: None,
+                },
+                None => LinkPlan::NewWindow {
+                    kind: WindowKind::Incognito,
+                    profile: original,
+                },
+            })
+        }
         LinkPlan::NewTab {
             window,
             profile,
@@ -183,13 +274,13 @@ pub fn revalidated(state: &BrowserState, plan: LinkPlan) -> LinkPlan {
                         .get(g)
                         .is_some_and(|g| g.window_id == window && g.profile_id == profile)
                 });
-                return LinkPlan::NewTab {
+                return Some(LinkPlan::NewTab {
                     window,
                     profile,
                     group,
-                };
+                });
             }
-            match state.main_window_for(Some(&profile)) {
+            Some(match state.main_window_for(Some(&profile)) {
                 Some(window) => LinkPlan::NewTab {
                     window: window.clone(),
                     profile,
@@ -199,12 +290,22 @@ pub fn revalidated(state: &BrowserState, plan: LinkPlan) -> LinkPlan {
                     kind: WindowKind::Main,
                     profile,
                 },
-            }
+            })
         }
-        LinkPlan::NewWindow { kind, profile } => LinkPlan::NewWindow {
+        LinkPlan::NewWindow {
+            kind: WindowKind::Incognito,
+            profile,
+        } => state
+            .profiles
+            .contains_key(&profile)
+            .then_some(LinkPlan::NewWindow {
+                kind: WindowKind::Incognito,
+                profile,
+            }),
+        LinkPlan::NewWindow { kind, profile } => Some(LinkPlan::NewWindow {
             kind,
             profile: known(profile),
-        },
+        }),
     }
 }
 
@@ -262,7 +363,7 @@ pub enum AppLinkAction {
     Settings(Option<SettingsDestination>),
 }
 
-fn has_unsafe_character(url: &str) -> bool {
+pub fn has_unsafe_character(url: &str) -> bool {
     url.chars().any(|c| {
         let code = u32::from(c);
         UNSAFE_RANGES
@@ -342,6 +443,14 @@ mod tests {
 
     fn state() -> BrowserState {
         BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 1)
+    }
+
+    fn plan_link(state: &BrowserState, url: &str, source: &LinkSource, batch: Batch) -> LinkPlan {
+        super::plan_link(state, url, source, batch, front_incognito(state).as_ref())
+    }
+
+    fn revalidated(state: &BrowserState, plan: LinkPlan) -> Option<LinkPlan> {
+        super::revalidated(state, plan, &BatchOpened::default())
     }
 
     fn links_in_main_window(state: &mut BrowserState) {
@@ -578,6 +687,295 @@ mod tests {
             .unwrap();
         assert_eq!(app_link_index(&s, &window, &profile, 0), Some(first));
         assert_eq!(app_link_index(&s, &window, &profile, 1), Some(first + 1));
+    }
+
+    fn open_window(state: &mut BrowserState, kind: WindowKind) -> (WindowId, ProfileId) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_LAUNCH: AtomicUsize = AtomicUsize::new(0);
+        let launch = format!(
+            "links-window-{}",
+            NEXT_LAUNCH.fetch_add(1, Ordering::Relaxed)
+        );
+        let window = state
+            .apply(
+                Action::OpenWindow {
+                    kind,
+                    profile: None,
+                    url: None,
+                    frame: None,
+                },
+                2,
+                &IdGen::with_launch(&launch),
+            )
+            .unwrap()
+            .window
+            .unwrap();
+        let profile = state.windows[&window].profile_id.clone();
+        (window, profile)
+    }
+
+    fn focus(state: &mut BrowserState, window: &WindowId) {
+        act(
+            state,
+            Action::FocusWindow {
+                window: window.clone(),
+            },
+        );
+    }
+
+    #[test]
+    fn links_from_other_apps_open_in_the_front_incognito_window() {
+        let mut s = state();
+        let (main, _) = open_window(&mut s, WindowKind::Main);
+        let (private, private_profile) = open_window(&mut s, WindowKind::Incognito);
+        assert!(private_profile.is_incognito());
+        let fallback = AirTrafficConfig::from_value(&json!({
+            "version": 2,
+            "rules": [],
+            "fallback": {"open": "window", "profileId": null},
+            "fallbackChosen": true
+        }));
+        for config in [AirTrafficConfig::default(), fallback] {
+            act(&mut s, Action::SetAirTraffic { config });
+            assert_eq!(
+                plan_link(
+                    &s,
+                    "https://private.example",
+                    &LinkSource::default(),
+                    Batch::SINGLE
+                ),
+                LinkPlan::NewTab {
+                    window: private.clone(),
+                    profile: private_profile.clone(),
+                    group: None
+                },
+                "neither Little Ardia nor Everything Else takes a link from an Incognito front window"
+            );
+        }
+        focus(&mut s, &main);
+        links_in_main_window(&mut s);
+        assert_eq!(
+            plan_link(
+                &s,
+                "https://normal.example",
+                &LinkSource::default(),
+                Batch::SINGLE
+            ),
+            LinkPlan::NewWindow {
+                kind: WindowKind::Main,
+                profile: ProfileId::default_profile()
+            },
+            "a normal front window keeps Everything Else"
+        );
+        act(
+            &mut s,
+            Action::SetAirTraffic {
+                config: AirTrafficConfig::default(),
+            },
+        );
+        assert_eq!(
+            plan_link(
+                &s,
+                "https://normal.example",
+                &LinkSource::default(),
+                Batch::SINGLE
+            ),
+            LinkPlan::NewTab {
+                window: main,
+                profile: ProfileId::default_profile(),
+                group: None
+            },
+            "a normal front window keeps the usual routing"
+        );
+    }
+
+    #[test]
+    fn a_rule_still_beats_the_front_incognito_window() {
+        let mut s = state();
+        let (private, _) = open_window(&mut s, WindowKind::Incognito);
+        let config = AirTrafficConfig::from_value(&json!({
+            "version": 2,
+            "rules": [{
+                "id": "r1",
+                "enabled": true,
+                "from": null,
+                "when": {"kind": "site", "host": "news.example"},
+                "open": "window",
+                "profileId": null
+            }]
+        }));
+        act(&mut s, Action::SetAirTraffic { config });
+        assert_eq!(
+            plan_link(
+                &s,
+                "https://news.example/today",
+                &LinkSource::default(),
+                Batch::SINGLE
+            ),
+            LinkPlan::NewWindow {
+                kind: WindowKind::Main,
+                profile: ProfileId::default_profile()
+            }
+        );
+        assert!(matches!(
+            plan_link(
+                &s,
+                "https://other.example",
+                &LinkSource::default(),
+                Batch::SINGLE
+            ),
+            LinkPlan::NewTab { window, .. } if window == private
+        ));
+    }
+
+    #[test]
+    fn a_link_for_a_closed_incognito_window_opens_a_new_incognito_window() {
+        let mut s = state();
+        open_window(&mut s, WindowKind::Main);
+        let (private, private_profile) = open_window(&mut s, WindowKind::Incognito);
+        let plan = plan_link(
+            &s,
+            "https://private.example",
+            &LinkSource::default(),
+            Batch::SINGLE,
+        );
+        assert_eq!(
+            plan,
+            LinkPlan::NewTab {
+                window: private.clone(),
+                profile: private_profile.clone(),
+                group: None
+            }
+        );
+        assert_eq!(revalidated(&s, plan.clone()), Some(plan.clone()));
+        act(
+            &mut s,
+            Action::CloseWindow {
+                window: private.clone(),
+            },
+        );
+        assert_eq!(
+            revalidated(&s, plan.clone()),
+            Some(LinkPlan::NewWindow {
+                kind: WindowKind::Incognito,
+                profile: private_profile.incognito_original()
+            })
+        );
+        let (replacement, replacement_profile) = open_window(&mut s, WindowKind::Incognito);
+        assert_ne!(replacement, private);
+        let opened = BatchOpened::default();
+        opened.replaced(private, replacement.clone());
+        assert_eq!(
+            super::revalidated(&s, plan.clone(), &opened),
+            Some(LinkPlan::NewTab {
+                window: replacement.clone(),
+                profile: replacement_profile,
+                group: None
+            }),
+            "the rest of a batch joins the Incognito window that took over"
+        );
+        act(
+            &mut s,
+            Action::CloseWindow {
+                window: replacement,
+            },
+        );
+        assert_eq!(
+            super::revalidated(&s, plan, &opened),
+            Some(LinkPlan::NewWindow {
+                kind: WindowKind::Incognito,
+                profile: private_profile.incognito_original()
+            })
+        );
+    }
+
+    #[test]
+    fn only_web_links_follow_the_front_incognito_window() {
+        let mut s = state();
+        links_in_main_window(&mut s);
+        let (main, _) = open_window(&mut s, WindowKind::Main);
+        let (private, private_profile) = open_window(&mut s, WindowKind::Incognito);
+        for web in [
+            "https://a.example/",
+            "http://a.example/",
+            "HTTPS://A.EXAMPLE/",
+        ] {
+            assert_eq!(
+                plan_link(&s, web, &LinkSource::default(), Batch::SINGLE),
+                LinkPlan::NewTab {
+                    window: private.clone(),
+                    profile: private_profile.clone(),
+                    group: None
+                },
+                "{web}"
+            );
+        }
+        for other in ["file:///tmp/page.html", "ardia://history", "about:blank"] {
+            assert_eq!(
+                plan_link(&s, other, &LinkSource::default(), Batch::SINGLE),
+                LinkPlan::NewTab {
+                    window: main.clone(),
+                    profile: ProfileId::default_profile(),
+                    group: None
+                },
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_for_an_incognito_window_whose_profile_was_deleted_is_dropped() {
+        let mut s = state();
+        open_window(&mut s, WindowKind::Main);
+        let work = ProfileId::new("work");
+        act(
+            &mut s,
+            Action::CreateProfileAs {
+                id: work.clone(),
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            },
+        );
+        let private = s
+            .apply(
+                Action::OpenWindow {
+                    kind: WindowKind::Incognito,
+                    profile: Some(work.clone()),
+                    url: None,
+                    frame: None,
+                },
+                2,
+                &IdGen::with_launch("links-work"),
+            )
+            .unwrap()
+            .window
+            .unwrap();
+        let private_profile = s.windows[&private].profile_id.clone();
+        assert_eq!(private_profile.incognito_original(), work);
+        let plan = plan_link(
+            &s,
+            "https://private.example",
+            &LinkSource::default(),
+            Batch::SINGLE,
+        );
+        act(&mut s, Action::DeleteProfile { profile: work });
+        assert!(!s.windows.contains_key(&private));
+        assert_eq!(
+            revalidated(&s, plan),
+            None,
+            "the link never moves into another profile's Incognito session"
+        );
+        assert_eq!(
+            revalidated(
+                &s,
+                LinkPlan::NewWindow {
+                    kind: WindowKind::Incognito,
+                    profile: private_profile.incognito_original()
+                }
+            ),
+            None
+        );
     }
 
     mod incoming {
@@ -851,6 +1249,115 @@ mod tests {
                     ))),
                 ]
             );
+        }
+
+        fn tabs_in(app: &AppCoordinator, window: &ardia_state::WindowId) -> Vec<(String, bool)> {
+            let state = app.store().snapshot();
+            state.windows[window]
+                .tab_ids
+                .iter()
+                .map(|t| (state.tabs[t].url.clone(), state.tabs[t].is_incognito()))
+                .collect()
+        }
+
+        #[test]
+        fn a_link_from_another_app_follows_the_front_window_into_incognito_and_out() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let app = app(SettingsPatch::new().set("openLinksInLittleArdia", true));
+            let open = |kind| {
+                app.dispatch_action(Action::OpenWindow {
+                    kind,
+                    profile: None,
+                    url: None,
+                    frame: None,
+                })
+                .unwrap()
+                .window
+                .unwrap()
+            };
+            let main = open(WindowKind::Main);
+            let private = open(WindowKind::Incognito);
+            settle(&app);
+            app.open_url("https://private.test/");
+            settle(&app);
+            assert!(
+                tabs_in(&app, &private).contains(&("https://private.test/".to_owned(), true)),
+                "{:?}",
+                tabs_in(&app, &private)
+            );
+            assert!(!urls(&app).contains(&"https://private.test/".to_owned()));
+            assert_eq!(little_windows(&app), 0);
+            app.queue_urls(["https://one.test/", "https://two.test/"].map(str::to_owned));
+            settle(&app);
+            let private_urls: Vec<String> = tabs_in(&app, &private)
+                .into_iter()
+                .map(|(u, _)| u)
+                .collect();
+            let at = private_urls
+                .iter()
+                .position(|u| u == "https://one.test/")
+                .unwrap();
+            assert_eq!(private_urls[at + 1], "https://two.test/");
+            app.dispatch_action(Action::FocusWindow {
+                window: main.clone(),
+            })
+            .unwrap();
+            app.dispatch_action(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("openLinksInLittleArdia", false),
+                from_sync: false,
+            })
+            .unwrap();
+            settle(&app);
+            app.open_url("https://normal.test/");
+            settle(&app);
+            assert!(tabs_in(&app, &main).contains(&("https://normal.test/".to_owned(), false)));
+            assert!(
+                !tabs_in(&app, &private)
+                    .iter()
+                    .any(|(u, _)| u == "https://normal.test/")
+            );
+        }
+
+        #[test]
+        fn a_batch_keeps_the_incognito_window_it_arrived_to_after_a_rule_opens_a_regular_one() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let app = app(tabs_in_main_windows());
+            app.dispatch_action(Action::SetAirTraffic {
+                config: ardia_state::air_traffic::AirTrafficConfig::from_value(
+                    &serde_json::json!({
+                        "version": 2,
+                        "rules": [{
+                            "id": "r1",
+                            "enabled": true,
+                            "from": null,
+                            "when": {"kind": "site", "host": "rule.test"},
+                            "open": "window",
+                            "profileId": null
+                        }]
+                    }),
+                ),
+            })
+            .unwrap();
+            let private = app
+                .dispatch_action(Action::OpenWindow {
+                    kind: WindowKind::Incognito,
+                    profile: None,
+                    url: None,
+                    frame: None,
+                })
+                .unwrap()
+                .window
+                .unwrap();
+            settle(&app);
+            app.queue_urls(["https://rule.test/a", "https://free.test/b"].map(str::to_owned));
+            settle(&app);
+            assert!(urls(&app).contains(&"https://rule.test/a".to_owned()));
+            assert!(
+                tabs_in(&app, &private).contains(&("https://free.test/b".to_owned(), true)),
+                "{:?}",
+                tabs_in(&app, &private)
+            );
+            assert!(!urls(&app).contains(&"https://free.test/b".to_owned()));
         }
 
         #[test]

@@ -1,33 +1,11 @@
 import type { MotionCurve } from "@ardia/phone-native";
 import { spring } from "../ui/motion";
-import { targetMinimum } from "../ui/targetTokens";
+import { controlSize } from "../ui/tokens";
+import { tabGridCloseSlotFor, tabGridLayout } from "./tabGridSlot";
 
-export const tabGridLayout = {
-  columnMin: 150,
-  columnMax: 260,
-  columnSpacing: 14,
-  rowSpacing: 18,
-  topFade: 14,
-  belowHeader: 8,
-  sideExtra: 4,
-  cellSpacing: 8,
-  headerSpacing: 6,
-  closePlate: 24,
-  closeHit: { width: 36, height: 30 },
-  closeGlyph: 13.2,
-  selectedEdge: 2.5,
-} as const;
+export { tabGridCloseSlotFor, tabGridLayout };
 
-const closeReach = (targetMinimum - tabGridLayout.closeHit.height) / 2;
-
-export const tabGridCloseSlot = {
-  side: targetMinimum,
-  reach: closeReach,
-  lead: tabGridLayout.closeHit.width - targetMinimum,
-  cellSpacing: tabGridLayout.cellSpacing - closeReach,
-  rowSpacing: tabGridLayout.rowSpacing - closeReach,
-  topPadding: tabGridLayout.topFade - closeReach,
-} as const;
+export const tabGridCloseSlot = tabGridCloseSlotFor(controlSize.hitTarget);
 
 const crossfade: MotionCurve = { type: "spring", response: 0.18, dampingFraction: 1 };
 const crossfadeReduced: MotionCurve = { type: "timing", durationMs: 150, curve: [0, 0, 0.58, 1] };

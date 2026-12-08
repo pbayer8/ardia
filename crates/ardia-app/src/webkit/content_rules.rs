@@ -323,8 +323,8 @@ pub fn host_of(url: &str) -> String {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    attach, configure, forget_strict_passes, pass_strict, state, strict_blocks, user_filters_text,
-    when_ready,
+    attach, configure, forget_strict_passes, loads_waiting, pass_strict, state, strict_blocks,
+    user_filters_text, when_ready,
 };
 
 #[cfg(target_os = "macos")]
@@ -386,6 +386,11 @@ pub fn user_filters_text(text: String) {
 #[cfg(not(target_os = "macos"))]
 pub fn state() -> Value {
     Value::Null
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn loads_waiting() -> usize {
+    0
 }
 
 #[cfg(test)]

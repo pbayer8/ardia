@@ -1,1 +1,0 @@
-Marks a bounce after a press React Native showed before its JS caught up (apps/browser/src/state/tabs/tabReveal.ts switchingPress). GPUI handles the press and the selection in the same main-thread pass, so there is no such press.

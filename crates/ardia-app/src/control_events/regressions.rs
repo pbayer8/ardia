@@ -272,64 +272,6 @@ fn a_closed_connection_drops_the_lines_still_queued_for_it() {
     assert!(!written.contains("third"), "{written:?}");
 }
 
-struct Announced {
-    out: Arc<Mutex<Vec<u8>>>,
-    gate: Arc<Mutex<()>>,
-    writing: Arc<AtomicBool>,
-}
-
-impl Write for Announced {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.writing.store(true, Ordering::Release);
-        let _open = self.gate.lock();
-        self.out.lock().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[test]
-fn stopping_the_control_server_keeps_lines_already_queued_for_a_plugin() {
-    let _scope = ControlScope::isolated();
-    let connection =
-        crate::plugins::service::PLUGIN_CONNECTIONS + NEXT.fetch_add(1, Ordering::Relaxed);
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let gate = Arc::new(Mutex::new(()));
-    let writing = Arc::new(AtomicBool::new(false));
-    let held = gate.lock();
-    let writer: Writer = Arc::new(Mutex::new(Box::new(Announced {
-        out: out.clone(),
-        gate: gate.clone(),
-        writing: writing.clone(),
-    })));
-    connected(connection, writer);
-    assert!(send_line(connection, "first".into()));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !writing.load(Ordering::Acquire) {
-        assert!(
-            Instant::now() < deadline,
-            "the writer never took the first line"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(send_line(connection, "second".into()));
-    super::stop_all();
-    drop(held);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !String::from_utf8_lossy(&out.lock()).contains("second") && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let written = String::from_utf8_lossy(&out.lock()).into_owned();
-    assert!(
-        written.contains("second"),
-        "a plugin's queued line was lost when control stopped: {written:?}"
-    );
-    closed(connection);
-}
-
 #[test]
 fn a_connection_whose_grant_lapsed_gets_no_more_lines() {
     let _scope = ControlScope::isolated();

@@ -40,7 +40,7 @@ scripts unless noted. Errors fail the check; warnings are printed.
 | `flex-text-without-min-width` | error | `.flex_1()` text columns without `.min_w_0()` (the consent card and settings overlaps) |
 | `unwrap-on-io` | warning | `unwrap`/`expect` on file, IPC or parse results in app code |
 
-Rules from the GPUI skills (`~/.claude/skills/gpui-*`), each tagged with its source in its message and `metadata`:
+Rules from the GPUI agent skills (https://github.com/cnwzhu/gpui-skills), each tagged with its source in its message and `metadata`:
 
 | Rule | Level | Skill guideline |
 |------|-------|-----------------|
@@ -96,8 +96,8 @@ the collect, a serde or validator signature that takes `&T`) the code carries `#
 The formatting step remembers its last run in `$CARGO_TARGET_DIR/check-fast/` (default `target/check-fast/`): it
 checks only files changed since then plus the files that failed last time; `--all-files` checks everything.
 
-`check-fast.sh` runs clippy with `-D warnings` on every crate that builds on macOS; the Linux-only plugin crates
-(`ardia-plugin-jail`, `ardia-plugin-integration`, `ardia-plugin-host`) and `ardia-update-verify` need their own hosts.
+`check-fast.sh` runs clippy with `-D warnings` on every crate that builds on macOS; `ardia-update-verify` needs its own
+host.
 
 ## 3. Strict mode (debug builds)
 

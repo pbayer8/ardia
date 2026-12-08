@@ -22,14 +22,14 @@ font, which isn't shipped.
        <part file="media_live_preview_strings.grdp" />
 --- a/chrome/app/generated_resources.grd.gritdeps
 +++ b/chrome/app/generated_resources.grd.gritdeps
-@@ -109,4 +109,3 @@
+@@ -110,4 +110,3 @@
  chrome/app/support_tool_strings.grdp
  chrome/app/vr_strings.grdp
  chrome/app/whats_new_strings.grdp
 -components/helium_onboarding/helium_onboarding_strings.grdp
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -2267,7 +2267,6 @@
+@@ -2269,7 +2269,6 @@
      "//chrome/browser/web_applications/mojom:mojom_web_apps_enum",
      "//chrome/common",
      "//chrome/common/request_header_integrity:buildflags",
@@ -47,7 +47,7 @@ font, which isn't shipped.
  #include "components/prefs/pref_service.h"
  #include "components/signin/public/base/signin_switches.h"
  #include "components/tab_groups/tab_group_id.h"
-@@ -645,15 +644,6 @@
+@@ -647,15 +646,6 @@
        provider.GetCommandLineTabs(*command_line_, cur_dir_, profile_);
    LaunchResult launch_result =
        tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;

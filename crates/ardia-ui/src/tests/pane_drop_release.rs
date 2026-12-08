@@ -869,8 +869,8 @@ fn a_floating_sidebar_sliding_over_a_still_pointer_takes_the_split_zone_away(
         visual.run_until_parked();
     }
     assert_eq!(
-        crate::sidebar::drag::with_drag(&window, |s| (s.on_page, s.page_target)),
-        (true, true),
+        crate::sidebar::drag::with_drag(&window, |s| s.page_hover),
+        crate::sidebar::drag::PageHover::Target,
         "with the sidebar away the page under the pointer offers a split"
     );
     show_floating_sidebar(&browser, cx, true);
@@ -878,8 +878,8 @@ fn a_floating_sidebar_sliding_over_a_still_pointer_takes_the_split_zone_away(
     visual.run_until_parked();
     assert!(visual.debug_bounds("peek-sidebar").is_some());
     assert_eq!(
-        crate::sidebar::drag::with_drag(&window, |s| (s.on_page, s.page_target)),
-        (false, false),
+        crate::sidebar::drag::with_drag(&window, |s| s.page_hover),
+        crate::sidebar::drag::PageHover::Off,
         "the sidebar slid over the still pointer, so the page under it offers no split"
     );
     super::support::release(&mut visual, under);

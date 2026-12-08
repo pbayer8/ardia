@@ -428,11 +428,18 @@ final class TalkToMe {
 
   private func watchAudio() {
     let center = NotificationCenter.default
-    observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: .main) { [weak self] note in
-      let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
-      let bySystem = context?.source != .app
-      MainActor.assumeIsolated { if bySystem { self?.interrupted() } }
-    })
+    if #available(iOS 27, *) {
+      observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: .main) { [weak self] note in
+        let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+        let bySystem = context?.source != .app
+        MainActor.assumeIsolated { if bySystem { self?.interrupted() } }
+      })
+    } else {
+      observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+        let began = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init) == .began
+        MainActor.assumeIsolated { if began { self?.interrupted() } }
+      })
+    }
     observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
       let lost = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init) == .oldDeviceUnavailable
       MainActor.assumeIsolated { if lost { self?.interrupted() } }

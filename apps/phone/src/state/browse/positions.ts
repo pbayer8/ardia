@@ -10,12 +10,12 @@ const rests = new Map<string, ScrollWatch>();
 let timer: ReturnType<typeof setInterval> | null = null;
 let checking = false;
 
-export async function saveTabPosition(id: string) {
+export async function saveTabPosition(id: string, immediate = false) {
   const save = reserveStateSave(id);
   const at = await pageScrollPosition(id);
   const saved = await savePageState(id);
   if (!saved || !findTab(currentTabs(), id)) return;
-  if (saveTabState(id, saved, save) && at) watches.set(id, { lastSeen: at.y, lastSaved: at.y });
+  if (saveTabState(id, saved, save, immediate ? "now" : "afterFrame") && at) watches.set(id, { lastSeen: at.y, lastSaved: at.y });
 }
 
 async function checkFront(frontId: () => string | null, cameToRest: (id: string) => void) {

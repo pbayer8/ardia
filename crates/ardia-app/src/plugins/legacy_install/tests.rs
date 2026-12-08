@@ -52,6 +52,7 @@ fn install_cli(
         &programs_of(&["ardia"]),
         &s.places,
         Some(entry),
+        None,
     )
     .unwrap()
 }
@@ -117,7 +118,7 @@ fn a_lock_a_forked_child_still_shares_is_waited_for_not_reported_busy() {
     let s = scratch();
     let entry = old_home(&s.root, &["0.6.0"], Some("0.6.0"));
     let root = os::open_root(&entry).unwrap();
-    let LockState::Acquired(lock) = os::lock_exclusive(&root) else {
+    let LockState::Acquired(lock) = lock_exclusive(&root) else {
         panic!("the first lock is free");
     };
     let mut ends = [0; 2];
@@ -145,7 +146,7 @@ fn a_lock_a_forked_child_still_shares_is_waited_for_not_reported_busy() {
         1
     );
     drop(lock);
-    let again = os::lock_exclusive(&root);
+    let again = lock_exclusive(&root);
     spawner.join().unwrap();
     assert!(matches!(again, LockState::Acquired(_)));
 }

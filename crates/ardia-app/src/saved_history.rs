@@ -117,7 +117,7 @@ impl AppCoordinator {
                 _ => None,
             };
             if let Some(me) = me.upgrade() {
-                if state.is_none() && me.plugin_page_title(&url).is_none() {
+                if state.is_none() {
                     ardia_telemetry::counts::count(LAUNCH_HISTORY_MISSING);
                 }
                 me.finish_restore(&tab, restore, state.map(|state| json!({ "state": state })));

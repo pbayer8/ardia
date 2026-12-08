@@ -1,1 +1,0 @@
-The moment ArdiaCore's early window showed the restored page before React Native drew its UI. GPUI draws its real window first and has no stand-in window; launch_ms is that window.

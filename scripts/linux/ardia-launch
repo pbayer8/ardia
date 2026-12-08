@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
-chrome="$here/chrome"
+browser="$here/ardia"
 helper="$here/chrome-sandbox"
 why=""
 allow=""
@@ -26,7 +26,7 @@ number() {
 
 apparmor_grants_userns() {
   local binary profile
-  binary=$(readlink -f -- "$chrome")
+  binary=$(readlink -f -- "$browser")
   for profile in /etc/apparmor.d/*; do
     [[ -f "$profile" ]] || continue
     grep -qF -- "profile ardia $binary " "$profile" 2>/dev/null && grep -qE '^[[:space:]]*userns,' "$profile" 2>/dev/null && return 0
@@ -46,7 +46,7 @@ userns_ready() {
     return 1
   fi
   if [[ "$(number /proc/sys/kernel/apparmor_restrict_unprivileged_userns 0)" == 1 ]] && ! apparmor_grants_userns; then
-    why="AppArmor restricts unprivileged user namespaces and no AppArmor profile grants them to $chrome"
+    why="AppArmor restricts unprivileged user namespaces and no AppArmor profile grants them to $browser"
     allow="sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
     return 1
   fi
@@ -96,24 +96,8 @@ gpui_skips_launch() {
   return 1
 }
 
-earlier_linux_profile() {
-  local config_home=${XDG_CONFIG_HOME:-} app_data_home=${XDG_DATA_HOME:-} named="" wanted="" shell="" argument raw
-  [[ "$config_home" == /* ]] || { [[ -n "${HOME:-}" ]] || return 1; config_home="$HOME/.config"; }
-  [[ -n "$app_data_home" ]] || app_data_home="${HOME:-}/.local/share"
-  for raw in "$@"; do
-    argument=$(ascii_trimmed "$raw")
-    [[ "$argument" == -- ]] && break
-    [[ "$argument" == --user-data-dir || "$argument" == --user-data-dir=* || "$argument" == -user-data-dir || "$argument" == -user-data-dir=* ]] && return 1
-    gpui_skips_launch "$argument" && return 1
-    if [[ "$argument" == --ardia-shell=* ]]; then
-      shell=${argument#--ardia-shell=}
-    elif [[ "$argument" == -ardia-shell=* ]]; then
-      shell=${argument#-ardia-shell=}
-    elif [[ "$argument" == --ardia-shell || "$argument" == -ardia-shell ]]; then
-      shell=""
-    fi
-  done
-  [[ "$shell" == webui ]] && return 1
+named_data_dir() {
+  local named="" wanted="" argument raw
   for raw in "$@"; do
     if [[ -n "$wanted" ]]; then
       wanted=""
@@ -142,6 +126,29 @@ earlier_linux_profile() {
       fi
     done
   fi
+  printf '%s' "$named"
+}
+
+earlier_linux_profile() {
+  local config_home=${XDG_CONFIG_HOME:-} app_data_home=${XDG_DATA_HOME:-} named="" shell="" argument raw
+  [[ "$config_home" == /* ]] || { [[ -n "${HOME:-}" ]] || return 1; config_home="$HOME/.config"; }
+  [[ -n "$app_data_home" ]] || app_data_home="${HOME:-}/.local/share"
+  for raw in "$@"; do
+    argument=$(ascii_trimmed "$raw")
+    [[ "$argument" == -- ]] && break
+    [[ "$argument" == --user-data-dir || "$argument" == --user-data-dir=* || "$argument" == -user-data-dir || "$argument" == -user-data-dir=* ]] && return 1
+    gpui_skips_launch "$argument" && return 1
+    if [[ "$argument" == --ardia-shell=* ]]; then
+      shell=${argument#--ardia-shell=}
+    elif [[ "$argument" == -ardia-shell=* ]]; then
+      shell=${argument#-ardia-shell=}
+    elif [[ "$argument" == --ardia-shell || "$argument" == -ardia-shell ]]; then
+      shell=""
+    fi
+  done
+  [[ "$shell" == webui ]] && return 1
+  named=$(named_data_dir "$@" && printf x)
+  named=${named%x}
   if [[ -n "$named" ]]; then
     same_folder "$named" "$app_data_home/ardia-gpui" || return 1
   elif [[ -n "${ARDIA_DATA_DIR:-}" ]]; then
@@ -149,6 +156,40 @@ earlier_linux_profile() {
   fi
   [[ -f "$config_home/ardia/Local State" && ! -L "$config_home/ardia/Local State" ]] || return 1
   printf '%s' "$config_home/ardia"
+}
+
+chromium_folder() {
+  local raw argument user_data="" chose_user_data="" shell="" hosts_app="" data_dir
+  local config_home=${XDG_CONFIG_HOME:-} data_home=${XDG_DATA_HOME:-}
+  [[ -f "$here/libardia_app.so" ]] && hosts_app=1
+  for raw in "$@"; do
+    argument=$(ascii_trimmed "$raw")
+    [[ "$argument" == -- ]] && break
+    gpui_skips_launch "$argument" && hosts_app=""
+    case "$argument" in
+      --user-data-dir=* | -user-data-dir=*) chose_user_data=1; user_data=${argument#*-user-data-dir=} ;;
+      --user-data-dir | -user-data-dir) chose_user_data=1; user_data="" ;;
+      --ardia-shell=* | -ardia-shell=*) shell=${argument#*-ardia-shell=} ;;
+      --ardia-shell | -ardia-shell) shell="" ;;
+    esac
+  done
+  [[ "$shell" == webui ]] && hosts_app=""
+  if [[ -n "$user_data" ]]; then
+    printf '%s' "${user_data%/}"
+  elif [[ -n "$chose_user_data" || -z "$hosts_app" ]]; then
+    [[ "$config_home" == /* ]] || config_home="${HOME:-}/.config"
+    [[ -z "${ARDIA_CONFIG_HOME:-}" ]] || config_home=$ARDIA_CONFIG_HOME
+    printf '%s' "$config_home/ardia"
+  else
+    data_dir=$(named_data_dir "$@" && printf x)
+    data_dir=${data_dir%x}
+    [[ -n "$data_dir" ]] || data_dir=${ARDIA_DATA_DIR:-}
+    if [[ -z "$data_dir" ]]; then
+      [[ -n "$data_home" ]] || data_home="${HOME:-}/.local/share"
+      data_dir="$data_home/ardia-gpui"
+    fi
+    printf '%s' "${data_dir%/}/Chromium"
+  fi
 }
 
 if [[ -f "$here/libardia_app.so" ]] && earlier=$(earlier_linux_profile "$@"); then
@@ -164,27 +205,41 @@ if [[ -z "${BREAKPAD_DUMP_LOCATION:-}" ]]; then
   done
 fi
 
+wayland_socket='^[0123456789]+$'
+wayland_session() {
+  [[ -n "${WAYLAND_DISPLAY:-}" || "${WAYLAND_SOCKET:-}" =~ $wayland_socket ]] || return 1
+  [[ "${XDG_SESSION_TYPE:-wayland}" != x11 && -f "$here/libwayland-client.so.0" ]]
+}
+
 if [[ -f "$here/libardia_app.so" ]]; then
   platform_chosen=""
   for argument in "$@"; do
     [[ "$argument" == -- ]] && break
-    [[ "$argument" == --ozone-platform=* ]] && platform_chosen=1
+    [[ "$argument" == --ozone-platform=* ]] && platform_chosen="${argument#--ozone-platform=}"
   done
-  [[ -n "$platform_chosen" ]] || set -- --ozone-platform=x11 "$@"
+  if [[ -z "$platform_chosen" ]]; then
+    case "${ARDIA_OZONE_PLATFORM:-}" in
+      x11 | wayland) platform_chosen="$ARDIA_OZONE_PLATFORM" ;;
+      *) if wayland_session; then platform_chosen=wayland; else platform_chosen=x11; fi ;;
+    esac
+    set -- "--ozone-platform=$platform_chosen" "$@"
+  fi
+  [[ "$platform_chosen" == wayland && -f "$here/libwayland-client.so.0" ]] && set -- --ardia-shared-wayland-display "$@"
 fi
 for argument in "$@"; do
   [[ "$argument" == -- ]] && break
   if [[ "$argument" == --no-sandbox ]]; then
-    exec "$chrome" "--ardia-sandbox-decision=Ardia was started with --no-sandbox" "$@"
+    exec "$browser" "--ardia-sandbox-decision=Ardia was started with --no-sandbox" "$@"
   fi
 done
 
 if [[ -f /.flatpak-info && "${FLATPAK_ID:-}" == dev.ardia.Ardia ]]; then
+  [[ -n "${ZYPAK_EXPOSE_WIDEVINE_PATH:-}" ]] || export ZYPAK_EXPOSE_WIDEVINE_PATH="$(chromium_folder "$@")/WidevineCdm"
   exec cobalt "$@"
 fi
 
 if userns_ready || setuid_ready; then
-  exec "$chrome" "$@"
+  exec "$browser" "$@"
 fi
 
 installer=$(readlink -f -- "$here/../../install.sh" 2>/dev/null || true)

@@ -22,7 +22,7 @@ reflects every choice so far and animates from one state to the next.
 | 6 | Search & privacy | Search engine tiles · Block ads, trackers, cookie banners · Crash reports (today's receipt). |
 | 7 | Pin your apps | today's step, preselected from the imported history once the import has finished |
 | 8 | Make it home | Default browser (7-day trial), Dock, open at login, links from other apps in Little Ardia / a tab |
-| 9 | Want the extras? | Official plugins (`packages/plugin-broker/plugins.md` › where they're offered): Command Line, ticked. Install shows what it gets and asks before anything is installed. Left out where no official plugin can be offered. |
+| 9 | Want the extras? | Official plugins (`spec/plugins-v3.md`): Command Line, ticked. Install downloads the pinned archive; a fresh install is then turned on in Settings › Plugins before it runs. Left out where no official plugin can be offered. |
 | 10 | Outro | postcard listing what you picked · Get Started / Take the Tour |
 
 Every screen has Skip, which keeps the preset, and the progress dots. Going back keeps your choices. The `ardia`

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -859,7 +860,7 @@ impl DownloadMover {
                     staged_path,
                     stray_path: Some(final_path),
                 },
-                moved => moved,
+                moved @ MoveResult::Moved { .. } => moved,
             };
         }
         if landed.is_some_and(|l| l.st_nlink != 1) {
@@ -1149,8 +1150,13 @@ mod sys {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    const WAIT: Duration = Duration::from_secs(30);
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -1162,42 +1168,55 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let dir = tempfile::tempdir().expect("dir");
-            let home = std::fs::canonicalize(dir.path()).expect("real path");
-            std::fs::create_dir_all(home.join("Downloads")).expect("downloads");
+            let dir = tempfile::tempdir().unwrap();
+            let home = fs::canonicalize(dir.path()).unwrap();
+            fs::create_dir_all(home.join("Downloads")).unwrap();
+            let (source, store) = (home.join("src"), home.join("prefs.json"));
+            let next_id = std::cell::Cell::new(0);
             Self {
-                source: home.join("src"),
-                store: home.join("prefs.json"),
-                home,
                 _dir: dir,
-                next_id: std::cell::Cell::new(0),
+                home,
+                source,
+                store,
+                next_id,
             }
+        }
+
+        fn start() -> (Self, DownloadMover) {
+            let f = Self::new();
+            let m = f.mover();
+            (f, m)
+        }
+
+        fn start_arc() -> (Self, Arc<DownloadMover>) {
+            let (f, m) = Self::start();
+            (f, Arc::new(m))
         }
 
         fn mover(&self) -> DownloadMover {
             DownloadMover::new(self.home.clone(), Some(self.store.clone()))
         }
 
-        fn at(&self, relative: &str) -> String {
-            self.home.join(relative).to_string_lossy().into_owned()
+        fn at(&self, rel: &str) -> String {
+            self.home.join(rel).to_string_lossy().into_owned()
         }
 
-        fn make(&self, relative: &str, text: &str) -> String {
-            let path = self.home.join(relative);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
-            std::fs::write(&path, text).expect("write");
+        fn make(&self, rel: &str, body: &str) -> String {
+            let path = self.home.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
             path.to_string_lossy().into_owned()
         }
 
-        fn event(&self, path: &str, downloaded: &str) -> DownloadItem {
+        fn event(&self, path: &str, body: &str) -> DownloadItem {
             self.next_id.set(self.next_id.get() + 1);
             DownloadItem {
-                id: format!("d{}", self.next_id.get()),
+                id: self.last_id(),
                 path: path.to_owned(),
                 state: "finished".into(),
                 filename: last_component(path),
-                sha256: Some(hex_sha(downloaded.as_bytes())),
-                received: downloaded.len() as f64,
+                sha256: Some(hex_sha(body.as_bytes())),
+                received: body.len() as f64,
                 ..DownloadItem::default()
             }
         }
@@ -1206,33 +1225,77 @@ mod tests {
             format!("d{}", self.next_id.get())
         }
 
-        fn finished(&self, mover: &DownloadMover, name: &str, text: &str) -> String {
-            self.finished_with(mover, name, text, |_| {})
+        fn finished(&self, m: &DownloadMover, name: &str, body: &str) -> String {
+            self.finished_with(m, name, body, |_| {})
         }
 
         fn finished_with(
             &self,
-            mover: &DownloadMover,
+            m: &DownloadMover,
             name: &str,
-            text: &str,
+            body: &str,
             extra: impl FnOnce(&mut DownloadItem),
         ) -> String {
-            let path = self.make(&format!("src/{name}"), text);
-            let mut event = self.event(&path, text);
-            extra(&mut event);
-            mover.note_download_event(event);
+            let path = self.make(&format!("src/{name}"), body);
+            let mut ev = self.event(&path, body);
+            extra(&mut ev);
+            m.note_download_event(ev);
             path
         }
 
+        fn note(&self, m: &DownloadMover, id: &str, path: &str, state: &str) -> DownloadItem {
+            m.note_download_event(DownloadItem {
+                id: id.into(),
+                path: path.into(),
+                state: state.into(),
+                ..DownloadItem::default()
+            })
+        }
+
+        fn replay(&self, m: &DownloadMover, id: &str, path: &str) -> String {
+            self.note(m, id, path, "").path
+        }
+
+        fn write_journal(
+            &self,
+            (id, src, name, body): (&str, &str, &str, &str),
+            st: &Path,
+            extra: &[(&str, &str)],
+        ) {
+            let mut e = json!({
+                "source": self.at(src),
+                "staging": st.to_string_lossy(),
+                "name": name,
+                "sha256": hex_sha(body.as_bytes()),
+                "size": body.len(),
+            });
+            for &(k, v) in extra {
+                e[k] = json!(v);
+            }
+            let payload = json!({ "moved": [], "journal": { id: e } }).to_string();
+            fs::write(&self.store, payload).unwrap();
+        }
+
+        fn crash(&self, m: &Arc<DownloadMover>, f: &str, b: &str, at: &'static str) -> String {
+            let path = self.finished(m, f, b);
+            let (go, _) = pause_at(m, &path, "~/Downloads/Crash", at);
+            std::mem::forget(go);
+            path
+        }
+
+        fn open_recover(&self) -> (DownloadMover, Vec<(String, String)>) {
+            let (m, j) = DownloadMover::open(self.home.clone(), Some(self.store.clone()));
+            let moved = m.recover(j);
+            (m, moved)
+        }
+
         fn staging_dirs(&self) -> usize {
-            std::fs::read_dir(&self.source)
-                .map(|entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX))
-                        .count()
-                })
-                .unwrap_or(0)
+            let Ok(rd) = fs::read_dir(&self.source) else {
+                return 0;
+            };
+            rd.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX))
+                .count()
         }
 
         fn journal_empty(&self) -> bool {
@@ -1241,7 +1304,6 @@ mod tests {
     }
 
     fn hex_sha(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
         Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1249,780 +1311,398 @@ mod tests {
     }
 
     fn exists(path: &str) -> bool {
-        std::fs::symlink_metadata(path).is_ok()
+        fs::symlink_metadata(path).is_ok()
     }
 
     fn text(path: &str) -> String {
-        std::fs::read_to_string(path).unwrap_or_default()
+        fs::read_to_string(path).unwrap_or_default()
     }
 
-    fn staged_of(result: &MoveResult) -> String {
-        match result {
-            MoveResult::Failed {
-                staged_path: Some(p),
-                ..
-            } => p.clone(),
-            _ => String::new(),
-        }
+    fn mv(m: &DownloadMover, path: &str, dir: &str) -> &'static str {
+        m.move_download(path, dir).reason()
     }
 
-    fn hook(run: impl Fn(&str, &str) + Send + Sync + 'static) -> Option<StepHook> {
-        Some(Arc::new(run))
-    }
-
-    #[test]
-    fn refuses_what_is_not_a_finished_safe_download() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let stranger = f.make("src/stranger.txt", "not ours");
-        assert_eq!(
-            mover.move_download(&stranger, "~/Downloads").reason(),
-            "notADownload"
-        );
-        assert!(exists(&stranger));
-
-        let partial = f.make("src/partial.bin", "partial");
-        mover.note_download_event(DownloadItem {
-            id: "partial".into(),
-            path: partial.clone(),
-            state: "downloading".into(),
-            ..DownloadItem::default()
-        });
-        assert_eq!(
-            mover.move_download(&partial, "~/Downloads/Sorted").reason(),
-            "notFinished"
-        );
-        let risky = f.finished_with(&mover, "risky.dmg", "x", |e| e.dangerous = true);
-        assert_eq!(
-            mover.move_download(&risky, "~/Downloads/Sorted").reason(),
-            "dangerous"
-        );
-        let hidden = f.finished_with(&mover, "private.txt", "x", |e| e.off_the_record = true);
-        assert_eq!(
-            mover.move_download(&hidden, "~/Downloads/Sorted").reason(),
-            "private"
-        );
-        assert!(exists(&partial) && exists(&risky) && exists(&hidden));
-
-        let no_hash = f.make("src/no-hash.txt", "webkit");
-        let mut event = f.event(&no_hash, "webkit");
-        event.sha256 = None;
-        mover.note_download_event(event);
-        assert_eq!(
-            mover.move_download(&no_hash, "~/Downloads").reason(),
-            "noIdentity"
-        );
-        assert!(exists(&no_hash));
-    }
-
-    #[test]
-    fn folders_must_stay_under_home_and_never_follow_links() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let path = f.finished(&mover, "rules.txt", "rules");
-        for folder in [
-            "/tmp",
-            "Downloads",
-            "~/",
-            "~",
-            "~/../Downloads",
-            "~/Downloads/../Documents",
-            "~/Downloads/./x",
-            "~/Downloads//x",
-            "~/Documents",
-            "~root/Downloads",
-        ] {
-            assert_eq!(
-                mover.move_download(&path, folder).reason(),
-                "folderNotAllowed",
-                "{folder}"
-            );
-        }
-        assert!(exists(&path));
-
-        let outside = f.home.join("outside");
-        std::fs::create_dir_all(&outside).expect("outside");
-        std::os::unix::fs::symlink(&outside, f.home.join("Downloads/link")).expect("link");
-        let linked = f.finished(&mover, "linked.txt", "linked");
-        assert_eq!(
-            mover
-                .move_download(&linked, "~/Downloads/link/sub")
-                .reason(),
-            "symlink"
-        );
-        assert_eq!(
-            mover.move_download(&linked, "~/Downloads/link").reason(),
-            "symlink"
-        );
-        assert!(exists(&linked));
-        assert!(!outside.join("sub").exists());
-        assert!(!outside.join("linked.txt").exists());
-        f.make("Downloads/plain", "a file");
-        assert_eq!(
-            mover
-                .move_download(&linked, "~/Downloads/plain/sub")
-                .reason(),
-            "notAFolder"
-        );
-    }
-
-    #[test]
-    fn moves_name_collisions_and_remembers_across_relaunches() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let path = f.finished(&mover, "report.pdf", "first");
-        #[cfg(target_os = "macos")]
-        {
-            let c = std::ffi::CString::new(path.as_str()).expect("path");
-            let key = c"com.apple.quarantine";
-            let value = b"0083;00000000;Ardia;";
-            unsafe {
-                libc::setxattr(
-                    c.as_ptr(),
-                    key.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                    0,
-                )
-            };
-        }
-        let result = mover.move_download(&path, "~/Downloads/Sorted/2026");
-        let moved = f.at("Downloads/Sorted/2026/report.pdf");
-        assert_eq!(result.reason(), "ok");
-        assert_eq!(result.landed(), Some(moved.as_str()));
-        assert_eq!(text(&moved), "first");
-        assert!(!exists(&path));
-        #[cfg(target_os = "macos")]
-        {
-            let c = std::ffi::CString::new(moved.as_str()).expect("path");
-            let size = unsafe {
-                libc::getxattr(
-                    c.as_ptr(),
-                    c"com.apple.quarantine".as_ptr(),
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                )
-            };
-            assert!(size > 0);
-        }
-        match &result {
-            MoveResult::Moved {
-                event: Some(event), ..
-            } => {
-                assert_eq!(event.path, moved);
-                assert_eq!(event.filename, "report.pdf");
-            }
-            other => panic!("{other:?}"),
-        }
-
-        let second = f.finished(&mover, "report.pdf", "second");
-        let again = mover.move_download(&second, "~/Downloads/Sorted/2026/");
-        assert_eq!(
-            again.landed(),
-            Some(f.at("Downloads/Sorted/2026/report (1).pdf").as_str())
-        );
-        assert_eq!(text(&moved), "first");
-        assert_eq!(text(again.landed().unwrap_or_default()), "second");
-
-        let tarball = f.finished(&mover, "site.tar.gz", "one");
-        mover.move_download(&tarball, "~/Downloads/Sorted");
-        let tarball2 = f.finished(&mover, "site.tar.gz", "two");
-        let landed = mover.move_download(&tarball2, "~/Downloads/Sorted");
-        assert_eq!(
-            last_component(landed.landed().unwrap_or_default()),
-            "site (1).tar.gz"
-        );
-
-        let stale = mover.note_download_event(DownloadItem {
-            id: "unknown".into(),
-            path: "/nowhere".into(),
-            ..DownloadItem::default()
-        });
-        assert_eq!(stale.path, "/nowhere");
-        let moved_id = format!("d{}", f.next_id.get() - 2);
-        let replay = |m: &DownloadMover| {
-            m.note_download_event(DownloadItem {
-                id: moved_id.clone(),
-                path: second.clone(),
-                state: "finished".into(),
-                ..DownloadItem::default()
-            })
-            .path
+    fn staged_of(r: &MoveResult) -> String {
+        let MoveResult::Failed {
+            staged_path: Some(p),
+            ..
+        } = r
+        else {
+            return String::new();
         };
-        assert_eq!(Some(replay(&mover).as_str()), again.landed());
-        assert_eq!(Some(replay(&f.mover()).as_str()), again.landed());
-        assert_eq!(
-            again.to_value(),
-            json!({ "ok": true, "path": again.landed().unwrap_or_default() })
-        );
+        p.clone()
     }
 
-    #[test]
-    fn a_swapped_or_missing_file_is_left_alone() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let path = f.finished(&mover, "swapped.txt", "original");
-        std::fs::remove_file(&path).expect("rm");
-        f.make("src/swapped.txt", "impostor");
-        assert_eq!(
-            mover.move_download(&path, "~/Downloads").reason(),
-            "changed"
-        );
-        assert_eq!(text(&path), "impostor");
-        let gone = f.finished(&mover, "gone.txt", "x");
-        std::fs::remove_file(&gone).expect("rm");
-        assert_eq!(
-            mover.move_download(&gone, "~/Downloads").reason(),
-            "missing"
-        );
-
-        let invoice = f.make("src/invoice.pdf", "an impostor another process put there");
-        mover.note_download_event(f.event(&invoice, "the bytes the browser downloaded"));
-        assert_eq!(
-            mover.move_download(&invoice, "~/Downloads/Bills").reason(),
-            "changed"
-        );
-        assert_eq!(text(&invoice), "an impostor another process put there");
-        assert!(!exists(&f.at("Downloads/Bills/invoice.pdf")));
-        assert_eq!(f.staging_dirs(), 0);
-    }
-
-    #[test]
-    fn approved_folders_open_only_themselves() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let path = f.finished(&mover, "finance.csv", "numbers");
-        assert_eq!(
-            mover.move_download(&path, "~/Docs/Finance").reason(),
-            "folderNotAllowed"
-        );
-        mover.set_approved_folders(&[
-            "~/Docs/Finance".into(),
-            "/etc".into(),
-            "~/../escape".into(),
-            "Docs".into(),
-        ]);
-        assert_eq!(
-            mover.move_download(&path, "~/Docs/Finance").reason(),
-            "folderMissing"
-        );
-        assert!(!f.home.join("Docs").exists());
-        std::fs::create_dir_all(f.home.join("Docs")).expect("docs");
-        assert_eq!(
-            mover.move_download(&path, "~/Docs/Finance/2026").reason(),
-            "ok"
-        );
-        assert_eq!(text(&f.at("Docs/Finance/2026/finance.csv")), "numbers");
-        let other = f.finished(&mover, "other.csv", "x");
-        assert_eq!(
-            mover.move_download(&other, "~/Docs").reason(),
-            "folderNotAllowed"
-        );
-        assert_eq!(
-            mover.move_download(&other, "~/etc").reason(),
-            "folderNotAllowed"
-        );
-        mover.set_approved_folders(&[]);
-        assert_eq!(
-            mover.move_download(&other, "~/Docs/Finance").reason(),
-            "folderNotAllowed"
-        );
-    }
-
-    #[test]
-    fn a_file_swapped_during_the_move_is_kept_aside() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let before = f.finished(&mover, "before-claim.txt", "genuine");
-        std::fs::remove_file(&before).expect("rm");
-        f.make("src/before-claim.txt", "swapped in before the claim");
-        assert_eq!(
-            mover.move_download(&before, "~/Downloads/Bills").reason(),
-            "changed"
-        );
-        assert_eq!(text(&before), "swapped in before the claim");
-        assert_eq!(f.staging_dirs(), 0);
-
-        let after = f.finished(&mover, "after-check.txt", "genuine bytes");
-        mover.set_step_hook(hook(|step, staging| {
-            if step != "verified" {
-                return;
-            }
-            let staged = format!("{staging}/after-check.txt");
-            std::fs::rename(&staged, format!("{staging}/hidden-away")).expect("hide");
-            std::fs::write(&staged, "swapped in after the check").expect("swap");
-        }));
-        let result = mover.move_download(&after, "~/Downloads/Bills");
-        mover.set_step_hook(None);
-        assert_eq!(result.reason(), "changed");
-        assert!(!exists(&f.at("Downloads/Bills/after-check.txt")));
-        let staging = staged_of(&result);
-        assert!(!staging.is_empty() && exists(&staging));
-        assert_eq!(text(&format!("{staging}/hidden-away")), "genuine bytes");
-        assert_eq!(
-            text(&format!("{staging}/not-after-check.txt")),
-            "swapped in after the check"
-        );
-        std::fs::remove_dir_all(&staging).expect("rm");
-
-        let blocked = f.finished(&mover, "blocked.txt", "genuine");
-        let source = f.source.clone();
-        mover.set_step_hook(hook(move |step, staging| {
-            if step != "claimed" {
-                return;
-            }
-            use std::io::Write;
-            let mut staged = std::fs::OpenOptions::new()
-                .append(true)
-                .open(format!("{staging}/blocked.txt"))
-                .expect("open");
-            staged.write_all(b" and tampered").expect("append");
-            std::fs::write(source.join("blocked.txt"), "something new at the old name")
-                .expect("blocker");
-        }));
-        let result = mover.move_download(&blocked, "~/Downloads/Bills");
-        mover.set_step_hook(None);
-        assert_eq!(result.reason(), "changed");
-        assert_eq!(text(&blocked), "something new at the old name");
-        let staged = staged_of(&result);
-        assert_eq!(last_component(&staged), "blocked.txt");
-        assert_eq!(text(&staged), "genuine and tampered");
-        assert!(!exists(&f.at("Downloads/Bills/blocked.txt")));
-        let staging_dir = Path::new(&staged).parent().expect("dir").to_owned();
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&staging_dir)
-            .expect("meta")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o700);
-        std::fs::remove_dir_all(&staging_dir).expect("rm");
-
-        let clean = f.finished(&mover, "clean.txt", "clean");
-        assert_eq!(
-            mover.move_download(&clean, "~/Downloads/Bills").reason(),
-            "ok"
-        );
-        assert_eq!(f.staging_dirs(), 0);
-    }
-
-    #[test]
-    fn hard_links_are_refused_before_and_after_the_check() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let before = f.finished(&mover, "linked-before.txt", "two names");
-        let other = f.at("elsewhere-link.txt");
-        std::fs::hard_link(&before, &other).expect("link");
-        assert_eq!(
-            mover.move_download(&before, "~/Downloads/Linked").reason(),
-            "linked"
-        );
-        assert_eq!(text(&before), "two names");
-        assert_eq!(f.staging_dirs(), 0);
-        std::fs::remove_file(&other).expect("rm");
-
-        let after = f.finished(&mover, "linked-after.txt", "linked later");
-        let target = f.at("later-link.txt");
-        mover.set_step_hook(hook(move |step, staging| {
-            if step == "verified" {
-                std::fs::hard_link(format!("{staging}/linked-after.txt"), &target).expect("link");
-            }
-        }));
-        let result = mover.move_download(&after, "~/Downloads/Linked");
-        mover.set_step_hook(None);
-        assert_eq!(result.reason(), "linked");
-        assert_eq!(text(&after), "linked later");
-        assert!(!exists(&f.at("Downloads/Linked/linked-after.txt")));
-        assert_eq!(f.staging_dirs(), 0);
-    }
-
-    #[test]
-    fn an_impostor_that_cannot_be_pulled_back_is_reported_as_a_stray() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let path = f.finished(&mover, "stray.txt", "genuine stray");
-        mover.set_step_hook(hook(|step, staging| {
-            if step != "verified" {
-                return;
-            }
-            let staged = format!("{staging}/stray.txt");
-            std::fs::rename(&staged, format!("{staging}/kept")).expect("keep");
-            std::fs::write(&staged, "impostor").expect("impostor");
-            std::fs::write(format!("{staging}/not-stray.txt"), "blocker").expect("blocker");
-        }));
-        let result = mover.move_download(&path, "~/Downloads/Strays");
-        mover.set_step_hook(None);
-        assert_eq!(result.reason(), "changed");
-        let stray = f.at("Downloads/Strays/stray.txt");
-        let staged = staged_of(&result);
-        match &result {
-            MoveResult::Failed { stray_path, .. } => {
-                assert_eq!(stray_path.as_deref(), Some(stray.as_str()))
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(text(&stray), "impostor");
-        assert_eq!(text(&format!("{staged}/kept")), "genuine stray");
-        let value = result.to_value();
-        assert_eq!(value["ok"], json!(false));
-        assert_eq!(value["strayPath"], json!(stray));
-        assert_eq!(value["stagedPath"], json!(staged));
-    }
-
-    #[test]
-    fn a_renamed_staging_folder_is_still_reported() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let path = f.finished(&mover, "renamed.txt", "genuine");
-        let renamed = f.source.join("renamed-staging");
-        let (source, target) = (f.source.clone(), renamed.clone());
-        mover.set_step_hook(hook(move |step, staging| {
-            if step != "claimed" {
-                return;
-            }
-            use std::io::Write;
-            let mut staged = std::fs::OpenOptions::new()
-                .append(true)
-                .open(format!("{staging}/renamed.txt"))
-                .expect("open");
-            staged.write_all(b"!").expect("append");
-            std::fs::write(source.join("renamed.txt"), "blocker").expect("blocker");
-            std::fs::rename(staging, &target).expect("rename");
-        }));
-        let result = mover.move_download(&path, "~/Downloads/Bills");
-        mover.set_step_hook(None);
-        let expected = renamed.join("renamed.txt").to_string_lossy().into_owned();
-        assert_eq!(staged_of(&result), expected);
-        assert_eq!(text(&expected), "genuine!");
-        let rewritten = mover.note_download_event(DownloadItem {
-            id: f.last_id(),
-            path,
-            ..DownloadItem::default()
-        });
-        assert_eq!(rewritten.path, expected);
-    }
-
-    fn crash_at(
-        f: &Fixture,
-        mover: &Arc<DownloadMover>,
-        name: &str,
-        body: &str,
+    fn step_move(
+        m: &DownloadMover,
+        path: &str,
+        dir: &str,
         at: &'static str,
-    ) -> String {
-        let path = f.finished(mover, name, body);
-        let (reached, wait_reached) = mpsc::channel::<()>();
-        let (never, wait_never) = mpsc::channel::<()>();
-        let wait_never = Mutex::new(wait_never);
-        let reached = Mutex::new(reached);
-        mover.set_step_hook(hook(move |step, _| {
-            if step != at {
-                return;
+        run: impl Fn(&str) + Send + Sync + 'static,
+    ) -> MoveResult {
+        m.set_step_hook(Some(Arc::new(move |step, st| {
+            if step == at {
+                run(st);
             }
-            let _ = reached.lock().send(());
-            let _ = wait_never.lock().recv();
-        }));
-        std::mem::forget(never);
-        let worker = mover.clone();
-        let moving = path.clone();
-        std::thread::spawn(move || {
-            worker.move_download(&moving, "~/Downloads/Crash");
-        });
-        wait_reached
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the move reached its step");
-        path
+        })));
+        let res = m.move_download(path, dir);
+        m.set_step_hook(None);
+        res
     }
 
-    fn journal_with(f: &Fixture, id: &str, entry: Value) {
-        std::fs::write(
-            &f.store,
-            json!({ "moved": [], "journal": { id: entry } }).to_string(),
-        )
-        .expect("store");
+    fn make_staging(parent: &Path, suffix: &str, name: &str, body: &str) -> PathBuf {
+        let dir = parent.join(format!("{STAGING_PREFIX}{suffix}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join(name), body).unwrap();
+        dir
     }
 
-    #[test]
-    fn journal_recovery_never_trusts_a_staged_file_that_changed() {
-        use std::os::unix::fs::PermissionsExt;
-        let f = Fixture::new();
-        let staging = f.source.join(format!("{STAGING_PREFIX}0000000000000001"));
-        std::fs::create_dir_all(&staging).expect("staging");
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).expect("mode");
-        std::fs::write(staging.join("a.txt"), "tampered").expect("staged");
-        let source = f.source.join("a.txt").to_string_lossy().into_owned();
-        journal_with(
-            &f,
-            "j1",
-            json!({
-                "source": source,
-                "staging": staging.to_string_lossy(),
-                "name": "a.txt",
-                "sha256": hex_sha(b"original"),
-                "size": 8,
-                "folder": "~/Downloads/Crash",
-            }),
-        );
-        let mover = f.mover();
-        assert!(
-            !exists(&source),
-            "a changed file never comes back as the download"
-        );
-        let reported = mover.note_download_event(DownloadItem {
-            id: "j1".into(),
-            path: source.clone(),
-            ..DownloadItem::default()
-        });
-        assert_eq!(reported.path, source);
-        assert!(f.journal_empty());
+    fn tamper_and_block(st: &str, src: &Path, name: &str, extra: &[u8], blocker: &str) {
+        let p = format!("{st}/{name}");
+        let mut bytes = fs::read(&p).unwrap();
+        bytes.extend_from_slice(extra);
+        fs::write(&p, bytes).unwrap();
+        fs::write(src.join(name), blocker).unwrap();
     }
 
-    #[test]
-    fn journal_recovery_never_follows_a_linked_folder_or_an_odd_entry() {
-        let f = Fixture::new();
-        let outside = f.home.join("outside");
-        std::fs::create_dir_all(&outside).expect("outside");
-        std::fs::write(outside.join("p.txt"), "landed").expect("file");
-        std::os::unix::fs::symlink(&outside, f.home.join("Downloads/Link")).expect("link");
-        let source = f.source.join("p.txt").to_string_lossy().into_owned();
-        std::fs::create_dir_all(&f.source).expect("src");
-        journal_with(
-            &f,
-            "j2",
-            json!({
-                "source": source,
-                "staging": f.source.join(format!("{STAGING_PREFIX}0000000000000002")).to_string_lossy(),
-                "name": "p.txt",
-                "sha256": hex_sha(b"landed"),
-                "size": 6,
-                "folder": "~/Downloads/Link",
-                "placed": f.at("Downloads/Link/p.txt"),
-            }),
-        );
-        let mover = f.mover();
-        let reported = mover.note_download_event(DownloadItem {
-            id: "j2".into(),
-            path: source.clone(),
-            ..DownloadItem::default()
-        });
-        assert_eq!(
-            reported.path, source,
-            "a placed file behind a link isn't ours"
-        );
-        let elsewhere = f.home.join("elsewhere");
-        std::fs::create_dir_all(elsewhere.join(format!("{STAGING_PREFIX}3"))).expect("dir");
-        journal_with(
-            &f,
-            "j3",
-            json!({
-                "source": f.at("src/q.txt"),
-                "staging": elsewhere.join(format!("{STAGING_PREFIX}3")).to_string_lossy(),
-                "name": "other.txt",
-                "sha256": hex_sha(b"x"),
-                "size": 1,
-            }),
-        );
-        let mover = f.mover();
-        assert!(!exists(&f.at("src/q.txt")));
-        assert!(!exists(&f.at("src/other.txt")));
-        assert!(f.journal_empty());
-        drop(mover);
+    fn link_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(from).unwrap();
+        symlink(from, to).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn quarantine(path: &str, set: bool) -> bool {
+        let c = std::ffi::CString::new(path).unwrap();
+        let (k, v) = (c"com.apple.quarantine".as_ptr(), b"0083;00000000;Ardia;");
+        unsafe {
+            if set {
+                libc::setxattr(c.as_ptr(), k, v.as_ptr().cast(), v.len(), 0, 0) == 0
+            } else {
+                libc::getxattr(c.as_ptr(), k, std::ptr::null_mut(), 0, 0, 0) > 0
+            }
+        }
+    }
+
+    fn pause_at(
+        m: &Arc<DownloadMover>,
+        path: &str,
+        dir: &'static str,
+        at: &'static str,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<MoveResult>) {
+        let ((hit, wait_hit), (go, wait_go)) = (mpsc::channel(), mpsc::channel());
+        let (hit, wait_go) = (Mutex::new(hit), Mutex::new(wait_go));
+        m.set_step_hook(Some(Arc::new(move |step, _| {
+            if step == at {
+                let _ = hit.lock().send(());
+                let _ = wait_go.lock().recv();
+            }
+        })));
+        let (worker, moving) = (Arc::clone(m), path.to_owned());
+        let handle = std::thread::spawn(move || worker.move_download(&moving, dir));
+        wait_hit.recv_timeout(WAIT).expect("reached step");
+        (go, handle)
     }
 
     #[test]
-    fn a_crash_mid_move_is_put_right_on_the_next_start() {
-        let f = Fixture::new();
-        let mover = Arc::new(f.mover());
-        let freed = crash_at(&f, &mover, "crash-free.txt", "put back", "claimed");
-        let restarted = Arc::new(f.mover());
-        assert_eq!(text(&freed), "put back");
+    fn refuses_unsafe_downloads_disallowed_folders_and_symlinks() {
+        let (f, m) = Fixture::start();
+        let stranger = f.make("src/stranger.txt", "not ours");
+        let partial = f.make("src/partial.bin", "partial");
+        f.note(&m, "partial", &partial, "downloading");
+        let risky = f.finished_with(&m, "risky.dmg", "x", |e| e.dangerous = true);
+        let hidden = f.finished_with(&m, "private.txt", "x", |e| e.off_the_record = true);
+        let no_hash = f.finished_with(&m, "no-hash.txt", "webkit", |e| e.sha256 = None);
+        for (p, dir, reason) in [
+            (&stranger, "~/Downloads", "notADownload"),
+            (&partial, "~/Downloads/Sorted", "notFinished"),
+            (&risky, "~/Downloads/Sorted", "dangerous"),
+            (&hidden, "~/Downloads/Sorted", "private"),
+            (&no_hash, "~/Downloads", "noIdentity"),
+        ] {
+            assert!(mv(&m, p, dir) == reason && exists(p));
+        }
+
+        let rules = f.finished(&m, "rules.txt", "rules");
+        let bad = "/tmp Downloads ~/ ~ ~/../Downloads ~/Downloads/../Documents \
+                   ~/Downloads/./x ~/Downloads//x ~/Documents ~root/Downloads";
+        for dir in bad.split(' ') {
+            assert_eq!(mv(&m, &rules, dir), "folderNotAllowed", "{dir}");
+        }
+        assert!(exists(&rules));
+
+        let out = f.home.join("outside");
+        link_dir(&out, &f.home.join("Downloads/link"));
+        let linked = f.finished(&m, "linked.txt", "linked");
+        for dir in ["~/Downloads/link/sub", "~/Downloads/link"] {
+            assert_eq!(mv(&m, &linked, dir), "symlink");
+        }
+        assert!(exists(&linked) && !out.join("sub").exists() && !out.join("linked.txt").exists());
+        f.make("Downloads/plain", "a file");
+        assert_eq!(mv(&m, &linked, "~/Downloads/plain/sub"), "notAFolder");
+    }
+
+    #[test]
+    fn moves_collisions_approved_folders_relaunch_and_safe_names() {
+        let (f, m) = Fixture::start();
+        let path = f.finished(&m, "report.pdf", "first");
+        #[cfg(target_os = "macos")]
+        quarantine(&path, true);
+        let res = m.move_download(&path, "~/Downloads/Sorted/2026");
+        let moved = f.at("Downloads/Sorted/2026/report.pdf");
+        assert!(res.reason() == "ok" && res.landed() == Some(moved.as_str()));
+        assert!(text(&moved) == "first" && !exists(&path));
+        #[cfg(target_os = "macos")]
+        assert!(quarantine(&moved, false));
+        let MoveResult::Moved { event: Some(e), .. } = &res else {
+            panic!("expected moved event");
+        };
+        assert!(e.path == moved && e.filename == "report.pdf");
+
+        let second = f.finished(&m, "report.pdf", "second");
+        let mid = f.last_id();
+        let again = m.move_download(&second, "~/Downloads/Sorted/2026/");
+        let col = f.at("Downloads/Sorted/2026/report (1).pdf");
+        let ok = again.landed() == Some(col.as_str());
+        assert!(ok && text(&moved) == "first" && text(&col) == "second");
+
+        let t1 = f.finished(&m, "site.tar.gz", "one");
+        m.move_download(&t1, "~/Downloads/Sorted");
+        let t2 = f.finished(&m, "site.tar.gz", "two");
+        let landed = m.move_download(&t2, "~/Downloads/Sorted");
+        assert_eq!(last_component(landed.landed().unwrap()), "site (1).tar.gz");
+
+        assert_eq!(f.replay(&m, "unknown", "/nowhere"), "/nowhere");
+        assert_eq!(f.note(&m, &mid, &second, "finished").path, col);
+        assert_eq!(f.note(&f.mover(), &mid, &second, "finished").path, col);
+        assert_eq!(again.to_value(), json!({ "ok": true, "path": col }));
+
+        let fin = f.finished(&m, "finance.csv", "numbers");
+        assert_eq!(mv(&m, &fin, "~/Docs/Finance"), "folderNotAllowed");
+        let approved = ["~/Docs/Finance", "/etc", "~/../escape", "Docs"].map(String::from);
+        m.set_approved_folders(&approved);
+        assert!(mv(&m, &fin, "~/Docs/Finance") == "folderMissing" && !f.home.join("Docs").exists());
+        fs::create_dir_all(f.home.join("Docs")).unwrap();
+        assert_eq!(mv(&m, &fin, "~/Docs/Finance/2026"), "ok");
+        assert_eq!(text(&f.at("Docs/Finance/2026/finance.csv")), "numbers");
+        let other = f.finished(&m, "other.csv", "x");
+        for dir in ["~/Docs", "~/etc"] {
+            assert_eq!(mv(&m, &other, dir), "folderNotAllowed");
+        }
+        m.set_approved_folders(&[]);
+        assert_eq!(mv(&m, &other, "~/Docs/Finance"), "folderNotAllowed");
+
+        for (raw, expected) in [
+            (".hidden", "hidden"),
+            ("a/b:c.txt", "a_b_c.txt"),
+            ("in\u{202E}gnp.exe", "ingnp.exe"),
+            ("tab\there\n.txt", "tabhere.txt"),
+            (" .. ", "download"),
+        ] {
+            assert_eq!(safe_file_name(raw), expected);
+        }
+        let cut = safe_file_name(&format!("{}.pdf", "é".repeat(400)));
+        assert!(cut.len() <= 255 && cut.ends_with(".pdf"));
+        assert_eq!(name_with_suffix("site.tar.gz", " (1)"), "site (1).tar.gz");
+
+        let from = f.finished_with(&m, "armed.bin", "armed bytes", |e| e.id = "armed".into());
+        let placed = f.at("elsewhere/armed.bin");
+        fs::create_dir_all(f.home.join("elsewhere")).unwrap();
+        fs::rename(&from, &placed).unwrap();
+        m.remember_move("armed", &from, &placed);
+        let moved = m.move_download(&placed, "~/Downloads/Sorted");
+        assert_eq!(moved.reason(), "ok");
+        let replayed = f.note(&m, "armed", &from, "finished");
+        assert!(Some(replayed.path.as_str()) == moved.landed() && replayed.filename == "armed.bin");
+    }
+
+    #[test]
+    fn swaps_missing_files_hard_links_strays_and_renamed_staging() {
+        let (f, m) = Fixture::start();
+        let bills = "~/Downloads/Bills";
+
+        for (name, orig, swap, dir) in [
+            ("swapped.txt", "original", "impostor", "~/Downloads"),
+            ("before-claim.txt", "genuine", "swapped before", bills),
+        ] {
+            let p = f.finished(&m, name, orig);
+            fs::remove_file(&p).unwrap();
+            f.make(&format!("src/{name}"), swap);
+            assert!(mv(&m, &p, dir) == "changed" && text(&p) == swap && f.staging_dirs() == 0);
+        }
+
+        let gone = f.finished(&m, "gone.txt", "x");
+        fs::remove_file(&gone).unwrap();
+        assert_eq!(mv(&m, &gone, "~/Downloads"), "missing");
+
+        let inv = f.make("src/invoice.pdf", "impostor bytes");
+        m.note_download_event(f.event(&inv, "downloaded bytes"));
+        assert!(mv(&m, &inv, bills) == "changed" && text(&inv) == "impostor bytes");
+        assert!(!exists(&f.at("Downloads/Bills/invoice.pdf")) && f.staging_dirs() == 0);
+
+        fn swap(st: &str, name: &str, keep: &str, imp: &str) {
+            let p = format!("{st}/{name}");
+            fs::rename(&p, format!("{st}/{keep}")).unwrap();
+            fs::write(&p, imp).unwrap();
+        }
+
+        let after = f.finished(&m, "after-check.txt", "genuine bytes");
+        let res = step_move(&m, &after, bills, "verified", |st| {
+            swap(st, "after-check.txt", "hidden-away", "swapped after");
+        });
+        let st = staged_of(&res);
+        assert!(res.reason() == "changed" && !exists(&f.at("Downloads/Bills/after-check.txt")));
+        assert!(!st.is_empty() && exists(&st));
+        assert_eq!(text(&format!("{st}/hidden-away")), "genuine bytes");
+        assert_eq!(text(&format!("{st}/not-after-check.txt")), "swapped after");
+        fs::remove_dir_all(&st).unwrap();
+
+        let blocked = f.finished(&m, "blocked.txt", "genuine");
+        let src = f.source.clone();
+        let res = step_move(&m, &blocked, bills, "claimed", move |st| {
+            tamper_and_block(st, &src, "blocked.txt", b" and tampered", "new at old name");
+        });
+        let st = staged_of(&res);
+        assert!(res.reason() == "changed" && text(&blocked) == "new at old name");
+        assert!(last_component(&st) == "blocked.txt" && text(&st) == "genuine and tampered");
+        assert!(!exists(&f.at("Downloads/Bills/blocked.txt")));
+        let st_dir = Path::new(&st).parent().unwrap();
+        let mode = fs::metadata(st_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        fs::remove_dir_all(st_dir).unwrap();
+
+        let clean = f.finished(&m, "clean.txt", "clean");
+        assert!(mv(&m, &clean, bills) == "ok" && f.staging_dirs() == 0);
+
+        let before = f.finished(&m, "linked-before.txt", "two names");
+        let other = f.at("elsewhere-link.txt");
+        fs::hard_link(&before, &other).unwrap();
+        assert!(mv(&m, &before, "~/Downloads/Linked") == "linked" && text(&before) == "two names");
         assert_eq!(f.staging_dirs(), 0);
-        assert!(f.journal_empty());
+        fs::remove_file(&other).unwrap();
 
-        let taken = crash_at(&f, &restarted, "crash-taken.txt", "still mine", "claimed");
-        let taken_id = f.last_id();
-        f.make("src/crash-taken.txt", "someone else");
-        let again = Arc::new(f.mover());
-        let reported = again
-            .note_download_event(DownloadItem {
-                id: taken_id,
-                path: taken.clone(),
-                ..DownloadItem::default()
-            })
-            .path;
-        let prefix = f.source.join(STAGING_PREFIX).to_string_lossy().into_owned();
-        assert!(reported.starts_with(&prefix), "{reported}");
-        assert_eq!(text(&reported), "still mine");
-        assert_eq!(text(&taken), "someone else");
-        std::fs::remove_dir_all(Path::new(&reported).parent().expect("dir")).expect("rm");
-
-        let placed = crash_at(&f, &again, "crash-placed.txt", "landed", "placed");
-        let placed_id = f.last_id();
-        let last = f.mover();
-        let landed = f.at("Downloads/Crash/crash-placed.txt");
-        let committed = last.note_download_event(DownloadItem {
-            id: placed_id,
-            path: placed,
-            ..DownloadItem::default()
+        let after = f.finished(&m, "linked-after.txt", "linked later");
+        let target = f.at("later-link.txt");
+        let res = step_move(&m, &after, "~/Downloads/Linked", "verified", move |st| {
+            fs::hard_link(format!("{st}/linked-after.txt"), &target).unwrap();
         });
-        assert_eq!(committed.path, landed);
-        assert_eq!(text(&landed), "landed");
-        assert_eq!(f.staging_dirs(), 0);
+        assert!(res.reason() == "linked" && text(&after) == "linked later");
+        assert!(!exists(&f.at("Downloads/Linked/linked-after.txt")) && f.staging_dirs() == 0);
+
+        let path = f.finished(&m, "stray.txt", "genuine stray");
+        let res = step_move(&m, &path, "~/Downloads/Strays", "verified", |st| {
+            swap(st, "stray.txt", "kept", "impostor");
+            fs::write(format!("{st}/not-stray.txt"), "blocker").unwrap();
+        });
+        let (stray, st) = (f.at("Downloads/Strays/stray.txt"), staged_of(&res));
+        assert!(res.reason() == "changed" && text(&stray) == "impostor");
+        assert!(matches!(&res, MoveResult::Failed { stray_path: Some(p), .. } if p == &stray));
+        assert_eq!(text(&format!("{st}/kept")), "genuine stray");
+        let v = res.to_value();
+        let (ok, sp, tp) = (&v["ok"], &v["strayPath"], &v["stagedPath"]);
+        assert!(*ok == json!(false) && *sp == json!(stray) && *tp == json!(st));
+
+        let path = f.finished(&m, "renamed.txt", "genuine");
+        let renamed = f.source.join("renamed-staging");
+        let (src, target) = (f.source.clone(), renamed.clone());
+        let res = step_move(&m, &path, bills, "claimed", move |st| {
+            tamper_and_block(st, &src, "renamed.txt", b"!", "blocker");
+            fs::rename(st, &target).unwrap();
+        });
+        let expected = renamed.join("renamed.txt").to_string_lossy().into_owned();
+        assert!(staged_of(&res) == expected && text(&expected) == "genuine!");
+        assert_eq!(f.replay(&m, &f.last_id(), &path), expected);
     }
 
     #[test]
-    fn a_crash_right_after_the_final_rename_still_finds_the_moved_file() {
+    fn journal_recovery_rejects_tampered_linked_and_odd_entries() {
+        let cf = &[("folder", "~/Downloads/Crash")];
         let f = Fixture::new();
-        let mover = Arc::new(f.mover());
-        let earlier = f.make("Downloads/Crash/renamed.txt", "landed twice");
-        let moving = crash_at(&f, &mover, "renamed.txt", "landed twice", "renamed");
-        let id = f.last_id();
-        let landed = f.at("Downloads/Crash/renamed (1).txt");
-        assert_eq!(text(&landed), "landed twice");
-        assert!(!exists(&moving));
-        mover.remember_move("older", "/elsewhere/renamed.txt", &earlier);
-        let (restarted, journal) = DownloadMover::open(f.home.clone(), Some(f.store.clone()));
-        let relocated = restarted.recover(journal);
-        assert_eq!(relocated, vec![(id.clone(), landed.clone())]);
-        let reported = restarted.note_download_event(DownloadItem {
-            id,
-            path: moving,
-            ..DownloadItem::default()
-        });
-        assert_eq!(reported.path, landed);
-        assert_eq!(f.staging_dirs(), 0);
-        assert!(f.journal_empty());
-    }
+        let st = make_staging(&f.source, "0000000000000001", "a.txt", "tampered");
+        f.write_journal(("j1", "src/a.txt", "a.txt", "original"), &st, cf);
+        let (m, src) = (f.mover(), f.at("src/a.txt"));
+        assert!(!exists(&src) && f.replay(&m, "j1", &src) == src && f.journal_empty());
 
-    #[test]
-    fn recovery_never_follows_a_source_folder_swapped_for_a_link() {
-        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let out = f.home.join("outside");
+        link_dir(&out, &f.home.join("Downloads/Link"));
+        fs::write(out.join("p.txt"), "landed").unwrap();
+        fs::create_dir_all(&f.source).unwrap();
+        let st2 = f.source.join(format!("{STAGING_PREFIX}0000000000000002"));
+        let pdst = f.at("Downloads/Link/p.txt");
+        let extra = [("folder", "~/Downloads/Link"), ("placed", &pdst)];
+        f.write_journal(("j2", "src/p.txt", "p.txt", "landed"), &st2, &extra);
+        let psrc = f.at("src/p.txt");
+        assert_eq!(f.replay(&f.mover(), "j2", &psrc), psrc);
+
+        let odd = f.home.join(format!("elsewhere/{STAGING_PREFIX}3"));
+        fs::create_dir_all(&odd).unwrap();
+        f.write_journal(("j3", "src/q.txt", "other.txt", "x"), &odd, &[]);
+        let _m = f.mover();
+        let (q, o) = (f.at("src/q.txt"), f.at("src/other.txt"));
+        assert!(!exists(&q) && !exists(&o) && f.journal_empty());
+
         let f = Fixture::new();
         let real = f.home.join("real");
-        let staging = real.join(format!("{STAGING_PREFIX}00000000000000aa"));
-        std::fs::create_dir_all(&staging).expect("staging");
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).expect("mode");
-        std::fs::write(staging.join("s.txt"), "original").expect("staged");
-        std::os::unix::fs::symlink(&real, &f.source).expect("swapped for a link");
-        let journaled = f.source.join(format!("{STAGING_PREFIX}00000000000000aa"));
-        journal_with(
-            &f,
-            "j9",
-            json!({
-                "source": f.source.join("s.txt").to_string_lossy(),
-                "staging": journaled.to_string_lossy(),
-                "name": "s.txt",
-                "sha256": hex_sha(b"original"),
-                "size": 8,
-                "folder": "~/Downloads/Crash",
-            }),
-        );
-        let _mover = f.mover();
+        let st = make_staging(&real, "00000000000000aa", "s.txt", "original");
+        symlink(&real, &f.source).unwrap();
+        let jst = f.source.join(format!("{STAGING_PREFIX}00000000000000aa"));
+        f.write_journal(("j9", "src/s.txt", "s.txt", "original"), &jst, cf);
+        let _m = f.mover();
         assert!(!exists(&real.join("s.txt").to_string_lossy()));
-        assert_eq!(text(&staging.join("s.txt").to_string_lossy()), "original");
-        assert!(f.journal_empty());
+        assert!(text(&st.join("s.txt").to_string_lossy()) == "original" && f.journal_empty());
     }
 
     #[test]
-    fn recovery_reports_where_each_interrupted_download_now_is() {
-        let f = Fixture::new();
-        let mover = Arc::new(f.mover());
-        let freed = crash_at(&f, &mover, "back.txt", "put back", "claimed");
-        let placed = crash_at(&f, &mover, "kept.txt", "landed", "placed");
-        let placed_id = f.last_id();
-        let (restarted, journal) = DownloadMover::open(f.home.clone(), Some(f.store.clone()));
-        let relocated = restarted.recover(journal);
-        assert_eq!(
-            relocated,
-            vec![(placed_id, f.at("Downloads/Crash/kept.txt"))],
-            "a download put back where it was needs no change"
-        );
-        assert_eq!(text(&freed), "put back");
-        assert!(!exists(&placed));
-    }
+    fn crash_recovery_and_nonblocking_event_noting() {
+        let (f, m) = Fixture::start_arc();
+        let freed = f.crash(&m, "crash-free.txt", "put back", "claimed");
+        let restarted = Arc::new(f.mover());
+        assert!(text(&freed) == "put back" && f.staging_dirs() == 0 && f.journal_empty());
 
-    #[test]
-    fn noting_events_never_waits_for_a_move_in_progress() {
-        let f = Fixture::new();
-        let mover = Arc::new(f.mover());
-        let body = vec![7u8; 8 << 20];
-        let path = f.source.join("large.bin");
-        std::fs::create_dir_all(&f.source).expect("src");
-        std::fs::write(&path, &body).expect("write");
-        let path = path.to_string_lossy().into_owned();
-        mover.note_download_event(DownloadItem {
-            id: "large".into(),
-            path: path.clone(),
-            state: "finished".into(),
-            sha256: Some(hex_sha(&body)),
-            received: body.len() as f64,
-            ..DownloadItem::default()
-        });
-        let (claimed, wait_claimed) = mpsc::channel::<()>();
-        let (proceed, wait_proceed) = mpsc::channel::<()>();
-        let (claimed, wait_proceed) = (Mutex::new(claimed), Mutex::new(wait_proceed));
-        mover.set_step_hook(hook(move |step, _| {
-            if step == "claimed" {
-                let _ = claimed.lock().send(());
-                let _ = wait_proceed.lock().recv_timeout(Duration::from_secs(30));
-            }
-        }));
-        let worker = mover.clone();
-        let handle = std::thread::spawn(move || worker.move_download(&path, "~/Downloads/Large"));
-        wait_claimed
-            .recv_timeout(Duration::from_secs(30))
-            .expect("claimed");
-        let start = Instant::now();
-        mover.note_download_event(DownloadItem {
-            id: "meanwhile".into(),
-            path: "/elsewhere".into(),
-            state: "downloading".into(),
-            ..DownloadItem::default()
-        });
-        let waited = start.elapsed();
-        proceed.send(()).expect("proceed");
-        let result = handle.join().expect("join");
-        mover.set_step_hook(None);
-        assert!(waited < Duration::from_millis(50), "{waited:?}");
-        assert_eq!(result.reason(), "ok");
-    }
+        let taken = f.crash(&restarted, "crash-taken.txt", "still mine", "claimed");
+        let tid = f.last_id();
+        f.make("src/crash-taken.txt", "someone else");
+        let again = Arc::new(f.mover());
+        let rep = f.replay(&again, &tid, &taken);
+        let pfx = f.source.join(STAGING_PREFIX).to_string_lossy().into_owned();
+        assert!(rep.starts_with(&pfx) && text(&rep) == "still mine");
+        assert_eq!(text(&taken), "someone else");
+        fs::remove_dir_all(Path::new(&rep).parent().unwrap()).unwrap();
 
-    #[test]
-    fn safe_file_names_drop_controls_and_fit_the_limit() {
-        assert_eq!(safe_file_name(".hidden"), "hidden");
-        assert_eq!(safe_file_name("a/b:c.txt"), "a_b_c.txt");
-        assert_eq!(safe_file_name("in\u{202E}gnp.exe"), "ingnp.exe");
-        assert_eq!(safe_file_name("tab\there\n.txt"), "tabhere.txt");
-        assert_eq!(safe_file_name(" .. "), "download");
-        let long = format!("{}.pdf", "é".repeat(400));
-        let cut = safe_file_name(&long);
-        assert!(cut.len() <= 255);
-        assert!(cut.ends_with(".pdf"));
-        assert_eq!(name_with_suffix("site.tar.gz", " (1)"), "site (1).tar.gz");
-    }
+        let placed = f.crash(&again, "crash-placed.txt", "landed", "placed");
+        let landed = f.at("Downloads/Crash/crash-placed.txt");
+        assert!(f.replay(&f.mover(), &f.last_id(), &placed) == landed && text(&landed) == "landed");
+        assert_eq!(f.staging_dirs(), 0);
 
-    #[test]
-    fn a_move_made_elsewhere_is_followed_by_later_moves() {
-        let f = Fixture::new();
-        let mover = f.mover();
-        let from = f.make("src/armed.bin", "armed bytes");
-        let mut event = f.event(&from, "armed bytes");
-        event.id = "armed".into();
-        mover.note_download_event(event);
-        let placed = f.at("elsewhere/armed.bin");
-        std::fs::create_dir_all(f.home.join("elsewhere")).expect("dir");
-        std::fs::rename(&from, &placed).expect("rename");
-        mover.remember_move("armed", &from, &placed);
-        let moved = mover.move_download(&placed, "~/Downloads/Sorted");
-        assert_eq!(moved.reason(), "ok");
-        let replayed = mover.note_download_event(DownloadItem {
-            id: "armed".into(),
-            path: from,
-            state: "finished".into(),
-            ..DownloadItem::default()
-        });
-        assert_eq!(Some(replayed.path.as_str()), moved.landed());
-        assert_eq!(replayed.filename, "armed.bin");
+        let (f, m) = Fixture::start_arc();
+        let earlier = f.make("Downloads/Crash/renamed.txt", "landed twice");
+        let moving = f.crash(&m, "renamed.txt", "landed twice", "renamed");
+        let (id, landed) = (f.last_id(), f.at("Downloads/Crash/renamed (1).txt"));
+        assert!(text(&landed) == "landed twice" && !exists(&moving));
+        m.remember_move("older", "/elsewhere/renamed.txt", &earlier);
+        let (r, rel) = f.open_recover();
+        assert_eq!(rel, vec![(id.clone(), landed.clone())]);
+        assert!(f.replay(&r, &id, &moving) == landed && f.staging_dirs() == 0 && f.journal_empty());
+
+        let (f, m) = Fixture::start_arc();
+        let freed = f.crash(&m, "back.txt", "put back", "claimed");
+        let placed = f.crash(&m, "kept.txt", "landed", "placed");
+        let (_, rel) = f.open_recover();
+        assert_eq!(rel, vec![(f.last_id(), f.at("Downloads/Crash/kept.txt"))]);
+        assert!(text(&freed) == "put back" && !exists(&placed));
+
+        let (f, m) = Fixture::start_arc();
+        let body = "\x07".repeat(8 << 20);
+        let path = f.finished_with(&m, "large.bin", &body, |e| e.id = "large".into());
+        let (go, handle) = pause_at(&m, &path, "~/Downloads/Large", "claimed");
+        let t0 = Instant::now();
+        f.note(&m, "meanwhile", "/elsewhere", "downloading");
+        let waited = t0.elapsed();
+        go.send(()).unwrap();
+        let res = handle.join().unwrap();
+        m.set_step_hook(None);
+        let limit = Duration::from_millis(50);
+        assert!(waited < limit && res.reason() == "ok", "{waited:?}");
     }
 }

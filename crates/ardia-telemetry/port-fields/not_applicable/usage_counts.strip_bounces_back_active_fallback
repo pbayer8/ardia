@@ -1,1 +1,0 @@
-Marks a transaction where ArdiaTabStrip.mm fell back to Chromium's active tab after its own pick vanished (packages/ardiacore/ios/ArdiaTabStrip.mm:145). The GPUI bridge sends no tab strip transactions, only tabActivated (crates/ardia-engine/src/macos/bridge.mm:1168).

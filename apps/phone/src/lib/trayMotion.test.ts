@@ -5,6 +5,9 @@ import {
   keyboardIsUp,
   keyboardProgress,
   liveLift,
+  TRAY_ARRIVAL,
+  trayArrivalOrigin,
+  trayArrivalPose,
   TRAY_DRAG,
   trayDismissDistance,
   trayDragDismisses,
@@ -96,4 +99,39 @@ test("the tray's release speed follows the finger downward and slows with the ru
   assert.equal(trayVelocity(50, 900), 900);
   assert.equal(trayVelocity(0, -300), -300);
   close(trayVelocity(-TRAY_DRAG.upwardLimit, -400), -100);
+});
+
+test("the Android tray opens like the iPhone Search stage: it rises from 36pt below and scales up from 94% while it fades in", () => {
+  assert.deepEqual(trayArrivalPose(0, false), { opacity: 0, rise: TRAY_ARRIVAL.rise, scale: TRAY_ARRIVAL.scale });
+  assert.equal(TRAY_ARRIVAL.rise, 36);
+  assert.equal(TRAY_ARRIVAL.scale, 0.94);
+  assert.deepEqual(trayArrivalPose(1, false), { opacity: 1, rise: 0, scale: 1 });
+  const half = trayArrivalPose(0.5, false);
+  assert.equal(half.rise, TRAY_ARRIVAL.rise / 2);
+  assert.equal(half.scale, (1 + TRAY_ARRIVAL.scale) / 2);
+});
+
+test("the tray's arrival spring may pass rest a little, but its fade never goes past fully shown", () => {
+  const overshoot = trayArrivalPose(1.02, false);
+  assert.equal(overshoot.opacity, 1);
+  assert.ok(overshoot.rise < 0);
+});
+
+test("with Reduce Motion the tray arrives in place: it only fades, with no rise and no scale", () => {
+  for (const arrival of [0, 0.3, 1]) {
+    const pose = trayArrivalPose(arrival, true);
+    assert.equal(pose.rise, 0);
+    assert.equal(pose.scale, 1);
+    assert.equal(pose.opacity, arrival);
+  }
+});
+
+test("the tray's arrival scale is anchored at its bottom edge like the iPhone stage, so the panel grows upward and its bottom never lifts off its resting line", () => {
+  const trayHeight = 420;
+  const [x, y] = trayArrivalOrigin(trayHeight);
+  assert.equal(x, "50%");
+  assert.equal(y, trayHeight);
+  const { scale } = trayArrivalPose(0, false);
+  const bottomShift = (trayHeight - y) * (1 - scale);
+  assert.equal(bottomShift, 0);
 });

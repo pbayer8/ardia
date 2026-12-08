@@ -1,1 +1,0 @@
-Profile sync passes that left a profile's synced history, bookmarks, extensions or passwords waiting because that profile isn't open in the engine yet (counted once per waiting profile pass)

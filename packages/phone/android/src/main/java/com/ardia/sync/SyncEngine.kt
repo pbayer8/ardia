@@ -74,6 +74,8 @@ interface RunningSync {
 
     fun send(url: String, title: String, to: String, profileSyncId: String, key: String)
 
+    fun sendState(key: String): String? = null
+
     fun acknowledge(tabs: List<ReceivedTab>)
 
     fun acknowledgeRemovals(removals: List<HistoryRemoval>)
@@ -239,6 +241,14 @@ class SyncEngine(
         checkLive()
         load()
         mutate("companionSend", syncJson.encodeToString(SendInput(profileSyncId, key.lowercase(), url, title, to, now().toDouble())))
+    }
+
+    @Synchronized
+    override fun sendState(key: String): String? {
+        checkLive()
+        load()
+        val json = script.call(SharedScript.SYNC, "companionSendPublished", listOf(syncJson.encodeToString(SendStatusInput(key.lowercase()))))
+        return runCatching { syncJson.decodeFromString<SendPublished>(json).state }.getOrNull()
     }
 
     @Synchronized
@@ -433,6 +443,12 @@ private data class CycleOutput(
 
 @Serializable
 private data class SendInput(val profile: String, val key: String, val u: String, val t: String, val to: String, val at: Double)
+
+@Serializable
+private data class SendStatusInput(val key: String)
+
+@Serializable
+private data class SendPublished(val published: Boolean = false, val state: String = "queued")
 
 @Serializable
 private data class AckInput(val items: List<Item>) {

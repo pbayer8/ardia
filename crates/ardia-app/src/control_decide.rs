@@ -403,40 +403,6 @@ fn cancel_where(test: impl Fn(&Pending) -> bool) {
 
 pub fn cancel(id: &str) {
     finish(id, None, true);
-    let held = PLUGIN_CALLS.with(|held| held.remove(id));
-    if let Some(held) = held {
-        held.run(|(service, calls)| {
-            if let Some(service) = service.upgrade() {
-                for call in calls {
-                    service.cancel_call(&call);
-                }
-            }
-        });
-    }
-}
-
-type DecisionCalls = (std::sync::Weak<crate::plugins::PluginService>, Vec<String>);
-
-static PLUGIN_CALLS: PerScope<HashMap<String, crate::counted::Counted<DecisionCalls>>> =
-    PerScope::new();
-
-pub fn hold_plugin_calls(
-    decision: &str,
-    service: std::sync::Weak<crate::plugins::PluginService>,
-    calls: Vec<String>,
-) {
-    if !calls.is_empty() {
-        PLUGIN_CALLS.with(|held| {
-            held.insert(
-                decision.to_owned(),
-                crate::counted::Counted::new((service, calls)),
-            )
-        });
-    }
-}
-
-fn release_plugin_calls(decision: &str) {
-    PLUGIN_CALLS.with(|held| held.remove(decision));
 }
 
 pub fn cancel_all() {
@@ -1093,16 +1059,15 @@ impl AppCoordinator {
             "profile": ask.profile.as_ref().map(ProfileId::as_str),
         });
         let hook = match found {
-            None => return self.opening_by_plugins(data, url, key, then),
+            None | Some(Found::Verdict(None)) => return then(self, None),
             Some(Found::Verdict(Some(verdict))) => {
                 ardia_telemetry::counts::count("cli_decide_rules_applied");
                 return then(self, Some(verdict));
             }
-            Some(Found::Verdict(None)) => return self.opening_by_plugins(data, url, key, then),
             Some(Found::Program(hook)) => hook,
         };
-        let Some(asked) = request(&hook, "tab.opening", program_data(&hook, data.clone())) else {
-            return self.opening_by_plugins(data, url, key, then);
+        let Some(asked) = request(&hook, "tab.opening", program_data(&hook, data)) else {
+            return then(self, None);
         };
         if let Some(key) = &key {
             hold_opening(key, Some(&asked.id));
@@ -1122,10 +1087,7 @@ impl AppCoordinator {
             let verdict = answer
                 .filter(|a| !a.is_null())
                 .and_then(|a| opening_answer(&a, &url));
-            match verdict {
-                Some(verdict) => then(&me, Some(verdict)),
-                None => me.opening_by_plugins(data, url, key, then),
-            }
+            then(&me, verdict);
         });
     }
 
@@ -1147,15 +1109,13 @@ impl AppCoordinator {
         );
         let shown = link_data(&url, &source);
         let hook = match found {
-            None | Some(Found::Verdict(None)) => {
-                return self.link_by_plugins(shown, &url, &source, then);
-            }
+            None | Some(Found::Verdict(None)) => return then(self, None),
             Some(Found::Verdict(verdict)) => return then(self, verdict),
             Some(Found::Program(hook)) => hook,
         };
-        let data = program_data(&hook, shown.clone());
+        let data = program_data(&hook, shown);
         let Some(asked) = request(&hook, "link.opening", data) else {
-            return self.link_by_plugins(shown, &url, &source, then);
+            return then(self, None);
         };
         let me = self.weak();
         self.spawn(async move {
@@ -1167,10 +1127,7 @@ impl AppCoordinator {
             let verdict = answer
                 .filter(|a| !a.is_null())
                 .and_then(|a| link_answer(&state, &a));
-            match verdict {
-                Some(verdict) => then(&me, Some(verdict)),
-                None => me.link_by_plugins(shown, &url, &source, then),
-            }
+            then(&me, verdict);
         });
     }
 
@@ -1209,13 +1166,11 @@ impl AppCoordinator {
             Some(Found::Verdict(Some(PermissionVerdict::Deny))) => {
                 return then(self, PermissionVerdict::Deny);
             }
-            None | Some(Found::Verdict(_)) => {
-                return self.permission_by_plugins(data, request_id.to_owned(), then);
-            }
+            None | Some(Found::Verdict(_)) => return then(self, PermissionVerdict::Ask),
             Some(Found::Program(hook)) => hook,
         };
-        let Some(asked) = request(&hook, "permission.requested", data.clone()) else {
-            return self.permission_by_plugins(data, request_id.to_owned(), then);
+        let Some(asked) = request(&hook, "permission.requested", data) else {
+            return then(self, PermissionVerdict::Ask);
         };
         PERMISSIONS.with(|held| held.insert(request_id.to_owned(), asked.id.clone()));
         let id = asked.id.clone();
@@ -1232,131 +1187,9 @@ impl AppCoordinator {
             let verdict = answer
                 .filter(|a| !a.is_null())
                 .map_or(PermissionVerdict::Ask, |a| permission_answer(&a));
-            match verdict {
-                PermissionVerdict::Deny => then(&me, verdict),
-                PermissionVerdict::Ask => me.permission_by_plugins(data, request_id, then),
-            }
+            then(&me, verdict);
         });
     }
-
-    fn opening_by_plugins(
-        &self,
-        data: Value,
-        url: String,
-        key: Option<TabId>,
-        then: impl FnOnce(&AppCoordinator, Option<Opening>) + 'static,
-    ) {
-        let state = self.store().snapshot();
-        let from_tab = data["tabId"]
-            .as_str()
-            .filter(|tab| state.tab(tab).is_some());
-        if from_tab.is_some_and(|tab| !eligible_tab(&state, tab))
-            || !self.plugins_decide("tab.opening")
-        {
-            return then(self, None);
-        }
-        let held = key.as_ref().map(|key| {
-            let id = plugin_decision_id();
-            hold_opening(key, Some(&id));
-            id
-        });
-        let decision = held.clone();
-        self.ask_plugins_then(
-            "tab.opening",
-            decision.as_deref(),
-            data,
-            move |_, verdict| opening_answer(verdict, &url),
-            move |me, verdict| {
-                if let Some(id) = &held {
-                    release_plugin_calls(id);
-                }
-                if let (Some(key), Some(id)) = (&key, &held)
-                    && !opening_still_held(key, id)
-                {
-                    return;
-                }
-                then(me, verdict);
-            },
-        );
-    }
-
-    fn link_by_plugins(
-        &self,
-        data: Value,
-        url: &str,
-        source: &LinkSource,
-        then: impl FnOnce(&AppCoordinator, Option<LinkVerdict>) + 'static,
-    ) {
-        let routed = self.store().snapshot().route_link(url, source).by;
-        if matches!(routed, Some(ardia_state::air_traffic::RoutedBy::Fallback)) {
-            return then(self, None);
-        }
-        self.ask_plugins_then(
-            "link.opening",
-            None,
-            data,
-            |me, verdict| plugin_link_answer(&me.store().snapshot(), verdict),
-            then,
-        );
-    }
-
-    fn permission_by_plugins(
-        &self,
-        data: Value,
-        request_id: String,
-        then: impl FnOnce(&AppCoordinator, PermissionVerdict) + 'static,
-    ) {
-        if !self.plugins_decide("permission.requested") {
-            return then(self, PermissionVerdict::Ask);
-        }
-        let id = plugin_decision_id();
-        PERMISSIONS.with(|held| held.insert(request_id.clone(), id.clone()));
-        let decision = id.clone();
-        self.ask_plugins_then(
-            "permission.requested",
-            Some(&decision),
-            data,
-            |_, verdict| {
-                (verdict.get("permission").and_then(Value::as_str) == Some("deny"))
-                    .then_some(PermissionVerdict::Deny)
-            },
-            move |me, verdict| {
-                release_plugin_calls(&id);
-                if !permission_still_asked(&request_id, &id) {
-                    return;
-                }
-                then(me, verdict.unwrap_or(PermissionVerdict::Ask));
-            },
-        );
-    }
-}
-
-fn plugin_decision_id() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    format!(
-        "plugin-{}",
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
-}
-
-pub fn plugin_link_answer(state: &BrowserState, answer: &Value) -> Option<LinkVerdict> {
-    let fields = answer.as_object()?;
-    if fields.get("drop") == Some(&Value::Bool(true)) {
-        return Some(LinkVerdict::Drop);
-    }
-    let profile = match fields.get("profile") {
-        None => None,
-        Some(given) => Some(profile_named(state, given.as_str()?)?),
-    };
-    let open = match fields.get("open") {
-        None => None,
-        Some(given) => Some(open_named(given.as_str()?)?),
-    };
-    (profile.is_some() || open.is_some()).then_some(LinkVerdict::Route {
-        profile,
-        open,
-        window: None,
-    })
 }
 
 const MAX_HOOK_PROVIDER_ROWS: usize = 8;

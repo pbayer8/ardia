@@ -1,4 +1,3 @@
-import ArdiaPasswords
 import ArdiaDesign
 import Foundation
 
@@ -16,7 +15,6 @@ enum UsageConsent {
       defaults.set(sharing, forKey: sharingKey)
       defaults.set(defaults.integer(forKey: generationKey) + 1, forKey: generationKey)
       if sharing { defaults.set(Date().timeIntervalSince1970 * 1000, forKey: sinceKey) }
-      AutoFillCounts.shared?.setWindow(sharing ? defaults.integer(forKey: generationKey) : nil)
       if !sharing {
         PendingCounts.clearLocked()
         PhoneExits.clearLocked()
@@ -48,6 +46,11 @@ enum PendingCounts {
   static let pageBlanksRecovered = "page_blanks_recovered"
   static let launchLooksStale = "launch_looks_stale"
   static let pageSwipesOverlapped = "page_swipes_overlapped"
+  static let autofillFillsSuggestion = "autofill_fills_suggestion"
+  static let autofillFillsList = "autofill_fills_list"
+  static let autofillAuthCancelled = "autofill_auth_cancelled"
+  static let autofillAuthFailed = "autofill_auth_failed"
+  static let passwordsOpenFailed = "passwords_open_failed"
   static let passwordsSaveOffered = "passwords_save_offered"
   static let passwordsSaved = "passwords_saved"
   static let passwordsUpdated = "passwords_updated"
@@ -67,17 +70,6 @@ enum PendingCounts {
     UsageConsent.lock.withLock {
       guard LiquidGlassRules.countsIn(sampledWindow: sampledWindow, currentWindow: UsageConsent.windowLocked()) else { return }
       defaults.set(defaults.integer(forKey: field) + 1, forKey: field)
-    }
-  }
-
-  static func takeAutoFill() {
-    UsageConsent.lock.withLock {
-      let window = UsageConsent.windowLocked()
-      guard let counts = AutoFillCounts.shared else { return }
-      counts.setWindow(window)
-      for (field, count) in counts.take(window: window) where count > 0 {
-        defaults.set(defaults.integer(forKey: field.rawValue) + count, forKey: field.rawValue)
-      }
     }
   }
 

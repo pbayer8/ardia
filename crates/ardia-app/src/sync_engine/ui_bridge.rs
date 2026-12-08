@@ -653,6 +653,18 @@ pub fn shutdown_by(
     coordinator: &AppCoordinator,
     deadline: std::time::Instant,
 ) -> ardia_state::settled::Settled {
+    shutdown_saving_choices_by(
+        coordinator,
+        leaving_time_to_save_choices(deadline),
+        deadline,
+    )
+}
+
+pub fn shutdown_saving_choices_by(
+    coordinator: &AppCoordinator,
+    choices_by: std::time::Instant,
+    deadline: std::time::Instant,
+) -> ardia_state::settled::Settled {
     use ardia_state::settled::Settled;
     let (cold_start, drain_save) = {
         let mut bridge = coordinator.bridge.lock();
@@ -665,12 +677,8 @@ pub fn shutdown_by(
     if let Some(engine) = running(coordinator) {
         engine.host().stop_waiting_for_main();
     }
-    let built_in_time = cold_start_finished_by(
-        cold_start.as_deref(),
-        leaving_time_to_save_choices(deadline),
-        false,
-    )
-    .finished;
+    let built_in_time =
+        cold_start_finished_by(cold_start.as_deref(), choices_by.min(deadline), false).finished;
     let (mut choices_saved, unretried_error) = {
         let _serial = drain_save.lock();
         let held = take_choices(coordinator);

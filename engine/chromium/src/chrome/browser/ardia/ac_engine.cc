@@ -252,7 +252,7 @@ Profile* ProfileAt(std::string_view dir) {
   if (!manager || dir.empty()) {
     return nullptr;
   }
-  return manager->GetProfileByPath(base::FilePath(dir));
+  return manager->GetProfileByPath(ardia::PathFromUTF8(dir));
 }
 
 content::WebContents* TabWithId(int id) {
@@ -278,7 +278,8 @@ void Emit(std::string_view topic, Profile* profile, base::DictValue payload) {
     return;
   }
   if (profile) {
-    payload.Set("profile", profile->GetOriginalProfile()->GetPath().value());
+    payload.Set("profile",
+                ardia::PathToUTF8(profile->GetOriginalProfile()->GetPath()));
     if (profile->IsOffTheRecord()) {
       payload.Set("offTheRecord", true);
     }

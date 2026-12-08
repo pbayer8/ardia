@@ -1,0 +1,74 @@
+{
+  "manifest": 3,
+  "id": "kitchen-sink",
+  "name": "Kitchen Sink",
+  "version": "1.0.0",
+  "description": "A reference plugin that uses every Plugins v3 pillar at once: a panel and tab row, a bundled extension on the private bridge, page scripts and styles, live themes and a streaming worker.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "chrome": true,
+    "uiOverrides": true,
+    "tabs": true,
+    "worker": true,
+    "storage": true,
+    "theme": true,
+    "extensions": true,
+    "scripts": ["https://example.com/*", "https://*.example.com/*", "https://github.com/*"]
+  },
+  "contributes": {
+    "docks": [
+      {
+        "id": "kitchen-sink.dock",
+        "title": "Kitchen Sink",
+        "edge": "right",
+        "view": "src/panel.tsx"
+      }
+    ],
+    "slots": [
+      {
+        "slot": "sidebar.tabRow",
+        "mode": "wrap",
+        "view": "src/panel.tsx",
+        "export": "TabRow"
+      }
+    ],
+    "commands": [
+      { "id": "kitchen-sink.theme", "title": "Kitchen Sink: Toggle Theme" },
+      { "id": "kitchen-sink.ping", "title": "Kitchen Sink: Ping Extension" }
+    ],
+    "extensions": [{ "name": "companion", "path": "ext" }],
+    "scripts": [
+      {
+        "id": "inject",
+        "matches": ["https://example.com/*", "https://*.example.com/*"],
+        "js": ["scripts/inject.js"],
+        "runAt": "document_start",
+        "world": "ISOLATED"
+      }
+    ],
+    "styles": [
+      {
+        "id": "page",
+        "matches": ["https://example.com/*", "https://*.example.com/*"],
+        "css": ["styles/page.css"]
+      }
+    ],
+    "themes": [
+      {
+        "id": "sink",
+        "name": "Kitchen Sink",
+        "mode": "any",
+        "tokens": { "accent": "#ff6b35", "radius": 10 },
+        "glass": { "intensity": 0.4, "tint": "#ff6b3520" }
+      },
+      {
+        "id": "github",
+        "name": "Kitchen Sink on GitHub",
+        "mode": "dark",
+        "tokens": { "surface": "#0d1117", "ink": "#e6edf3", "border": "#30363d" },
+        "backdrop": { "grain": 0.2 },
+        "sites": ["github.com"]
+      }
+    ]
+  }
+}

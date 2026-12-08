@@ -1,1 +1,0 @@
-Tab drags that showed the split drop area, or split the page, while the pointer was over the revealed hidden sidebar or the strip between it and the window edge, counted once per drag; expected 0, so any count is a regression

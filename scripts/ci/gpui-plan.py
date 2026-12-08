@@ -53,7 +53,6 @@ def cargo_packages():
         Path(package["manifest_path"]).parent.relative_to(ROOT).as_posix(): package
         for package in metadata["packages"]
         if package["id"] in metadata["workspace_members"]
-        and Path(package["manifest_path"]).relative_to(ROOT).parts[0] == "crates"
     }
 
 
@@ -93,13 +92,19 @@ def plan(packages, paths, full=False):
     macos_attached = full or not paths or any(
         matches(path, FULL) or path.startswith("third_party/gpui/") for path in paths
     )
+    platforms = {
+        "linux": {"gpui_windows", "gpui_macos", "gpui_apple"},
+        "windows": {"gpui_linux", "gpui_macos", "gpui_apple"},
+        "macos": {"gpui_linux", "gpui_windows"},
+    }
     return {
+        **{f"{platform}_crates_csv": ",".join(name for name in names if name not in excluded)
+           for platform, excluded in platforms.items()},
         "crates": names,
-        "crates_csv": ",".join(names),
+        "crates_csv": ",".join(packages[path]["name"] for path in sorted(selected) if path.startswith("crates/")),
         "full": is_full,
         "desktop": desktop,
         "bundle": bundle,
-        "plugin_host": not bundle and any(path.startswith("packages/plugin-broker/") for path in paths),
         "macos_visual": "ardia-ui" in names,
         "macos_attached": macos_attached,
     }

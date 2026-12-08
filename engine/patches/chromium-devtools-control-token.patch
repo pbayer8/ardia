@@ -729,7 +729,16 @@ diff --git a/content/browser/devtools/render_frame_devtools_agent_host.cc b/cont
 index 48c14d1d4ae379280d285c635b5d68f34c4d8193..ec5028e097efce638e72784c3646978e6d6c8d3a 100644
 --- a/content/browser/devtools/render_frame_devtools_agent_host.cc
 +++ b/content/browser/devtools/render_frame_devtools_agent_host.cc
-@@ -548,6 +548,24 @@ void RenderFrameDevToolsAgentHost::ReadyToCommitNavigation(
+@@ -85,6 +85,8 @@
+ #include "third_party/blink/public/mojom/devtools/devtools_agent.mojom.h"
+ #include "third_party/blink/public/public_buildflags.h"
+ 
++#include "ardia/core/ac_content_hooks.h"  // nogncheck
++
+ #if BUILDFLAG(IS_ANDROID)
+ #include "content/browser/renderer_host/compositor_impl_android.h"
+ #include "content/public/browser/render_widget_host_view.h"
+@@ -548,6 +550,24 @@ void RenderFrameDevToolsAgentHost::ReadyToCommitNavigation(
      return;
    }
    NavigationRequest* request = NavigationRequest::From(navigation_handle);
@@ -754,6 +763,32 @@ index 48c14d1d4ae379280d285c635b5d68f34c4d8193..ec5028e097efce638e72784c3646978e
    for (auto* tracing : protocol::TracingHandler::ForAgentHost(this)) {
      tracing->ReadyToCommitNavigation(request);
    }
+@@ -1248,4 +1268,25 @@
+   });
+ }
+ 
++void ArdiaUpdateSubresourceLoaderFactories(WebContents* contents) {
++  if (!contents || contents->IsBeingDestroyed()) {
++    return;
++  }
++  static_cast<WebContentsImpl*>(contents)
++      ->ForEachRenderFrameHostImplIncludingSpeculative(
++          [](RenderFrameHostImpl* frame) {
++            if (frame && frame->IsRenderFrameLive()) {
++              frame->UpdateSubresourceLoaderFactories();
++            }
++          });
++}
++
++bool ArdiaIsCurrentDocument(RenderFrameHost* frame,
++                            const base::UnguessableToken& document) {
++  return frame && frame->IsActive() &&
++         static_cast<RenderFrameHostImpl*>(frame)
++                 ->GetDocumentToken()
++                 .value() == document;
++}
++
+ }  // namespace content
 diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
 index b5e7bcaf53e1835b8a939dbb6113f229de8687a9..2c86419416144e15416bf0aa9a0c57df7de2fbb5 100644
 --- a/content/browser/renderer_host/render_widget_host_impl.cc

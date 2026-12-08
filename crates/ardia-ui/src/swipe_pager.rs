@@ -7,6 +7,7 @@ pub const RELEASE_VELOCITY: f32 = 5.0;
 pub const SETTLE_RESPONSE: f32 = 0.25;
 pub const WHEEL_BURST: Duration = Duration::from_millis(49);
 pub const WHEEL_COOLDOWN: Duration = Duration::from_millis(250);
+pub const WHEEL_QUIET: Duration = Duration::from_millis(150);
 const SAMPLE_WINDOW: Duration = Duration::from_millis(100);
 pub const START_DISTANCE: f32 = 4.0;
 pub const START_DOMINANCE: f32 = 1.5;
@@ -421,10 +422,51 @@ pub struct WheelBurst {
     sum: f32,
     last: Option<Instant>,
     trigger: Option<Instant>,
+    hold_until_quiet: Option<Duration>,
+    held: bool,
 }
 
 impl WheelBurst {
+    pub fn held_until_quiet(quiet: Duration) -> Self {
+        WheelBurst {
+            hold_until_quiet: Some(quiet),
+            ..WheelBurst::default()
+        }
+    }
+
+    fn holding(&mut self, now: Instant) -> bool {
+        let Some(quiet) = self.hold_until_quiet.filter(|_| self.held) else {
+            return false;
+        };
+        let streaming = self
+            .last
+            .is_some_and(|at| now.saturating_duration_since(at) <= quiet);
+        if streaming {
+            self.last = Some(now);
+        } else {
+            self.held = false;
+        }
+        streaming
+    }
+
+    pub fn keep_holding(&mut self, now: Instant) {
+        self.holding(now);
+    }
+
     pub fn read(&mut self, delta: f32, threshold: f32, now: Instant) -> Option<i32> {
+        self.read_toward(delta, threshold, now, |_| true)
+    }
+
+    pub fn read_toward(
+        &mut self,
+        delta: f32,
+        threshold: f32,
+        now: Instant,
+        accept: impl FnOnce(i32) -> bool,
+    ) -> Option<i32> {
+        if self.holding(now) {
+            return None;
+        }
         if self
             .trigger
             .is_some_and(|at| now.saturating_duration_since(at) <= WHEEL_COOLDOWN)
@@ -445,12 +487,25 @@ impl WheelBurst {
         let step = if self.sum > 0.0 { -1 } else { 1 };
         self.sum = 0.0;
         self.trigger = Some(now);
+        if !accept(step) {
+            return None;
+        }
+        self.held = self.hold_until_quiet.is_some();
         Some(step)
     }
 
     pub fn read_line(&mut self, delta: f32, now: Instant) -> Option<i32> {
+        self.read_line_toward(delta, now, |_| true)
+    }
+
+    pub fn read_line_toward(
+        &mut self,
+        delta: f32,
+        now: Instant,
+        accept: impl FnOnce(i32) -> bool,
+    ) -> Option<i32> {
         self.sum = 0.0;
-        self.read(delta, 0.0, now)
+        self.read_toward(delta, 0.0, now, accept)
     }
 
     pub fn cooling(&self, now: Instant) -> bool {

@@ -209,7 +209,7 @@ function SpacePage({ profile, isShown, onMenu, bottom }: { profile: SyncedProfil
     onMenu({ items: pinnedLinkMenu(url, title, profile.syncId, pinnedKey), at });
   };
   return (
-    <FlatList
+    <Animated.FlatList
       data={rows}
       keyExtractor={(row) => row.key}
       initialNumToRender={SPACE_ROWS_FIRST}

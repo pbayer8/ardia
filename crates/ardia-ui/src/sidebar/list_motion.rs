@@ -57,11 +57,13 @@ struct RowPlace {
     pass: u64,
 }
 
+type OriginMark = (f32, f32, u64);
+
 thread_local! {
     static SNAPS: RefCell<HashMap<(String, TabId), RowSnap>> = RefCell::new(HashMap::new());
     static GHOSTS: RefCell<HashMap<String, Vec<Ghost>>> = RefCell::new(HashMap::new());
     static PLACES: RefCell<HashMap<(String, TabId), RowPlace>> = RefCell::new(HashMap::new());
-    static ORIGINS: RefCell<HashMap<(String, String), (f32, u64)>> = RefCell::new(HashMap::new());
+    static ORIGINS: RefCell<HashMap<(String, String), OriginMark>> = RefCell::new(HashMap::new());
     static PASSES: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
     static SECTION_EDGES: RefCell<HashMap<(String, String, SectionEdge), f32>> = RefCell::new(HashMap::new());
     static APPEARS: RefCell<HashMap<(String, TabId), Instant>> = RefCell::new(HashMap::new());
@@ -266,11 +268,12 @@ pub fn origin_probe(window: &str, profile: &str) -> AnyElement {
     let key = (window.to_owned(), profile.to_owned());
     canvas(
         move |bounds, _, _| {
+            let left = f32::from(bounds.origin.x);
             let top = f32::from(bounds.origin.y);
             ORIGINS.with(|o| {
                 let mut o = o.borrow_mut();
-                let entry = o.entry(key.clone()).or_insert((top, 0));
-                *entry = (top, entry.1 + 1);
+                let entry = o.entry(key.clone()).or_insert((left, top, 0));
+                *entry = (left, top, entry.2 + 1);
             });
         },
         |_, _, _, _| {},
@@ -316,7 +319,15 @@ fn origin(window: &str, profile: &str) -> Option<(f32, u64)> {
     ORIGINS.with(|o| {
         o.borrow()
             .get(&(window.to_owned(), profile.to_owned()))
-            .copied()
+            .map(|&(_, top, frame)| (top, frame))
+    })
+}
+
+pub fn origin_point(window: &str, profile: &str) -> Option<(f32, f32)> {
+    ORIGINS.with(|o| {
+        o.borrow()
+            .get(&(window.to_owned(), profile.to_owned()))
+            .map(|&(left, top, _)| (left, top))
     })
 }
 
@@ -509,6 +520,22 @@ pub fn row_top(window: &str, tab: &TabId) -> Option<f32> {
             return None;
         }
         Some(place.top)
+    })
+}
+
+pub fn row_rect(window: &str, tab: &TabId) -> Option<(f32, f32, f32)> {
+    let now_pass = pass(window);
+    PLACES.with(|places| {
+        let places = places.borrow();
+        let place = places.get(&(window.to_owned(), tab.clone()))?;
+        if place.pass == 0 || place.pass + 1 < now_pass {
+            return None;
+        }
+        Some((
+            place.top + offset_of(place).unwrap_or(0.0),
+            place.left,
+            place.width,
+        ))
     })
 }
 
@@ -773,6 +800,7 @@ pub fn note_closes(window: &str, closed: &[TabId]) {
     if closed.is_empty() {
         return;
     }
+    crate::sidebar::tab_badge_motion::forget_tabs(window, closed);
     if closed.len() > 1 {
         SNAPS.with(|snaps| {
             let mut snaps = snaps.borrow_mut();
@@ -856,13 +884,15 @@ pub fn ghosts_under(window: &str, anchor: &TabId) -> Option<AnyElement> {
             .child(crate::sidebar::tab_row::frame_pump())
             .children(live.into_iter().map(|ghost| {
                 let snap = ghost.snap;
+                let fade = close_fade(motion_clock::since(ghost.since));
                 div()
                     .absolute()
                     .top(Pixels::from(ghost.top - top))
                     .left(Pixels::from(ghost.left - left))
                     .w(Pixels::from(ghost.width))
                     .h(px(row_height))
-                    .opacity(close_fade(motion_clock::since(ghost.since)))
+                    .opacity(fade)
+                    .scale(0.96 + 0.04 * fade)
                     .rounded(px(sidebar::row_radius(row_height)))
                     .when(snap.hovered, |d| d.bg(snap.hover))
                     .pl(px(sidebar::ROW_CONTENT_LEFT + snap.indent))

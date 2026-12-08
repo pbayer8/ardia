@@ -10,6 +10,9 @@ pub struct Menu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Whether this menu is the application's Window menu on macOS
+    pub is_windows_menu: bool,
 }
 
 impl Menu {
@@ -19,6 +22,7 @@ impl Menu {
             name: name.into(),
             items: vec![],
             disabled: false,
+            is_windows_menu: false,
         }
     }
 
@@ -40,6 +44,7 @@ impl Menu {
             name: self.name.to_string().into(),
             items: self.items.into_iter().map(|item| item.owned()).collect(),
             disabled: self.disabled,
+            is_windows_menu: self.is_windows_menu,
         }
     }
 }
@@ -244,6 +249,9 @@ pub struct OwnedMenu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Whether this menu is the application's Window menu on macOS
+    pub is_windows_menu: bool,
 }
 
 /// The different kinds of items that can be in a menu
@@ -332,9 +340,9 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
     platform.on_will_open_app_menu(Box::new({
         let cx = cx.to_async();
         move || {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
-            }
+            crate::app::update_app_when_unborrowed(&cx.app, |cx| {
+                cx.update(|cx| cx.clear_pending_keystrokes())
+            });
         }
     }));
 
@@ -343,7 +351,11 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
         move |action| {
             cx.app
                 .upgrade()
-                .map(|app| app.borrow_mut().update(|cx| cx.is_action_available(action)))
+                .and_then(|app| {
+                    app.try_borrow_mut()
+                        .ok()
+                        .map(|mut app| app.update(|cx| cx.is_action_available(action)))
+                })
                 .unwrap_or(false)
         }
     }));
@@ -351,9 +363,10 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
     platform.on_app_menu_action(Box::new({
         let cx = cx.to_async();
         move |action| {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.dispatch_action(action));
-            }
+            let action = action.boxed_clone();
+            crate::app::update_app_when_unborrowed(&cx.app, move |cx| {
+                cx.update(|cx| cx.dispatch_action(action.as_ref()))
+            });
         }
     }));
 }
@@ -412,6 +425,7 @@ mod tests {
             name: "Submenu".into(),
             items: vec![],
             disabled: true,
+            is_windows_menu: false,
         });
         assert_eq!(
             match &submenu {

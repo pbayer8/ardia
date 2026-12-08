@@ -18,6 +18,10 @@ pub struct PopUpChoice {
 
 impl PopUpChoice {
     pub fn new(title: impl Into<SharedString>, checked: bool, msgs: Vec<Msg>) -> Self {
+        Self::raw(crate::i18n::shared(title.into()), checked, msgs)
+    }
+
+    pub fn raw(title: impl Into<SharedString>, checked: bool, msgs: Vec<Msg>) -> Self {
         PopUpChoice {
             value: None,
             title: title.into(),
@@ -220,5 +224,15 @@ mod tests {
             PopUpChoice::new("B", false, Vec::new()),
         ];
         assert_eq!(menu_ids(&partial), ["0", "1"]);
+    }
+
+    #[test]
+    fn raw_choices_preserve_user_written_names_in_chinese() {
+        crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            let app_label = PopUpChoice::new("General", false, Vec::new());
+            let user_name = PopUpChoice::raw("General", false, Vec::new());
+            assert_eq!(app_label.title.as_ref(), "通用");
+            assert_eq!(user_name.title.as_ref(), "General");
+        });
     }
 }

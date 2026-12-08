@@ -1,0 +1,418 @@
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -4746,4 +4746,57 @@ void RenderWidgetHostImpl::CompositorMetricRecorder::TryToRecordMetrics() {
+   }
+ }
+ 
++void RenderWidgetHost::CaptureArdiaPageSnapshot(
++    int32_t excluded_script_id,
++    uint32_t max_frames,
++    uint32_t max_dom_nodes,
++    uint32_t max_ax_nodes,
++    const std::vector<std::string>& allowed_frame_tokens,
++    ArdiaPageSnapshotCallback callback) {
++  std::move(callback).Run(blink::mojom::ArdiaPageSnapshotPtr());
++}
++
++void RenderWidgetHost::RunArdiaHitProbe(double x,
++                                        double y,
++                                        int32_t target_backend_node_id,
++                                        bool has_target,
++                                        int32_t excluded_script_id,
++                                        ArdiaHitProbeCallback callback) {
++  std::move(callback).Run(blink::mojom::ArdiaHitProbeResultPtr());
++}
++
++void RenderWidgetHostImpl::CaptureArdiaPageSnapshot(
++    int32_t excluded_script_id,
++    uint32_t max_frames,
++    uint32_t max_dom_nodes,
++    uint32_t max_ax_nodes,
++    const std::vector<std::string>& allowed_frame_tokens,
++    ArdiaPageSnapshotCallback callback) {
++  if (!blink_widget_) {
++    std::move(callback).Run(blink::mojom::ArdiaPageSnapshotPtr());
++    return;
++  }
++  blink_widget_->CaptureArdiaPageSnapshot(
++      excluded_script_id, max_frames, max_dom_nodes, max_ax_nodes,
++      allowed_frame_tokens,
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          std::move(callback), blink::mojom::ArdiaPageSnapshotPtr()));
++}
++
++void RenderWidgetHostImpl::RunArdiaHitProbe(double x,
++                                            double y,
++                                            int32_t target_backend_node_id,
++                                            bool has_target,
++                                            int32_t excluded_script_id,
++                                            ArdiaHitProbeCallback callback) {
++  if (!blink_widget_) {
++    std::move(callback).Run(blink::mojom::ArdiaHitProbeResultPtr());
++    return;
++  }
++  blink_widget_->RunArdiaHitProbe(
++      x, y, target_backend_node_id, has_target, excluded_script_id,
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          std::move(callback), blink::mojom::ArdiaHitProbeResultPtr()));
++}
++
+ }  // namespace content
+--- a/content/browser/renderer_host/render_widget_host_impl.h
++++ b/content/browser/renderer_host/render_widget_host_impl.h
+@@ -361,6 +361,19 @@ class CONTENT_EXPORT RenderWidgetHostImpl
+   // RenderProcessHostObserver implementation.
+   void RenderProcessExited(RenderProcessHost* host,
+                            const ChildProcessTerminationInfo& info) override;
++  void CaptureArdiaPageSnapshot(
++      int32_t excluded_script_id,
++      uint32_t max_frames,
++      uint32_t max_dom_nodes,
++      uint32_t max_ax_nodes,
++      const std::vector<std::string>& allowed_frame_tokens,
++      ArdiaPageSnapshotCallback callback) override;
++  void RunArdiaHitProbe(double x,
++                        double y,
++                        int32_t target_backend_node_id,
++                        bool has_target,
++                        int32_t excluded_script_id,
++                        ArdiaHitProbeCallback callback) override;
+ 
+   // blink::mojom::WidgetHost implementation.
+   void UpdateTooltipUnderCursor(
+--- a/content/public/browser/render_widget_host.h
++++ b/content/public/browser/render_widget_host.h
+@@ -22,6 +22,7 @@
+ #include "content/public/common/drop_data.h"
+ #include "third_party/blink/public/common/page/drag_operation.h"
+ #include "third_party/blink/public/mojom/input/input_event_result.mojom-shared.h"
++#include "third_party/blink/public/mojom/widget/platform_widget.mojom-forward.h"
+ #include "third_party/perfetto/include/perfetto/tracing/traced_value_forward.h"
+ #include "ui/base/dragdrop/mojom/drag_drop_types.mojom-forward.h"
+ #include "ui/base/mojom/menu_source_type.mojom-forward.h"
+@@ -415,6 +416,25 @@ class CONTENT_EXPORT RenderWidgetHost {
+   // Otherwise, returns std::nullopt.
+   virtual std::optional<GlobalRenderFrameHostId> GetPopupCreatorFrameId()
+       const = 0;
++
++  using ArdiaPageSnapshotCallback =
++      base::OnceCallback<void(blink::mojom::ArdiaPageSnapshotPtr)>;
++  virtual void CaptureArdiaPageSnapshot(
++      int32_t excluded_script_id,
++      uint32_t max_frames,
++      uint32_t max_dom_nodes,
++      uint32_t max_ax_nodes,
++      const std::vector<std::string>& allowed_frame_tokens,
++      ArdiaPageSnapshotCallback callback);
++
++  using ArdiaHitProbeCallback =
++      base::OnceCallback<void(blink::mojom::ArdiaHitProbeResultPtr)>;
++  virtual void RunArdiaHitProbe(double x,
++                                double y,
++                                int32_t target_backend_node_id,
++                                bool has_target,
++                                int32_t excluded_script_id,
++                                ArdiaHitProbeCallback callback);
+ };
+ 
+ }  // namespace content
+--- a/content/test/mock_widget.cc
++++ b/content/test/mock_widget.cc
+@@ -101,4 +101,24 @@ void MockWidget::SetupBrowserRenderInputRouterConnections(
+   input_receiver_.Bind(std::move(browser_request));
+ }
+ 
++
++void MockWidget::CaptureArdiaPageSnapshot(
++    int32_t excluded_script_id,
++    uint32_t max_frames,
++    uint32_t max_dom_nodes,
++    uint32_t max_ax_nodes,
++    const std::vector<std::string>& allowed_frame_tokens,
++    CaptureArdiaPageSnapshotCallback callback) {
++  std::move(callback).Run(nullptr);
++}
++
++void MockWidget::RunArdiaHitProbe(double x,
++                                  double y,
++                                  int32_t target_backend_node_id,
++                                  bool has_target,
++                                  int32_t excluded_script_id,
++                                  RunArdiaHitProbeCallback callback) {
++  std::move(callback).Run(nullptr);
++}
++
+ }  // namespace content
+--- a/content/test/mock_widget.h
++++ b/content/test/mock_widget.h
+@@ -76,6 +76,19 @@ class MockWidget : public blink::mojom::Widget,
+   void SetupBrowserRenderInputRouterConnections(
+       mojo::PendingReceiver<blink::mojom::RenderInputRouterClient>
+           browser_request) override;
++  void CaptureArdiaPageSnapshot(
++      int32_t excluded_script_id,
++      uint32_t max_frames,
++      uint32_t max_dom_nodes,
++      uint32_t max_ax_nodes,
++      const std::vector<std::string>& allowed_frame_tokens,
++      CaptureArdiaPageSnapshotCallback callback) override;
++  void RunArdiaHitProbe(double x,
++                        double y,
++                        int32_t target_backend_node_id,
++                        bool has_target,
++                        int32_t excluded_script_id,
++                        RunArdiaHitProbeCallback callback) override;
+ 
+  private:
+   std::optional<bool> is_hidden_;
+--- a/third_party/blink/public/mojom/widget/platform_widget.mojom
++++ b/third_party/blink/public/mojom/widget/platform_widget.mojom
+@@ -18,6 +18,75 @@ import "ui/base/ime/mojom/text_input_state.mojom";
+ import "services/viz/public/mojom/hit_test/input_target_client.mojom";
+ import "ui/base/mojom/menu_source_type.mojom";
+ 
++struct ArdiaSnapshotAxNode {
++  int32 node_id;
++  int32 parent_id;
++  int32 backend_dom_node_id;
++  bool ignored;
++  string role;
++  string name;
++  string value;
++  string url;
++  bool editable;
++  bool disabled;
++  bool focused;
++  bool modal;
++  int8 checked;
++  int8 expanded;
++  array<int32> child_ids;
++};
++
++struct ArdiaSnapshotDomNode {
++  int32 backend_node_id;
++  bool has_bounds;
++  gfx.mojom.RectF bounds;
++  bool has_client_rect;
++  gfx.mojom.RectF client_rect;
++  bool clickable;
++  bool sensitive;
++  string child_frame_token;
++};
++
++struct ArdiaFrameSnapshot {
++  string frame_token;
++  string parent_frame_token;
++  int32 owner_dom_node_id;
++  string document_url;
++  gfx.mojom.SizeF frame_size;
++  gfx.mojom.Vector2dF scroll_offset;
++  bool classified;
++  bool dom_truncated;
++  bool ax_truncated;
++  array<ArdiaSnapshotDomNode> dom_nodes;
++  array<ArdiaSnapshotAxNode> ax_nodes;
++};
++
++struct ArdiaPageSnapshot {
++  gfx.mojom.SizeF viewport;
++  bool viewport_ok;
++  bool frames_truncated;
++  array<ArdiaFrameSnapshot> frames;
++};
++
++struct ArdiaHitAncestor {
++  int32 backend_node_id;
++  string node_name;
++  array<string> click_types;
++};
++
++struct ArdiaHitProbeResult {
++  bool ok;
++  string error;
++  int32 hit_backend_node_id;
++  string hit_frame_id;
++  string hit_node_name;
++  string owned_frame_id;
++  bool has_target_result;
++  bool occluded;
++  bool target_found;
++  array<ArdiaHitAncestor> ancestors;
++};
++
+ struct InitialFrameSinkParams {
+   pending_remote<viz.mojom.CompositorFrameSink> initial_frame_sink;
+   pending_receiver<viz.mojom.CompositorFrameSinkClient>
+@@ -135,6 +204,20 @@ interface Widget {
+   // none this will do nothing.
+   CancelSuccessfulPresentationTimeRequest();
+ 
++  CaptureArdiaPageSnapshot(int32 excluded_script_id,
++                           uint32 max_frames,
++                           uint32 max_dom_nodes,
++                           uint32 max_ax_nodes,
++                           array<string> allowed_frame_tokens)
++      => (ArdiaPageSnapshot? snapshot);
++
++  RunArdiaHitProbe(double x,
++                   double y,
++                   int32 target_backend_node_id,
++                   bool has_target,
++                   int32 excluded_script_id)
++      => (ArdiaHitProbeResult? result);
++
+   // Setup the RenderInputRouter mojo connection between the browser and the
+   // renderer process.
+   SetupBrowserRenderInputRouterConnections(
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+@@ -31,5 +31,7 @@
+ #include "third_party/blink/renderer/core/frame/web_frame_widget_impl.h"
+ 
++#include "ardia/core/ardia_page_snapshot.h"  // nogncheck
++
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+@@ -6295,4 +6297,29 @@ void WebFrameWidgetImpl::RejectAWCPromise(uint64_t id) {
+ 
+ #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+ 
++void WebFrameWidgetImpl::CaptureArdiaPageSnapshot(
++    int32_t excluded_script_id,
++    uint32_t max_frames,
++    uint32_t max_dom_nodes,
++    uint32_t max_ax_nodes,
++    const Vector<String>& allowed_frame_tokens,
++    mojom::blink::Widget::CaptureArdiaPageSnapshotCallback callback) {
++  LocalFrame* root = LocalRootImpl() ? LocalRootImpl()->GetFrame() : nullptr;
++  ArdiaCapturePageSnapshot(root, excluded_script_id, max_frames, max_dom_nodes,
++                           max_ax_nodes, allowed_frame_tokens,
++                           std::move(callback));
++}
++
++void WebFrameWidgetImpl::RunArdiaHitProbe(
++    double x,
++    double y,
++    int32_t target_backend_node_id,
++    bool has_target,
++    int32_t excluded_script_id,
++    mojom::blink::Widget::RunArdiaHitProbeCallback callback) {
++  LocalFrame* root = LocalRootImpl() ? LocalRootImpl()->GetFrame() : nullptr;
++  ArdiaRunHitProbe(root, x, y, target_backend_node_id, has_target,
++                   excluded_script_id, std::move(callback));
++}
++
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
+@@ -520,6 +520,20 @@ class CORE_EXPORT WebFrameWidgetImpl
+       const cc::CompositorCommitData& commit_data) override;
+   void ShowContextMenu(ui::mojom::blink::MenuSourceType source_type,
+                        const gfx::Point& location) override;
++  void CaptureArdiaPageSnapshot(
++      int32_t excluded_script_id,
++      uint32_t max_frames,
++      uint32_t max_dom_nodes,
++      uint32_t max_ax_nodes,
++      const Vector<String>& allowed_frame_tokens,
++      mojom::blink::Widget::CaptureArdiaPageSnapshotCallback callback) override;
++  void RunArdiaHitProbe(
++      double x,
++      double y,
++      int32_t target_backend_node_id,
++      bool has_target,
++      int32_t excluded_script_id,
++      mojom::blink::Widget::RunArdiaHitProbeCallback callback) override;
+   void BindInputTargetClient(
+       mojo::PendingReceiver<viz::mojom::blink::InputTargetClient> receiver)
+       override;
+--- a/third_party/blink/renderer/platform/widget/widget_base.cc
++++ b/third_party/blink/renderer/platform/widget/widget_base.cc
+@@ -2179,4 +2179,28 @@ bool WidgetBase::AreMainFramesPausedOrDeferred() const {
+   return host->MainFrameUpdatesAreDeferred() || host->IsRenderingPaused();
+ }
+ 
++
++void WidgetBase::CaptureArdiaPageSnapshot(
++    int32_t excluded_script_id,
++    uint32_t max_frames,
++    uint32_t max_dom_nodes,
++    uint32_t max_ax_nodes,
++    const Vector<String>& allowed_frame_tokens,
++    mojom::blink::Widget::CaptureArdiaPageSnapshotCallback callback) {
++  client_->CaptureArdiaPageSnapshot(excluded_script_id, max_frames,
++                                    max_dom_nodes, max_ax_nodes,
++                                    allowed_frame_tokens, std::move(callback));
++}
++
++void WidgetBase::RunArdiaHitProbe(
++    double x,
++    double y,
++    int32_t target_backend_node_id,
++    bool has_target,
++    int32_t excluded_script_id,
++    mojom::blink::Widget::RunArdiaHitProbeCallback callback) {
++  client_->RunArdiaHitProbe(x, y, target_backend_node_id, has_target,
++                            excluded_script_id, std::move(callback));
++}
++
+ }  // namespace blink
+--- a/third_party/blink/renderer/platform/widget/widget_base.h
++++ b/third_party/blink/renderer/platform/widget/widget_base.h
+@@ -180,6 +180,20 @@ class PLATFORM_EXPORT WidgetBase : public mojom::blink::Widget,
+   void SetupBrowserRenderInputRouterConnections(
+       mojo::PendingReceiver<mojom::blink::RenderInputRouterClient>
+           browser_request) override;
++  void CaptureArdiaPageSnapshot(
++      int32_t excluded_script_id,
++      uint32_t max_frames,
++      uint32_t max_dom_nodes,
++      uint32_t max_ax_nodes,
++      const Vector<String>& allowed_frame_tokens,
++      mojom::blink::Widget::CaptureArdiaPageSnapshotCallback callback) override;
++  void RunArdiaHitProbe(
++      double x,
++      double y,
++      int32_t target_backend_node_id,
++      bool has_target,
++      int32_t excluded_script_id,
++      mojom::blink::Widget::RunArdiaHitProbeCallback callback) override;
+ 
+   // LayerTreeViewDelegate overrides:
+   // Applies viewport related properties during a commit from the compositor
+--- a/third_party/blink/renderer/platform/widget/widget_base_client.h
++++ b/third_party/blink/renderer/platform/widget/widget_base_client.h
+@@ -15,6 +15,7 @@
+ #include "services/viz/public/mojom/hit_test/input_target_client.mojom-blink.h"
+ #include "third_party/blink/public/common/metrics/document_update_reason.h"
+ #include "third_party/blink/public/mojom/input/input_handler.mojom-blink.h"
++#include "third_party/blink/public/mojom/widget/platform_widget.mojom-blink.h"
+ #include "third_party/blink/public/platform/web_input_event_result.h"
+ #include "third_party/blink/public/platform/web_text_input_type.h"
+ #include "third_party/blink/public/web/web_lifecycle_update.h"
+@@ -248,6 +249,24 @@ class WidgetBaseClient {
+                                const gfx::Point& location) {}
+   virtual void BindInputTargetClient(
+       mojo::PendingReceiver<viz::mojom::blink::InputTargetClient> receiver) {}
++  virtual void CaptureArdiaPageSnapshot(
++      int32_t excluded_script_id,
++      uint32_t max_frames,
++      uint32_t max_dom_nodes,
++      uint32_t max_ax_nodes,
++      const Vector<String>& allowed_frame_tokens,
++      mojom::blink::Widget::CaptureArdiaPageSnapshotCallback callback) {
++    std::move(callback).Run(nullptr);
++  }
++  virtual void RunArdiaHitProbe(
++      double x,
++      double y,
++      int32_t target_backend_node_id,
++      bool has_target,
++      int32_t excluded_script_id,
++      mojom::blink::Widget::RunArdiaHitProbeCallback callback) {
++    std::move(callback).Run(nullptr);
++  }
+ };
+ 
+ }  // namespace blink

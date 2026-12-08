@@ -26,7 +26,7 @@ class WindowCommandsTests(unittest.TestCase):
             self.assertEqual(result.stdout, 'ok\n')
 
     def test_the_edit_names_are_the_macs_standard_selectors(self):
-        catalog = (REPO / 'apps/browser/src/state/commands/commandCatalog.ts').read_text()
+        catalog = (REPO / 'crates/ardia-state/src/commands.rs').read_text()
         core = (DESKTOP / 'ac_desktop_window_commands.h').read_text()
         for name in ('undo', 'redo', 'cut', 'copy', 'paste', 'pasteAndMatchStyle', 'selectAll'):
             self.assertIn(f'"std:{name}:"', catalog)

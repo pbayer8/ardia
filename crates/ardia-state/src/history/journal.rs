@@ -81,7 +81,7 @@ fn same_lifetime(saved: &TabVisit, resumed: &TabVisit, live: Option<&crate::tabs
 }
 
 fn save_origins(dir: &DataDir, state: &BrowserState) -> Result<(), PersistError> {
-    dir.write_private_atomic(
+    dir.write_atomic(
         "time-machine-origins.json",
         &serde_json::to_vec(&*state.history_folder_owners).map_err(io::Error::other)?,
     )
@@ -127,7 +127,7 @@ pub(crate) fn guard_deletions(
                 .copied()
                 .unwrap_or(0)
                 .saturating_add(1);
-            dir.write_private_atomic(&deletion_marker(p), &epoch.to_le_bytes())?;
+            dir.write_atomic(&deletion_marker(p), &epoch.to_le_bytes())?;
             if !gone {
                 owners.push((p.clone(), after.engine_profile(p), epoch));
             }
@@ -425,7 +425,7 @@ impl JournalFiles {
                 remaining,
             );
             data.push(b'}');
-            dir.write_private_atomic(&name(profile), &data)?;
+            dir.write_atomic(&name(profile), &data)?;
             self.seen.insert(profile.clone(), Some(stamp));
         }
         Ok(())

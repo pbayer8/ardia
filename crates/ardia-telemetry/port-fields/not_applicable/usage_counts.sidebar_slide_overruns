@@ -1,1 +1,0 @@
-Counts React Native Animated runs still going past their end (slideSettle.ts, ListMotion.tsx); GPUI has no Animated runs.

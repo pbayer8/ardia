@@ -1,1 +1,0 @@
-Of drops_gap, the accepted drops of a tab from the same profile that land it as a pinned row, beside a plain pinned row or at the pinned rows' end (joining a pinned group isn't counted; a tab from another profile is counted under drops_other_profile instead, as its move can still be cancelled)

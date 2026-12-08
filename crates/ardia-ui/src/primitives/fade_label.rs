@@ -13,6 +13,10 @@ pub const LABEL_CELL_INSET: f32 = 2.0;
 static TABULAR_DIGITS: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 
+pub(crate) fn tabular_digits() -> FontFeatures {
+    TABULAR_DIGITS.clone()
+}
+
 #[cfg(test)]
 thread_local! {
     static PAINTED_LABELS: std::cell::RefCell<Vec<(Bounds<Pixels>, Hsla)>> =

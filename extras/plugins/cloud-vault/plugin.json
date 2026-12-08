@@ -1,0 +1,34 @@
+{
+  "manifest": 3,
+  "id": "cloud-vault",
+  "name": "Cloud Vault",
+  "version": "1.0.0",
+  "description": "An end-to-end encrypted password manager. Logins, codes, cards and notes are encrypted on this Mac with your master password before they sync; the server only ever stores ciphertext. Fills only the active tab's own site.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "net": ["vault.ardia.dev", "a self-hosted Cloud Vault server you choose"],
+    "secrets": true,
+    "clipboard": true,
+    "tabs": true,
+    "chrome": true,
+    "extensions": true
+  },
+  "contributes": {
+    "docks": [
+      {
+        "id": "cloud-vault.panel",
+        "title": "Cloud Vault",
+        "edge": "right",
+        "view": "src/panel.tsx"
+      }
+    ],
+    "commands": [
+      { "id": "cloud-vault.fill", "title": "Cloud Vault: Fill Login" },
+      { "id": "cloud-vault.copy-totp", "title": "Cloud Vault: Copy Verification Code" },
+      { "id": "cloud-vault.generate-password", "title": "Cloud Vault: Generate Password" },
+      { "id": "cloud-vault.sync", "title": "Cloud Vault: Sync Now" },
+      { "id": "cloud-vault.lock", "title": "Cloud Vault: Lock" }
+    ],
+    "extensions": [{ "name": "companion", "path": "ext" }]
+  }
+}

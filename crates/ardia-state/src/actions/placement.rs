@@ -315,26 +315,43 @@ impl Tx<'_> {
                     }
                 }
             }
-            None => match if background {
-                self.s.settings.new_tab_position
-            } else {
-                crate::strip_mode::new_tab_position_in(self.s, w.id.as_str())
-            } {
-                NewTabPosition::Top => self.first_regular(w, &tab.profile_id),
-                NewTabPosition::NextToCurrent => match w
-                    .active_tab_ids
-                    .get(&tab.profile_id)
-                    .and_then(|a| self.s.tabs.get(a))
-                {
-                    Some(active) if !self.s.in_pinned_container(active.id.as_str()) => {
-                        self.after_panes(w, &active.id)
-                    }
-                    _ => self.first_regular(w, &tab.profile_id),
-                },
-                NewTabPosition::Bottom => w.tab_ids.len(),
-            },
+            None => {
+                let position = if background {
+                    self.s.settings.new_tab_position
+                } else {
+                    crate::strip_mode::new_tab_position_in(self.s, w.id.as_str())
+                };
+                self.position_index(w, &tab.profile_id, position)
+            }
         };
         self.outside_split(w, index)
+    }
+
+    pub(super) fn arrival_index(&self, w: &BrowserWindow, profile: &ProfileId) -> usize {
+        let position = crate::strip_mode::new_tab_position_in(self.s, w.id.as_str());
+        self.outside_split(w, self.position_index(w, profile, position))
+    }
+
+    fn position_index(
+        &self,
+        w: &BrowserWindow,
+        profile: &ProfileId,
+        position: NewTabPosition,
+    ) -> usize {
+        match position {
+            NewTabPosition::Top => self.first_regular(w, profile),
+            NewTabPosition::NextToCurrent => match w
+                .active_tab_ids
+                .get(profile)
+                .and_then(|a| self.s.tabs.get(a))
+            {
+                Some(active) if !self.s.in_pinned_container(active.id.as_str()) => {
+                    self.after_panes(w, &active.id)
+                }
+                _ => self.first_regular(w, profile),
+            },
+            NewTabPosition::Bottom => w.tab_ids.len(),
+        }
     }
 
     pub(super) fn after_family(

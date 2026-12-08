@@ -2,6 +2,7 @@
 <resources>
     <string name="phone_reloading">Reloading</string>
     <string name="ardia_logins_fill">Fill password</string>
+    <string name="ardia_logins_fill_username">Fill username</string>
     <string name="ardia_logins_no_username">No username</string>
     <string name="ardia_logins_prompt_title">Fill password from your desktop</string>
     <string name="ardia_logins_save_title">Save Password?</string>

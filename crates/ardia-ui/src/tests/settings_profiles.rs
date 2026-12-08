@@ -4,9 +4,11 @@ use ardia_state::actions::ProfilePatch;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, ProfileId};
+use ardia_theme::{ProfileColor, ProfileTheme, ThemeTexture};
 use gpui::{
-    AppContext as _, Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestAppContext,
-    VisualTestContext, WindowHandle, point, px,
+    AppContext as _, Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
+    VisualTestContext, WindowAppearance, WindowHandle, point, px,
 };
 
 use crate::mock::MockUiHost;
@@ -14,95 +16,142 @@ use crate::settings::SettingsWindowView;
 use crate::tests::support::Browser;
 use crate::{UiHost, bind_global_keybindings, open_settings_window};
 
-fn settings(
+fn bounds(v: &mut VisualTestContext, sel: &str) -> Bounds<Pixels> {
+    v.update(|w, _| w.debug_bounds(sel))
+        .unwrap_or_else(|| panic!("{sel}"))
+}
+
+fn click_at(v: &mut VisualTestContext, pos: Point<Pixels>) {
+    v.simulate_click(pos, Modifiers::none());
+    v.run_until_parked();
+}
+
+fn click(v: &mut VisualTestContext, sel: &str) {
+    let pos = bounds(v, sel).center();
+    click_at(v, pos);
+}
+
+fn scroll_card(v: &mut VisualTestContext, dy: f32) {
+    let position = bounds(v, "settings-card").center();
+    v.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        ..Default::default()
+    });
+    v.run_until_parked();
+}
+
+fn open_settings(
+    host: &Arc<MockUiHost>,
     cx: &mut TestAppContext,
-    prepare: impl FnOnce(&MockUiHost),
-) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    prepare(&host);
+    profiles: bool,
+    scroll_y: Option<f32>,
+) -> (WindowHandle<SettingsWindowView>, VisualTestContext) {
     let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
+    let h = cx
         .update(|cx| open_settings_window(shared, cx))
         .expect("settings open")
         .downcast::<SettingsWindowView>()
-        .expect("a settings window");
+        .expect("settings view");
     cx.run_until_parked();
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    let pane = visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("the Profiles pane is listed");
-    visual.simulate_click(pane.center(), Modifiers::none());
-    visual.run_until_parked();
-    (host, handle)
+    let mut v = VisualTestContext::from_window(h.into(), cx);
+    if profiles {
+        click(&mut v, "settings-pane:Profiles");
+    }
+    if let Some(dy) = scroll_y {
+        scroll_card(&mut v, dy);
+    }
+    (h, v)
 }
 
-#[gpui::test]
-fn keeping_the_readable_theme_does_not_widen_the_profile_editor(cx: &mut TestAppContext) {
-    let (host, handle) = settings(cx, |host| {
-        host.dispatch(Action::UpdateSettings {
-            patch: SettingsPatch::new()
-                .set("appearance", "dark")
-                .set("spacesFollowAppearance", false),
-            from_sync: false,
-        });
-    });
-    let profile = host.store().snapshot().profile_order[0].clone();
-    let apply = |mode| {
-        let theme = serde_json::from_value(serde_json::json!({
-            "intensity": 1, "grain": 0, "translucency": 0, "mode": mode,
-            "stops": [{"color": {"r": 0.357, "g": 0.851, "b": 0.510, "a": 1}, "x": 0.28, "y": 0.6}]
-        }))
-        .expect("the bright green theme");
-        host.dispatch(Action::UpdateProfile {
-            profile: profile.clone(),
-            patch: ProfilePatch {
-                theme: Some(Some(Arc::new(theme))),
-                ..Default::default()
-            },
-        });
-    };
-    apply("light");
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    visual.run_until_parked();
-    let content = visual
-        .debug_bounds("settings-card")
-        .expect("the settings card");
-    visual.simulate_event(ScrollEvent {
-        position: content.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-415.))),
-        ..ScrollEvent::default()
-    });
-    visual.run_until_parked();
-    let light = visual
-        .debug_bounds("theme-preview")
-        .expect("the light preview");
-    assert!(visual.debug_bounds("theme-mode-note").is_none());
+fn settings(
+    cx: &mut TestAppContext,
+    prepare: impl FnOnce(&MockUiHost),
+) -> (
+    Arc<MockUiHost>,
+    WindowHandle<SettingsWindowView>,
+    VisualTestContext,
+) {
+    cx.update(bind_global_keybindings);
+    let host = MockUiHost::fresh();
+    host.open_window(WindowKind::Main, Some("https://example.com"))
+        .expect("main");
+    prepare(&host);
+    let (h, v) = open_settings(&host, cx, true, None);
+    (host, h, v)
+}
 
-    apply("dark");
-    visual.run_until_parked();
-    let fallback = visual
-        .debug_bounds("theme-preview")
-        .expect("the fallback preview");
-    let editor = visual.debug_bounds("theme-editor").expect("the editor");
-    let note = visual
-        .debug_bounds("theme-mode-note")
-        .expect("the fallback note");
-    let page = visual
-        .debug_bounds("theme-preview-page")
-        .expect("the sample page");
-    assert_eq!(light.size.width, fallback.size.width);
-    assert!(fallback.right() <= editor.right() && note.right() <= editor.right());
-    assert!(page.left() > fallback.left() && page.right() < fallback.right());
-    assert!(note.top() > fallback.bottom());
+fn first_profile(host: &MockUiHost) -> ProfileId {
+    host.store().snapshot().profile_order[0].clone()
+}
+
+fn set_appearance(host: &MockUiHost, appearance: &str, follow: bool) {
+    let patch = SettingsPatch::new()
+        .set("appearance", appearance)
+        .set("spacesFollowAppearance", follow);
+    host.dispatch(Action::UpdateSettings {
+        patch,
+        from_sync: false,
+    });
+}
+
+fn set_theme(host: &MockUiHost, profile: &ProfileId, theme: Option<Arc<ProfileTheme>>) {
+    let patch = ProfilePatch {
+        theme: Some(theme),
+        ..Default::default()
+    };
+    host.dispatch(Action::UpdateProfile {
+        profile: profile.clone(),
+        patch,
+    });
+}
+
+fn theme_of(host: &MockUiHost, profile: &ProfileId) -> Option<ProfileTheme> {
+    host.store()
+        .snapshot()
+        .profile(profile.as_str())
+        .and_then(|p| p.theme.as_deref())
+        .cloned()
+}
+
+fn plum_theme(grain: f64, texture: ThemeTexture) -> Arc<ProfileTheme> {
+    let mut t = crate::theme_editor::preset_starting_theme(ProfileColor::Plum.spec().swatch);
+    t.look.grain = grain;
+    t.look.texture = texture;
+    Arc::new(t)
+}
+
+fn dual_theme(mode: &str, grain: f32, l: [f32; 3], d: [f32; 3], di: f32) -> Arc<ProfileTheme> {
+    let stop = |c: [f32; 3]| serde_json::json!([{"color": {"r": c[0], "g": c[1], "b": c[2], "a": 1}, "x": 0.5, "y": 0.5}]);
+    Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "mode": mode, "intensity": 0.7, "grain": grain, "texture": "grain", "translucency": 0.0,
+            "stops": stop(l),
+            "dark": {"intensity": di, "grain": grain, "texture": "grain", "translucency": 0.0, "stops": stop(d)}
+        }))
+        .expect("dual theme"),
+    )
+}
+
+fn open_personalize(b: &Browser, cx: &mut TestAppContext) -> VisualTestContext {
+    b.keys(cx, "cmd-t");
+    b.redraw(cx);
+    let mut v = VisualTestContext::from_window(b.handle.into(), cx);
+    click(&mut v, "ntp-customize");
+    v
+}
+
+fn personalize_bounds(v: &mut VisualTestContext, b: &Browser, suffix: &str) -> Bounds<Pixels> {
+    bounds(
+        v,
+        &format!("personalize-theme:{}-{suffix}", b.window.as_str()),
+    )
 }
 
 fn add_profiles(host: &MockUiHost, names: &[&str]) {
-    for name in names {
+    for &name in names {
         host.dispatch(Action::CreateProfile {
-            name: (*name).to_owned(),
+            name: name.to_owned(),
             color: None,
             icon: None,
         });
@@ -110,1210 +159,962 @@ fn add_profiles(host: &MockUiHost, names: &[&str]) {
 }
 
 fn order_names(host: &MockUiHost) -> Vec<String> {
-    let state = host.store().snapshot();
-    state
-        .profile_order
+    let s = host.store().snapshot();
+    s.profile_order
         .iter()
-        .filter_map(|id| state.profile(id.as_str()).map(|p| p.name.clone()))
+        .filter_map(|id| s.profile(id.as_str()).map(|p| p.name.clone()))
         .collect()
 }
 
-fn pill(id: &ProfileId) -> &'static str {
-    Box::leak(format!("profile-pill:{id}").into_boxed_str())
-}
-
-#[gpui::test]
-fn dragging_a_pill_past_its_neighbour_reorders_the_profiles(cx: &mut TestAppContext) {
-    let (host, handle) = settings(cx, |host| add_profiles(host, &["Work", "Side"]));
-    let before = order_names(&host);
-    let ids = host.store().snapshot().profile_order.clone();
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    visual.run_until_parked();
-    let last = visual.debug_bounds(pill(&ids[2])).expect("the last pill");
-    let first = visual.debug_bounds(pill(&ids[0])).expect("the first pill");
-    let start = last.center();
-    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-    visual.run_until_parked();
-    let mut x = start.x;
-    while x > first.left() {
-        x -= px(20.);
-        visual.simulate_mouse_move(point(x, start.y), MouseButton::Left, Modifiers::none());
-        visual.run_until_parked();
+fn mouse_event(kind: u8, position: Point<Pixels>) -> PlatformInput {
+    let (modifiers, button) = (Modifiers::none(), MouseButton::Left);
+    match kind {
+        0 => PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            modifiers,
+            button,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        1 => PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            modifiers,
+            pressed_button: Some(button),
+        }),
+        _ => PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            modifiers,
+            button,
+            click_count: 1,
+        }),
     }
-    visual.simulate_mouse_up(point(x, start.y), MouseButton::Left, Modifiers::none());
-    visual.run_until_parked();
-    let after = order_names(&host);
-    assert_eq!(after.len(), before.len());
-    assert_eq!(after[0], before[2]);
-    assert_eq!(&after[1..], &before[..2]);
 }
 
 #[gpui::test]
-fn a_press_without_a_drag_picks_the_profile(cx: &mut TestAppContext) {
-    let (host, handle) = settings(cx, |host| add_profiles(host, &["Work"]));
+fn keeping_the_readable_theme_does_not_widen_the_profile_editor(cx: &mut TestAppContext) {
+    let (host, _h, mut v) = settings(cx, |h| set_appearance(h, "dark", false));
+    let profile = first_profile(&host);
+    let apply = |mode| {
+        let t: ProfileTheme = serde_json::from_value(serde_json::json!({
+            "intensity": 1, "grain": 0, "translucency": 0, "mode": mode,
+            "stops": [{"color": {"r": 0.357, "g": 0.851, "b": 0.510, "a": 1}, "x": 0.28, "y": 0.6}]
+        }))
+        .expect("bright green");
+        set_theme(&host, &profile, Some(Arc::new(t)));
+    };
+    apply("light");
+    v.run_until_parked();
+    scroll_card(&mut v, -415.);
+    let light = bounds(&mut v, "theme-preview");
+    assert!(v.debug_bounds("theme-mode-note").is_none());
+
+    apply("dark");
+    v.run_until_parked();
+    let (fb, ed, note, page) = (
+        bounds(&mut v, "theme-preview"),
+        bounds(&mut v, "theme-editor"),
+        bounds(&mut v, "theme-mode-note"),
+        bounds(&mut v, "theme-preview-page"),
+    );
+    assert!(
+        light.size.width == fb.size.width && fb.right() <= ed.right() && note.right() <= ed.right()
+    );
+    assert!(page.left() > fb.left() && page.right() < fb.right() && note.top() > fb.bottom());
+}
+
+#[gpui::test]
+fn profile_pills_align_pick_jump_from_menu_and_reorder(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |h| add_profiles(h, &["Work", "Side"]));
+    for _ in 0..3 {
+        v.run_until_parked();
+        handle.update(&mut v, |_, w, _| w.refresh()).expect("open");
+    }
+    v.run_until_parked();
+    let selected = handle
+        .read_with(&v, |view, _| crate::settings::panes::selected_profile(view))
+        .expect("open")
+        .expect("selected");
+    let pill = |id: &ProfileId| format!("profile-pill:{id}");
+    let (thumb, sp) = (
+        bounds(&mut v, "profile-thumb"),
+        bounds(&mut v, &pill(&selected)),
+    );
+    assert_eq!((thumb.origin, thumb.size.width), (sp.origin, sp.size.width));
+
     let ids = host.store().snapshot().profile_order.clone();
     let before = order_names(&host);
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    visual.run_until_parked();
-    let target = visual.debug_bounds(pill(&ids[1])).expect("the second pill");
-    visual.simulate_click(target.center(), Modifiers::none());
-    visual.run_until_parked();
+    click(&mut v, &pill(&ids[1]));
     let picked = handle
         .read_with(cx, |view, _| view.profile.clone())
         .expect("open");
-    assert_eq!(picked, Some(ids[1].clone()));
-    assert_eq!(order_names(&host), before);
+    assert_eq!(
+        (picked, order_names(&host)),
+        (Some(ids[1].clone()), before.clone())
+    );
+
+    let state = host.store().snapshot();
+    let menu = crate::profiles::menu::profile_item_menu(&state, &ids[2], None);
+    let Some(crate::popovers::context_menu::MenuEntry::Item(item)) =
+        crate::popovers::context_menu::find(&menu, &["Profile Settings…"])
+    else {
+        panic!("no Profile Settings… item");
+    };
+    let shared: Arc<dyn UiHost> = host.clone();
+    cx.update(|cx| {
+        for m in item.msgs.clone() {
+            m.deliver(shared.as_ref(), None, cx);
+        }
+    });
+    cx.run_until_parked();
+    let shown = handle
+        .read_with(cx, |view, _| crate::settings::panes::selected_profile(view))
+        .expect("open");
+    assert_eq!(shown, Some(ids[2].clone()));
+    v.run_until_parked();
+
+    let (start, stop_x) = (
+        bounds(&mut v, &pill(&ids[2])).center(),
+        bounds(&mut v, &pill(&ids[0])).left(),
+    );
+    v.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    v.run_until_parked();
+    let mut x = start.x;
+    while x > stop_x {
+        x -= px(20.);
+        v.simulate_mouse_move(point(x, start.y), MouseButton::Left, Modifiers::none());
+        v.run_until_parked();
+    }
+    v.simulate_mouse_up(point(x, start.y), MouseButton::Left, Modifiers::none());
+    v.run_until_parked();
+    let after = order_names(&host);
+    assert_eq!(
+        (after.len(), &after[0], &after[1..]),
+        (before.len(), &before[2], &before[..2])
+    );
+}
+
+const MORE_THAN_THE_TRAY_FITS: [&str; 7] = [
+    "Work",
+    "Course A",
+    "Course B",
+    "Research lab",
+    "Writing",
+    "Side project",
+    "Travel",
+];
+
+fn draw_requested_frames(handle: WindowHandle<SettingsWindowView>, v: &mut VisualTestContext) {
+    for _ in 0..12 {
+        v.run_until_parked();
+        let ran = handle
+            .update(v, |_, window, cx| window.simulate_next_frame(cx))
+            .expect("open");
+        if ran == 0 {
+            break;
+        }
+    }
+    v.run_until_parked();
+}
+
+fn sits_inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    inner.left() >= outer.left() && inner.right() <= outer.right()
+}
+
+fn pill_bounds(v: &mut VisualTestContext, id: &ProfileId) -> Bounds<Pixels> {
+    bounds(v, &format!("profile-pill:{id}"))
+}
+
+fn swipe_tray(
+    handle: WindowHandle<SettingsWindowView>,
+    v: &mut VisualTestContext,
+    position: Point<Pixels>,
+    across: f32,
+    down: f32,
+) {
+    v.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(across), px(down))),
+        ..Default::default()
+    });
+    draw_requested_frames(handle, v);
 }
 
 #[gpui::test]
-fn the_icon_row_opens_the_picker_and_removes_the_icon(cx: &mut TestAppContext) {
-    let (host, handle) = settings(cx, |_| {});
-    let id = host.store().snapshot().profile_order[0].clone();
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    visual.run_until_parked();
-    let add = visual
-        .debug_bounds("profile-icon-change")
-        .expect("Add… is shown");
-    visual.simulate_click(add.center(), Modifiers::none());
-    visual.run_until_parked();
+fn settings_opened_on_a_profile_past_the_tray_edge_shows_its_pill(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, show_last_profile);
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    let shown = pill_bounds(&mut v, &ids[ids.len() - 1]);
+    assert!(
+        sits_inside(shown, tray),
+        "the shown profile's pill sits at {shown:?}, outside the tray at {tray:?}"
+    );
+    assert!(
+        first.left() < tray.left(),
+        "the pills have to be wider than the tray"
+    );
+    let thumb = bounds(&mut v, "profile-thumb");
+    assert_eq!(
+        (thumb.origin, thumb.size.width),
+        (shown.origin, shown.size.width)
+    );
+}
+
+#[gpui::test]
+fn swiping_sideways_on_the_tray_reaches_and_picks_the_profiles_past_its_edge(
+    cx: &mut TestAppContext,
+) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    let last = &ids[ids.len() - 1];
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let hidden = pill_bounds(&mut v, last);
+    assert!(
+        hidden.left() > tray.right(),
+        "the last pill has to start past the tray's edge"
+    );
+    swipe_tray(handle, &mut v, tray.center(), -2000., -1.);
+    let reached = pill_bounds(&mut v, last);
+    assert!(
+        sits_inside(reached, tray),
+        "after the swipe the last pill sits at {reached:?}, outside the tray at {tray:?}"
+    );
+    click_at(&mut v, reached.center());
+    let picked = handle
+        .read_with(&v, |view, _| view.profile.clone())
+        .expect("open");
+    assert_eq!(picked.as_ref(), Some(last));
+}
+
+#[gpui::test]
+fn swiping_sideways_on_the_tray_keeps_the_page_in_place(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    for (across, down) in [(-40., 0.), (-40., -6.), (-2000., 0.), (-40., 0.)] {
+        swipe_tray(handle, &mut v, tray.center(), across, down);
+        let after = bounds(&mut v, "profile-tray");
+        assert_eq!(
+            after.top(),
+            tray.top(),
+            "a swipe of {across} across and {down} down moved the page"
+        );
+    }
+    let scrolled = pill_bounds(&mut v, &ids[0]);
+    assert!(scrolled.left() < first.left(), "the row has to scroll");
+}
+
+#[gpui::test]
+fn a_sideways_swipe_over_a_tray_whose_pills_fit_still_scrolls_the_page(cx: &mut TestAppContext) {
+    let (_host, handle, mut v) = settings(cx, |_| {});
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    swipe_tray(handle, &mut v, tray.center(), -40., 0.);
+    let after = bounds(&mut v, "profile-tray");
+    assert_eq!(
+        after.top(),
+        tray.top() - px(40.),
+        "the page has to scroll as it does without the fix"
+    );
+}
+
+#[gpui::test]
+fn scrolling_the_page_over_the_tray_keeps_its_pills_in_place(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    swipe_tray(handle, &mut v, tray.center(), 0., -20.);
+    let scrolled = bounds(&mut v, "profile-tray");
+    let kept = pill_bounds(&mut v, &ids[0]);
+    assert_eq!(
+        scrolled.top(),
+        tray.top() - px(20.),
+        "the page has to scroll"
+    );
+    assert_eq!(kept.left(), first.left(), "the pills slid sideways");
+}
+
+#[gpui::test]
+fn each_shown_profile_scrolls_into_the_tray_at_a_larger_interface_size(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| {
+        set_interface_scale(host, 1.25);
+        add_profiles(host, &MORE_THAN_THE_TRAY_FITS);
+    });
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    assert_eq!(crate::scale::current(), 1.25);
+    let mut clipped = Vec::new();
+    for id in ids.iter() {
+        handle
+            .update(&mut v, |view, _, cx| {
+                view.profile = Some(id.clone());
+                cx.notify();
+            })
+            .expect("open");
+        draw_requested_frames(handle, &mut v);
+        let tray = bounds(&mut v, "profile-tray");
+        let shown = pill_bounds(&mut v, id);
+        if !sits_inside(shown, tray) {
+            clipped.push(format!("{id}: {shown:?} outside {tray:?}"));
+        }
+    }
+    set_interface_scale(&host, 1.0);
+    v.run_until_parked();
+    assert!(clipped.is_empty(), "{clipped:#?}");
+}
+
+fn one_gesture(
+    handle: WindowHandle<SettingsWindowView>,
+    v: &mut VisualTestContext,
+    position: Point<Pixels>,
+    steps: &[(f32, f32)],
+) {
+    let last = steps.len();
+    for (step, &(across, down)) in steps.iter().chain([(0., 0.)].iter()).enumerate() {
+        let touch_phase = match step {
+            0 => TouchPhase::Started,
+            step if step == last => TouchPhase::Ended,
+            _ => TouchPhase::Moved,
+        };
+        v.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(across), px(down))),
+            touch_phase,
+            ..Default::default()
+        });
+    }
+    draw_requested_frames(handle, v);
+}
+
+#[gpui::test]
+fn a_mostly_downward_swipe_over_the_tray_scrolls_only_the_page(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    one_gesture(
+        handle,
+        &mut v,
+        tray.center(),
+        &[(-1., -8.), (-4., -3.), (-1., -8.)],
+    );
+    let after = bounds(&mut v, "profile-tray");
+    assert_eq!(
+        after.top(),
+        tray.top() - px(19.),
+        "every step of a downward swipe has to reach the page, sideways wobbles included"
+    );
+    assert_eq!(
+        pill_bounds(&mut v, &ids[0]).left(),
+        first.left(),
+        "a downward swipe slid the pills sideways"
+    );
+}
+
+#[gpui::test]
+fn a_mostly_sideways_swipe_over_the_tray_scrolls_only_the_pills(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    one_gesture(
+        handle,
+        &mut v,
+        tray.center(),
+        &[(-8., -1.), (-3., -4.), (0., -2.), (-8., -1.)],
+    );
+    let after = bounds(&mut v, "profile-tray");
+    assert_eq!(
+        after.top(),
+        tray.top(),
+        "a sideways swipe let its vertical wobble move the page"
+    );
+    assert_eq!(
+        pill_bounds(&mut v, &ids[0]).left(),
+        first.left() - px(19.),
+        "the pills have to follow the whole sideways swipe"
+    );
+}
+
+fn show_last_profile(host: &MockUiHost) {
+    add_profiles(host, &MORE_THAN_THE_TRAY_FITS);
+    let state = host.store().snapshot();
+    let window = state.main_window_for(None).cloned().expect("a main window");
+    let profile = state.profile_order.last().cloned().expect("a last profile");
+    host.dispatch(Action::SwitchProfile { window, profile });
+}
+
+fn rename(host: &MockUiHost, profile: &ProfileId, name: &str) {
+    host.dispatch(Action::UpdateProfile {
+        profile: profile.clone(),
+        patch: ProfilePatch {
+            name: Some(name.to_owned()),
+            ..Default::default()
+        },
+    });
+}
+
+fn set_interface_scale(host: &MockUiHost, scale: f64) {
+    host.dispatch(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("interfaceScale", serde_json::json!(scale)),
+        from_sync: false,
+    });
+}
+
+const A_LONG_NAME: &str = "A much longer course name that fills its pill";
+
+#[gpui::test]
+fn the_shown_profile_stays_in_the_tray_when_a_profile_before_it_grows(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, show_last_profile);
+    let ids = host.store().snapshot().profile_order.clone();
+    let last = &ids[ids.len() - 1];
+    draw_requested_frames(handle, &mut v);
+    let narrow = pill_bounds(&mut v, &ids[1]);
+    assert!(sits_inside(
+        pill_bounds(&mut v, last),
+        bounds(&mut v, "profile-tray")
+    ));
+    rename(&host, &ids[1], A_LONG_NAME);
+    draw_requested_frames(handle, &mut v);
+    assert!(
+        pill_bounds(&mut v, &ids[1]).size.width > narrow.size.width + px(40.),
+        "the renamed pill has to push the shown one along"
+    );
+    let tray = bounds(&mut v, "profile-tray");
+    let shown = pill_bounds(&mut v, last);
+    assert!(
+        sits_inside(shown, tray),
+        "after the rename the shown profile's pill sits at {shown:?}, outside the tray at {tray:?}"
+    );
+}
+
+#[gpui::test]
+fn renaming_a_profile_leaves_the_row_where_the_user_scrolled_it(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, show_last_profile);
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    swipe_tray(handle, &mut v, tray.center(), 2000., 0.);
+    assert!(sits_inside(pill_bounds(&mut v, &ids[0]), tray));
+    rename(&host, &ids[1], A_LONG_NAME);
+    draw_requested_frames(handle, &mut v);
+    let first = pill_bounds(&mut v, &ids[0]);
+    assert!(
+        sits_inside(first, bounds(&mut v, "profile-tray")),
+        "a rename pulled the row back to the shown profile, away from where the user scrolled"
+    );
+}
+
+#[gpui::test]
+fn the_shown_profile_stays_in_the_tray_when_the_interface_grows(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, show_last_profile);
+    let ids = host.store().snapshot().profile_order.clone();
+    let last = &ids[ids.len() - 1];
+    draw_requested_frames(handle, &mut v);
+    assert!(sits_inside(
+        pill_bounds(&mut v, last),
+        bounds(&mut v, "profile-tray")
+    ));
+    set_interface_scale(&host, 1.25);
+    draw_requested_frames(handle, &mut v);
+    let scale = crate::scale::current();
+    let tray = bounds(&mut v, "profile-tray");
+    let shown = pill_bounds(&mut v, last);
+    set_interface_scale(&host, 1.0);
+    v.run_until_parked();
+    assert_eq!(scale, 1.25);
+    assert!(
+        sits_inside(shown, tray),
+        "at the larger size the shown profile's pill sits at {shown:?}, outside the tray at {tray:?}"
+    );
+}
+
+#[gpui::test]
+fn the_shown_profile_stays_in_the_tray_when_the_window_narrows(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, show_last_profile);
+    let ids = host.store().snapshot().profile_order.clone();
+    let last = &ids[ids.len() - 1];
+    let height = v.update(|w, _| w.viewport_size().height);
+    v.simulate_resize(gpui::size(px(820.), height));
+    draw_requested_frames(handle, &mut v);
+    let wide = bounds(&mut v, "profile-tray");
+    assert!(sits_inside(pill_bounds(&mut v, last), wide));
+    v.simulate_resize(gpui::size(px(700.), height));
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    assert!(
+        tray.size.width < wide.size.width,
+        "the tray has to narrow with the window"
+    );
+    let shown = pill_bounds(&mut v, last);
+    assert!(
+        sits_inside(shown, tray),
+        "after narrowing the shown profile's pill sits at {shown:?}, outside the tray at {tray:?}"
+    );
+}
+
+fn ring(v: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+    v.update(|w, _| w.debug_bounds("profile-pill-ring"))
+}
+
+fn tab_into_the_tray(handle: WindowHandle<SettingsWindowView>, v: &mut VisualTestContext) {
+    for _ in 0..200 {
+        press(handle, v, "tab");
+        if ring(v).is_some() {
+            return;
+        }
+    }
+    panic!("pressing Tab never reached a profile pill");
+}
+
+fn press(handle: WindowHandle<SettingsWindowView>, v: &mut VisualTestContext, keys: &str) {
+    v.simulate_keystrokes(keys);
+    draw_requested_frames(handle, v);
+}
+
+fn ringed_and_shown(v: &mut VisualTestContext, id: &ProfileId) {
+    let pill = pill_bounds(v, id);
+    let tray = bounds(v, "profile-tray");
+    assert_eq!(ring(v), Some(pill), "the focus ring is not on {id}");
+    assert!(
+        sits_inside(pill, tray),
+        "the focused pill {id} sits at {pill:?}, outside the tray at {tray:?}"
+    );
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_scrolls_to_and_picks_every_profile(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    let last = &ids[ids.len() - 1];
+    draw_requested_frames(handle, &mut v);
+    assert!(pill_bounds(&mut v, last).left() > bounds(&mut v, "profile-tray").right());
+    tab_into_the_tray(handle, &mut v);
+    ringed_and_shown(&mut v, &ids[0]);
+    press(handle, &mut v, "shift-tab");
+    assert_eq!(
+        ring(&mut v),
+        None,
+        "Shift-Tab on the first pill leaves the tray"
+    );
+    press(handle, &mut v, "tab");
+    ringed_and_shown(&mut v, &ids[0]);
+    for id in ids.iter().skip(1) {
+        press(handle, &mut v, "tab");
+        ringed_and_shown(&mut v, id);
+    }
+    press(handle, &mut v, "tab");
+    assert_eq!(ring(&mut v), None, "Tab on the last pill leaves the tray");
+    press(handle, &mut v, "shift-tab");
+    ringed_and_shown(&mut v, last);
+    press(handle, &mut v, "shift-tab");
+    ringed_and_shown(&mut v, &ids[ids.len() - 2]);
+    press(handle, &mut v, "home");
+    ringed_and_shown(&mut v, &ids[0]);
+    press(handle, &mut v, "right");
+    ringed_and_shown(&mut v, &ids[1]);
+    press(handle, &mut v, "end");
+    ringed_and_shown(&mut v, last);
+    press(handle, &mut v, "space");
+    let picked = handle
+        .read_with(&v, |view, _| view.profile.clone())
+        .expect("open");
+    assert_eq!(
+        picked.as_ref(),
+        Some(last),
+        "Space picks the focused profile"
+    );
+    press(handle, &mut v, "left");
+    press(handle, &mut v, "enter");
+    let picked = handle
+        .read_with(&v, |view, _| view.profile.clone())
+        .expect("open");
+    assert_eq!(
+        picked.as_ref(),
+        Some(&ids[ids.len() - 2]),
+        "Return picks the focused profile"
+    );
+    let shown = pill_bounds(&mut v, &ids[ids.len() - 2]);
+    click_at(&mut v, shown.center());
+    draw_requested_frames(handle, &mut v);
+    assert_eq!(
+        ring(&mut v),
+        None,
+        "a click must not draw the keyboard focus ring"
+    );
+}
+
+#[gpui::test]
+fn profile_icon_picker_shared_top_apps_and_new_tab_url(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |h| {
+        add_profiles(h, &["Side"]);
+        let s = h.store().snapshot();
+        h.dispatch(Action::ShareProfileData {
+            profile: s.profile_order[1].clone(),
+            with: s.profile_order[0].clone(),
+        });
+    });
+    let id = first_profile(&host);
+    let snap = || host.store().snapshot();
+    click(&mut v, "profile-icon-change");
     let picking = handle
         .read_with(cx, |view, cx| view.people.read(cx).picking_for().cloned())
         .expect("open");
     assert_eq!(picking, Some(id.clone()));
     handle
         .update(cx, |view, _, cx| {
-            view.people.update(cx, |layer, cx| layer.close(cx))
+            view.people.update(cx, |l, cx| l.close(cx))
         })
         .expect("open");
+    let patch = ProfilePatch {
+        icon: Some(Some("🐱".to_owned())),
+        ..Default::default()
+    };
     host.dispatch(Action::UpdateProfile {
         profile: id.clone(),
-        patch: ProfilePatch {
-            icon: Some(Some("🐱".to_owned())),
-            ..ProfilePatch::default()
-        },
+        patch,
     });
-    visual.run_until_parked();
-    let remove = visual
-        .debug_bounds("profile-icon-remove")
-        .expect("Remove shows once there is an icon");
-    visual.simulate_click(remove.center(), Modifiers::none());
-    visual.run_until_parked();
-    let icon = host
-        .store()
-        .snapshot()
-        .profile(id.as_str())
-        .and_then(|p| p.icon.clone());
-    assert_eq!(icon, None);
-}
+    v.run_until_parked();
+    click(&mut v, "profile-icon-remove");
+    assert_eq!(
+        snap().profile(id.as_str()).and_then(|p| p.icon.clone()),
+        None
+    );
 
-#[gpui::test]
-fn profiles_that_share_data_get_share_top_apps_rows(cx: &mut TestAppContext) {
-    let (host, handle) = settings(cx, |host| {
-        add_profiles(host, &["Side"]);
-        let state = host.store().snapshot();
-        host.dispatch(Action::ShareProfileData {
-            profile: state.profile_order[1].clone(),
-            with: state.profile_order[0].clone(),
-        });
-    });
-    let ids = host.store().snapshot().profile_order.clone();
-    let selector: &'static str =
-        Box::leak(format!("toggle:shareTopApps:{}", ids[0]).into_boxed_str());
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    visual.run_until_parked();
-    assert!(visual.debug_bounds("profile-shared-data").is_some());
-    let content = visual
-        .debug_bounds("settings-card")
-        .expect("the settings card");
-    visual.simulate_event(ScrollEvent {
-        position: content.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-4000.))),
-        ..ScrollEvent::default()
-    });
-    visual.run_until_parked();
-    let toggle = visual.debug_bounds(selector).expect("a Share Top Apps row");
-    visual.simulate_click(toggle.center(), Modifiers::none());
-    visual.run_until_parked();
+    assert!(v.debug_bounds("profile-shared-data").is_some());
+    scroll_card(&mut v, -4000.);
+    click(&mut v, &format!("toggle:shareTopApps:{id}"));
     assert!(
-        host.store()
-            .snapshot()
-            .profile(ids[0].as_str())
+        snap()
+            .profile(id.as_str())
             .is_some_and(|p| p.share_top_apps)
     );
-}
 
-#[gpui::test]
-fn new_tab_opens_the_saved_address(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
+    let patch = SettingsPatch::new().set("newTabUrl", "start.example.org");
     browser.act(
         cx,
         Action::UpdateSettings {
-            patch: SettingsPatch::new().set("newTabUrl", "start.example.org"),
+            patch,
             from_sync: false,
         },
     );
     let before = browser.tab_count();
     browser.keys(cx, "cmd-t");
-    assert_eq!(browser.tab_count(), before + 1);
-    let state = browser.state();
-    let active = state
+    let active_url = browser
+        .state()
         .active_tab(browser.window.as_str())
-        .expect("an active tab");
-    assert_eq!(active.url, "https://start.example.org");
-}
-
-#[gpui::test]
-fn the_thumb_sits_on_the_selected_pill(cx: &mut TestAppContext) {
-    let (_host, handle) = settings(cx, |host| add_profiles(host, &["Work", "Side"]));
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    for _ in 0..3 {
-        visual.run_until_parked();
-        handle
-            .update(&mut visual, |_, window, _| window.refresh())
-            .expect("open");
-    }
-    visual.run_until_parked();
-    let thumb = visual.debug_bounds("profile-thumb").expect("the thumb");
-    let selected = handle
-        .read_with(&visual, |view, _| {
-            crate::settings::panes::selected_profile(view)
-        })
-        .expect("open")
-        .expect("a selected profile");
-    let pill = visual
-        .debug_bounds(pill(&selected))
-        .expect("the selected pill");
-    assert_eq!(thumb.origin, pill.origin);
-    assert_eq!(thumb.size.width, pill.size.width);
-}
-
-#[gpui::test]
-fn profile_settings_from_a_profile_menu_shows_that_profile(cx: &mut TestAppContext) {
-    let (host, handle) = settings(cx, |host| add_profiles(host, &["Work"]));
-    let state = host.store().snapshot();
-    let work = state
-        .profile_order
-        .iter()
-        .find(|id| state.profile(id.as_str()).is_some_and(|p| p.name == "Work"))
-        .cloned()
-        .expect("the Work profile");
-    let shown = |cx: &mut TestAppContext| {
-        handle
-            .read_with(cx, |view, _| crate::settings::panes::selected_profile(view))
-            .expect("open")
-    };
-    assert_ne!(shown(cx), Some(work.clone()));
-    let menu = crate::profiles::menu::profile_item_menu(&state, &work, None);
-    let Some(crate::popovers::context_menu::MenuEntry::Item(item)) =
-        crate::popovers::context_menu::find(&menu, &["Profile Settings…"])
-    else {
-        panic!("no Profile Settings… item");
-    };
-    let shared: Arc<dyn UiHost> = host;
-    cx.update(|cx| {
-        for msg in item.msgs.clone() {
-            msg.deliver(shared.as_ref(), None, cx);
-        }
-    });
-    cx.run_until_parked();
-    assert_eq!(shown(cx), Some(work), "Settings showed another profile");
+        .expect("active")
+        .url
+        .clone();
+    assert_eq!(
+        (browser.tab_count(), active_url.as_str()),
+        (before + 1, "https://start.example.org")
+    );
 }
 
 #[gpui::test]
 fn dragging_the_settings_noise_slider_keeps_full_grain_on_the_inactive_browser_sidebar(
     cx: &mut TestAppContext,
 ) {
+    use crate::window::browser_window::BrowserWindowView;
     let browser = Browser::open(cx);
-    let second_window = browser
+    let second_id = browser
         .host
         .open_window(WindowKind::Main, Some("https://example.com/second"))
-        .expect("a second browser window");
+        .expect("second");
     let shared: Arc<dyn UiHost> = browser.host.clone();
-    let second_handle = cx
-        .update(|cx| {
-            crate::open_browser_window(
-                shared.clone(),
-                crate::OpenWindowTarget {
-                    window_id: second_window,
-                    ..crate::OpenWindowTarget::default()
-                },
-                cx,
-            )
-        })
-        .expect("second browser open")
-        .downcast::<crate::window::browser_window::BrowserWindowView>()
-        .expect("a second browser window view");
-    let profile = browser.state().profile_order[0].clone();
-    let settings_handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    VisualTestContext::from_window(browser.handle.into(), cx).deactivate_window();
-    VisualTestContext::from_window(second_handle.into(), cx).deactivate_window();
-    cx.run_until_parked();
-    let mut visual = VisualTestContext::from_window(settings_handle.into(), cx);
-    visual.update(|window, _| window.activate_window());
-    let pane = visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("the Profiles pane is listed");
-    visual.simulate_click(pane.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let content = visual
-        .debug_bounds("settings-card")
-        .expect("the settings card");
-    visual.simulate_event(ScrollEvent {
-        position: content.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-450.))),
-        ..ScrollEvent::default()
-    });
-    visual.run_until_parked();
-
-    let slider = visual
-        .debug_bounds("settings-theme-noise")
-        .expect("the Noise slider in Settings");
-    let start = point(slider.left() + px(8.), slider.center().y);
-    let end = point(slider.right() - px(2.), slider.center().y);
-    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-    visual.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
-    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
-    visual.run_until_parked();
-    let redraw_both = |cx: &mut TestAppContext| {
-        browser.redraw(cx);
-        second_handle
-            .update(cx, |_, window, _| window.refresh())
-            .expect("second open");
-        cx.run_until_parked();
+    let target = crate::OpenWindowTarget {
+        window_id: second_id,
+        ..Default::default()
     };
+    let second = cx
+        .update(|cx| crate::open_browser_window(shared, target, cx))
+        .expect("open")
+        .downcast::<BrowserWindowView>()
+        .expect("view");
+    let profile = first_profile(&browser.host);
+    let (_h, mut v) = open_settings(&browser.host, cx, false, None);
+    for w in [browser.handle.into(), second.into()] {
+        VisualTestContext::from_window(w, cx).deactivate_window();
+    }
+    cx.run_until_parked();
+    v.update(|w, _| w.activate_window());
+    click(&mut v, "settings-pane:Profiles");
+    scroll_card(&mut v, -450.);
+
+    let s = bounds(&mut v, "settings-theme-noise");
+    let (a, b) = (
+        point(s.left() + px(8.), s.center().y),
+        point(s.right() - px(2.), s.center().y),
+    );
+    v.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+    v.simulate_mouse_move(b, MouseButton::Left, Modifiers::none());
+    v.simulate_mouse_up(b, MouseButton::Left, Modifiers::none());
+    v.run_until_parked();
+
+    let grain = |view: &BrowserWindowView| view.backdrop.shown().map_or(0.0, |s| s.grain_intensity);
     let intensities = |cx: &mut TestAppContext| {
-        let first = browser.view(cx, |view| {
-            view.backdrop
-                .shown()
-                .map_or(0.0, |spec| spec.grain_intensity)
-        });
-        let second = second_handle
-            .read_with(cx, |view, _| {
-                view.backdrop
-                    .shown()
-                    .map_or(0.0, |spec| spec.grain_intensity)
-            })
-            .expect("second open");
-        (first, second)
+        browser.redraw(cx);
+        second.update(cx, |_, w, _| w.refresh()).expect("open");
+        cx.run_until_parked();
+        (
+            browser.view(cx, grain),
+            second.read_with(cx, |v, _| grain(v)).expect("open"),
+        )
     };
-    redraw_both(cx);
+    assert!(theme_of(&browser.host, &profile).map_or(0.0, |t| t.look.grain) > 0.9);
+    let full = intensities(cx);
+    assert!(full.0 > 0.7 && full.1 > 0.7, "{full:?}");
 
-    let stored_grain = browser
-        .state()
-        .profile(profile.as_str())
-        .and_then(|p| p.theme.as_deref())
-        .map_or(0.0, |t| t.look.grain);
-    assert!(
-        stored_grain > 0.9,
-        "dragging Noise right sets stored grain near 1.0, got {stored_grain}"
-    );
-    let (full_first, full_second) = intensities(cx);
-    assert!(
-        full_first > 0.7 && full_second > 0.7,
-        "both themed browser windows hold full grain while Settings Profiles is active, got ({full_first}, {full_second})"
-    );
-
-    let general = visual
-        .debug_bounds("settings-pane:General")
-        .expect("the General pane is listed");
-    visual.simulate_click(general.center(), Modifiers::none());
-    visual.run_until_parked();
-    redraw_both(cx);
-    let (general_first, general_second) = intensities(cx);
-    if !crate::window::keeps_key_look() {
-        assert!(
-            general_first < full_first * 0.5 && general_second < full_second * 0.5,
-            "leaving Profiles releases the key-look hold on both windows: ({general_first}, {general_second}) vs ({full_first}, {full_second})"
-        );
-    }
-
-    let profiles_again = visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("the Profiles pane is listed");
-    visual.simulate_click(profiles_again.center(), Modifiers::none());
-    visual.run_until_parked();
-    redraw_both(cx);
-    let (reheld_first, reheld_second) = intensities(cx);
-    assert!(
-        reheld_first > 0.7 && reheld_second > 0.7,
-        "returning to Profiles re-acquires the hold on both windows: ({reheld_first}, {reheld_second})"
-    );
-
-    visual.deactivate_window();
-    visual.run_until_parked();
-    redraw_both(cx);
-    let (blurred_first, blurred_second) = intensities(cx);
-    if !crate::window::keeps_key_look() {
-        assert!(
-            blurred_first < full_first * 0.5 && blurred_second < full_second * 0.5,
-            "losing Settings focus releases the hold on both windows: ({blurred_first}, {blurred_second})"
-        );
-    }
-
-    visual.update(|window, _| window.activate_window());
-    visual.run_until_parked();
-    redraw_both(cx);
-    let (refocused_first, refocused_second) = intensities(cx);
-    assert!(
-        refocused_first > 0.7 && refocused_second > 0.7,
-        "refocusing Settings on Profiles re-acquires the hold: ({refocused_first}, {refocused_second})"
-    );
-
-    visual.update(|window, _| window.remove_window());
-    cx.run_until_parked();
-    redraw_both(cx);
-    let (closed_first, closed_second) = intensities(cx);
-    if !crate::window::keeps_key_look() {
-        assert!(
-            closed_first < full_first * 0.5 && closed_second < full_second * 0.5,
-            "closing Settings releases the hold on both windows: ({closed_first}, {closed_second})"
-        );
+    for step in 0..5 {
+        match step {
+            0 => click(&mut v, "settings-pane:General"),
+            1 => click(&mut v, "settings-pane:Profiles"),
+            2 => v.deactivate_window(),
+            3 => v.update(|w, _| w.activate_window()),
+            _ => v.update(|w, _| w.remove_window()),
+        }
+        cx.run_until_parked();
+        let (x, y) = intensities(cx);
+        if step == 1 || step == 3 {
+            assert!(x > 0.7 && y > 0.7, "step {step}: ({x}, {y})");
+        } else if !crate::window::keeps_key_look() {
+            assert!(
+                x < full.0 * 0.5 && y < full.1 * 0.5,
+                "step {step}: ({x}, {y}) vs {full:?}"
+            );
+        }
     }
 }
 
 #[gpui::test]
 fn personalize_noise_slider_updates_active_dark_look_on_dual_look_themes(cx: &mut TestAppContext) {
-    let browser = Browser::open_with(cx, |host| {
-        host.dispatch(Action::UpdateSettings {
-            patch: SettingsPatch::new()
-                .set("appearance", "dark")
-                .set("spacesFollowAppearance", false),
-            from_sync: false,
+    let cases = [
+        (false, "dark", [0.7, 0.8, 0.9], [0.15, 0.18, 0.28], 0.7),
+        (true, "auto", [0.25, 0.35, 0.55], [0.96, 0.96, 0.96], 1.0),
+    ];
+    for (bright, mode, l, d, di) in cases {
+        let browser = Browser::open_with(cx, |h| {
+            set_appearance(h, "dark", bright);
+            let p = first_profile(h);
+            set_theme(h, &p, Some(dual_theme(mode, 0.0, l, d, di)));
         });
-        let profile = host.store().snapshot().profile_order[0].clone();
-        let dual: ardia_theme::ProfileTheme = serde_json::from_value(serde_json::json!({
-            "mode": "dark",
-            "intensity": 0.7, "grain": 0.0, "texture": "grain", "translucency": 0.0,
-            "stops": [{"color": {"r": 0.7, "g": 0.8, "b": 0.9, "a": 1}, "x": 0.5, "y": 0.5}],
-            "dark": {
-                "intensity": 0.7, "grain": 0.0, "texture": "grain", "translucency": 0.0,
-                "stops": [{"color": {"r": 0.15, "g": 0.18, "b": 0.28, "a": 1}, "x": 0.5, "y": 0.5}]
-            }
-        }))
-        .expect("dual-look theme");
-        host.dispatch(Action::UpdateProfile {
-            profile,
-            patch: ProfilePatch {
-                theme: Some(Some(Arc::new(dual))),
-                ..Default::default()
-            },
-        });
-    });
-    browser.keys(cx, "cmd-t");
-    browser.redraw(cx);
-
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    let button = visual
-        .debug_bounds("ntp-customize")
-        .expect("Personalize button on New Tab page");
-    visual.simulate_click(button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let noise_id = format!("personalize-theme:{}-noise", browser.window.as_str());
-    let slider = visual
-        .update(|window, _| window.debug_bounds(&noise_id))
-        .expect("Personalize Noise slider");
-    let end = point(slider.right() - px(2.), slider.center().y);
-    visual.simulate_click(end, Modifiers::none());
-    visual.run_until_parked();
-    browser.redraw(cx);
-
-    let profile = browser.state().profile_order[0].clone();
-    let dark_grain = browser
-        .state()
-        .profile(profile.as_str())
-        .and_then(|p| p.theme.as_deref())
-        .and_then(|t| t.dark.as_ref())
-        .map_or(0.0, |d| d.grain);
-    assert!(
-        dark_grain > 0.9,
-        "Personalize updates the active dark look grain, got {dark_grain}"
-    );
-    let shown_grain = browser.view(cx, |view| {
-        view.backdrop
-            .shown()
-            .map_or(0.0, |spec| spec.grain_intensity)
-    });
-    assert!(
-        shown_grain > 0.7,
-        "sidebar backdrop reflects updated dark-look grain, got {shown_grain}"
-    );
-}
-
-#[gpui::test]
-fn personalize_dual_look_with_bright_dark_look_still_edits_dark_look(cx: &mut TestAppContext) {
-    let browser = Browser::open_with(cx, |host| {
-        host.dispatch(Action::UpdateSettings {
-            patch: SettingsPatch::new()
-                .set("appearance", "dark")
-                .set("spacesFollowAppearance", true),
-            from_sync: false,
-        });
-        let profile = host.store().snapshot().profile_order[0].clone();
-        let dual: ardia_theme::ProfileTheme = serde_json::from_value(serde_json::json!({
-            "mode": "auto",
-            "intensity": 0.7, "grain": 0.0, "texture": "grain", "translucency": 0.0,
-            "stops": [{"color": {"r": 0.25, "g": 0.35, "b": 0.55, "a": 1}, "x": 0.5, "y": 0.5}],
-            "dark": {
-                "intensity": 1.0, "grain": 0.0, "texture": "grain", "translucency": 0.0,
-                "stops": [{"color": {"r": 0.96, "g": 0.96, "b": 0.96, "a": 1}, "x": 0.5, "y": 0.5}]
-            }
-        }))
-        .expect("dual-look theme with bright dark look");
-        host.dispatch(Action::UpdateProfile {
-            profile,
-            patch: ProfilePatch {
-                theme: Some(Some(Arc::new(dual))),
-                ..Default::default()
-            },
-        });
-    });
-    browser.keys(cx, "cmd-t");
-    browser.redraw(cx);
-    assert!(
-        !browser.view(cx, |view| view.look().dark),
-        "bright dark look flips chrome readability to light while app_dark stays dark"
-    );
-
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    let button = visual
-        .debug_bounds("ntp-customize")
-        .expect("Personalize button on New Tab page");
-    visual.simulate_click(button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let noise_id = format!("personalize-theme:{}-noise", browser.window.as_str());
-    let slider = visual
-        .update(|window, _| window.debug_bounds(&noise_id))
-        .expect("Personalize Noise slider");
-    let end = point(slider.right() - px(2.), slider.center().y);
-    visual.simulate_click(end, Modifiers::none());
-    visual.run_until_parked();
-
-    let profile = browser.state().profile_order[0].clone();
-    let stored = browser
-        .state()
-        .profile(profile.as_str())
-        .and_then(|p| p.theme.as_deref())
-        .cloned()
-        .expect("stored dual-look theme");
-    let dark_grain = stored.dark.as_ref().map_or(0.0, |d| d.grain);
-    assert!(
-        dark_grain > 0.9,
-        "Personalize edits stored.dark even when readability falls back to light, got {dark_grain}"
-    );
-    assert_eq!(
-        stored.look.grain, 0.0,
-        "Personalize leaves hidden stored.look untouched"
-    );
-}
-
-#[gpui::test]
-fn personalize_texture_menu_merges_against_live_store_state(cx: &mut TestAppContext) {
-    let browser = Browser::open_with(cx, |host| {
-        host.hold_menus();
-        let profile = host.store().snapshot().profile_order[0].clone();
-        let mut initial = crate::theme_editor::preset_starting_theme(
-            ardia_theme::ProfileColor::Plum.spec().swatch,
-        );
-        initial.look.grain = 0.25;
-        host.dispatch(Action::UpdateProfile {
-            profile,
-            patch: ProfilePatch {
-                theme: Some(Some(Arc::new(initial))),
-                ..Default::default()
-            },
-        });
-    });
-    browser.keys(cx, "cmd-t");
-    browser.redraw(cx);
-
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    let button = visual
-        .debug_bounds("ntp-customize")
-        .expect("Personalize button on New Tab page");
-    visual.simulate_click(button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let texture_id = format!("personalize-theme:{}-texture", browser.window.as_str());
-    let texture_button = visual
-        .update(|window, _| window.debug_bounds(&texture_id))
-        .expect("Personalize texture button");
-    visual.simulate_click(texture_button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let profile = browser.state().profile_order[0].clone();
-    let mut synced = browser
-        .state()
-        .profile(profile.as_str())
-        .and_then(|p| p.theme.as_deref())
-        .cloned()
-        .expect("theme before sync");
-    synced.look.grain = 0.85;
-    browser.host.dispatch(Action::UpdateProfile {
-        profile: profile.clone(),
-        patch: ProfilePatch {
-            theme: Some(Some(Arc::new(synced))),
-            ..Default::default()
-        },
-    });
-    visual.run_until_parked();
-
-    assert!(browser.host.resolve_menu(Some("tweed".to_owned())));
-    visual.run_until_parked();
-
-    let updated = browser
-        .state()
-        .profile(profile.as_str())
-        .and_then(|p| p.theme.as_deref())
-        .cloned()
-        .expect("updated theme");
-    assert_eq!(updated.look.texture, ardia_theme::ThemeTexture::Tweed);
-    assert!(
-        (updated.look.grain - 0.85).abs() < 1e-5,
-        "concurrent sync edit to grain is preserved when texture menu resolves, got {}",
-        updated.look.grain
-    );
-}
-
-#[gpui::test]
-fn floating_sidebar_holds_active_vibrancy_during_theme_key_look_hold(cx: &mut TestAppContext) {
-    let browser = Browser::open_with(cx, |host| {
-        let profile = host.store().snapshot().profile_order[0].clone();
-        let mut themed = crate::theme_editor::preset_starting_theme(
-            ardia_theme::ProfileColor::Plum.spec().swatch,
-        );
-        themed.look.grain = 1.0;
-        host.dispatch(Action::UpdateProfile {
-            profile,
-            patch: ProfilePatch {
-                theme: Some(Some(Arc::new(themed))),
-                ..Default::default()
-            },
-        });
-    });
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
-    browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, _, _| view.dock.snap(0.0))
-        .expect("open");
-    browser.redraw(cx);
-    let mut browser_visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    browser_visual.simulate_mouse_move(point(px(300.), px(400.)), None, Modifiers::none());
-    browser_visual.simulate_mouse_move(point(px(1.), px(400.)), None, Modifiers::none());
-    browser_visual.run_until_parked();
-    browser
-        .handle
-        .update(cx, |view, _, _| view.peek.snap(1.0))
-        .expect("open");
-    browser.redraw(cx);
-
-    let shared: Arc<dyn UiHost> = browser.host.clone();
-    let settings_handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    VisualTestContext::from_window(browser.handle.into(), cx).deactivate_window();
-    cx.run_until_parked();
-    let mut settings_visual = VisualTestContext::from_window(settings_handle.into(), cx);
-    settings_visual.update(|window, _| window.activate_window());
-    let profiles = settings_visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("Profiles pane");
-    settings_visual.simulate_click(profiles.center(), Modifiers::none());
-    settings_visual.run_until_parked();
-
-    let peek_state = |cx: &mut TestAppContext| {
+        let mut v = open_personalize(&browser, cx);
+        if bright {
+            assert!(!browser.view(cx, |v| v.look().dark));
+        }
+        let s = personalize_bounds(&mut v, &browser, "noise");
+        click_at(&mut v, point(s.right() - px(2.), s.center().y));
         browser.redraw(cx);
-        let panel = browser.bounds(cx, "peek-sidebar").expect("peek sidebar");
-        cx.update_window(browser.handle.into(), |_, window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-            let scale = window.scale_factor();
-            let near =
-                |a: gpui::ScaledPixels, b: gpui::Pixels| (a.0 / scale - f32::from(b)).abs() <= 1.0;
-            window
-                .rendered_scene()
-                .visual_effect_regions
-                .iter()
-                .find(|region| {
-                    near(region.bounds.origin.x, panel.origin.x)
-                        && near(region.bounds.origin.y, panel.origin.y)
-                        && near(region.bounds.size.width, panel.size.width)
-                        && near(region.bounds.size.height, panel.size.height)
-                })
-                .map(|region| region.state)
-                .expect("floating sidebar visual effect region")
-        })
-        .expect("browser open")
-    };
 
-    assert_eq!(peek_state(cx), gpui::VisualEffectState::Active);
+        let stored = theme_of(&browser.host, &first_profile(&browser.host)).expect("dual");
+        assert!(stored.dark.as_ref().map_or(0.0, |k| k.grain) > 0.9);
+        if bright {
+            assert_eq!(stored.look.grain, 0.0);
+        } else {
+            let shown = browser.view(cx, |v| {
+                v.backdrop.shown().map_or(0.0, |s| s.grain_intensity)
+            });
+            assert!(shown > 0.7);
+        }
+    }
+}
 
-    let general = settings_visual
-        .debug_bounds("settings-pane:General")
-        .expect("General pane");
-    settings_visual.simulate_click(general.center(), Modifiers::none());
-    settings_visual.run_until_parked();
+#[gpui::test]
+fn texture_menus_merge_live_store_and_follow_appearance_switch(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |h| {
+        h.hold_menus();
+        let p = first_profile(h);
+        set_theme(h, &p, Some(plum_theme(0.25, ThemeTexture::Grain)));
+    });
+    let mut v = open_personalize(&browser, cx);
+    let btn = personalize_bounds(&mut v, &browser, "texture");
+    click_at(&mut v, btn.center());
+    let profile = first_profile(&browser.host);
+    let mut synced = theme_of(&browser.host, &profile).expect("theme");
+    synced.look.grain = 0.85;
+    set_theme(&browser.host, &profile, Some(Arc::new(synced)));
+    v.run_until_parked();
+    assert!(browser.host.resolve_menu(Some("tweed".to_owned())));
+    v.run_until_parked();
+    let updated = theme_of(&browser.host, &profile).expect("updated");
+    assert!(
+        updated.look.texture == ThemeTexture::Tweed && (updated.look.grain - 0.85).abs() < 1e-5
+    );
 
-    if !crate::window::keeps_key_look() {
+    let browser = Browser::open_with(cx, |h| {
+        h.hold_menus();
+        set_appearance(h, "auto", true);
+        let p = first_profile(h);
+        let theme = dual_theme("auto", 0.4, [0.7, 0.8, 0.9], [0.15, 0.18, 0.28], 0.7);
+        set_theme(h, &p, Some(theme));
+    });
+    let profile = first_profile(&browser.host);
+    for (use_settings, pick, want) in [
+        (false, "tweed", ThemeTexture::Tweed),
+        (true, "denim", ThemeTexture::Denim),
+    ] {
+        let (_h, mut v, btn) = if use_settings {
+            let (h, mut v) = open_settings(&browser.host, cx, false, None);
+            v.simulate_appearance_change(WindowAppearance::Light);
+            click(&mut v, "settings-pane:Profiles");
+            scroll_card(&mut v, -450.);
+            let b = bounds(&mut v, "settings-theme-texture");
+            (Some(h), v, b)
+        } else {
+            browser.keys(cx, "cmd-t");
+            browser.redraw(cx);
+            let mut v = VisualTestContext::from_window(browser.handle.into(), cx);
+            v.simulate_appearance_change(WindowAppearance::Light);
+            click(&mut v, "ntp-customize");
+            let b = personalize_bounds(&mut v, &browser, "texture");
+            (None, v, b)
+        };
+        click_at(&mut v, btn.center());
+        v.simulate_appearance_change(WindowAppearance::Dark);
+        assert!(browser.host.resolve_menu(Some(pick.to_owned())));
+        v.run_until_parked();
+        let after = theme_of(&browser.host, &profile).expect("dual");
         assert_eq!(
-            peek_state(cx),
-            gpui::VisualEffectState::FollowsWindowActiveState
+            (after.dark.as_ref().map(|d| d.texture), after.look.texture),
+            (Some(want), ThemeTexture::Grain)
         );
     }
 }
 
 #[gpui::test]
-fn clicking_noise_at_zero_on_untouched_preset_does_not_mark_theme_cleared(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let profile = browser.state().profile_order[0].clone();
-    assert!(
-        browser
-            .state()
-            .profile(profile.as_str())
-            .unwrap()
-            .theme
-            .is_none()
-    );
-    assert!(
-        !browser
-            .state()
-            .profile(profile.as_str())
-            .unwrap()
-            .theme_cleared
-    );
-
-    browser.keys(cx, "cmd-t");
-    browser.redraw(cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    let button = visual
-        .debug_bounds("ntp-customize")
-        .expect("Personalize button");
-    visual.simulate_click(button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let noise_id = format!("personalize-theme:{}-noise", browser.window.as_str());
-    let slider = visual
-        .update(|window, _| window.debug_bounds(&noise_id))
-        .expect("Personalize Noise slider");
-    let zero = point(slider.left() + px(1.), slider.center().y);
-    visual.simulate_click(zero, Modifiers::none());
-    visual.run_until_parked();
-
-    let after_personalize = browser.state().profile(profile.as_str()).cloned().unwrap();
-    assert!(after_personalize.theme.is_none());
-    assert!(
-        !after_personalize.theme_cleared,
-        "clicking Noise at 0 in Personalize must not mark an untouched preset as theme_cleared"
-    );
-
-    let shared: Arc<dyn UiHost> = browser.host.clone();
-    let settings_handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    let mut settings_visual = VisualTestContext::from_window(settings_handle.into(), cx);
-    let profiles = settings_visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("Profiles pane");
-    settings_visual.simulate_click(profiles.center(), Modifiers::none());
-    settings_visual.run_until_parked();
-    let content = settings_visual
-        .debug_bounds("settings-card")
-        .expect("settings card");
-    settings_visual.simulate_event(ScrollEvent {
-        position: content.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-450.))),
-        ..ScrollEvent::default()
+fn floating_sidebar_holds_active_vibrancy_during_theme_key_look_hold(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |h| {
+        let p = first_profile(h);
+        set_theme(h, &p, Some(plum_theme(1.0, ThemeTexture::Grain)));
     });
-    settings_visual.run_until_parked();
-    let settings_slider = settings_visual
-        .debug_bounds("settings-theme-noise")
-        .expect("Settings Noise slider");
-    settings_visual.simulate_click(
-        point(settings_slider.left() + px(1.), settings_slider.center().y),
-        Modifiers::none(),
-    );
-    settings_visual.run_until_parked();
-
-    let after_settings = browser.state().profile(profile.as_str()).cloned().unwrap();
-    assert!(after_settings.theme.is_none());
-    assert!(
-        !after_settings.theme_cleared,
-        "clicking Noise at 0 in Settings must not mark an untouched preset as theme_cleared"
-    );
-}
-
-#[gpui::test]
-fn returning_noise_slider_to_zero_before_redraw_clears_just_saved_theme(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let profile = browser.state().profile_order[0].clone();
-    browser.keys(cx, "cmd-t");
+    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
+    browser.keys(cx, "cmd-s");
+    browser
+        .handle
+        .update(cx, |v, _, _| v.dock.snap(0.0))
+        .expect("open");
+    browser.redraw(cx);
+    let mut bv = VisualTestContext::from_window(browser.handle.into(), cx);
+    for x in [300., 1.] {
+        bv.simulate_mouse_move(point(px(x), px(400.)), None, Modifiers::none());
+    }
+    bv.run_until_parked();
+    browser
+        .handle
+        .update(cx, |v, _, _| v.peek.snap(1.0))
+        .expect("open");
     browser.redraw(cx);
 
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    let button = visual
-        .debug_bounds("ntp-customize")
-        .expect("Personalize button");
-    visual.simulate_click(button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let noise_id = format!("personalize-theme:{}-noise", browser.window.as_str());
-    let slider = visual
-        .update(|window, _| window.debug_bounds(&noise_id))
-        .expect("Personalize Noise slider");
-    let high = point(slider.right() - px(2.), slider.center().y);
-    let zero = point(slider.left() + px(1.), slider.center().y);
-    let host = browser.host.clone();
-    let profile_check = profile.clone();
-    visual.update(|window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                position: high,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        assert!(
-            host.store()
-                .snapshot()
-                .profile(profile_check.as_str())
-                .and_then(|p| p.theme.as_ref())
-                .is_some(),
-            "moving Personalize Noise above 0 saves a theme immediately"
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                position: zero,
-                modifiers: Modifiers::none(),
-                pressed_button: Some(MouseButton::Left),
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                position: zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-            }),
-            cx,
-        );
-    });
-    visual.run_until_parked();
-    assert!(
-        browser
-            .state()
-            .profile(profile.as_str())
-            .and_then(|p| p.theme.as_ref())
-            .is_none(),
-        "returning Personalize Noise to 0 before redraw clears the just-saved theme"
-    );
-
-    let shared: Arc<dyn UiHost> = browser.host.clone();
-    let settings_handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    let mut settings_visual = VisualTestContext::from_window(settings_handle.into(), cx);
-    let profiles = settings_visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("Profiles pane");
-    settings_visual.simulate_click(profiles.center(), Modifiers::none());
-    settings_visual.run_until_parked();
-    let content = settings_visual
-        .debug_bounds("settings-card")
-        .expect("settings card");
-    settings_visual.simulate_event(ScrollEvent {
-        position: content.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-450.))),
-        ..ScrollEvent::default()
-    });
-    settings_visual.run_until_parked();
-    let settings_slider = settings_visual
-        .debug_bounds("settings-theme-noise")
-        .expect("Settings Noise slider");
-    let settings_high = point(settings_slider.right() - px(2.), settings_slider.center().y);
-    let settings_zero = point(settings_slider.left() + px(1.), settings_slider.center().y);
-    let host = browser.host.clone();
-    let profile_check = profile.clone();
-    settings_visual.update(|window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                position: settings_high,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        assert!(
-            host.store()
-                .snapshot()
-                .profile(profile_check.as_str())
-                .and_then(|p| p.theme.as_ref())
-                .is_some(),
-            "moving Settings Noise above 0 saves a theme immediately"
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                position: settings_zero,
-                modifiers: Modifiers::none(),
-                pressed_button: Some(MouseButton::Left),
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                position: settings_zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-            }),
-            cx,
-        );
-    });
-    settings_visual.run_until_parked();
-    assert!(
-        browser
-            .state()
-            .profile(profile.as_str())
-            .and_then(|p| p.theme.as_ref())
-            .is_none(),
-        "returning Settings Noise to 0 before redraw clears the just-saved theme"
-    );
-}
-
-#[gpui::test]
-fn texture_menu_follows_live_window_appearance_after_system_switch(cx: &mut TestAppContext) {
-    let browser = Browser::open_with(cx, |host| {
-        host.hold_menus();
-        host.dispatch(Action::UpdateSettings {
-            patch: SettingsPatch::new()
-                .set("appearance", "auto")
-                .set("spacesFollowAppearance", true),
-            from_sync: false,
-        });
-        let profile = host.store().snapshot().profile_order[0].clone();
-        let dual: ardia_theme::ProfileTheme = serde_json::from_value(serde_json::json!({
-            "mode": "auto",
-            "intensity": 0.7, "grain": 0.4, "texture": "grain", "translucency": 0.0,
-            "stops": [{"color": {"r": 0.7, "g": 0.8, "b": 0.9, "a": 1}, "x": 0.5, "y": 0.5}],
-            "dark": {
-                "intensity": 0.7, "grain": 0.4, "texture": "grain", "translucency": 0.0,
-                "stops": [{"color": {"r": 0.15, "g": 0.18, "b": 0.28, "a": 1}, "x": 0.5, "y": 0.5}]
-            }
-        }))
-        .expect("dual-look auto theme");
-        host.dispatch(Action::UpdateProfile {
-            profile,
-            patch: ProfilePatch {
-                theme: Some(Some(Arc::new(dual))),
-                ..Default::default()
-            },
-        });
-    });
-    let profile = browser.state().profile_order[0].clone();
-    browser.keys(cx, "cmd-t");
-    browser.redraw(cx);
-
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_appearance_change(gpui::WindowAppearance::Light);
-    let button = visual
-        .debug_bounds("ntp-customize")
-        .expect("Personalize button");
-    visual.simulate_click(button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let texture_id = format!("personalize-theme:{}-texture", browser.window.as_str());
-    let texture_button = visual
-        .update(|window, _| window.debug_bounds(&texture_id))
-        .expect("Personalize texture button");
-    visual.simulate_click(texture_button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    visual.simulate_appearance_change(gpui::WindowAppearance::Dark);
-    assert!(browser.host.resolve_menu(Some("tweed".to_owned())));
-    visual.run_until_parked();
-
-    let after_personalize = browser
-        .state()
-        .profile(profile.as_str())
-        .and_then(|p| p.theme.as_deref())
-        .cloned()
-        .expect("dual theme after Personalize pick");
-    assert_eq!(
-        after_personalize.dark.as_ref().map(|d| d.texture),
-        Some(ardia_theme::ThemeTexture::Tweed),
-        "Personalize texture pick targets dark look after system switches Light -> Dark"
-    );
-    assert_eq!(
-        after_personalize.look.texture,
-        ardia_theme::ThemeTexture::Grain,
-        "Personalize leaves light look untouched after switching to Dark"
-    );
-
-    let shared: Arc<dyn UiHost> = browser.host.clone();
-    let settings_handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    let mut settings_visual = VisualTestContext::from_window(settings_handle.into(), cx);
-    settings_visual.simulate_appearance_change(gpui::WindowAppearance::Light);
-    let profiles = settings_visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("Profiles pane");
-    settings_visual.simulate_click(profiles.center(), Modifiers::none());
-    settings_visual.run_until_parked();
-    let content = settings_visual
-        .debug_bounds("settings-card")
-        .expect("settings card");
-    settings_visual.simulate_event(ScrollEvent {
-        position: content.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-450.))),
-        ..ScrollEvent::default()
-    });
-    settings_visual.run_until_parked();
-    let settings_texture = settings_visual
-        .debug_bounds("settings-theme-texture")
-        .expect("Settings texture button");
-    settings_visual.simulate_click(settings_texture.center(), Modifiers::none());
-    settings_visual.run_until_parked();
-
-    settings_visual.simulate_appearance_change(gpui::WindowAppearance::Dark);
-    assert!(browser.host.resolve_menu(Some("denim".to_owned())));
-    settings_visual.run_until_parked();
-
-    let after_settings = browser
-        .state()
-        .profile(profile.as_str())
-        .and_then(|p| p.theme.as_deref())
-        .cloned()
-        .expect("dual theme after Settings pick");
-    assert_eq!(
-        after_settings.dark.as_ref().map(|d| d.texture),
-        Some(ardia_theme::ThemeTexture::Denim),
-        "Settings texture pick targets dark look after system switches Light -> Dark"
-    );
-    assert_eq!(
-        after_settings.look.texture,
-        ardia_theme::ThemeTexture::Grain,
-        "Settings leaves light look untouched after switching to Dark"
-    );
-}
-
-#[gpui::test]
-fn clicking_noise_at_zero_before_redraw_preserves_newly_synced_theme(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let profile = browser.state().profile_order[0].clone();
-    let mut synced =
-        crate::theme_editor::preset_starting_theme(ardia_theme::ProfileColor::Plum.spec().swatch);
-    synced.look.grain = 0.65;
-    synced.look.texture = ardia_theme::ThemeTexture::Tweed;
-    let synced = Arc::new(synced);
-
-    browser.keys(cx, "cmd-t");
-    browser.redraw(cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    let button = visual
-        .debug_bounds("ntp-customize")
-        .expect("Personalize button");
-    visual.simulate_click(button.center(), Modifiers::none());
-    visual.run_until_parked();
-
-    let noise_id = format!("personalize-theme:{}-noise", browser.window.as_str());
-    let slider = visual
-        .update(|window, _| window.debug_bounds(&noise_id))
-        .expect("Personalize Noise slider");
-    let zero = point(slider.left() + px(1.), slider.center().y);
-    let host = browser.host.clone();
-    let profile_sync = profile.clone();
-    let synced_personalize = Arc::clone(&synced);
-    visual.update(|window, cx| {
-        host.dispatch(Action::UpdateProfile {
-            profile: profile_sync,
-            patch: ProfilePatch {
-                theme: Some(Some(synced_personalize)),
-                ..Default::default()
-            },
-        });
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                position: zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                position: zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-            }),
-            cx,
-        );
-    });
-    visual.run_until_parked();
-    let after_personalize = browser.state().profile(profile.as_str()).cloned().unwrap();
-    assert_eq!(
-        after_personalize.theme.as_deref(),
-        Some(synced.as_ref()),
-        "clicking Noise at 0 in Personalize before redraw must preserve a newly synced theme"
-    );
-    assert!(!after_personalize.theme_cleared);
-
-    browser.host.dispatch(Action::UpdateProfile {
-        profile: profile.clone(),
-        patch: ProfilePatch {
-            theme: Some(None),
-            ..Default::default()
-        },
-    });
+    let (_h, mut sv) = open_settings(&browser.host, cx, false, None);
+    VisualTestContext::from_window(browser.handle.into(), cx).deactivate_window();
     cx.run_until_parked();
+    sv.update(|w, _| w.activate_window());
+    click(&mut sv, "settings-pane:Profiles");
 
-    let shared: Arc<dyn UiHost> = browser.host.clone();
-    let settings_handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    let mut settings_visual = VisualTestContext::from_window(settings_handle.into(), cx);
-    let profiles = settings_visual
-        .debug_bounds("settings-pane:Profiles")
-        .expect("Profiles pane");
-    settings_visual.simulate_click(profiles.center(), Modifiers::none());
-    settings_visual.run_until_parked();
-    let content = settings_visual
-        .debug_bounds("settings-card")
-        .expect("settings card");
-    settings_visual.simulate_event(ScrollEvent {
-        position: content.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-450.))),
-        ..ScrollEvent::default()
-    });
-    settings_visual.run_until_parked();
-    let settings_slider = settings_visual
-        .debug_bounds("settings-theme-noise")
-        .expect("Settings Noise slider");
-    let settings_zero = point(settings_slider.left() + px(1.), settings_slider.center().y);
-    let host = browser.host.clone();
-    let profile_sync = profile.clone();
-    let synced_settings = Arc::clone(&synced);
-    settings_visual.update(|window, cx| {
-        host.dispatch(Action::UpdateProfile {
-            profile: profile_sync,
-            patch: ProfilePatch {
-                theme: Some(Some(synced_settings)),
-                ..Default::default()
-            },
+    let peek_state = |cx: &mut TestAppContext| {
+        browser.redraw(cx);
+        let p = browser.bounds(cx, "peek-sidebar").expect("peek");
+        cx.update_window(browser.handle.into(), |_, w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+            let s = w.scale_factor();
+            let near = |a: gpui::ScaledPixels, c: Pixels| (a.0 / s - f32::from(c)).abs() <= 1.0;
+            w.rendered_scene()
+                .visual_effect_regions
+                .iter()
+                .find(|r| {
+                    let b = r.bounds;
+                    near(b.origin.x, p.origin.x)
+                        && near(b.origin.y, p.origin.y)
+                        && near(b.size.width, p.size.width)
+                        && near(b.size.height, p.size.height)
+                })
+                .map(|r| r.state)
+                .expect("region")
+        })
+        .expect("open")
+    };
+    assert_eq!(peek_state(cx), gpui::VisualEffectState::Active);
+    click(&mut sv, "settings-pane:General");
+    if !crate::window::keeps_key_look() {
+        let want = gpui::VisualEffectState::FollowsWindowActiveState;
+        assert_eq!(peek_state(cx), want);
+    }
+}
+
+#[gpui::test]
+fn noise_slider_at_zero_preserves_untouched_clears_unsaved_and_keeps_synced_themes(
+    cx: &mut TestAppContext,
+) {
+    let synced = plum_theme(0.65, ThemeTexture::Tweed);
+    for use_settings in [false, true] {
+        let browser = Browser::open(cx);
+        let profile = first_profile(&browser.host);
+        let untouched = || {
+            browser
+                .state()
+                .profile(profile.as_str())
+                .is_some_and(|p| p.theme.is_none() && !p.theme_cleared)
+        };
+        assert!(untouched());
+
+        let (_h, mut v, slider) = if use_settings {
+            let (h, mut v) = open_settings(&browser.host, cx, true, Some(-450.));
+            let s = bounds(&mut v, "settings-theme-noise");
+            (Some(h), v, s)
+        } else {
+            let mut v = open_personalize(&browser, cx);
+            let s = personalize_bounds(&mut v, &browser, "noise");
+            (None, v, s)
+        };
+        let zero = point(slider.left() + px(1.), slider.center().y);
+        let high = point(slider.right() - px(2.), slider.center().y);
+
+        click_at(&mut v, zero);
+        assert!(untouched());
+
+        v.update(|w, cx| {
+            w.dispatch_event(mouse_event(0, high), cx);
+            assert!(theme_of(&browser.host, &profile).is_some());
+            w.dispatch_event(mouse_event(1, zero), cx);
+            w.dispatch_event(mouse_event(2, zero), cx);
         });
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                position: settings_zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                position: settings_zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-            }),
-            cx,
-        );
-    });
-    settings_visual.run_until_parked();
-    let after_settings = browser.state().profile(profile.as_str()).cloned().unwrap();
-    assert_eq!(
-        after_settings.theme.as_deref(),
-        Some(synced.as_ref()),
-        "clicking Noise at 0 in Settings before redraw must preserve a newly synced theme"
-    );
-    assert!(!after_settings.theme_cleared);
+        v.run_until_parked();
+        assert!(theme_of(&browser.host, &profile).is_none());
 
-    let mut tweed =
-        crate::theme_editor::preset_starting_theme(ardia_theme::ProfileColor::Plum.spec().swatch);
-    tweed.look.grain = 0.0;
-    tweed.look.texture = ardia_theme::ThemeTexture::Tweed;
-    let mut synced_denim =
-        crate::theme_editor::preset_starting_theme(ardia_theme::ProfileColor::Plum.spec().swatch);
-    synced_denim.look.grain = 0.55;
-    synced_denim.look.texture = ardia_theme::ThemeTexture::Denim;
-    let synced_denim = Arc::new(synced_denim);
-
-    browser.host.dispatch(Action::UpdateProfile {
-        profile: profile.clone(),
-        patch: ProfilePatch {
-            theme: Some(Some(Arc::new(tweed))),
-            ..Default::default()
-        },
-    });
-    settings_visual.run_until_parked();
-    let settings_slider = settings_visual
-        .debug_bounds("settings-theme-noise")
-        .expect("Settings Noise slider for Tweed");
-    let settings_zero = point(settings_slider.left() + px(1.), settings_slider.center().y);
-    let host = browser.host.clone();
-    let profile_sync = profile.clone();
-    let synced_tweed_settings = Arc::clone(&synced_denim);
-    settings_visual.update(|window, cx| {
-        host.dispatch(Action::UpdateProfile {
-            profile: profile_sync,
-            patch: ProfilePatch {
-                theme: Some(Some(synced_tweed_settings)),
-                ..Default::default()
-            },
-        });
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                position: settings_zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                position: settings_zero,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Left,
-                click_count: 1,
-            }),
-            cx,
-        );
-    });
-    settings_visual.run_until_parked();
-    let after_tweed = browser.state().profile(profile.as_str()).cloned().unwrap();
-    assert_eq!(
-        after_tweed.theme.as_deref(),
-        Some(synced_denim.as_ref()),
-        "clicking Noise at 0 on a custom Tweed theme before redraw must preserve a newly synced theme"
-    );
-    assert!(!after_tweed.theme_cleared);
+        let sync_zero =
+            |v: &mut VisualTestContext, rect: Bounds<Pixels>, want: &Arc<ProfileTheme>| {
+                let z = point(rect.left() + px(1.), rect.center().y);
+                v.update(|w, cx| {
+                    set_theme(&browser.host, &profile, Some(Arc::clone(want)));
+                    w.dispatch_event(mouse_event(0, z), cx);
+                    w.dispatch_event(mouse_event(2, z), cx);
+                });
+                v.run_until_parked();
+                let after = browser.state().profile(profile.as_str()).cloned().unwrap();
+                assert!(after.theme.as_deref() == Some(want.as_ref()) && !after.theme_cleared);
+            };
+        sync_zero(&mut v, slider, &synced);
+        if use_settings {
+            set_theme(
+                &browser.host,
+                &profile,
+                Some(plum_theme(0.0, ThemeTexture::Tweed)),
+            );
+            v.run_until_parked();
+            let rect = bounds(&mut v, "settings-theme-noise");
+            sync_zero(&mut v, rect, &plum_theme(0.55, ThemeTexture::Denim));
+        }
+    }
 }

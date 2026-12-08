@@ -219,6 +219,30 @@ impl FileIdentity {
         }
     }
 
+    pub fn of_regular_file_without_following(path: &str) -> Option<FileIdentity> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(path).ok()?;
+        let found = file.metadata().ok()?;
+        if !found.file_type().is_file() {
+            return None;
+        }
+        Self::of_file(&file)
+    }
+
     pub fn same_file(&self, other: &FileIdentity) -> bool {
         self.device == other.device && self.inode == other.inode
     }

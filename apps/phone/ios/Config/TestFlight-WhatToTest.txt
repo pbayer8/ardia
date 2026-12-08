@@ -1,4 +1,4 @@
-Thanks for testing Ardia for iPhone. It needs iOS 27.
+Thanks for testing Ardia for iPhone. It needs iOS 26 or later.
 
 Things to try:
 - Search from the start screen and open a few pages.

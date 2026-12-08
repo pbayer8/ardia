@@ -658,12 +658,14 @@ fn omnibox_suggest_and_site_search_sorted_and_unsorted_match_expectations() {
     sorted_hosts.sort_unstable();
     let unsorted_src = ScopeSources {
         engines: &engines,
+        custom_sites: &[],
         hosts: &unsorted_hosts,
         providers: &[],
         hosts_sorted: false,
     };
     let sorted_src = ScopeSources {
         engines: &engines,
+        custom_sites: &[],
         hosts: &sorted_hosts,
         providers: &[],
         hosts_sorted: true,
@@ -870,6 +872,7 @@ fn bench_hot_paths() {
     hosts.dedup();
     let sources = ScopeSources {
         engines: &engines,
+        custom_sites: &[],
         hosts: &hosts,
         providers: &[],
         hosts_sorted: true,

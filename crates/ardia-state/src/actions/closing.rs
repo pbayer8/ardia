@@ -49,6 +49,54 @@ impl Tx<'_> {
             .is_some_and(|t| matches!(t.page.kind, PageKind::Asleep | PageKind::Frozen { .. }))
     }
 
+    fn nearest_in_own_group(
+        &self,
+        closed: &TabId,
+        above: &[&TabId],
+        below: &[&TabId],
+    ) -> Option<TabId> {
+        let (first, second) = match self.s.settings.after_closing_tab {
+            AfterClosingTab::TabAbove => (above, below),
+            AfterClosingTab::TabBelow => (below, above),
+            AfterClosingTab::PreviouslyActive => return None,
+        };
+        let groups = &self.s.groups;
+        let index = crate::groups::group_index(groups);
+        let parent_of = |id: &crate::GroupId| groups.get(id).and_then(|g| g.parent_id.clone());
+        let mut group = index.innermost.get(closed).cloned();
+        let mut hops = 0;
+        while let Some(current) = group {
+            let inside = |tab: &&&TabId| {
+                let mut at = index.innermost.get(**tab).cloned();
+                let mut steps = 0;
+                while let Some(id) = at {
+                    if id == current {
+                        return !self.hidden_in_collapsed_group(tab);
+                    }
+                    steps += 1;
+                    if steps > groups.len() {
+                        return false;
+                    }
+                    at = parent_of(&id);
+                }
+                false
+            };
+            if let Some(tab) = first
+                .iter()
+                .find(inside)
+                .or_else(|| second.iter().find(inside))
+            {
+                return Some((**tab).clone());
+            }
+            hops += 1;
+            if hops > groups.len() {
+                return None;
+            }
+            group = parent_of(&current);
+        }
+        None
+    }
+
     pub(super) fn successor(
         &self,
         w: &BrowserWindow,
@@ -130,9 +178,20 @@ impl Tx<'_> {
             .filter(|t| place(t) < at)
             .rev()
             .collect();
+        if let Some(inside) = self.nearest_in_own_group(closed, &above, &below) {
+            return Some(inside);
+        }
+        let directional = |first: &[&TabId], second: &[&TabId]| {
+            first
+                .iter()
+                .chain(second.iter())
+                .find(|t| !self.hidden_in_collapsed_group(t))
+                .or_else(|| first.first().or(second.first()))
+                .map(|t| (*t).clone())
+        };
         match self.s.settings.after_closing_tab {
-            AfterClosingTab::TabAbove => above.first().or(below.first()).map(|t| (*t).clone()),
-            AfterClosingTab::TabBelow => below.first().or(above.first()).map(|t| (*t).clone()),
+            AfterClosingTab::TabAbove => directional(&above, &below),
+            AfterClosingTab::TabBelow => directional(&below, &above),
             AfterClosingTab::PreviouslyActive => {
                 let nearest: Vec<&TabId> = below.iter().chain(above.iter()).copied().collect();
                 let awake: Vec<&TabId> = nearest
@@ -301,7 +360,11 @@ impl Tx<'_> {
         }
     }
 
-    pub(super) fn unload_pinned(&mut self, id: &TabId) -> Option<ClosedTab> {
+    pub(super) fn unload_pinned(
+        &mut self,
+        id: &TabId,
+        mut history_lookup: Option<&mut window_ops::HistoryPageLookup<'_>>,
+    ) -> Option<ClosedTab> {
         let tab = self.s.tabs.get(id).cloned()?;
         self.settle_peeks(&HashSet::from([id.clone()]));
         let entry = (tab.page.has_page() && !tab.url.is_empty()).then(|| ClosedTab {
@@ -321,10 +384,14 @@ impl Tx<'_> {
         }
         let home = tab.pinned_url.clone().filter(|_| reset && away);
         let seen = home.as_deref().and_then(|home| {
-            self.s.history_of(&tab.profile_id).and_then(|h| {
-                window_ops::history_entry_for_home(h, home)
-                    .map(|e| (e.title.clone(), e.favicon.clone()))
-            })
+            match history_lookup.as_mut() {
+                Some(lookup) => lookup.find(home),
+                None => self
+                    .s
+                    .history_of(&tab.profile_id)
+                    .and_then(|h| window_ops::find_history_page(h, home)),
+            }
+            .map(|e| (e.title.clone(), e.favicon.clone()))
         });
         if let Some(t) = self.tab_mut(id) {
             let wake = if home.is_none() {
@@ -662,6 +729,31 @@ impl Tx<'_> {
         if woke {
             self.out.counts.push(("closes_woke_sleeping_tab", 1));
         }
+    }
+
+    pub(super) fn cancel_fresh_tab(
+        &mut self,
+        tab: &TabId,
+        previous: &TabId,
+    ) -> Result<(), ActionError> {
+        if !self.s.fresh_tab_returns_to(tab.as_str(), previous.as_str()) {
+            return Err(ActionError::Invalid(
+                "the new tab is no longer blank or has nowhere to go back to",
+            ));
+        }
+        self.switch_to(previous);
+        let window = self.s.tabs.get(previous).map(|t| t.window_id.clone());
+        let landed = window
+            .and_then(|window| self.s.active_tab(window.as_str()))
+            .is_some_and(|active| active.id == *previous);
+        if !landed {
+            return Err(ActionError::Invalid(
+                "the tab to go back to could not be brought forward",
+            ));
+        }
+        self.remove_tabs(std::slice::from_ref(tab), false);
+        self.out.tab = Some(previous.clone());
+        Ok(())
     }
 
     pub(super) fn close_tabs_closed_elsewhere(&mut self, ids: &[TabId]) {
@@ -1109,9 +1201,34 @@ impl Tx<'_> {
             .collect();
         let windows: Vec<Arc<BrowserWindow>> = self.s.windows.values().cloned().collect();
         let mut unloaded = Vec::new();
-        for id in &unloading {
-            if let Some(entry) = self.unload_pinned(id) {
-                unloaded.push(entry);
+        if unloading.len() > 1 {
+            let mut histories: HashMap<ProfileId, Arc<History>> = HashMap::new();
+            for id in &unloading {
+                if let Some(tab) = self.s.tabs.get(id)
+                    && !histories.contains_key(&tab.profile_id)
+                    && let Some(history) = self.s.history_of(&tab.profile_id)
+                {
+                    histories.insert(tab.profile_id.clone(), Arc::clone(history));
+                }
+            }
+            let mut lookups: HashMap<ProfileId, window_ops::HistoryPageLookup<'_>> = histories
+                .iter()
+                .map(|(profile, history)| {
+                    (profile.clone(), window_ops::HistoryPageLookup::new(history))
+                })
+                .collect();
+            for id in &unloading {
+                let profile = self.s.tabs.get(id).map(|t| t.profile_id.clone());
+                let lookup = profile.as_ref().and_then(|p| lookups.get_mut(p));
+                if let Some(entry) = self.unload_pinned(id, lookup) {
+                    unloaded.push(entry);
+                }
+            }
+        } else {
+            for id in &unloading {
+                if let Some(entry) = self.unload_pinned(id, None) {
+                    unloaded.push(entry);
+                }
             }
         }
         let batch: HashSet<TabId> = unloading.iter().cloned().collect();

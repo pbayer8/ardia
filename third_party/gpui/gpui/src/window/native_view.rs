@@ -19,6 +19,22 @@ use std::{
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NativeViewId(u64);
 
+#[allow(missing_docs)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ForeignWindowShade {
+    pub id: u64,
+    pub bounds: crate::Bounds<crate::DevicePixels>,
+    pub opacity: f32,
+}
+
+#[allow(missing_docs)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum NativeViewInputStep {
+    ToView(Bounds<Pixels>),
+    ToWindow(Bounds<Pixels>),
+    ScrollThrough(Bounds<Pixels>),
+}
+
 impl NativeViewId {
     pub(crate) const LIQUID_GLASS: Self = Self(u64::MAX);
 }
@@ -292,6 +308,7 @@ impl Element for NativeViewElement {
             }
         }
         if shows_view {
+            crate::fast::composition::note_native_view_placement(window);
             state.shown_hitbox.set(Some(hitbox.id));
             state.holder_hitbox.set(holder);
         }
@@ -473,7 +490,11 @@ impl Window {
     /// and the element that holds it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let mut see_through: Option<HitboxId> = None;
-        for hitbox in self.rendered_frame.hitboxes.iter().rev() {
+        let drag_previews = self.rendered_frame.drag_preview_hitboxes.clone();
+        for (index, hitbox) in self.rendered_frame.hitboxes.iter().enumerate().rev() {
+            if drag_previews.contains(&index) {
+                continue;
+            }
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if !bounds.contains(&position) {
                 continue;
@@ -515,12 +536,127 @@ impl Window {
             } else {
                 rounded_bounds_contain(hitbox.bounds, radii, position)
             };
-            if contains {
+            if contains
+                && crate::fast::rounded_clip::within_rounded_clips(
+                    &self.rendered_frame.scene,
+                    hitbox.id,
+                    position.scale(self.scale_factor()),
+                )
+            {
                 return Some(native_view.id);
             }
             see_through = state.and_then(|state| state.holder_hitbox.get());
         }
         None
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(missing_docs)]
+    pub fn native_view_input_steps_for_test(&self) -> Vec<NativeViewInputStep> {
+        self.native_view_input_steps()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(missing_docs)]
+    pub fn native_view_input_region_takes(&self, position: Point<Pixels>) -> bool {
+        !window_takes_input(&self.native_view_input_steps(), position)
+    }
+
+    pub(super) fn native_view_input_steps(&self) -> Vec<NativeViewInputStep> {
+        let scale_factor = self.scale_factor();
+        let views: Vec<NativeViewInputArea> = self
+            .rendered_frame
+            .scene
+            .attached_native_views()
+            .map(|native_view| {
+                let visible = to_logical(
+                    native_view
+                        .bounds
+                        .intersect(&native_view.content_mask.bounds),
+                    scale_factor,
+                );
+                let state = self
+                    .native_views
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|view| view.id == native_view.id);
+                let radii = state
+                    .as_ref()
+                    .map(|state| state.corner_radii.get())
+                    .unwrap_or_default();
+                let rounded = radii.top_left > Pixels::ZERO
+                    || radii.top_right > Pixels::ZERO
+                    || radii.bottom_right > Pixels::ZERO
+                    || radii.bottom_left > Pixels::ZERO;
+                let shape = if !rounded || native_view.is_transformed() {
+                    None
+                } else if native_view.round_visible_clip {
+                    Some((visible, radii))
+                } else {
+                    self.rendered_frame
+                        .hitboxes
+                        .iter()
+                        .find(|hitbox| hitbox.id == native_view.hitbox_id)
+                        .map(|hitbox| (hitbox.bounds, radii))
+                };
+                NativeViewInputArea {
+                    hitbox_id: native_view.hitbox_id,
+                    holder: state.and_then(|state| state.holder_hitbox.get()),
+                    bounds: visible,
+                    shape,
+                    clips: crate::fast::rounded_clip::rounded_clips_around(
+                        &self.rendered_frame.scene,
+                        native_view.hitbox_id,
+                    )
+                    .into_iter()
+                    .map(|clip| AncestorClip { clip, scale_factor })
+                    .collect(),
+                }
+            })
+            .collect();
+        let pages: Vec<(usize, Bounds<Pixels>)> = self
+            .rendered_frame
+            .hitboxes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, hitbox)| {
+                let view = views.iter().find(|view| view.hitbox_id == hitbox.id)?;
+                Some((index, view.bounds))
+            })
+            .collect();
+        let scroll_through: Vec<NativeViewInputStep> = self
+            .rendered_frame
+            .hitboxes
+            .iter()
+            .enumerate()
+            .filter(|(_, hitbox)| hitbox.behavior == crate::HitboxBehavior::BlockMouseExceptScroll)
+            .flat_map(|(index, hitbox)| {
+                let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                pages
+                    .iter()
+                    .filter(move |(page, _)| *page < index)
+                    .map(move |(_, page)| bounds.intersect(page))
+                    .filter(|covered| !covered.is_empty())
+                    .map(NativeViewInputStep::ScrollThrough)
+            })
+            .collect();
+        let mut steps = native_view_input_steps(
+            views,
+            self.rendered_frame
+                .hitboxes
+                .iter()
+                .filter(|hitbox| hitbox.behavior != crate::HitboxBehavior::BlockMouseExceptScroll)
+                .map(|hitbox| {
+                    (
+                        hitbox.id,
+                        hitbox.bounds.intersect(&hitbox.content_mask.bounds),
+                    )
+                }),
+        );
+        if !steps.is_empty() {
+            steps.extend(scroll_through);
+        }
+        steps
     }
 
     /// Dispatches a key press that the focused native view has not seen yet, if
@@ -648,6 +784,210 @@ fn upright_bounds(
     }
 }
 
+struct NativeViewInputArea {
+    hitbox_id: HitboxId,
+    holder: Option<HitboxId>,
+    bounds: Bounds<Pixels>,
+    shape: Option<(Bounds<Pixels>, Corners<Pixels>)>,
+    clips: Vec<AncestorClip>,
+}
+
+struct AncestorClip {
+    clip: crate::fast::rounded_clip::Shape,
+    scale_factor: f32,
+}
+
+impl AncestorClip {
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        self.clip.contains(position.scale(self.scale_factor))
+    }
+
+    fn reach(&self) -> f32 {
+        let radii = self.clip.radii;
+        [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ]
+        .into_iter()
+        .map(|radius| radius.width.0.max(radius.height.0))
+        .fold(0., f32::max)
+            / self.scale_factor
+    }
+}
+
+impl NativeViewInputArea {
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        self.shape
+            .is_none_or(|(shape, radii)| rounded_bounds_contain(shape, radii, position))
+            && self.clips.iter().all(|clip| clip.contains(position))
+    }
+
+    fn corner_reach(&self) -> Corners<f32> {
+        let clip_reach = self
+            .clips
+            .iter()
+            .map(AncestorClip::reach)
+            .fold(0., f32::max);
+        let own = self.shape.map(|(shape, radii)| {
+            let limit = shape.size.width.0.min(shape.size.height.0) / 2.;
+            radii.map(|radius| radius.0.max(0.).min(limit))
+        });
+        let own = own.unwrap_or_default();
+        Corners {
+            top_left: own.top_left.max(clip_reach),
+            top_right: own.top_right.max(clip_reach),
+            bottom_right: own.bottom_right.max(clip_reach),
+            bottom_left: own.bottom_left.max(clip_reach),
+        }
+    }
+}
+
+fn native_view_input_steps(
+    views: Vec<NativeViewInputArea>,
+    hitboxes: impl Iterator<Item = (HitboxId, Bounds<Pixels>)>,
+) -> Vec<NativeViewInputStep> {
+    let mut steps = Vec::new();
+    if views.is_empty() {
+        return steps;
+    }
+    let mut sources: Vec<HitboxId> = Vec::new();
+    let mut shown: Vec<Bounds<Pixels>> = Vec::new();
+    let mut given_to_window: Vec<Bounds<Pixels>> = Vec::new();
+    for (id, bounds) in hitboxes {
+        if let Some(view) = views.iter().find(|view| view.hitbox_id == id) {
+            let area = whole_pixels(view.bounds.intersect(&bounds));
+            if area.is_empty() {
+                continue;
+            }
+            let below: Vec<NativeViewInputStep> = steps
+                .iter()
+                .zip(&sources)
+                .filter(|(_, source)| Some(**source) != view.holder)
+                .map(|(step, _)| *step)
+                .collect();
+            let corners = corners_outside(area, view, &below);
+            steps.push(NativeViewInputStep::ToView(area));
+            sources.push(id);
+            given_to_window.clear();
+            for corner in corners {
+                steps.push(NativeViewInputStep::ToWindow(corner));
+                sources.push(id);
+                given_to_window.push(corner);
+            }
+            shown.push(area);
+            continue;
+        }
+        for view in &shown {
+            let covered = bounds.intersect(view);
+            if covered.is_empty()
+                || given_to_window
+                    .iter()
+                    .any(|given| bounds_cover(given, &covered))
+            {
+                continue;
+            }
+            steps.push(NativeViewInputStep::ToWindow(covered));
+            sources.push(id);
+            given_to_window.push(covered);
+        }
+    }
+    steps
+}
+
+fn bounds_cover(outer: &Bounds<Pixels>, inner: &Bounds<Pixels>) -> bool {
+    outer.origin.x <= inner.origin.x
+        && outer.origin.y <= inner.origin.y
+        && outer.origin.x + outer.size.width >= inner.origin.x + inner.size.width
+        && outer.origin.y + outer.size.height >= inner.origin.y + inner.size.height
+}
+
+fn whole_pixels(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    let left = bounds.origin.x.0.round();
+    let top = bounds.origin.y.0.round();
+    let right = (bounds.origin.x.0 + bounds.size.width.0).round();
+    let bottom = (bounds.origin.y.0 + bounds.size.height.0).round();
+    Bounds {
+        origin: crate::point(px(left), px(top)),
+        size: crate::size(px((right - left).max(0.)), px((bottom - top).max(0.))),
+    }
+}
+
+fn window_takes_input(steps: &[NativeViewInputStep], position: Point<Pixels>) -> bool {
+    steps.iter().fold(true, |window_takes, step| match step {
+        NativeViewInputStep::ToView(bounds) if bounds.contains(&position) => false,
+        NativeViewInputStep::ToWindow(bounds) if bounds.contains(&position) => true,
+        _ => window_takes,
+    })
+}
+
+fn corners_outside(
+    area: Bounds<Pixels>,
+    view: &NativeViewInputArea,
+    below: &[NativeViewInputStep],
+) -> Vec<Bounds<Pixels>> {
+    let left = area.origin.x.0 as i32;
+    let top = area.origin.y.0 as i32;
+    let right = left + area.size.width.0 as i32;
+    let bottom = top + area.size.height.0 as i32;
+    let center = |x: i32, y: i32| crate::point(px(x as f32 + 0.5), px(y as f32 + 0.5));
+    let mut rects: Vec<Bounds<Pixels>> = Vec::new();
+    let reach = view.corner_reach();
+    for (radius, from_left, from_top) in [
+        (reach.top_left, true, true),
+        (reach.top_right, false, true),
+        (reach.bottom_right, false, false),
+        (reach.bottom_left, true, false),
+    ] {
+        if radius <= 0. {
+            continue;
+        }
+        let reach = radius.ceil() as i32 + 1;
+        let rows = if from_top {
+            top..(top + reach).min(bottom)
+        } else {
+            (bottom - reach).max(top)..bottom
+        };
+        for y in rows {
+            let columns: Vec<i32> = if from_left {
+                (left..(left + reach).min(right)).collect()
+            } else {
+                ((right - reach).max(left)..right).rev().collect()
+            };
+            let mut outside: Vec<i32> = columns
+                .into_iter()
+                .take_while(|&x| !view.contains(center(x, y)))
+                .filter(|&x| window_takes_input(below, center(x, y)))
+                .collect();
+            outside.sort_unstable();
+            let mut runs: Vec<(i32, i32)> = Vec::new();
+            for x in outside {
+                match runs.last_mut() {
+                    Some((_, end)) if *end == x => *end = x + 1,
+                    _ => runs.push((x, x + 1)),
+                }
+            }
+            for (start, end) in runs {
+                let row = Bounds {
+                    origin: crate::point(px(start as f32), px(y as f32)),
+                    size: crate::size(px((end - start) as f32), px(1.)),
+                };
+                let merged = rects.iter_mut().rev().find(|rect| {
+                    rect.origin.x == row.origin.x
+                        && rect.size.width == row.size.width
+                        && rect.origin.y + rect.size.height == row.origin.y
+                });
+                match merged {
+                    Some(rect) => rect.size.height += px(1.),
+                    None => rects.push(row),
+                }
+            }
+        }
+    }
+    rects
+}
+
 fn to_logical(bounds: Bounds<ScaledPixels>, scale_factor: f32) -> Bounds<Pixels> {
     Bounds {
         origin: crate::point(
@@ -722,12 +1062,207 @@ fn rounded_bounds_contain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::window::HitboxId;
     use crate::{
         Context, Entity, FocusHandle, InputHandler, KeyBinding, Keystroke, Modifiers, MouseButton,
         Radians, Render, TestAppContext, UTF16Selection, VisualTestContext, WindowHandle, canvas,
         point, prelude::*, px, rgb,
     };
     use std::ops::Range;
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: crate::size(px(width), px(height)),
+        }
+    }
+
+    fn area(hitbox_id: HitboxId, bounds: Bounds<Pixels>) -> NativeViewInputArea {
+        NativeViewInputArea {
+            hitbox_id,
+            holder: None,
+            bounds,
+            shape: None,
+            clips: Vec::new(),
+        }
+    }
+
+    fn rounded(
+        hitbox_id: HitboxId,
+        holder: Option<HitboxId>,
+        bounds: Bounds<Pixels>,
+        radius: f32,
+    ) -> NativeViewInputArea {
+        NativeViewInputArea {
+            hitbox_id,
+            holder,
+            bounds,
+            shape: Some((bounds, Corners::all(px(radius)))),
+            clips: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_rounded_page_leaves_input_outside_its_corners_to_the_window() {
+        let page = rect(10., 10., 100., 80.);
+        let steps = native_view_input_steps(
+            vec![rounded(HitboxId(2), None, page, 10.)],
+            [(HitboxId(1), rect(0., 0., 200., 200.)), (HitboxId(2), page)].into_iter(),
+        );
+        let takes = |x: f32, y: f32| window_takes_input(&steps, point(px(x), px(y)));
+        assert!(takes(10.5, 10.5) && takes(109.5, 10.5) && takes(10.5, 89.5) && takes(109.5, 89.5));
+        assert!(
+            takes(12.5, 11.5) && !takes(15.5, 15.5) && !takes(20.5, 10.5) && !takes(10.5, 20.5)
+        );
+        assert!(!takes(60.5, 50.5) && takes(9.5, 50.5) && takes(110.5, 50.5));
+        assert!(
+            steps.len() < 4 * 10 + 1,
+            "corner rows that line up are merged: {steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_rounded_page_held_above_another_gives_its_corners_to_the_page_beneath() {
+        let main = rect(0., 0., 800., 600.);
+        let peek = rect(100., 100., 400., 300.);
+        let hitboxes = || {
+            [
+                (HitboxId(1), main),
+                (HitboxId(2), peek),
+                (HitboxId(3), peek),
+            ]
+            .into_iter()
+        };
+        let corner = point(px(100.5), px(100.5));
+        let held = native_view_input_steps(
+            vec![
+                area(HitboxId(1), main),
+                rounded(HitboxId(3), Some(HitboxId(2)), peek, 20.),
+            ],
+            hitboxes(),
+        );
+        assert!(!window_takes_input(&held, corner));
+        let covered = native_view_input_steps(
+            vec![
+                area(HitboxId(1), main),
+                rounded(HitboxId(3), None, peek, 20.),
+            ],
+            hitboxes(),
+        );
+        assert!(window_takes_input(&covered, corner));
+    }
+
+    #[test]
+    fn a_hitbox_inside_one_already_given_to_the_window_adds_nothing() {
+        let page = rect(0., 0., 800., 600.);
+        let menu = rect(500., 40., 200., 300.);
+        let steps = native_view_input_steps(
+            vec![area(HitboxId(1), page)],
+            [
+                (HitboxId(1), page),
+                (HitboxId(2), menu),
+                (HitboxId(3), rect(510., 60., 180., 30.)),
+                (HitboxId(4), rect(510., 100., 180., 30.)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            steps,
+            [
+                NativeViewInputStep::ToView(page),
+                NativeViewInputStep::ToWindow(menu),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn the_input_steps_agree_with_hit_testing_in_rounded_corners(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        window
+            .update(cx, |view, window, cx| {
+                let upper = new_native_view(window, cx);
+                window.set_native_view_corner_radius(&upper, px(12.));
+                view.rounded_view = Some(upper);
+                cx.notify();
+            })
+            .unwrap();
+        for occludes in [false, true] {
+            window
+                .update(cx, |view, _, cx| {
+                    view.occludes_under_rounded_view = occludes;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let steps = window
+                .update(cx, |_, window, _| window.native_view_input_steps())
+                .unwrap();
+            for y in 50..110 {
+                for x in 50..110 {
+                    let position = point(px(x as f32 + 0.5), px(y as f32 + 0.5));
+                    assert_eq!(
+                        window_takes_input(&steps, position),
+                        platform_window.hit_test_native_view(position).is_none(),
+                        "at {position:?} with occludes {occludes}: {steps:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn input_reaches_a_page_except_where_a_hitbox_above_it_takes_it() {
+        let page = HitboxId(2);
+        let window = rect(0., 0., 800., 600.);
+        let page_bounds = rect(100., 50., 600., 500.);
+        let sidebar = rect(0., 0., 300., 600.);
+        let toolbar = rect(0., 0., 800., 40.);
+        let steps = native_view_input_steps(
+            vec![area(page, page_bounds)],
+            [
+                (HitboxId(1), window),
+                (HitboxId(5), toolbar),
+                (page, page_bounds),
+                (HitboxId(3), sidebar),
+                (HitboxId(4), rect(750., 0., 50., 40.)),
+                (HitboxId(6), sidebar),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            steps,
+            [
+                NativeViewInputStep::ToView(page_bounds),
+                NativeViewInputStep::ToWindow(rect(100., 50., 200., 500.)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_above_another_takes_input_back_from_hitboxes_beneath_it() {
+        let main = rect(0., 0., 800., 600.);
+        let peek = rect(100., 100., 400., 300.);
+        let menu = rect(400., 200., 200., 300.);
+        let steps = native_view_input_steps(
+            vec![area(HitboxId(1), main), area(HitboxId(3), peek)],
+            [
+                (HitboxId(1), main),
+                (HitboxId(2), menu),
+                (HitboxId(3), peek),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            steps,
+            [
+                NativeViewInputStep::ToView(main),
+                NativeViewInputStep::ToWindow(menu),
+                NativeViewInputStep::ToView(peek),
+            ]
+        );
+        assert!(native_view_input_steps(Vec::new(), [(HitboxId(1), main)].into_iter()).is_empty());
+    }
 
     #[gpui::test]
     fn focusing_a_native_view_gives_it_keyboard_input(cx: &mut TestAppContext) {
@@ -2216,5 +2751,266 @@ mod tests {
         // SAFETY: The test platform never reads the view it is given.
         unsafe { NativeView::new(NonNull::dangling(), window, cx) }
             .expect("the test platform attaches native views")
+    }
+
+    struct DragOverNativeView {
+        native_view: NativeView,
+        payload: crate::ExternalDragPayload,
+        resolved: Rc<Cell<usize>>,
+        ready: Rc<Cell<bool>>,
+        ghost_occludes: Rc<Cell<bool>>,
+    }
+
+    struct DragGhost(bool);
+
+    impl Render for DragGhost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(100.)).when(self.0, |ghost| ghost.occlude())
+        }
+    }
+
+    impl Render for DragOverNativeView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let payload = self.payload.clone();
+            let resolved = self.resolved.clone();
+            let ready = self.ready.clone();
+            let ghost_occludes = self.ghost_occludes.clone();
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("drag source")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(50.))
+                        .on_drag((), move |_, _, _, cx| {
+                            let occludes = ghost_occludes.get();
+                            cx.new(|_| DragGhost(occludes))
+                        })
+                        .map(move |source| match payload {
+                            crate::ExternalDragPayload::Files(files) => source
+                                .external_file_drag_payload(move |_: &(), _, _| {
+                                    resolved.set(resolved.get() + 1);
+                                    ready.get().then(|| files.clone())
+                                }),
+                            text => source.external_drag_payload(move |_: &(), _, _| {
+                                resolved.set(resolved.get() + 1);
+                                Some(text.clone())
+                            }),
+                        }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(100.))
+                        .size(px(100.))
+                        .child(self.native_view.clone()),
+                )
+        }
+    }
+
+    fn drag_toward_native_view(
+        cx: &mut TestAppContext,
+        payload: crate::ExternalDragPayload,
+    ) -> (
+        WindowHandle<DragOverNativeView>,
+        crate::platform::TestWindow,
+        Rc<Cell<usize>>,
+    ) {
+        use crate::{InputEvent as _, MouseDownEvent, MouseMoveEvent};
+        let resolved = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let resolved = resolved.clone();
+            move |window, cx| DragOverNativeView {
+                native_view: new_native_view(window, cx),
+                payload,
+                resolved,
+                ready: Rc::new(Cell::new(true)),
+                ghost_occludes: Rc::new(Cell::new(false)),
+            }
+        });
+        let platform_window = cx.test_window(window.into());
+        platform_window.set_start_external_drag_result(true);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(70.), px(30.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag(), "the drag starts inside the window");
+            })
+            .unwrap();
+        (window, platform_window, resolved)
+    }
+
+    fn drag_to(
+        cx: &mut TestAppContext,
+        window: WindowHandle<DragOverNativeView>,
+        position: Point<Pixels>,
+    ) {
+        use crate::{InputEvent as _, MouseMoveEvent};
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_file_drag_hands_off_to_the_platform_over_a_native_view(cx: &mut TestAppContext) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, resolved) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path.clone(), false)])),
+        );
+        assert_eq!(resolved.get(), 0);
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "over GPUI content the drag stays inside"
+        );
+        drag_to(cx, window, point(px(150.), px(50.)));
+        assert_eq!(platform_window.external_drag_files(), vec![(path, false)]);
+        window
+            .update(cx, |_, _, cx| {
+                assert!(!cx.has_active_drag(), "the platform owns the drag")
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_file_drag_whose_files_come_late_still_hands_off_over_the_native_view(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, resolved) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path.clone(), false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        drag_to(cx, window, point(px(150.), px(50.)));
+        drag_to(cx, window, point(px(160.), px(50.)));
+        assert_eq!(
+            resolved.get(),
+            2,
+            "the files are asked for again on each move"
+        );
+        assert!(platform_window.external_drag_files().is_empty());
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert_eq!(
+            platform_window.external_drag_files(),
+            vec![(path, false)],
+            "files that come ready while the pointer rests over the page still hand off"
+        );
+        window
+            .update(cx, |_, _, cx| assert!(!cx.has_active_drag()))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_drag_preview_with_a_hitbox_never_hides_the_native_view_beneath(cx: &mut TestAppContext) {
+        use crate::{InputEvent as _, MouseDownEvent, MouseMoveEvent};
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let window = cx.add_window(|window, cx| DragOverNativeView {
+            native_view: new_native_view(window, cx),
+            payload: crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(
+                path.clone(),
+                false,
+            )])),
+            resolved: Rc::new(Cell::new(0)),
+            ready: Rc::new(Cell::new(true)),
+            ghost_occludes: Rc::new(Cell::new(true)),
+        });
+        let platform_window = cx.test_window(window.into());
+        platform_window.set_start_external_drag_result(true);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(20.), px(20.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag());
+            })
+            .unwrap();
+        drag_to(cx, window, point(px(90.), px(50.)));
+        cx.run_until_parked();
+        assert!(platform_window.external_drag_files().is_empty());
+        drag_to(cx, window, point(px(150.), px(50.)));
+        assert_eq!(
+            platform_window.external_drag_files(),
+            vec![(path, false)],
+            "the preview drawn under the pointer doesn't count as covering the page"
+        );
+    }
+
+    #[gpui::test]
+    fn a_text_drag_over_a_native_view_waits_for_the_window_edge(cx: &mut TestAppContext) {
+        let (window, platform_window, resolved) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        drag_to(cx, window, point(px(150.), px(50.)));
+        assert!(platform_window.external_drag_texts().is_empty());
+        assert_eq!(
+            resolved.get(),
+            0,
+            "a text drag is never asked for its payload over a native view"
+        );
+        window
+            .update(cx, |_, _, cx| {
+                assert!(cx.has_active_drag(), "the drag is still GPUI's")
+            })
+            .unwrap();
+        drag_to(cx, window, point(px(-10.), px(-10.)));
+        assert_eq!(
+            platform_window.external_drag_texts(),
+            vec!["hello".to_owned()]
+        );
+        assert_eq!(resolved.get(), 1);
     }
 }

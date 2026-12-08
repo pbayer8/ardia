@@ -122,7 +122,6 @@ pub struct ClientSession {
 
 pub struct Config {
     pub data_dir: PathBuf,
-    pub io_dir: Option<PathBuf>,
     pub info: AppInfo,
     pub url: Option<String>,
     pub poster: Option<Arc<dyn Poster>>,
@@ -212,7 +211,7 @@ enum Msg {
     },
     SaveChoice,
     PeriodChanged,
-    Flush,
+    Flush(Option<SyncSender<()>>),
     Schedule(Duration),
     Posted {
         generation: u64,
@@ -234,7 +233,6 @@ enum Msg {
 
 pub struct Client {
     dir: PathBuf,
-    io_dir: PathBuf,
     info: RwLock<AppInfo>,
     saved: Mutex<Saved>,
     revision: AtomicU64,
@@ -316,15 +314,10 @@ pub fn start(config: Config) -> (Arc<Client>, ClientSession) {
 
 fn build(config: Config) -> (Arc<Client>, Receiver<Msg>) {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
-    let io_dir = config
-        .io_dir
-        .clone()
-        .unwrap_or_else(|| config.data_dir.clone());
-    let saved = Saved::read(&io_dir);
+    let saved = Saved::read(&config.data_dir);
     let send = SendRule::new(&config.info, config.url.as_deref());
     let client = Arc::new(Client {
         dir: config.data_dir.clone(),
-        io_dir,
         info: RwLock::new(config.info),
         saved: Mutex::new(saved),
         revision: AtomicU64::new(0),
@@ -658,10 +651,6 @@ impl Client {
         &self.dir
     }
 
-    pub fn io_dir(&self) -> &Path {
-        &self.io_dir
-    }
-
     pub fn info(&self) -> AppInfo {
         self.info.read().clone()
     }
@@ -837,7 +826,7 @@ impl Client {
         if revision <= *written {
             return true;
         }
-        let landed = store::write_atomic(&Saved::path(&self.io_dir), &bytes).is_ok();
+        let landed = store::write_atomic(&Saved::path(&self.dir), &bytes).is_ok();
         if landed {
             *written = revision;
         }
@@ -958,7 +947,12 @@ impl Client {
     }
 
     pub fn flush(&self) {
-        self.deliver(Msg::Flush);
+        self.deliver(Msg::Flush(None));
+    }
+
+    pub fn flush_now(&self, deadline: Duration) -> bool {
+        let (ack, done) = mpsc::sync_channel(1);
+        self.tx.try_send(Msg::Flush(Some(ack))).is_ok() && done.recv_timeout(deadline).is_ok()
     }
 
     pub fn every(
@@ -1372,6 +1366,7 @@ struct Worker {
     retry_at: Option<Instant>,
     failures: u32,
     drain: Option<Drain>,
+    flush_waiters: Vec<SyncSender<()>>,
     persist_due: Option<Instant>,
     local: LocalStore,
     timers: Vec<Timer>,
@@ -1380,7 +1375,7 @@ struct Worker {
 impl Worker {
     fn new(client: Arc<Client>, jobs: Sender<Job>) -> Worker {
         let local = LocalStore::new(
-            client.io_dir.join("Telemetry").join("local"),
+            client.dir.join("Telemetry").join("local"),
             client.gate.clone(),
         );
         Worker {
@@ -1395,6 +1390,7 @@ impl Worker {
             retry_at: None,
             failures: 0,
             drain: None,
+            flush_waiters: Vec::new(),
             persist_due: None,
             local,
             timers: Vec::new(),
@@ -1402,11 +1398,17 @@ impl Worker {
     }
 
     fn queue_path(&self) -> PathBuf {
-        self.client.io_dir.join(QUEUE_DOC)
+        self.client.dir.join(QUEUE_DOC)
     }
 
     fn sharing(&self) -> bool {
         self.queue_epoch.is_some()
+    }
+
+    fn notify_flush_waiters(&mut self) {
+        for waiter in self.flush_waiters.drain(..) {
+            let _ = waiter.send(());
+        }
     }
 
     fn sync_period(&mut self) {
@@ -1417,6 +1419,7 @@ impl Worker {
         self.queue_epoch = current;
         self.generation += 1;
         self.drain = None;
+        self.notify_flush_waiters();
         self.failures = 0;
         self.retry_at = None;
         self.flush_due = None;
@@ -1598,9 +1601,16 @@ impl Worker {
                 self.client.write_saved();
             }
             Msg::PeriodChanged => {}
-            Msg::Flush => {
+            Msg::Flush(ack) => {
                 self.flush_due = None;
                 self.start_flush();
+                if let Some(ack) = ack {
+                    if self.drain.is_some() {
+                        self.flush_waiters.push(ack);
+                    } else {
+                        let _ = ack.send(());
+                    }
+                }
             }
             Msg::Schedule(delay) => self.schedule_flush(delay),
             Msg::Posted { generation, status } => self.posted(generation, status),
@@ -1632,6 +1642,7 @@ impl Worker {
                 let _ = ack.send(());
             }
             Msg::Shutdown(ack) => {
+                self.notify_flush_waiters();
                 let persisted = self.persist();
                 let saved = self.client.write_saved();
                 let logged = self.local.flush();
@@ -1811,6 +1822,7 @@ impl Worker {
                 self.retry_at = None;
             }
         }
+        self.notify_flush_waiters();
     }
 }
 
@@ -1902,7 +1914,6 @@ mod tests {
             poster: Some(poster.clone()),
             continuing: false,
             launch_props: Map::new(),
-            io_dir: None,
         });
         client.publish_initial();
         let (job_tx, jobs) = mpsc::channel();
@@ -1947,7 +1958,7 @@ mod tests {
             record: log_record(Level::Warn, "x", &Map::new(), now_ms()),
             epoch: consent::consent_epoch(),
         });
-        h.worker.handle(Msg::Flush);
+        h.worker.handle(Msg::Flush(None));
         let first = h.jobs.try_recv().expect("first batch");
         h.client.set_sharing(false, SharingSource::Settings, None);
         h.worker.handle(Msg::Posted {
@@ -1960,45 +1971,6 @@ mod tests {
             dispatch(&h.client, job);
         }
         assert_eq!(h.poster.posts.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn consent_is_read_and_written_through_the_io_folder_while_the_client_keeps_its_profile_folder()
-    {
-        let _serial = consent::TEST_PERIOD.lock();
-        let identity = tempfile::tempdir().expect("identity");
-        let pinned = tempfile::tempdir().expect("pinned");
-        std::fs::write(
-            pinned.path().join("telemetry.json"),
-            json!({"version": 2, "sharing": true, "installId": "11111111-2222-4333-8444-555555555555", "decidedAt": 1, "askDoneAt": 1, "epoch": "period-io"}).to_string(),
-        )
-        .expect("doc");
-        let (client, _messages) = build(Config {
-            data_dir: identity.path().to_path_buf(),
-            info: AppInfo {
-                app_version: "9.9.9".into(),
-                isolated: true,
-                ..AppInfo::default()
-            },
-            url: None,
-            poster: None,
-            continuing: false,
-            launch_props: Map::new(),
-            io_dir: Some(pinned.path().to_path_buf()),
-        });
-        assert!(client.shown().sharing);
-        assert_eq!(client.data_dir(), identity.path());
-        client.set_sharing(false, SharingSource::Settings, None);
-        assert!(client.write_saved());
-        let saved: Value = serde_json::from_slice(
-            &std::fs::read(pinned.path().join("telemetry.json")).expect("saved"),
-        )
-        .expect("json");
-        assert_eq!(saved["sharing"], json!(false));
-        assert!(!identity.path().join("telemetry.json").exists());
-        let (job_tx, _jobs) = mpsc::channel();
-        let worker = Worker::new(client, job_tx);
-        assert!(worker.queue_path().starts_with(pinned.path()));
     }
 
     #[test]
@@ -2089,7 +2061,7 @@ mod tests {
         let now = now_ms();
         let mut h = watch_harness(now - 1_000, now + 60_000);
         queue_event(&mut h, "translate_used");
-        h.worker.handle(Msg::Flush);
+        h.worker.handle(Msg::Flush(None));
         let job = h.jobs.try_recv().expect("batch");
         h.client.saved.lock().apply(Map::from_iter([
             ("watchUntil".to_owned(), json!(now - 1)),
@@ -2106,7 +2078,7 @@ mod tests {
         let now = now_ms();
         let mut h = watch_harness(now - 1_000, now + 60_000);
         queue_event(&mut h, "translate_used");
-        h.worker.handle(Msg::Flush);
+        h.worker.handle(Msg::Flush(None));
         let job = h.jobs.try_recv().expect("batch");
         h.client.saved.lock().apply(Map::from_iter([(
             "watchCheckedAt".to_owned(),
@@ -2213,7 +2185,7 @@ mod tests {
         for timer in &mut h.worker.timers {
             timer.due = Instant::now();
         }
-        while h.client.tx.try_send(Msg::Flush).is_ok() {}
+        while h.client.tx.try_send(Msg::Flush(None)).is_ok() {}
         let messages = std::mem::replace(&mut h._messages, mpsc::sync_channel(1).1);
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -2277,7 +2249,7 @@ mod tests {
         let _serial = consent::TEST_PERIOD.lock();
         let mut h = harness(false);
         set_current(Some(h.client.clone()));
-        while h.client.tx.try_send(Msg::Flush).is_ok() {}
+        while h.client.tx.try_send(Msg::Flush(None)).is_ok() {}
         let messages = std::mem::replace(&mut h._messages, mpsc::sync_channel(1).1);
         let wait = Duration::from_millis(20);
         let scope = crate::scope::Carried::here();

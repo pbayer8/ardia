@@ -32,7 +32,7 @@ const { bangDocument, bangTable, findBang, joinBangTables, readBangDocument, sli
 const { cleanUrl } = __require("packages/core/src/cleanUrl.ts");
 const { allEngines, engineById, parseSuggestions, suggestRequestUrl, validSearchTemplate } = __require("packages/core/src/engines.ts");
 const { breadcrumb, fixupUrl, searchUrlFor, urlForDisplay } = __require("packages/core/src/omnibox.ts");
-const { findScope } = __require("packages/core/src/siteSearch.ts");
+const { customSiteSearchesFrom, findScope, withoutEngineShortcuts } = __require("packages/core/src/siteSearch.ts");
 const { buildSuggestions, prepareSuggestions } = __require("packages/core/src/suggest.ts");
 
 
@@ -53,7 +53,12 @@ class HostURL {
 const scope = globalThis                     ;
 if (typeof scope.URL === "undefined") scope.URL = HostURL;
 
-                                                                                                                         
+                     
+                           
+                            
+                                              
+                                          
+  
                              
                              
                                
@@ -68,6 +73,7 @@ if (typeof scope.URL === "undefined") scope.URL = HostURL;
 
 let source                   = { tabs: [], history: [], bookmarks: [] };
 let engines                 = allEngines();
+let customSites                     = [];
 let engine               = engines[0] ;
 let bangs                   = null;
 
@@ -96,6 +102,10 @@ function mobileSetSearch(search              )                                  
   const list = allEngines(search.customEngines ?? []);
   if (validSearchTemplate(search.customUrl)) list.push({ id: "custom", name: "Custom", keyword: "custom", url: search.customUrl, custom: true });
   engines = list;
+  customSites = withoutEngineShortcuts(
+    customSiteSearchesFrom(search.customSites ?? []),
+    list.filter((e) => e.custom),
+  );
   engine = engineById(engines, search.engineId ?? undefined);
   return { id: engine.id, name: engine.name, url: engine.url, suggests: Boolean(engine.suggestUrl) };
 }
@@ -157,7 +167,7 @@ function mobileParseRemote(body        )           {
 }
 
 function mobileFindScope(text        )                     {
-  return findScope(text, { engines, hosts: [] });
+  return findScope(text, { engines, customSites, hosts: [] });
 }
 
 function mobileClean(url        )         {
@@ -1083,7 +1093,10 @@ function linkLines(lines                     , markdown         )           {
 });
 __define("packages/core/src/engines.ts", function (exports, __require) {
   __export(exports, "BUILT_IN_ENGINES", () => BUILT_IN_ENGINES);
+  __export(exports, "searchTemplateError", () => searchTemplateError);
   __export(exports, "validSearchTemplate", () => validSearchTemplate);
+  __export(exports, "normalizeBrandColor", () => normalizeBrandColor);
+  __export(exports, "validateBrandColor", () => validateBrandColor);
   __export(exports, "customEngineFrom", () => customEngineFrom);
   __export(exports, "customEnginesFrom", () => customEnginesFrom);
   __export(exports, "allEngines", () => allEngines);
@@ -1093,6 +1106,7 @@ __define("packages/core/src/engines.ts", function (exports, __require) {
   __export(exports, "searchUrl", () => searchUrl);
   __export(exports, "MAX_SUGGEST_QUERY", () => MAX_SUGGEST_QUERY);
   __export(exports, "suggestRequestUrl", () => suggestRequestUrl);
+  __export(exports, "templateHost", () => templateHost);
   __export(exports, "engineHost", () => engineHost);
   __export(exports, "suggestReplyJson", () => suggestReplyJson);
   __export(exports, "isSuggestReplyShape", () => isSuggestReplyShape);
@@ -1110,9 +1124,10 @@ const { hostOf, searchUrlFor } = __require("packages/core/src/omnibox.ts");
                       
                    
                                            
+                      
   
 
-                                                                                            
+                                                                                                                 
 
                                      
                   
@@ -1189,13 +1204,96 @@ const BUILT_IN_ENGINES                          = [
   },
 ];
 
-const validSearchTemplate = (url         )                => typeof url === "string" && /^https?:\/\/[^/?#\s]+/i.test(url) && url.includes("%s");
+const TEMPLATE_QUERY_PROBES = ["ardiaprobeone", "ardiaprobetwo"]         ;
+const QUERY_IN_ADDRESS = "Put %s after the site's address, in its path or query.";
+const FORBIDDEN_HOST_CHARACTER = /[\u0000-\u0020#%/:<>?@[\\\]^|\u007f]/;
+
+                                                                                     
+
+function validIpv6(text        )          {
+  let address = text.toLowerCase();
+  const embedded = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(address);
+  if (embedded) {
+    if (embedded[2] .split(".").some((part) => Number(part) > 255 || (part.length > 1 && part.startsWith("0")))) return false;
+    address = `${embedded[1]}0:0`;
+  }
+  const halves = address.split("::");
+  if (halves.length > 2) return false;
+  const groupsOf = (half        ) => (half === "" ? [] : half.split(":"));
+  const groups = halves.flatMap(groupsOf);
+  if (!groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return false;
+  return halves.length === 2 ? groups.length <= 7 : groups.length === 8;
+}
+
+function canonicalHost(raw        )                {
+  if (raw.startsWith("[")) return raw.endsWith("]") && validIpv6(raw.slice(1, -1)) ? raw.toLowerCase() : null;
+  let decoded        ;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  return decoded && !FORBIDDEN_HOST_CHARACTER.test(decoded) ? decoded.toLowerCase() : null;
+}
+
+function templateSite(url        )                      {
+  const flat = url.replace(/[\t\n\r]/g, "");
+  const scheme = /^(https?):/i.exec(flat);
+  if (!scheme) return null;
+  const rest = flat.slice(scheme[0].length).replace(/^[/\\]+/, "");
+  const authorityEnd = rest.search(/[/\\?#]/);
+  const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
+  const at = authority.lastIndexOf("@");
+  const address = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(authority.slice(at + 1));
+  if (!address) return null;
+  const host = canonicalHost(address[1] );
+  if (!host) return null;
+  const name = scheme[1] .toLowerCase();
+  const port = address[2] ? Number(address[2]) : name === "https" ? 443 : 80;
+  if (port > 65535) return null;
+  return { scheme: name, host, port, userinfo: at < 0 ? "" : authority.slice(0, at) };
+}
+
+const sameSite = (a              , b              ) => a.scheme === b.scheme && a.host === b.host && a.port === b.port && a.userinfo === b.userinfo;
+
+function searchTemplateError(url         )                {
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\s]/i.test(url)) return "Enter a URL that starts with http:// or https://.";
+  if (!url.includes("%s")) return "The URL must contain %s where the search terms go.";
+  const afterScheme = url.slice(url.indexOf("://") + 3);
+  const authorityEnd = afterScheme.search(/[/\\?#]/);
+  const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (authority.includes("%s")) return QUERY_IN_ADDRESS;
+  const [one, two] = TEMPLATE_QUERY_PROBES.map((probe) => templateSite(url.split("%s").join(probe)));
+  if (!one || !two) return "Enter a URL with a valid site address.";
+  return sameSite(one, two) ? null : QUERY_IN_ADDRESS;
+}
+
+const validSearchTemplate = (url         )                => searchTemplateError(url) === null;
+
+function normalizeBrandColor(raw         )                     {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const digits = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  if (!/^[0-9a-f]+$/i.test(digits)) return undefined;
+  if (digits.length === 3) {
+    return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`.toUpperCase();
+  }
+  if (digits.length === 6) return `#${digits.toUpperCase()}`;
+  return undefined;
+}
+
+function validateBrandColor(raw                    )                {
+  if (raw === undefined || !raw.trim()) return null;
+  return normalizeBrandColor(raw) ? null : "Enter a hex colour like #D97757.";
+}
 
 function customEngineFrom(raw         )                            {
   if (!raw || typeof raw !== "object") return null;
-  const { id, name, keyword, url } = raw                           ;
+  const { id, name, keyword, url, brandColor } = raw                           ;
   if (typeof id !== "string" || typeof name !== "string" || typeof keyword !== "string" || !validSearchTemplate(url)) return null;
-  return { id, name, keyword, url };
+  const normalized = normalizeBrandColor(brandColor);
+  return normalized ? { id, name, keyword, url, brandColor: normalized } : { id, name, keyword, url };
 }
 
 const customEnginesFrom = (raw         )                       =>
@@ -1241,7 +1339,13 @@ const suggestRequestUrl = (engine              , query        ) => {
   return url.length <= MAX_SUGGEST_URL ? url : null;
 };
 
-const engineHost = (engine                           ) => hostOf(engine.url.replace(/%s/g, "q"));
+function templateHost(template        )         {
+  const probe = template.split("%s").join("q");
+  const site = templateSite(probe);
+  return site ? site.host.replace(/^www\./, "") : hostOf(probe);
+}
+
+const engineHost = (engine                           ) => templateHost(engine.url);
 
 const NOT_QUERIES = new Set(["NAVIGATION", "PERSONALIZED_NAVIGATION", "CALCULATOR"]);
 const SITES = new Set(["NAVIGATION", "PERSONALIZED_NAVIGATION"]);
@@ -1273,7 +1377,7 @@ function parseRemoteSuggestions(body         )                    {
 
 const parseSuggestions = (body         )           => parseRemoteSuggestions(body).queries;
 
-                                                                         
+                                                                                              
 
 function validateEngine(input             , engines                         , ignoreId         )                {
   const name = input.name.trim();
@@ -1282,14 +1386,18 @@ function validateEngine(input             , engines                         , ig
   if (!name) return "Enter a name.";
   if (!keyword) return "Enter a shortcut.";
   if (/\s/.test(keyword)) return "The shortcut can't contain spaces.";
-  if (!/^https?:\/\/[^/?#\s]+/i.test(url)) return "Enter a URL that starts with http:// or https://.";
-  if (!url.includes("%s")) return "The URL must contain %s where the search terms go.";
+  const templateError = searchTemplateError(url);
+  if (templateError) return templateError;
+  const colorError = validateBrandColor(input.brandColor);
+  if (colorError) return colorError;
   if (engines.some((e) => e.id !== ignoreId && e.keyword.toLowerCase() === keyword)) return `“${keyword}” is already used by another search engine.`;
   return null;
 }
 
 function makeCustomEngine(input             , id        )                     {
-  return { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  const brandColor = normalizeBrandColor(input.brandColor);
+  const base                     = { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  return brandColor ? { ...base, brandColor } : base;
 }
 
 });
@@ -1297,6 +1405,8 @@ __define("packages/core/src/omnibox.ts", function (exports, __require) {
   __export(exports, "hostOf", () => hostOf);
   __export(exports, "hasKnownScheme", () => hasKnownScheme);
   __export(exports, "isJavaScriptUrl", () => isJavaScriptUrl);
+  __export(exports, "isBookmarkletUrl", () => isBookmarkletUrl);
+  __export(exports, "pageSuggestionAction", () => pageSuggestionAction);
   __export(exports, "withoutJavaScriptScheme", () => withoutJavaScriptScheme);
   __export(exports, "fixupUrl", () => fixupUrl);
   __export(exports, "sameAddress", () => sameAddress);
@@ -1381,10 +1491,22 @@ function matchHost(input        )                   {
   return isHostName(name) ? { authority, name, port } : null;
 }
 
-const JAVASCRIPT_URL = /^(?:view-source:)?javascript:/i;
+const JAVASCRIPT_URL = /^(?:view-source:[\u0000-\u0020]*)*javascript:/i;
+const DIRECT_JAVASCRIPT_URL = /^javascript:/i;
 const JAVASCRIPT_PREFIX = /^[\u0000-\u0020\u007f]*javascript:/i;
 
-const isJavaScriptUrl = (url        ) => JAVASCRIPT_URL.test(url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, ""));
+const cleanSchemePrefix = (url        ) => url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "");
+
+const isJavaScriptUrl = (url        ) => JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+const isBookmarkletUrl = (url        ) => DIRECT_JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+function pageSuggestionAction(url        , tabId                    , openInsteadOfSwitch         )                                              {
+  if (isJavaScriptUrl(url) && !isBookmarkletUrl(url)) return "block";
+  if (tabId && !openInsteadOfSwitch) return "switch";
+  if (isBookmarkletUrl(url)) return "bookmarklet";
+  return "open";
+}
 
 function withoutJavaScriptScheme(text        )         {
   let out = text;
@@ -3015,6 +3137,17 @@ function withoutSecrets   (value   , where              )    {
 
 });
 __define("packages/core/src/siteSearch.ts", function (exports, __require) {
+  __export(exports, "MAX_CUSTOM_SITE_SEARCHES", () => MAX_CUSTOM_SITE_SEARCHES);
+  __export(exports, "MAX_SITE_SEARCH_ID", () => MAX_SITE_SEARCH_ID);
+  __export(exports, "MAX_SITE_SEARCH_NAME", () => MAX_SITE_SEARCH_NAME);
+  __export(exports, "MAX_SITE_SEARCH_KEYWORD", () => MAX_SITE_SEARCH_KEYWORD);
+  __export(exports, "MAX_SITE_SEARCH_URL", () => MAX_SITE_SEARCH_URL);
+  __export(exports, "MAX_BRAND_COLOR_INPUT", () => MAX_BRAND_COLOR_INPUT);
+  __export(exports, "customSiteSearchFrom", () => customSiteSearchFrom);
+  __export(exports, "customSiteSearchesFrom", () => customSiteSearchesFrom);
+  __export(exports, "withoutEngineShortcuts", () => withoutEngineShortcuts);
+  __export(exports, "validateSiteSearch", () => validateSiteSearch);
+  __export(exports, "makeCustomSiteSearch", () => makeCustomSiteSearch);
   __export(exports, "providerScope", () => providerScope);
   __export(exports, "findScope", () => findScope);
   __export(exports, "scopedSearchUrl", () => scopedSearchUrl);
@@ -3022,10 +3155,127 @@ __define("packages/core/src/siteSearch.ts", function (exports, __require) {
   __export(exports, "keywordBySpace", () => keywordBySpace);
   __export(exports, "asksForBackspace", () => asksForBackspace);
   __export(exports, "siteSearchKey", () => siteSearchKey);
-const { engineHost, searchUrl } = __require("packages/core/src/engines.ts");
+const { BUILT_IN_ENGINES, engineHost, normalizeBrandColor, searchTemplateError, searchUrl, validSearchTemplate, validateBrandColor } = __require("packages/core/src/engines.ts");
 const { hostOf, searchUrlFor } = __require("packages/core/src/omnibox.ts");
 
                                                                                        
+
+                                
+             
+               
+                  
+              
+                      
+  
+
+const MAX_CUSTOM_SITE_SEARCHES = 100;
+const MAX_SITE_SEARCH_ID = 64;
+const MAX_SITE_SEARCH_NAME = 64;
+const MAX_SITE_SEARCH_KEYWORD = 64;
+const MAX_SITE_SEARCH_URL = 2048;
+const MAX_BRAND_COLOR_INPUT = 16;
+
+const tooLong = (text        , max        ) => [...text].length > max;
+
+function keywordKey(keyword        )         {
+  return normalize(keyword) || keyword.trim().toLowerCase();
+}
+
+function builtInShortcut(keyword        )          {
+  const key = keywordKey(keyword);
+  return (
+    BUILT_IN_ENGINES.some((e) => keywordKey(e.keyword) === key || keywordKey(engineHost(e)) === key) ||
+    POPULAR_SITE_SEARCHES.some((s) => s.host === key || (s.keyword !== undefined && keywordKey(s.keyword) === key))
+  );
+}
+
+function shortcutError(keyword        )                {
+  if (!keyword) return "Enter a shortcut.";
+  if (/\s/.test(keyword)) return "The shortcut can't contain spaces.";
+  if (keyword.startsWith("!")) return "The shortcut can't start with !, which runs a bang.";
+  if (tooLong(keyword, MAX_SITE_SEARCH_KEYWORD)) return `Keep the shortcut under ${MAX_SITE_SEARCH_KEYWORD} characters.`;
+  if (builtInShortcut(keyword)) return `“${keyword}” is already a built-in search shortcut.`;
+  return null;
+}
+
+function customSiteSearchFrom(raw         )                          {
+  if (!raw || typeof raw !== "object") return null;
+  const { id, name, keyword, url, brandColor } = raw                           ;
+  if (typeof id !== "string" || typeof name !== "string" || typeof keyword !== "string" || typeof url !== "string") return null;
+  const site = { id: id.trim(), name: name.trim(), keyword: keyword.trim().toLowerCase(), url: url.trim() };
+  if (
+    !site.id ||
+    tooLong(site.id, MAX_SITE_SEARCH_ID) ||
+    !site.name ||
+    tooLong(site.name, MAX_SITE_SEARCH_NAME) ||
+    shortcutError(site.keyword) ||
+    tooLong(site.url, MAX_SITE_SEARCH_URL) ||
+    !validSearchTemplate(site.url)
+  ) {
+    return null;
+  }
+  const normalized = typeof brandColor === "string" && !tooLong(brandColor, MAX_BRAND_COLOR_INPUT) ? normalizeBrandColor(brandColor) : undefined;
+  return normalized ? { ...site, brandColor: normalized } : site;
+}
+
+function customSiteSearchesFrom(raw         )                     {
+  if (!Array.isArray(raw)) return [];
+  const ids = new Set        ();
+  const keywords = new Set        ();
+  const out                     = [];
+  for (const entry of raw) {
+    if (out.length >= MAX_CUSTOM_SITE_SEARCHES) break;
+    const site = customSiteSearchFrom(entry);
+    if (!site) continue;
+    const key = keywordKey(site.keyword);
+    if (ids.has(site.id) || keywords.has(key)) continue;
+    ids.add(site.id);
+    keywords.add(key);
+    out.push(site);
+  }
+  return out;
+}
+
+function withoutEngineShortcuts(sites                             , engines                                          )                     {
+  const taken = new Set(engines.map((e) => keywordKey(e.keyword)));
+  return sites.filter((s) => !taken.has(keywordKey(s.keyword)));
+}
+
+function validateSiteSearch(
+  input             ,
+  sites                             ,
+  engines                         ,
+  ignoreId         ,
+)                {
+  const name = input.name.trim();
+  const keyword = input.keyword.trim().toLowerCase();
+  const url = input.url.trim();
+  if (ignoreId === undefined && sites.length >= MAX_CUSTOM_SITE_SEARCHES) return `You can add up to ${MAX_CUSTOM_SITE_SEARCHES} site searches.`;
+  if (!name) return "Enter a name.";
+  if (tooLong(name, MAX_SITE_SEARCH_NAME)) return `Keep the name under ${MAX_SITE_SEARCH_NAME} characters.`;
+  const keywordError = shortcutError(keyword);
+  if (keywordError) return keywordError;
+  if (tooLong(url, MAX_SITE_SEARCH_URL)) return `Keep the URL under ${MAX_SITE_SEARCH_URL} characters.`;
+  const templateError = searchTemplateError(url);
+  if (templateError) return templateError;
+  if (input.brandColor !== undefined && tooLong(input.brandColor.trim(), MAX_BRAND_COLOR_INPUT)) return "Enter a hex colour like #D97757.";
+  const colorError = validateBrandColor(input.brandColor);
+  if (colorError) return colorError;
+  const key = keywordKey(keyword);
+  if (sites.some((s) => s.id !== ignoreId && keywordKey(s.keyword) === key)) {
+    return `“${keyword}” is already used by another site search.`;
+  }
+  if (engines.some((e) => keywordKey(e.keyword) === key)) {
+    return `“${keyword}” is already used by another search engine.`;
+  }
+  return null;
+}
+
+function makeCustomSiteSearch(input             , id        )                   {
+  const brandColor = normalizeBrandColor(input.brandColor);
+  const base                   = { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  return brandColor ? { ...base, brandColor } : base;
+}
 
 const POPULAR_SITE_SEARCHES                        = [
   { host: "youtube.com", name: "YouTube", url: "https://www.youtube.com/results?search_query=%s" },
@@ -3060,12 +3310,14 @@ const POPULAR_SITE_SEARCHES                        = [
               
                     
                       
+                      
   
 
                                                                                                           
 
                      
                                    
+                                            
                                 
                             
                                          
@@ -3088,16 +3340,88 @@ function siteLabel(host        )         {
   return parts.length >= 2 ? parts[parts.length - 2]  : host;
 }
 
-function findScope(text        , { engines, sites = POPULAR_SITE_SEARCHES, hosts = [], providers }              )                     {
+function customSiteScope(s                  )              {
+  const brandColor = normalizeBrandColor(s.brandColor);
+  const scope              = { kind: "site", name: s.name, host: engineHost(s), url: s.url };
+  return brandColor ? { ...scope, brandColor } : scope;
+}
+
+function findExactCustomScope(text        , engines                         , customSites                             )                     {
+  const exact = text.trim().toLowerCase();
+  if (!exact) return null;
+  const exactSite = customSites.find((s) => s.keyword.trim().toLowerCase() === exact);
+  if (exactSite) return customSiteScope(exactSite);
+  const exactEngine = engines.find((e) => e.custom && e.keyword.trim().toLowerCase() === exact);
+  return exactEngine ? engineScope(exactEngine) : null;
+}
+
+function findCustomKeywordScope(
+  text        ,
+  normalized        ,
+  engines                         ,
+  customSites                             ,
+)                     {
+  const exactScope = findExactCustomScope(text, engines, customSites);
+  if (exactScope) return exactScope;
+  if (!normalized) return null;
+  const normSite = customSites.find((s) => normalize(s.keyword) === normalized);
+  if (normSite) return customSiteScope(normSite);
+  const normEngine = engines.find((e) => e.custom && normalize(e.keyword) === normalized);
+  return normEngine ? engineScope(normEngine) : null;
+}
+
+function findCustomHostScope(
+  host        ,
+  engines                         ,
+  customSites                             ,
+)                     {
+  const site = customSites.find((s) => {
+    const sHost = engineHost(s);
+    return Boolean(sHost) && sHost === host;
+  });
+  if (site) return customSiteScope(site);
+  const engine = engines.find((e) => {
+    if (!e.custom) return false;
+    const eHost = engineHost(e);
+    return Boolean(eHost) && eHost === host;
+  });
+  return engine ? engineScope(engine) : null;
+}
+
+function findCustomLabelScope(
+  t        ,
+  host        ,
+  engines                         ,
+  customSites                             ,
+)                     {
+  if (t !== host || t.length < 3) return null;
+  const site = customSites.find((s) => {
+    const sHost = engineHost(s);
+    return sHost.split(".").length === 2 && siteLabel(sHost) === t;
+  });
+  if (site) return customSiteScope(site);
+  const engine = engines.find((e) => {
+    if (!e.custom) return false;
+    const eHost = engineHost(e);
+    return eHost.split(".").length === 2 && siteLabel(eHost) === t;
+  });
+  return engine ? engineScope(engine) : null;
+}
+
+function findScope(text        , { engines, customSites = [], sites = POPULAR_SITE_SEARCHES, hosts = [], providers }              )                     {
   const provider = providerScope(text, providers);
   if (provider) return provider;
+  if (/\s/.test(text.trim())) return null;
+  const exactScope = findExactCustomScope(text, engines, customSites);
+  if (exactScope) return exactScope;
   const t = normalize(text);
-  if (!t || /\s/.test(t)) return null;
+  if (!t) return null;
   const host = hostOf(`https://${t}`) || t;
 
-  for (const e of engines) {
-    if (e.custom && e.keyword.toLowerCase() === t) return engineScope(e);
-  }
+  const customKeyword = findCustomKeywordScope(text, t, engines, customSites);
+  if (customKeyword) return customKeyword;
+  const customHost = findCustomHostScope(host, engines, customSites);
+  if (customHost) return customHost;
   for (const e of engines) {
     if (e.custom) continue;
     const eHost = engineHost(e);
@@ -3108,12 +3432,16 @@ function findScope(text        , { engines, sites = POPULAR_SITE_SEARCHES, hosts
       return { kind: "site", name: s.name, host: s.host, url: s.url };
     }
   }
+  const customLabel = findCustomLabelScope(t, host, engines, customSites);
+  if (customLabel) return customLabel;
   if (host.includes(".") && hosts.includes(host)) return { kind: "history", name: host, host, url: "" };
   return null;
 }
 
 function engineScope(e              )              {
-  return { kind: "engine", name: e.name, host: engineHost(e), url: e.url, engineId: e.id };
+  const brandColor = normalizeBrandColor(e.brandColor);
+  const scope              = { kind: "engine", name: e.name, host: engineHost(e), url: e.url, engineId: e.id };
+  return brandColor ? { ...scope, brandColor } : scope;
 }
 
 function scopedSearchUrl(scope             , query        , defaultEngine                           )         {
@@ -3125,7 +3453,14 @@ function scopedSearchUrl(scope             , query        , defaultEngine       
 function offeredSiteSearch(typed        , completion        , sources              )                     {
   const t = typed.trim();
   if (!t || /\s/.test(t)) return null;
-  return providerScope(typed, sources.providers) ?? findScope(typed + completion, sources);
+  const provider = providerScope(typed, sources.providers);
+  if (provider) return provider;
+  const customKeyword = findCustomKeywordScope(typed, normalize(typed), sources.engines, sources.customSites ?? []);
+  if (customKeyword) return customKeyword;
+  const completed = findScope(typed + completion, sources);
+  const direct = findScope(typed, sources);
+  if (direct && direct.kind !== "history" && (!completed || completed.kind === "history")) return direct;
+  return completed;
 }
 
                                   

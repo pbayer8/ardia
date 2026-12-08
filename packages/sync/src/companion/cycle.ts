@@ -111,7 +111,7 @@ function dropFrom<T extends { scope: string; key: string }>(list: T[], scope: st
   return keys.size ? list.filter((x) => x.scope !== scope || !keys.has(x.key)) : list;
 }
 
-function profileOf(app: ScopeState | undefined, profiles: Set<string>, fallback: string | null, p: string | null | undefined): string | null {
+function profileOf(profiles: Set<string>, fallback: string | null, p: string | null | undefined): string | null {
   if (p && profiles.has(p)) return p;
   return fallback;
 }
@@ -168,7 +168,7 @@ export async function runCompanionCycle(input: CycleInput): Promise<CycleOutput>
     const owner = new Map([...ids].map((id) => [id, dataOwner(app, id)]));
     const tabsOf = new Map<string, LocalTab[]>();
     for (const t of input.tabs ?? []) {
-      const p = profileOf(app, ids, fallback, t.p);
+      const p = profileOf(ids, fallback, t.p);
       if (!p) continue;
       const list = tabsOf.get(p);
       if (list) list.push(t);
@@ -178,7 +178,7 @@ export async function runCompanionCycle(input: CycleInput): Promise<CycleOutput>
     const visited = (c.visited ??= {});
     const removing = new WeakMap<string[], Set<string>>();
     for (const v of input.visits ?? []) {
-      const p = profileOf(app, ids, fallback, v.p);
+      const p = profileOf(ids, fallback, v.p);
       if (!p || typeof v.u !== "string" || !Array.isArray(v.vt)) continue;
       const o = owner.get(p) ?? p;
       const list = visitsOf.get(o);

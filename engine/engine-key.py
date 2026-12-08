@@ -24,8 +24,6 @@ PLATFORMS = {'mac': 'mac', 'macos': 'mac', 'linux': 'linux', 'win': 'win', 'wind
 ENGINES = frozenset(('mac', 'linux', 'win'))
 NO_ENGINE = frozenset()
 OTHERS = {'mac': ('linux', 'win'), 'linux': ('mac', 'win')}
-PARSER_SELECTORS = ('all', 'mac', 'linux')
-LEAVES_OUT = {'mac': 'linux', 'linux': 'mac', 'win': 'mac'}
 GN_PLATFORMS = {'is_mac': 'mac', 'is_linux': 'linux', 'is_win': 'win'}
 GN_TOKEN = r'\s*(\|\||&&|==|!=|<=|>=|[!()<>,\[\]]|"(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_.]*|-?[0-9]+)'
 GN_COMPARISONS = ('==', '!=', '<', '>', '<=', '>=')
@@ -152,23 +150,11 @@ def selector_engines(selector):
     return frozenset(names) if len(set(names)) == len(names) and set(names) <= ENGINES else None
 
 
-def series_for(text, platform):
-    lines = text.split(b'\n')
-    for number, raw in enumerate(lines):
-        fields = raw.split(b'#', 1)[0].split()
-        if len(fields) != 3 or fields[2].decode('utf-8', 'surrogateescape') in PARSER_SELECTORS:
-            continue
-        engines = selector_engines(fields[2].decode('utf-8', 'surrogateescape'))
-        if engines is not None:
-            lines[number] = b' '.join((*fields[:2], b'all' if platform in engines else LEAVES_OUT[platform].encode()))
-    return b'\n'.join(lines)
-
-
 def read_series(tree, text, platform, module):
     with tempfile.TemporaryDirectory(prefix='engine-key-') as scratch:
         patches = pathlib.Path(scratch, PATCH_DIR)
         patches.mkdir(parents=True)
-        (patches / 'series').write_bytes(series_for(text, platform))
+        (patches / 'series').write_bytes(text)
         for path in tree.files():
             if path.startswith(PATCH_DIR + '/') and path.endswith('.patch') and '/' not in path[len(PATCH_DIR) + 1:]:
                 (patches / path[len(PATCH_DIR) + 1:]).write_bytes(b'')
@@ -490,11 +476,16 @@ def normalized_declarations(raw, origin):
     return data
 
 
-def chromium_names(text, origin, tags, takes=()):
+def chromium_names(text, origin, tags, takes=(), strict=False):
     names = []
     for number, raw in enumerate((text or '').split('\n'), 1):
         fields = raw.split('#', 1)[0].split()
-        if not fields or fields[0] not in ('chromium', 'layer'):
+        if not fields:
+            continue
+        if fields[0] not in ('chromium', 'layer'):
+            if strict:
+                raise Problem(f'{origin}:{number}: expected a `chromium` or `layer` line; a platform set in '
+                              f'{SERIES} selects what Windows applies: {raw.strip()}')
             continue
         if len(fields) not in (2, 3):
             raise Problem(f'{origin}:{number}: expected `{fields[0]} <name> [all|<platform>[,<platform>…]]`, platforms '
@@ -571,11 +562,13 @@ class WinPlan:
         if stray:
             raise Problem(f'{origin}: excluded must name paths inside a declared tree, not {", ".join(stray)}')
         series_win = text_of(tree, data['series_win'])
-        skips = skip_names(series_win)
-        takes = take_names(series_win)
-        shared = [name for name in chromium_names(text_of(tree, data['series']), f'{rev}:{data["series"]}', data['series_tags'], takes)
+        legacy = 'mac' in data['series_tags']
+        skips = skip_names(series_win) if legacy else set()
+        takes = take_names(series_win) if legacy else set()
+        shared = [name for name in chromium_names(text_of(tree, data['series']), f'{rev}:{data["series"]}', data['series_tags'], takes,
+                                                  strict=not legacy)
                   if name not in skips]
-        own = chromium_names(series_win, f'{rev}:{data["series_win"]}', data['series_tags'])
+        own = chromium_names(series_win, f'{rev}:{data["series_win"]}', data['series_tags'], strict=not legacy)
         self.patches = [f'{posixpath.dirname(data["series"])}/{name}' for name in shared] + [f'{data["win_patches"]}/{name}' for name in own]
         resources = []
         for listing in data['resource_lists']:

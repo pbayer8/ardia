@@ -734,3 +734,252 @@ fn cancelled_device_code_start_does_not_overwrite_client_id_or_supersede_newer_c
     assert_eq!(hub.snapshot().config.github_client_id, "");
     assert_eq!(hub.secrets.get("mock:github").as_deref(), Some("ghp_newer"));
 }
+
+type SessionReply = Box<dyn Fn(&str) -> Result<Value, LiveError> + Send + Sync>;
+
+struct MockSessionRunner {
+    calls: Mutex<Vec<String>>,
+    reply: SessionReply,
+}
+
+impl session::SessionPageRunner for MockSessionRunner {
+    fn run_session_page(
+        &self,
+        profile_id: &str,
+        _url: &str,
+        _script: &str,
+    ) -> Result<Value, LiveError> {
+        self.calls.lock().push(profile_id.to_owned());
+        (self.reply)(profile_id)
+    }
+}
+
+fn session_pr(id: &str, number: u64, title: &str) -> Value {
+    json!({
+        "id": id,
+        "number": number,
+        "title": title,
+        "url": format!("https://github.com/org/repo/pull/{number}"),
+        "repo": "org/repo",
+        "author": "octo",
+        "updatedAt": "2026-11-14T10:00:00+00:00",
+        "draft": false,
+        "comments": 3,
+        "category": null,
+        "labels": [{ "name": "bug", "color": "ff0000" }]
+    })
+}
+
+#[test]
+fn github_session_fetches_per_profile_and_shares_within_same_profile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = StubTransport::new(Box::new(|_, _, _| reply(500, json!({}))));
+    let hub = hub_with(dir.path(), transport, None);
+    let runner = Arc::new(MockSessionRunner {
+        calls: Mutex::new(Vec::new()),
+        reply: Box::new(|profile| {
+            let pr = if profile == "work" {
+                session_pr("PR_work_1", 10, "Work PR")
+            } else {
+                session_pr("PR_personal_1", 20, "Personal PR")
+            };
+            Ok(json!({
+                "signedOut": false,
+                "login": profile,
+                "authored": [pr],
+                "reviewRequested": [],
+                "deferred": [],
+                "conflicts": []
+            }))
+        }),
+    });
+    hub.set_session_runner(runner.clone());
+
+    let work_a = hub.update(false, |s| {
+        s.create_folder(
+            "work-a".into(),
+            "work",
+            LiveFolderKind::PullRequests,
+            Some(vec![LiveSourceId::Github]),
+            1,
+        )
+    });
+    let work_b = hub.update(false, |s| {
+        s.create_folder(
+            "work-b".into(),
+            "work",
+            LiveFolderKind::PullRequests,
+            Some(vec![LiveSourceId::Github]),
+            2,
+        )
+    });
+    let personal = hub.update(false, |s| {
+        s.create_folder(
+            "personal".into(),
+            "personal",
+            LiveFolderKind::PullRequests,
+            Some(vec![LiveSourceId::Github]),
+            3,
+        )
+    });
+
+    hub.refresh_folders(vec![work_a.clone(), work_b.clone(), personal.clone()], true);
+
+    let snap = hub.snapshot();
+    assert_eq!(snap.items[&work_a].len(), 1);
+    assert_eq!(snap.items[&work_a][0].id, "github:PR_work_1");
+    assert_eq!(snap.items[&work_b].len(), 1);
+    assert_eq!(snap.items[&work_b][0].id, "github:PR_work_1");
+    assert_eq!(snap.items[&personal].len(), 1);
+    assert_eq!(snap.items[&personal][0].id, "github:PR_personal_1");
+    assert_eq!(
+        *runner.calls.lock(),
+        vec!["work".to_owned(), "personal".to_owned()]
+    );
+}
+
+#[test]
+fn github_session_transient_error_preserves_existing_items_and_does_not_sign_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = StubTransport::new(Box::new(|_, _, _| reply(500, json!({}))));
+    let hub = hub_with(dir.path(), transport, None);
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail);
+    let runner = Arc::new(MockSessionRunner {
+        calls: Mutex::new(Vec::new()),
+        reply: Box::new(move |_| {
+            if fail_flag.load(std::sync::atomic::Ordering::Acquire) {
+                Ok(json!({
+                    "signedOut": false,
+                    "login": "octo",
+                    "error": "HTTP 503",
+                    "authored": [],
+                    "reviewRequested": []
+                }))
+            } else {
+                Ok(json!({
+                    "signedOut": false,
+                    "login": "octo",
+                    "authored": [session_pr("PR_1", 1, "Keep me")],
+                    "reviewRequested": [],
+                    "deferred": [],
+                    "conflicts": []
+                }))
+            }
+        }),
+    });
+    hub.set_session_runner(runner);
+
+    let folder = hub.update(false, |s| {
+        s.create_folder(
+            "f1".into(),
+            "default",
+            LiveFolderKind::PullRequests,
+            Some(vec![LiveSourceId::Github]),
+            1,
+        )
+    });
+
+    hub.refresh_folder(&folder, true);
+    assert_eq!(hub.snapshot().items[&folder].len(), 1);
+
+    fail.store(true, std::sync::atomic::Ordering::Release);
+    hub.refresh_folder(&folder, true);
+    let snap = hub.snapshot();
+    assert_eq!(snap.items[&folder].len(), 1);
+    assert_eq!(snap.items[&folder][0].id, "github:PR_1");
+    let err = snap.status[&folder].error.as_ref().expect("error recorded");
+    assert_eq!(err.kind, LiveErrorKind::Other);
+}
+
+#[test]
+fn github_session_signed_out_reports_signed_out_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = StubTransport::new(Box::new(|_, _, _| reply(500, json!({}))));
+    let hub = hub_with(dir.path(), transport, None);
+    let runner = Arc::new(MockSessionRunner {
+        calls: Mutex::new(Vec::new()),
+        reply: Box::new(|_| Ok(json!({ "signedOut": true }))),
+    });
+    hub.set_session_runner(runner);
+
+    let folder = hub.update(false, |s| {
+        s.create_folder(
+            "f1".into(),
+            "default",
+            LiveFolderKind::PullRequests,
+            Some(vec![LiveSourceId::Github]),
+            1,
+        )
+    });
+
+    hub.refresh_folder(&folder, true);
+    let snap = hub.snapshot();
+    let err = snap.status[&folder]
+        .error
+        .as_ref()
+        .expect("signed out error");
+    assert_eq!(err.kind, LiveErrorKind::SignedOut);
+    let retry_at = hub.next_auto_at.lock().get(&folder).copied().unwrap_or(0);
+    assert_ne!(retry_at, i64::MAX);
+}
+
+#[test]
+fn github_session_page_error_keeps_the_signed_in_status() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = StubTransport::new(Box::new(|_, _, _| reply(500, json!({}))));
+    let hub = hub_with(dir.path(), transport, None);
+    let runner = Arc::new(MockSessionRunner {
+        calls: Mutex::new(Vec::new()),
+        reply: Box::new(|_| {
+            Ok(json!({
+                "signedOut": false,
+                "login": "octo",
+                "error": "HTTP 500",
+                "authored": [session_pr("bad", 1, "Broken")],
+                "reviewRequested": []
+            }))
+        }),
+    });
+    hub.set_session_runner(runner);
+
+    hub.update(false, |s| s.record_github_session("default", None));
+    hub.check_github_session("default");
+    let status = hub
+        .snapshot()
+        .github_sessions
+        .get("default")
+        .cloned()
+        .expect("login survives a page error");
+    assert_eq!(
+        status,
+        ardia_state::live::GithubSessionStatus::SignedIn {
+            login: "octo".to_owned()
+        }
+    );
+}
+
+#[test]
+fn github_session_runner_error_records_check_failed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = StubTransport::new(Box::new(|_, _, _| reply(500, json!({}))));
+    let hub = hub_with(dir.path(), transport, None);
+    let runner = Arc::new(MockSessionRunner {
+        calls: Mutex::new(Vec::new()),
+        reply: Box::new(|_| Err(LiveError::new(LiveErrorKind::Network, "offline"))),
+    });
+    hub.set_session_runner(runner);
+
+    hub.check_github_session("default");
+    assert_eq!(
+        hub.snapshot().github_sessions.get("default"),
+        Some(&ardia_state::live::GithubSessionStatus::CheckFailed {
+            message: "offline".to_owned()
+        })
+    );
+
+    hub.command(LiveCommand::CheckGithubSession {
+        profile: "default".to_owned(),
+    });
+    assert!(!hub.snapshot().github_sessions.contains_key("default"));
+}

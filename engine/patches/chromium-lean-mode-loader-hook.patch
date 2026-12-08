@@ -1,0 +1,23 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -6934,6 +6934,10 @@
+   }
+ }
+ 
++void (*g_ardia_will_create_subresource_url_loader_factory)(
++    content::RenderFrameHost* frame,
++    network::URLLoaderFactoryBuilder& factory_builder) = nullptr;
++
+ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+     content::BrowserContext* browser_context,
+     content::RenderFrameHost* frame,
+@@ -7012,6 +7016,9 @@
+         MaybeProxyRequest(browser_context, isolation_info, factory_builder);
+     glic::GlicSubresourceProxyingURLLoaderFactory::MaybeProxyRequest(
+         frame, factory_builder);
++    if (frame && g_ardia_will_create_subresource_url_loader_factory) {
++      g_ardia_will_create_subresource_url_loader_factory(frame, factory_builder);
++    }
+   }
+ 
+ #if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)

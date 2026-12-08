@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>drm: loading</title>
+<script src="https://cdn.jsdelivr.net/npm/shaka-player@5.3.6/dist/shaka-player.compiled.js" integrity="sha384-jqzqM5YxxEU0mPasJt+9ftmh2tV/OXVjjuXGfFQE+yau20bBDqzIvf2cejbOf9K6" crossorigin="anonymous"></script>
+</head>
+<body>
+<video id="video" muted playsinline width="640"></video>
+<p id="status">loading</p>
+<script>
+const MANIFEST = "https://storage.googleapis.com/shaka-demo-assets/angel-one-widevine/dash.mpd";
+const LICENSE_SERVER = "https://cwip-shaka-proxy.appspot.com/no_auth";
+const KEY_SYSTEM = "com.widevine.alpha";
+const PLAYED_SECONDS = 5;
+const DEADLINE_MS = 90000;
+let settled = false;
+
+function report(text) {
+  if (settled) return;
+  document.title = `drm: ${text}`;
+  document.getElementById("status").textContent = text;
+}
+
+function finish(text) {
+  report(text);
+  settled = true;
+}
+
+function describe(error) {
+  if (error && typeof error.code === "number") return `shaka ${error.code}${error.data && error.data.length ? ` ${JSON.stringify(error.data).slice(0, 160)}` : ""}`;
+  return String((error && error.message) || error).slice(0, 200);
+}
+
+async function play() {
+  if (!window.shaka) throw new Error("Shaka Player did not load");
+  shaka.polyfill.installAll();
+  if (!shaka.Player.isBrowserSupported()) throw new Error("Shaka Player says this browser is unsupported");
+  const video = document.getElementById("video");
+  const player = new shaka.Player();
+  await player.attach(video);
+  let licences = 0;
+  player.getNetworkingEngine().registerResponseFilter((type) => {
+    if (type === shaka.net.NetworkingEngine.RequestType.LICENSE) licences += 1;
+  });
+  player.addEventListener("error", (event) => {
+    if (event.detail.severity === shaka.util.Error.Severity.RECOVERABLE) return;
+    finish(`fail ${describe(event.detail)}`);
+  });
+  player.configure({ drm: { servers: { [KEY_SYSTEM]: LICENSE_SERVER } } });
+  report("loading manifest");
+  await player.load(MANIFEST);
+  const keySystem = player.keySystem();
+  if (keySystem !== KEY_SYSTEM) throw new Error(`the stream opened with key system '${keySystem}', not ${KEY_SYSTEM}`);
+  video.muted = true;
+  await video.play();
+  const start = video.currentTime;
+  report(`playing from ${start.toFixed(1)} s`);
+  const timer = setInterval(() => {
+    if (settled) return clearInterval(timer);
+    const played = video.currentTime - start;
+    const frames = video.getVideoPlaybackQuality().totalVideoFrames;
+    if (played >= PLAYED_SECONDS && licences > 0) {
+      clearInterval(timer);
+      finish(`pass ${keySystem} played ${played.toFixed(1)} s, ${frames} frames, ${licences} licence${licences === 1 ? "" : "s"}`);
+    } else {
+      report(`playing ${played.toFixed(1)} s, ${frames} frames, ${licences} licences`);
+    }
+  }, 250);
+}
+
+setTimeout(() => finish(`fail no ${PLAYED_SECONDS} s of playback within ${DEADLINE_MS / 1000} s (${document.getElementById("status").textContent})`), DEADLINE_MS);
+play().catch((error) => finish(`fail ${describe(error)}`));
+</script>
+</body>
+</html>

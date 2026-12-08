@@ -25,6 +25,11 @@ LinuxOpenUrlsSink& Sink() {
   return *sink;
 }
 
+bool& WindowRequested() {
+  static bool requested = false;
+  return requested;
+}
+
 }
 
 LinuxOpenUrlsSink::LinuxOpenUrlsSink() = default;
@@ -51,6 +56,11 @@ bool TakeLinuxLaunchUrls(const base::CommandLine& command_line, const std::vecto
     if (!url.is_valid()) return false;
     launch.urls.push_back(url.spec());
   }
+  if (app_library && linux_open_urls::ShellOpensWindowFor(launch)) {
+    WindowRequested() = true;
+    if (Sink().arrived) Sink().arrived.Run();
+    return true;
+  }
   if (!linux_open_urls::ShellTakesLaunch(launch)) return false;
   if (Pending().Add(launch.urls) != launch.urls.size()) {
     LOG(WARNING) << "Ardia dropped links from another app: too many are waiting for a window";
@@ -66,11 +76,15 @@ base::CommandLine LinuxLaunchWithoutUrls(const base::CommandLine& command_line) 
 }
 
 bool LinuxOpenUrlsPending() {
-  return !Pending().empty();
+  return !Pending().empty() || WindowRequested();
 }
 
 std::vector<std::string> TakeLinuxOpenUrls() {
   return Pending().Take();
+}
+
+bool TakeLinuxWindowRequest() {
+  return std::exchange(WindowRequested(), false);
 }
 
 }

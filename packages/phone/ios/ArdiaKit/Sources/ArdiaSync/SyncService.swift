@@ -110,6 +110,7 @@ public final class SyncService {
   var hasPendingRetirement: Bool { meta.retiringDeviceId != nil }
   var awaitsFolderRead: Bool { meta.loginsAwaitFolderRead == true }
   var deviceIdNow: String? { meta.deviceId }
+  var hasForegroundLoop: Bool { foregroundLoop != nil }
   public private(set) var loginsRevokeFailed = false
   public private(set) var loginsConnection = LoginsConnection(id: nil, serial: 0)
   private var snapshotContent: String?
@@ -268,6 +269,7 @@ public final class SyncService {
   @ObservationIgnored public var labFolderCheckDelay: Duration = .zero
   @ObservationIgnored private var localDirty = false
   @ObservationIgnored private var foreground = false
+  @ObservationIgnored private var backgrounded = false
   @ObservationIgnored private var missingSince: Date?
   @ObservationIgnored private var foregroundLoop: Task<Void, Never>?
   @ObservationIgnored private var debounce: Task<Void, Never>?
@@ -485,7 +487,7 @@ public final class SyncService {
   private func connectNow(phrase: String, folder: URL) async -> ConnectResult {
     guard !stopping else { return .busy }
     started = true
-    foreground = true
+    if !backgrounded { foreground = true }
     let entropy: Data
     do {
       entropy = try RecoveryPhrase.entropy(from: phrase)
@@ -546,7 +548,7 @@ public final class SyncService {
     set(\.isEnabled, true)
     set(\.phase, .starting)
     visitsDue = true
-    startForegroundLoop()
+    if foreground { startForegroundLoop() }
     if reuse != nil {
       adopt(engine)
     } else {
@@ -664,6 +666,23 @@ public final class SyncService {
     visitsDue = true
     visitGeneration += 1
     debounce?.cancel()
+    debounce = nil
+    if backgrounded {
+      guard let engine else { return }
+      #if canImport(UIKit)
+      let assertion = BackgroundAssertion()
+      assertion.begin {
+        engine.cancelCoordination()
+      }
+      Task {
+        await syncNow()
+        assertion.end()
+      }
+      #else
+      Task { await syncNow() }
+      #endif
+      return
+    }
     debounce = Task { [weak self] in
       await SyncLease.$current.withValue(nil) {
         try? await Task.sleep(for: Self.afterEdit)
@@ -674,8 +693,10 @@ public final class SyncService {
   }
 
   public func appBecameActive() {
-    guard !isDemo, !stopping else { return }
+    guard !isDemo else { return }
     foreground = true
+    backgrounded = false
+    guard !stopping else { return }
     if meta.retiringDeviceId != nil, retiring == nil { queueRetirement() }
     if phase == .locked || (meta.enabled && !meta.outOfSync && engine == nil && phase != .needsFolderAccess) { start() }
     guard isEnabled, engine != nil else { return }
@@ -686,6 +707,7 @@ public final class SyncService {
   public func appWillResignActive() {
     guard !isDemo else { return }
     foreground = false
+    backgrounded = true
     missingSince = nil
     foregroundLoop?.cancel()
     foregroundLoop = nil
@@ -817,6 +839,12 @@ public final class SyncService {
     }
     Task { await runCycle() }
     return true
+  }
+
+  public func sendState(key: UUID) async -> String? {
+    guard !isDemo else { return "published" }
+    guard let engine else { return nil }
+    return try? await engine.sendState(key: key)
   }
 
   @discardableResult

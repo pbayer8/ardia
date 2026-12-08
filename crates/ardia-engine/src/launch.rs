@@ -1,10 +1,12 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const BACKGROUND_ENV: &str = "ARDIA_BACKGROUND";
 pub const DATA_DIR_ENV: &str = "ARDIA_DATA_DIR";
 pub const REMOTE_DEBUGGING_PORT_ENV: &str = "ARDIA_REMOTE_DEBUGGING_PORT";
 pub const INSTANCE_ENV: &str = "ARDIA_INSTANCE";
+pub const TAB_FREEZING_ENV: &str = "ARDIA_TAB_FREEZING";
+pub const TAB_FREEZING: &str = "InfiniteTabsFreezing";
 
 const DISABLED_FEATURES: &str = "MacAppCodeSignClone,DevToolsAcceptDebuggingConnections,AutofillAiWalletPrivatePasses,SettingsGlowupJourneys,AsyncLiveResize";
 const ENABLED_FEATURES: &str = "WebContentsDiscard,BrowserInitiatedAutomaticPictureInPicture,MacOcclusionForceShutoff,\
@@ -31,6 +33,7 @@ pub struct LaunchOptions {
     pub remote_debugging_port: Option<u16>,
     pub page_full_screen_without_key_window: bool,
     pub test_hooks: bool,
+    pub tab_freezing: bool,
     pub extra_switches: Vec<String>,
     pub passthrough: Vec<String>,
 }
@@ -54,6 +57,10 @@ pub fn is_background() -> bool {
     std::env::var(BACKGROUND_ENV).is_ok_and(|value| value == "1")
 }
 
+pub fn tab_freezing_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| value.trim().eq_ignore_ascii_case("off"))
+}
+
 impl LaunchOptions {
     pub fn new(user_data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -67,34 +74,10 @@ impl LaunchOptions {
             remote_debugging_port: None,
             page_full_screen_without_key_window: false,
             test_hooks: false,
+            tab_freezing: true,
             extra_switches: Vec::new(),
             passthrough: Vec::new(),
         }
-    }
-
-    pub fn from_environment(installed_data_dir: &Path) -> Self {
-        let scratch = std::env::var_os(DATA_DIR_ENV)
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from);
-        let mut options = Self::new(
-            scratch
-                .as_deref()
-                .unwrap_or(installed_data_dir)
-                .join("Chromium"),
-        );
-        options.scratch_data_dir = scratch.is_some();
-        options.mock_keychain = scratch.is_some();
-        options.background = is_background();
-        options.remote_debugging_port = std::env::var(REMOTE_DEBUGGING_PORT_ENV)
-            .ok()
-            .and_then(|port| port.parse::<u16>().ok())
-            .filter(|port| *port > 0);
-        let mut args = std::env::args();
-        if let Some(program) = args.next() {
-            options.program = program;
-        }
-        options.passthrough = args.collect();
-        options
     }
 
     pub fn to_args(&self) -> Vec<String> {
@@ -104,9 +87,9 @@ impl LaunchOptions {
             "--disable-stack-profiler".into(),
             format!("--disable-features={DISABLED_FEATURES}"),
             format!("--enable-features={ENABLED_FEATURES}"),
+            self.tab_freezing_switch(),
             self.unfocused_full_screen_switch(),
             "--profile-directory=Default".into(),
-            "--js-flags=--no-memory-reducer".into(),
             ENERGY_SAVER_KEEPS_FULL_FRAME_RATE.into(),
         ];
         if self.mock_keychain {
@@ -168,6 +151,14 @@ impl LaunchOptions {
             full.extend(positional);
         }
         full
+    }
+
+    fn tab_freezing_switch(&self) -> String {
+        if self.tab_freezing {
+            format!("--enable-features={TAB_FREEZING}")
+        } else {
+            format!("--disable-features={TAB_FREEZING}")
+        }
     }
 
     fn unfocused_full_screen_switch(&self) -> String {
@@ -921,6 +912,94 @@ mod tests {
         assert!(!args.contains(&"--mute-audio".to_string()));
         assert!(!args.contains(&"--disable-backgrounding-occluded-windows".to_string()));
         assert!(args.contains(&"--ardia-background".to_string()));
+    }
+
+    #[test]
+    fn background_tabs_freeze_unless_tab_freezing_is_off() {
+        let installed = LaunchOptions::new("/Users/x/Library/Application Support/Ardia/Chromium");
+        assert!(installed.tab_freezing);
+        let args = installed.to_args();
+        assert!(
+            enabled_features(&args).contains(&TAB_FREEZING.to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            !disabled_features(&args).contains(&TAB_FREEZING.to_owned()),
+            "{args:?}"
+        );
+        let mut off = installed;
+        off.tab_freezing = false;
+        let args = off.to_args();
+        assert!(
+            disabled_features(&args).contains(&TAB_FREEZING.to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            !enabled_features(&args).contains(&TAB_FREEZING.to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            enabled_features(&args)
+                .iter()
+                .any(|entry| feature_name(entry) == "CPUMeasurementInFreezingPolicy"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn only_off_turns_tab_freezing_off() {
+        for kept in [
+            None,
+            Some(""),
+            Some("on"),
+            Some("1"),
+            Some("0"),
+            Some("offline"),
+        ] {
+            assert!(tab_freezing_from(kept), "{kept:?}");
+        }
+        for off in ["off", "OFF", " off\n"] {
+            assert!(!tab_freezing_from(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_test_switch_disabling_tab_freezing_still_wins() {
+        let mut options = hidden_test_launch();
+        options.passthrough = strings(&["--disable-features=InfiniteTabsFreezing"]);
+        let args = options.to_args();
+        assert!(
+            disabled_features(&args).contains(&TAB_FREEZING.to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            !enabled_features(&args).contains(&TAB_FREEZING.to_owned()),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn web_pages_keep_v8s_memory_reducer_unless_a_switch_asks() {
+        let js_flags = |args: &[String]| -> Vec<String> {
+            args.iter()
+                .filter(|arg| arg.starts_with("--js-flags"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            js_flags(&LaunchOptions::new("/tmp/x").to_args()),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            js_flags(&hidden_test_launch().to_args()),
+            Vec::<String>::new()
+        );
+        let mut asked = LaunchOptions::new("/tmp/x");
+        asked.extra_switches = strings(&["--js-flags=--no-memory-reducer"]);
+        assert_eq!(
+            js_flags(&asked.to_args()),
+            strings(&["--js-flags=--no-memory-reducer"])
+        );
     }
 
     #[test]

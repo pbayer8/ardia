@@ -92,6 +92,7 @@ NSURL* StandInAppForTests() {
 
 bool AskHost(const GURL& url,
              content::WebContents* contents,
+             bool has_user_gesture,
              const std::optional<url::Origin>& initiating_origin,
              content::WeakDocumentPtr initiator_document,
              const std::u16string& program_name) {

@@ -32,7 +32,7 @@ def hook(markers, edit, include=None):
     present = [m for m in markers if m in s]
     if present and len(present) < len(markers):
         sys.exit(f"apply.sh: {name} is partly in {path} (has {present[0].strip()!r}): "
-                 "restore the file from the series base (docs/engine-build.md)")
+                 "restore the file from the series base (spec/engine/build.md)")
     result = s if present else edit(s)
     if include:
         result = with_include(result, include)
@@ -388,46 +388,6 @@ hook(["  // Ardia: ArdiaCore reads no platform policy (as CEF's build, which mad
      edit, HOOKS)
 PY
 
-hook "$src/chrome/browser/ui/views/permissions/permission_prompt_factory.cc" "the permission prompt factory" <<'PY'
-at = """}  // namespace
-
-bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
-"""
-decl = """}  // namespace
-
-// Ardia: ArdiaCore (engine/ardiacore) shows the prompts of the tabs it hosts.
-std::unique_ptr<permissions::PermissionPrompt> (
-    *g_ardia_create_permission_prompt)(
-    content::WebContents* web_contents,
-    permissions::PermissionPrompt::Delegate* delegate,
-    bool* default_handling) = nullptr;
-
-bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
-"""
-old = """std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPrompt(
-    content::WebContents* web_contents,
-    permissions::PermissionPrompt::Delegate* delegate) {
-"""
-new = old + """  // Ardia: ArdiaCore
-  if (g_ardia_create_permission_prompt) {
-    bool default_handling = true;
-    auto prompt = g_ardia_create_permission_prompt(web_contents, delegate,
-                                                       &default_handling);
-    if (prompt) {
-      return prompt;
-    }
-    if (!default_handling) {
-      return nullptr;
-    }
-  }
-"""
-def edit(s):
-    assert s.count(at) == 1 and s.count(old) == 1
-    return s.replace(at, decl).replace(old, new)
-hook(["    *g_ardia_create_permission_prompt)(\n",
-      "    auto prompt = g_ardia_create_permission_prompt(web_contents, delegate,\n"], edit, HOOKS)
-PY
-
 hook "$src/chrome/browser/ui/sad_tab_controller.cc" "SadTabController" <<'PY'
 old = """  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
   CHECK(browser_view, base::NotFatalUntil::M162);
@@ -512,37 +472,6 @@ def edit(s):
     return s.replace(old_fn, decl + old_fn).replace(old, new)
 hook(["bool g_ardia_opacity_from_default_color = false;\n",
       "  if (g_ardia_opacity_from_default_color) {\n"], edit, CONTENT_HOOKS)
-PY
-
-hook "$src/chrome/browser/external_protocol/external_protocol_handler.cc" "external protocol dialog" <<'PY'
-old_ns = "\nnamespace {\n"
-decl = """
-// Ardia: ArdiaCore (engine/ardiacore) shows this dialog itself for the tabs it hosts.
-bool (*g_ardia_external_protocol_dialog)(
-    const GURL& url,
-    content::WebContents* web_contents,
-    const std::optional<url::Origin>& initiating_origin,
-    content::WeakDocumentPtr initiator_document,
-    const std::u16string& program_name) = nullptr;
-"""
-old = """  CHECK(web_contents, base::NotFatalUntil::M161);
-  if (delegate) {
-    delegate->RunExternalProtocolDialog(url, web_contents, page_transition,"""
-new = """  CHECK(web_contents, base::NotFatalUntil::M161);
-  // Ardia: ArdiaCore
-  if (!delegate && g_ardia_external_protocol_dialog &&
-      g_ardia_external_protocol_dialog(url, web_contents, initiating_origin,
-                                           initiator_document, program_name)) {
-    return;
-  }
-  if (delegate) {
-    delegate->RunExternalProtocolDialog(url, web_contents, page_transition,"""
-def edit(s):
-    assert s.count(old) == 1
-    at = s.index(old_ns)
-    return (s[:at] + decl + s[at:]).replace(old, new)
-hook(["bool (*g_ardia_external_protocol_dialog)(\n",
-      "      g_ardia_external_protocol_dialog(url, web_contents, initiating_origin,\n"], edit, HOOKS)
 PY
 
 hook "$src/chrome/browser/external_protocol/external_protocol_handler.cc" "external protocol document capture" <<'PY'
@@ -885,92 +814,6 @@ hook(["int (*g_ardia_tab_shown_by_host)(content::WebContents*) = nullptr;\n",
       "      g_ardia_tab_shown_by_host(active) == 0) {\n"], edit, HOOKS)
 PY
 
-hook "$src/components/permissions/permission_request_manager.cc" "the permission request manager's tab activation" <<'PY'
-old_ns = "namespace permissions {\n"
-decl = """// Ardia: ArdiaCore (engine/ardiacore) shows tabs itself: 1 shown, 0 hidden, -1 the strip decides.
-int (*g_ardia_permission_tab_shown)(content::WebContents*) = nullptr;
-
-"""
-helper = """
-namespace {
-// Ardia: ArdiaCore: whether a tab can prompt, as the host shows it (or `chrome_says`).
-bool ArdiaTabActive(content::WebContents* contents, bool chrome_says) {
-  const int shown = g_ardia_permission_tab_shown && contents
-                        ? g_ardia_permission_tab_shown(contents)
-                        : -1;
-  return shown < 0 ? chrome_says : shown == 1;
-}
-}  // namespace
-"""
-vis_old = """  // If `tab_subscriptions_` isn't empty, defer to those listeners instead.
-  if (!tab_subscriptions_.empty()) {
-    return;
-  }
-  bool prior_tab_is_active_ = tab_is_active_;
-  tab_is_active_ = visibility != content::Visibility::HIDDEN;
-"""
-vis_new = """  // If `tab_subscriptions_` isn't empty, defer to those listeners instead.
-  // Ardia: ArdiaCore (unless the host says)
-  const bool host_says =
-      g_ardia_permission_tab_shown &&
-      g_ardia_permission_tab_shown(web_contents()) >= 0;
-  if (!tab_subscriptions_.empty() && !host_says) {
-    return;
-  }
-  bool prior_tab_is_active_ = tab_is_active_;
-  tab_is_active_ = ArdiaTabActive(
-      web_contents(), visibility != content::Visibility::HIDDEN);
-"""
-adopt_old = """  tab_is_active_ = tab_interface->IsActivated();
-"""
-adopt_new = """  tab_is_active_ =
-      ArdiaTabActive(web_contents(), tab_interface->IsActivated());  // Ardia: ArdiaCore
-"""
-status_old = """  const bool prior_tab_is_active_ = tab_is_active_;
-  tab_is_active_ = is_active;
-"""
-status_new = """  const bool prior_tab_is_active_ = tab_is_active_;
-  tab_is_active_ = ArdiaTabActive(web_contents(), is_active);  // Ardia: ArdiaCore
-"""
-def edit(s):
-    for old in (old_ns, vis_old, adopt_old, status_old):
-        assert s.count(old) == 1, old
-    return (s.replace(old_ns, decl + old_ns + helper, 1).replace(vis_old, vis_new)
-             .replace(adopt_old, adopt_new).replace(status_old, status_new))
-hook(["int (*g_ardia_permission_tab_shown)(content::WebContents*) = nullptr;\n",
-      "bool ArdiaTabActive(content::WebContents* contents, bool chrome_says) {\n",
-      "  // Ardia: ArdiaCore (unless the host says)\n",
-      "      ArdiaTabActive(web_contents(), tab_interface->IsActivated());  // Ardia: ArdiaCore\n",
-      "  tab_is_active_ = ArdiaTabActive(web_contents(), is_active);  // Ardia: ArdiaCore\n"],
-     edit, CONTENT_HOOKS)
-PY
-
-hook "$src/chrome/browser/ui/views/file_system_access/file_system_access_restore_permission_bubble_view.cc" "the File System Access restore prompt" <<'PY'
-old = """void ShowFileSystemAccessRestorePermissionDialog(
-    const FileSystemAccessPermissionRequestManager::RequestData& request,
-    base::OnceCallback<void(permissions::PermissionAction)> callback,
-    content::WebContents* web_contents) {
-"""
-decl = """// Ardia: ArdiaCore (engine/ardiacore) asks its host; it takes `callback` when it does.
-bool (*g_ardia_file_system_restore_prompt)(
-    const FileSystemAccessPermissionRequestManager::RequestData& request,
-    base::OnceCallback<void(permissions::PermissionAction)>& callback,
-    content::WebContents* web_contents) = nullptr;
-
-"""
-new = decl + old + """  // Ardia: ArdiaCore
-  if (g_ardia_file_system_restore_prompt &&
-      g_ardia_file_system_restore_prompt(request, callback, web_contents)) {
-    return;
-  }
-"""
-def edit(s):
-    assert s.count(old) == 1
-    return s.replace(old, new)
-hook(["bool (*g_ardia_file_system_restore_prompt)(\n",
-      "      g_ardia_file_system_restore_prompt(request, callback, web_contents)) {\n"], edit, HOOKS)
-PY
-
 hook "$src/chrome/browser/ui/tabs/tab_dialog_manager.cc" "TabDialogManager's visibility" <<'PY'
 old = """  return GetWidgetVisibility(tab_interface_->IsVisible(), is_minimized,
                              params_->should_show_callback);
@@ -1000,38 +843,6 @@ def edit(s):
     return s.replace(old, new).replace(bg_old, bg_new)
 hook(["          ? g_ardia_tab_shown_by_host(tab_interface_->GetContents())\n",
       "      g_ardia_tab_shown_by_host(tab_interface_->GetContents()) == 1) {\n"], edit, HOOKS)
-PY
-
-hook "$src/chrome/browser/extensions/api/extension_action/extension_action_api.cc" "chrome.action.openPopup" <<'PY'
-old_ns = "namespace extensions {\n"
-decl = ("// Ardia: ArdiaCore (engine/ardiacore) shows action popups in the host's own panel. Empty: not\n"
-        "// its Browser; true: shown (it runs `callback`); false: refused, with `error`.\n"
-        "std::optional<bool> (*g_ardia_open_action_popup)(\n"
-        "    BrowserWindowInterface& browser,\n"
-        "    const extensions::Extension& extension,\n"
-        "    ShowPopupCallback& callback,\n"
-        "    std::string* error) = nullptr;\n\n")
-old = """                        ShowPopupCallback callback) {
-#if !BUILDFLAG(IS_ANDROID)
-"""
-new = """                        ShowPopupCallback callback) {
-  // Ardia: ArdiaCore
-  if (g_ardia_open_action_popup) {
-    if (std::optional<bool> shown = g_ardia_open_action_popup(
-            browser, extension, callback, error)) {
-      return *shown;
-    }
-  }
-#if !BUILDFLAG(IS_ANDROID)
-"""
-inc_old = "#include <memory>\n"
-def edit(s):
-    assert s.count(old) == 1 and s.count(inc_old) == 1
-    i = s.index(old_ns)
-    s = s[:i] + decl + s[i:]
-    return s.replace(old, new).replace(inc_old, inc_old + "#include <optional>\n", 1)
-hook(["std::optional<bool> (*g_ardia_open_action_popup)(\n",
-      "    if (std::optional<bool> shown = g_ardia_open_action_popup(\n"], edit, HOOKS)
 PY
 
 hook "$src/chrome/browser/ui/views/extensions/extension_keybinding_registry_views.cc" "extension commands' reserved keys" <<'PY'
@@ -1072,9 +883,6 @@ hook(["  if (g_ardia_reserved_accelerator && g_ardia_reserved_accelerator(accele
 PY
 
 hook "$src/chrome/browser/extensions/extension_commands_global_registry.cc" "global extension commands' reserved keys" <<'PY'
-stale = "g_ardia_host_takes_global_accelerator"
-if stale in s:
-    sys.exit(f"apply.sh: {name}: {path} still has a3258b69's OnKeyPressed hook: restore the file from the series base (docs/engine-build.md)")
 decl = ("// Ardia: ArdiaCore. True when the accelerator is bound to one of the host's reserved commands.\n"
         "bool (*g_ardia_reserved_global_accelerator)(const ui::Accelerator& accelerator) = nullptr;\n"
         "// Ardia: ArdiaCore. Called when shortcut handling resumes.\n"

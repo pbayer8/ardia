@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ardia_app::control_ops::offscreen::CLOSE_AFTER;
@@ -1153,6 +1153,447 @@ fn a_logpoint_reply_after_its_inspection_ends_fails_instead_of_claiming_success(
 }
 
 #[test]
+fn devtools_parallel_batch_preserves_order_and_screenshot_forwards_fast_options() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://parallel.example");
+    r.engine
+        .set_service_handler("ac_cli_devtools_open", |_, _| {
+            Ok(json!({ "session": 32, "targetId": "TARGET2" }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", |_, args| {
+            let method = args["method"].as_str().unwrap_or_default().to_owned();
+            if method == "Fail.step" {
+                return Err(ardia_engine::EngineError::failed("no such method"));
+            }
+            Ok(json!({ "result": { "echo": method } }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_close", |_, _| {
+            Ok(json!({ "closed": true }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_screenshot", |_, args| {
+            Ok(json!({
+                "data": "AA==",
+                "format": "jpeg",
+                "width": 640,
+                "height": 360,
+                "hidden": false,
+                "freshFrame": args.get("freshFrame").cloned().unwrap_or(Value::Bool(true)),
+                "seenMaxEdge": args.get("maxEdge").cloned().unwrap_or(Value::Null),
+                "maxEdgeIsInt": args.get("maxEdge").is_some_and(Value::is_i64)
+            }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_cancel", |_, _| Ok(json!({})));
+    let tab_id = tab.to_string();
+    let replies = r.talk(move |c| {
+        let attached = c.call("devtools.attach", json!({ "tab": tab_id }));
+        let batch = c.call(
+            "devtools.batch",
+            json!({
+                "session": 32,
+                "parallel": true,
+                "commands": [
+                    { "method": "DOM.enable" },
+                    { "method": "Fail.step" },
+                    { "method": "CSS.enable" }
+                ]
+            }),
+        );
+        let shot = c.call(
+            "tabs.screenshot",
+            json!({
+                "tab": tab_id,
+                "format": "jpeg",
+                "quality": 75,
+                "maxEdge": 640.0,
+                "freshFrame": false
+            }),
+        );
+        let detached = c.call("devtools.detach", json!({ "session": 32 }));
+        vec![attached, batch, shot, detached]
+    });
+    assert_eq!(replies[0]["result"]["session"], 32, "{}", replies[0]);
+    assert_eq!(replies[1]["result"]["completed"], 2, "{}", replies[1]);
+    assert_eq!(replies[1]["result"]["stopped"], false);
+    assert_eq!(
+        replies[1]["result"]["results"][0]["result"]["echo"],
+        "DOM.enable"
+    );
+    assert!(
+        replies[1]["result"]["results"][1]["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no such method")),
+        "{}",
+        replies[1]
+    );
+    assert_eq!(
+        replies[1]["result"]["results"][2]["result"]["echo"],
+        "CSS.enable"
+    );
+    assert_eq!(replies[2]["result"]["freshFrame"], false, "{}", replies[2]);
+    assert_eq!(replies[2]["result"]["seenMaxEdge"], 640);
+    assert_eq!(replies[2]["result"]["maxEdgeIsInt"], true);
+    assert_eq!(replies[3]["result"]["closed"], true);
+}
+
+fn wait_for_held(engine: &MockBrowserEngine, count: usize) -> Vec<(u64, String)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let held: Vec<(u64, String)> = engine
+            .gate()
+            .held()
+            .into_iter()
+            .map(|held| {
+                let method = match held.kind {
+                    ardia_engine::mock_gate::HeldKind::Service { args, .. } => {
+                        args["method"].as_str().unwrap_or_default().to_owned()
+                    }
+                    other => other.label(),
+                };
+                (held.id, method)
+            })
+            .collect();
+        if held.len() >= count {
+            return held;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {count} engine calls were waiting",
+            held.len()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_parallel_batch_runs_eight_commands_at_once_and_answers_in_request_order() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://overlap.example");
+    r.engine
+        .set_service_handler("ac_cli_devtools_open", |_, _| {
+            Ok(json!({ "session": 33, "targetId": "TARGET3" }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", |_, args| {
+            Ok(json!({ "result": { "echo": args["method"].clone() } }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_close", |_, _| {
+            Ok(json!({ "closed": true }))
+        });
+    let engine = r.engine.clone();
+    let tab_id = tab.to_string();
+    let (batch, first_wave, peak, second_wave) = r.talk(move |c| {
+        let attached = c.call("devtools.attach", json!({ "tab": tab_id }));
+        assert_eq!(attached["result"]["session"], 33, "{attached}");
+        engine.gate().hold_services(&["ac_cli_devtools_send"]);
+        let commands: Vec<Value> = (0..10)
+            .map(|step| json!({ "method": format!("Step.n{step}") }))
+            .collect();
+        let id = c.send(
+            "devtools.batch",
+            json!({ "session": 33, "parallel": true, "commands": commands }),
+        );
+        let first_wave = wait_for_held(&engine, 8);
+        std::thread::sleep(Duration::from_millis(150));
+        let peak = engine.gate().held().len();
+        for (held, _) in first_wave.iter().rev() {
+            assert!(engine.gate().release(*held));
+        }
+        let second_wave = wait_for_held(&engine, 2);
+        engine.gate().stop_holding();
+        for (held, _) in second_wave.iter().rev() {
+            assert!(engine.gate().release(*held));
+        }
+        let batch = c.reply_to(id);
+        c.call("devtools.detach", json!({ "session": 33 }));
+        (batch, first_wave, peak, second_wave)
+    });
+    let started: Vec<&str> = first_wave.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(
+        started,
+        (0..8)
+            .map(|step| format!("Step.n{step}"))
+            .collect::<Vec<_>>(),
+        "the first eight commands start together"
+    );
+    assert_eq!(peak, 8, "no more than eight commands run at once");
+    let rest: Vec<&str> = second_wave.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(rest, ["Step.n8", "Step.n9"]);
+    assert_eq!(batch["result"]["completed"], 10, "{batch}");
+    assert_eq!(batch["result"]["stopped"], false, "{batch}");
+    for step in 0..10 {
+        assert_eq!(
+            batch["result"]["results"][step]["result"]["echo"],
+            format!("Step.n{step}"),
+            "{batch}"
+        );
+    }
+}
+
+fn big_batch_engine(r: &Running, session: i64, bytes: usize) -> Arc<AtomicUsize> {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counted = sent.clone();
+    r.engine
+        .set_service_handler("ac_cli_devtools_open", move |_, _| {
+            Ok(json!({ "session": session, "targetId": "TARGET_BIG" }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", move |_, args| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "result": { "echo": args["method"].clone(), "blob": "x".repeat(bytes) } }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_close", |_, _| {
+            Ok(json!({ "closed": true }))
+        });
+    sent
+}
+
+fn assert_batch_kept_its_indexes(batch: &Value, sent: usize, kept: usize) {
+    let results = batch["result"]["results"].as_array().unwrap();
+    assert_eq!(
+        results.len(),
+        sent,
+        "every dispatched command keeps its slot"
+    );
+    let mut fitted = 0;
+    for (index, entry) in results.iter().enumerate() {
+        if entry.get("result").is_some() {
+            assert_eq!(entry["result"]["echo"], format!("Step.n{index}"));
+            fitted += 1;
+        } else {
+            assert_eq!(entry["error"]["code"], "over_budget", "{entry}");
+        }
+    }
+    assert_eq!(fitted, kept);
+    assert_eq!(batch["result"]["completed"], kept);
+    assert_eq!(batch["result"]["overBudget"], true);
+    assert_eq!(batch["result"]["stopped"], true);
+    assert!(
+        batch["result"].get("oversized").is_none(),
+        "the reply was not shrunk"
+    );
+    assert!(batch.to_string().len() < ardia_app::control_protocol::LINE_BYTE_LIMIT);
+}
+
+#[test]
+fn a_parallel_batch_stops_sending_once_its_reply_budget_runs_out_and_keeps_every_sent_index() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://budget.example");
+    let sent = big_batch_engine(&r, 34, 190 * 1024);
+    let tab_id = tab.to_string();
+    let batch = r.talk(move |c| {
+        c.call("devtools.attach", json!({ "tab": tab_id }));
+        let commands: Vec<Value> = (0..40)
+            .map(|step| json!({ "method": format!("Step.n{step}") }))
+            .collect();
+        let batch = c.call(
+            "devtools.batch",
+            json!({ "session": 34, "parallel": true, "commands": commands }),
+        );
+        c.call("devtools.detach", json!({ "session": 34 }));
+        batch
+    });
+    let sent = sent.load(Ordering::SeqCst);
+    assert!(
+        sent < 40,
+        "commands after the budget ran out were never sent: {sent}"
+    );
+    assert_batch_kept_its_indexes(&batch, sent, 5);
+}
+
+#[test]
+fn a_serial_batch_stops_at_the_first_result_over_its_reply_budget() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://budget-serial.example");
+    let sent = big_batch_engine(&r, 35, 300 * 1024);
+    let tab_id = tab.to_string();
+    let batch = r.talk(move |c| {
+        c.call("devtools.attach", json!({ "tab": tab_id }));
+        let commands: Vec<Value> = (0..10)
+            .map(|step| json!({ "method": format!("Step.n{step}") }))
+            .collect();
+        let batch = c.call(
+            "devtools.batch",
+            json!({ "session": 35, "stopOnError": false, "commands": commands }),
+        );
+        c.call("devtools.detach", json!({ "session": 35 }));
+        batch
+    });
+    assert_eq!(sent.load(Ordering::SeqCst), 4);
+    assert_batch_kept_its_indexes(&batch, 4, 3);
+}
+
+fn refusing_batch_engine(r: &Running, session: i64, refused: &'static str) -> Arc<AtomicUsize> {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counted = sent.clone();
+    r.engine
+        .set_service_handler("ac_cli_devtools_open", move |_, _| {
+            Ok(json!({ "session": session, "targetId": "TARGET_REFUSED" }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", move |_, args| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            if args["method"] == refused {
+                return Ok(json!({
+                    "refused": "reply_too_large",
+                    "message": "the reply is over the most a socket line carries; ask for less"
+                }));
+            }
+            Ok(json!({ "result": { "echo": args["method"].clone() } }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_close", |_, _| {
+            Ok(json!({ "closed": true }))
+        });
+    sent
+}
+
+fn assert_refusal_stopped_the_batch(batch: &Value, sent: usize, refused_at: usize) {
+    let results = batch["result"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), sent, "{batch}");
+    for (index, entry) in results.iter().enumerate() {
+        if index == refused_at {
+            assert_eq!(entry["error"]["code"], "over_budget", "{entry}");
+        } else {
+            assert_eq!(entry["result"]["echo"], format!("Step.n{index}"), "{entry}");
+        }
+    }
+    assert_eq!(batch["result"]["overBudget"], true, "{batch}");
+    assert_eq!(batch["result"]["stopped"], true, "{batch}");
+}
+
+#[test]
+fn an_engine_refusal_of_a_too_large_reply_stops_a_parallel_batch() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://refused.example");
+    let sent = refusing_batch_engine(&r, 36, "Step.n0");
+    let tab_id = tab.to_string();
+    let (batch, single) = r.talk(move |c| {
+        c.call("devtools.attach", json!({ "tab": tab_id }));
+        let commands: Vec<Value> = (0..40)
+            .map(|step| json!({ "method": format!("Step.n{step}") }))
+            .collect();
+        let batch = c.call(
+            "devtools.batch",
+            json!({ "session": 36, "parallel": true, "commands": commands }),
+        );
+        let single = c.call(
+            "devtools.send",
+            json!({ "session": 36, "method": "Step.n0" }),
+        );
+        c.call("devtools.detach", json!({ "session": 36 }));
+        (batch, single)
+    });
+    let sent = sent.load(Ordering::SeqCst) - 1;
+    assert!(
+        sent < 40,
+        "commands after the refusal were never sent: {sent}"
+    );
+    assert_refusal_stopped_the_batch(&batch, sent, 0);
+    assert_eq!(single["error"]["code"], "reply_too_large", "{single}");
+    assert!(single.get("result").is_none(), "{single}");
+}
+
+#[test]
+fn an_engine_refusal_of_a_too_large_reply_stops_a_serial_batch_that_keeps_going_on_errors() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://refused-serial.example");
+    let sent = refusing_batch_engine(&r, 37, "Step.n2");
+    let tab_id = tab.to_string();
+    let batch = r.talk(move |c| {
+        c.call("devtools.attach", json!({ "tab": tab_id }));
+        let commands: Vec<Value> = (0..10)
+            .map(|step| json!({ "method": format!("Step.n{step}") }))
+            .collect();
+        let batch = c.call(
+            "devtools.batch",
+            json!({ "session": 37, "stopOnError": false, "commands": commands }),
+        );
+        c.call("devtools.detach", json!({ "session": 37 }));
+        batch
+    });
+    assert_eq!(sent.load(Ordering::SeqCst), 3);
+    assert_refusal_stopped_the_batch(&batch, 3, 2);
+}
+
+#[test]
+fn a_too_long_line_is_refused_only_after_the_replies_already_in_flight() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://framing.example");
+    r.engine.set_service_handler("ac_cli_screenshot", |_, _| {
+        Ok(json!({
+            "data": "AA==",
+            "format": "jpeg",
+            "width": 1,
+            "height": 1,
+            "hidden": false,
+            "freshFrame": true
+        }))
+    });
+    r.engine
+        .set_service_handler("ac_cli_cancel", |_, _| Ok(json!({})));
+    let engine = r.engine.clone();
+    let tab_id = tab.to_string();
+    let (early, shot, refused, ended) = r.talk(move |c| {
+        engine.gate().hold_services(&["ac_cli_screenshot"]);
+        let id = c.send("tabs.screenshot", json!({ "tab": tab_id }));
+        wait_for_held(&engine, 1);
+        c.writer
+            .write_all(&vec![b'a'; ardia_app::ipc::wire::MAX_LINE + 2])
+            .unwrap();
+        c.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut early = String::new();
+        let early_read = c.reader.read_line(&mut early);
+        c.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        engine.gate().stop_holding();
+        assert_eq!(engine.gate().release_all(), 1);
+        let shot = c.reply_to(id);
+        let mut refused = String::new();
+        c.reader.read_line(&mut refused).unwrap();
+        let mut ended = String::new();
+        let ended_bytes = c
+            .reader
+            .read_line(&mut ended)
+            .expect("the connection closes instead of timing out");
+        (
+            early_read.err().map(|e| e.kind()),
+            shot,
+            serde_json::from_str::<Value>(&refused).unwrap(),
+            ended_bytes,
+        )
+    });
+    assert!(
+        matches!(
+            early,
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        ),
+        "nothing is written while the screenshot is still in flight: {early:?}"
+    );
+    assert_eq!(shot["result"]["format"], "jpeg", "{shot}");
+    assert_eq!(refused["error"]["code"], "bad_request", "{refused}");
+    assert_eq!(refused["error"]["message"], "the request is too long");
+    assert_eq!(ended, 0, "the connection closes after the refusal");
+}
+
+#[test]
 fn prompt_methods_list_nothing_and_refuse_unknown_prompts() {
     let r = running();
     let window = r.main_window();
@@ -1263,6 +1704,8 @@ fn hostile_params_never_reach_a_handler_unchecked() {
         "devtools.perfInsight",
         "offscreen",
         "open_queued",
+        "open_urls",
+        "open_window",
     ];
     let hostile = vec![
         json!({ "window": { "toString": 1 } }),
@@ -1292,7 +1735,7 @@ fn hostile_params_never_reach_a_handler_unchecked() {
     });
     for (name, params, reply) in answers {
         let code = reply["error"]["code"].as_str().unwrap_or("ok");
-        if name == "open_queued" {
+        if ["open_queued", "open_urls", "open_window"].contains(&name.as_str()) {
             assert_eq!(code, "bad_request", "{name} {params}: {reply}");
         }
         assert!(
@@ -2676,4 +3119,192 @@ fn a_declined_quit_leaves_the_off_screen_window_and_its_tabs_alone() {
         matches!(call, MockCall::Window(w, ardia_engine::WindowCommand::Close) if w == offscreen)
     });
     assert!(!window_closed, "the off-screen window stays");
+}
+
+#[test]
+fn track_b_socket_methods_forward_delta_network_som_and_act_cleanly() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://agent.example/start");
+    r.engine
+        .set_service_handler("ac_cli_cancel", |_, _| Ok(json!({})));
+    r.engine.set_service_handler("ac_cli_snapshot", |_, args| {
+        Ok(json!({
+            "snapshotGen": 2,
+            "frameId": "MAIN-1",
+            "mainNavSeq": 1,
+            "unchanged": true,
+            "fullRequired": false,
+            "seenSinceGen": args.get("sinceGen").cloned().unwrap_or(Value::Null),
+            "seenMaxDeltaBytes": args.get("maxDeltaBytes").cloned().unwrap_or(Value::Null),
+        }))
+    });
+    r.engine
+        .set_service_handler("ac_cli_page_delta", |_, args| {
+            Ok(json!({
+                "snapshotGen": 3,
+                "baseGen": args.get("sinceGen").cloned().unwrap_or(Value::Null),
+                "frameId": "MAIN-1",
+                "mainNavSeq": 1,
+                "unchanged": false,
+                "fullRequired": false,
+                "added": [],
+                "changed": [],
+                "removed": [],
+            }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_network_delta", |_, args| {
+            Ok(json!({
+                "entries": [{ "seq": 1, "url": "https://u:p@api.example/x?token=abc", "status": 500, "failed": true, "slow": false }],
+                "generation": 1,
+                "reset": false,
+                "next": 1,
+                "last": 1,
+                "dropped": 0,
+                "withheld": 0,
+                "failed": 1,
+                "slow": 0,
+                "more": false,
+                "seenAfter": args.get("after").cloned().unwrap_or(Value::Null),
+                "seenLimit": args.get("limit").cloned().unwrap_or(Value::Null),
+            }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_screenshot", |_, args| {
+            Ok(json!({
+                "unchanged": args.get("ifHashMatches").is_some(),
+                "bitmapHash": "0123456789abcdef0123456789abcdef",
+                "hash": "0123456789abcdef0123456789abcdef",
+                "boxes": [{ "ref": "e1", "x": 10, "y": 20, "width": 80, "height": 30 }],
+                "width": 640,
+                "height": 360,
+                "hidden": false,
+                "freshFrame": true,
+                "seenRef": args.get("ref").cloned().unwrap_or(Value::Null),
+                "seenMarks": args.get("marks").cloned().unwrap_or(Value::Null),
+            }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_act", |_, args| {
+            Ok(json!({
+                "ok": true,
+                "action": args.get("action").cloned().unwrap_or(Value::Null),
+                "inputDelivered": true,
+                "presented": true,
+                "url": "https://agent.example/next",
+                "title": "Next",
+                "navigated": true,
+                "navigatedUrl": "https://agent.example/next",
+                "consoleDelta": { "entries": [{ "seq": 1, "text": "token=secret123", "source": "https://u:p@agent.example/app.js?k=1" }] },
+                "networkDelta": { "entries": [{ "seq": 2, "url": "https://u:p@api.example/fail?secret=1" }] },
+                "pageDelta": { "snapshotGen": 4, "frameId": "MAIN-1", "mainNavSeq": 2, "unchanged": false, "fullRequired": false },
+                "seenRef": args.get("ref").cloned().unwrap_or(Value::Null),
+            }))
+        });
+
+    let tab_id = tab.to_string();
+    let replies = r.talk(move |c| {
+        vec![
+            c.call(
+                "tabs.snapshot",
+                json!({ "tab": tab_id, "sinceGen": 1, "maxDeltaBytes": 32768 }),
+            ),
+            c.call(
+                "tabs.pageDelta",
+                json!({ "tab": tab_id, "sinceGen": 2, "interactiveOnly": true }),
+            ),
+            c.call(
+                "tabs.networkDelta",
+                json!({ "tab": tab_id, "after": 0, "limit": 25 }),
+            ),
+            c.call(
+                "tabs.screenshot",
+                json!({
+                    "tab": tab_id,
+                    "ref": "@e1",
+                    "marks": true,
+                    "ifHashMatches": "0123456789abcdef0123456789abcdef"
+                }),
+            ),
+            c.call(
+                "tabs.screenshot",
+                json!({
+                    "tab": tab_id,
+                    "ref": "@e1",
+                    "clip": { "x": 0, "y": 0, "width": 50, "height": 50 }
+                }),
+            ),
+            c.call(
+                "tabs.act",
+                json!({ "tab": tab_id, "action": "click", "ref": "@e1", "settle": true }),
+            ),
+            c.call(
+                "tabs.act",
+                json!({ "tab": tab_id, "action": "navigate", "url": "" }),
+            ),
+        ]
+    });
+
+    assert_eq!(replies[0]["result"]["seenSinceGen"], 1, "{}", replies[0]);
+    assert_eq!(replies[0]["result"]["seenMaxDeltaBytes"], 32768);
+    assert_eq!(replies[0]["result"]["frameId"], "MAIN-1");
+    assert_eq!(replies[0]["result"]["mainNavSeq"], 1);
+    assert_eq!(replies[1]["result"]["baseGen"], 2, "{}", replies[1]);
+    assert_eq!(replies[1]["result"]["snapshotGen"], 3);
+    assert_eq!(replies[2]["result"]["seenAfter"], 0, "{}", replies[2]);
+    assert_eq!(replies[2]["result"]["seenLimit"], 25);
+    assert_eq!(replies[2]["result"]["failed"], 1);
+    assert_eq!(
+        replies[2]["result"]["entries"][0]["url"],
+        "https://api.example/x"
+    );
+    assert_eq!(replies[3]["result"]["unchanged"], true, "{}", replies[3]);
+    assert_eq!(replies[3]["result"]["seenRef"], "@e1");
+    assert_eq!(replies[3]["result"]["seenMarks"], true);
+    assert_eq!(replies[3]["result"]["boxes"][0]["ref"], "e1");
+    assert_eq!(error(&replies[4]).0, "bad_request", "{}", replies[4]);
+    assert_eq!(replies[5]["result"]["ok"], true, "{}", replies[5]);
+    assert_eq!(replies[5]["result"]["inputDelivered"], true);
+    assert_eq!(replies[5]["result"]["presented"], true);
+    assert_eq!(replies[5]["result"]["navigated"], true);
+    assert_eq!(replies[5]["result"]["seenRef"], "@e1");
+    assert_eq!(
+        replies[5]["result"]["consoleDelta"]["entries"][0]["text"],
+        "token=[redacted]"
+    );
+    assert_eq!(
+        replies[5]["result"]["consoleDelta"]["entries"][0]["source"],
+        "https://agent.example/app.js"
+    );
+    assert_eq!(
+        replies[5]["result"]["networkDelta"]["entries"][0]["url"],
+        "https://api.example/fail"
+    );
+    assert_eq!(error(&replies[6]).0, "bad_request", "{}", replies[6]);
+
+    let file_tab = r.open(&window, "file:///tmp/secret.html");
+    for method in ["tabs.pageDelta", "tabs.networkDelta", "tabs.act"] {
+        let params = if method == "tabs.act" {
+            json!({ "tab": file_tab.as_str(), "action": "press", "key": "Enter" })
+        } else {
+            json!({ "tab": file_tab.as_str() })
+        };
+        let got = Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::clone(&got);
+        ardia_app::control_ops::tab_engine::read_page_for_plugin(
+            &r.app,
+            method,
+            params,
+            Box::new(move |res| *slot.lock().unwrap() = Some(res)),
+        );
+        pump(&r.app);
+        let err = got
+            .lock()
+            .unwrap()
+            .take()
+            .expect("plugin refusal")
+            .unwrap_err();
+        assert_eq!(err.code, "refused", "{method}");
+    }
 }

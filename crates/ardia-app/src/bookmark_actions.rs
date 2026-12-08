@@ -263,6 +263,29 @@ mod tests {
     }
 
     #[test]
+    fn untitled_bookmarks_stay_untitled_through_an_html_round_trip() {
+        let ids = IdGen::with_launch("x");
+        let mut tree = BookmarkTree::new("p", 0);
+        let bar = tree.bar();
+        tree.add_url(&ids, &bar, None, "", "https://solo.example/", 1_000)
+            .unwrap();
+        tree.add_url(&ids, &bar, None, "Named", "https://named.example/", 1_000)
+            .unwrap();
+        let html = bookmarks_html(&tree);
+        assert!(html.contains("HREF=\"https://solo.example/\" ADD_DATE=\"1\"></A>"));
+        let parsed = ardia_import_core::netscape_bookmarks(ardia_import_core::ProfileFile::Bytes(
+            html.as_bytes(),
+        ))
+        .unwrap();
+        let mut fresh = BookmarkTree::new("q", 0);
+        let mut made = crate::bookmark_merge::ImportedFolders::new();
+        crate::bookmark_merge::import_into_tree(&mut fresh, &ids, &mut made, &parsed, "Chrome", 2);
+        let title = |url: &str| fresh.find_url(url).map(|node| node.title().to_owned());
+        assert_eq!(title("https://solo.example/").as_deref(), Some(""));
+        assert_eq!(title("https://named.example/").as_deref(), Some("Named"));
+    }
+
+    #[test]
     fn bookmarklets_decode_their_script() {
         assert_eq!(
             bookmarklet_script("javascript:alert(%22hi%22)").as_deref(),

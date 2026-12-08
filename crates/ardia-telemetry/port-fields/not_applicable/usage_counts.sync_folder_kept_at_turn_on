@@ -1,1 +1,0 @@
-Windows and Linux only: the old app passed a folder choice to noteTurnOn only where PLATFORM_FEATURES.defaultCloudDrive is false; on Mac sync turns on in iCloud Drive and nothing was counted.

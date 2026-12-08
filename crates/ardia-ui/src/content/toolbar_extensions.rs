@@ -49,8 +49,7 @@ pub fn badge_fill(color: Option<&str>) -> Hsla {
 pub fn badge_ink(color: Option<&str>, fill: Hsla) -> Hsla {
     color.and_then(parse_color).unwrap_or_else(|| {
         let rgba = fill.to_rgb();
-        let luminance = 0.299 * rgba.r + 0.587 * rgba.g + 0.114 * rgba.b;
-        if luminance > 0.5 {
+        if ardia_theme::RgbaColor::new(rgba.r, rgba.g, rgba.b, 1.0).is_light() {
             gpui::black()
         } else {
             gpui::white()
@@ -217,6 +216,7 @@ mod tests {
         assert_eq!(badge_fill(Some("not a colour")), grey);
         assert_eq!(badge_fill(Some("#FF0000")), Hsla::from(rgb(0xFF0000)));
         assert_eq!(badge_ink(None, rgb(0xFFFF00).into()), gpui::black());
+        assert_eq!(badge_ink(None, rgb(0x777777).into()), gpui::black());
         assert_eq!(badge_ink(None, grey), gpui::white());
         assert_eq!(badge_ink(Some("#00FF00"), grey), Hsla::from(rgb(0x00FF00)));
     }

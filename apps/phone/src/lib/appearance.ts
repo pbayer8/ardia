@@ -1,12 +1,14 @@
 import type { Design } from "./design";
 
 export type InterfaceStyleChoice = "glass" | "classic";
+export type AndroidInterfaceStyle = InterfaceStyleChoice | "material";
 export type SchemeChoice = "matchMac" | "system" | "light" | "dark";
 export type ChromeStyle = "glass" | "classic";
 export type PreferredScheme = "light" | "dark" | null;
 export type MacLook = { interfaceStyle: "glass" | "classic" | null; appearance: "auto" | "light" | "dark" | null };
 
 export const INTERFACE_STYLES: readonly InterfaceStyleChoice[] = ["glass", "classic"];
+export const ANDROID_INTERFACE_STYLES: readonly AndroidInterfaceStyle[] = [...INTERFACE_STYLES, "material"];
 export const SCHEME_CHOICES: readonly SchemeChoice[] = ["matchMac", "system", "light", "dark"];
 
 export const INTERFACE_STYLE_NAMES: Record<InterfaceStyleChoice, string> = { glass: "Glass", classic: "Classic" };
@@ -36,6 +38,34 @@ export function glassClarityOffer(design: Design, choice: InterfaceStyleChoice, 
 }
 
 export const appliedDark = (preferred: PreferredScheme, systemDark: boolean) => (preferred === null ? systemDark : preferred === "dark");
+
+export const materialDarkScheme = (choice: SchemeChoice, mac: MacLook | null, systemDark: boolean, reportedPageDark: boolean | null = null) =>
+  appliedDark(preferredScheme("material", choice, mac), reportedPageDark ?? systemDark);
+
+export const androidInterfaceStylesStack = (fontScale: number, accessibilityThreshold: number) => fontScale >= accessibilityThreshold;
+
+export const selectedAndroidInterfaceStyle = (material: boolean, interfaceStyle: InterfaceStyleChoice): AndroidInterfaceStyle => (material ? "material" : interfaceStyle);
+
+export function androidInterfaceStyleChange(
+  current: { material: boolean; interfaceStyle: InterfaceStyleChoice },
+  choice: AndroidInterfaceStyle,
+): { interfaceStyle?: InterfaceStyleChoice; materialYou?: boolean } | null {
+  if (choice === selectedAndroidInterfaceStyle(current.material, current.interfaceStyle)) return null;
+  const wantsMaterial = choice === "material";
+  return {
+    ...(wantsMaterial ? {} : { interfaceStyle: choice }),
+    ...(current.material !== wantsMaterial ? { materialYou: wantsMaterial } : {}),
+  };
+}
+
+export function appearanceColorSection(material: boolean, wallpaper: boolean) {
+  return {
+    showsDynamicColors: material,
+    showsColorSwatches: !wallpaper,
+    customAvailable: !material,
+    footer: wallpaper ? "Uses your device wallpaper colors." : material ? "Custom themes are available in Glass and Classic." : undefined,
+  };
+}
 
 export const offeredScheme = (choice: SchemeChoice, offersSync: boolean): SchemeChoice => (offersSync || choice !== "matchMac" ? choice : "system");
 

@@ -1,26 +1,39 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
-use ardia_state::model::TabLayout;
+use ardia_state::model::{Orientation, TabLayout, TabPin};
+use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::Popover;
 use ardia_state::{Action, GroupId, ProfileId, TabId};
 use ardia_theme::motion::CubicBezier;
 use gpui::AppContext as _;
 use gpui::{
-    Bounds, Modifiers, MouseButton, Pixels, Quad, ScrollDelta, ScrollEvent, ScrollPhase,
-    TestAppContext, VisualTestContext, point, px,
+    Bounds, Modifiers, MouseButton, Pixels, Point, Quad, ScrollDelta, ScrollEvent, ScrollPhase,
+    TestAppContext, VisualTestContext, point, px, size,
 };
 
-use super::support::Browser;
-use super::support::MacGlass;
+use super::support::{Browser, MacGlass};
 use crate::msg::Msg;
-use crate::sidebar::list_motion;
-use crate::sidebar::motion_clock;
 use crate::sidebar::paint_log::{self, Mark, Painted};
+use crate::sidebar::{drag, group_list, list_motion, motion_clock};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 const SLOP: f32 = 0.5;
 const SETTLE_FRAMES: usize = 15;
+const GLASS_SLACK: f32 = 1e-4;
+pub(super) const NO_MODS: Modifiers = Modifiers {
+    control: false,
+    alt: false,
+    shift: false,
+    platform: false,
+    function: false,
+};
+pub(super) const LEFT: MouseButton = MouseButton::Left;
+
+type Cx = TestAppContext;
+type BoxPx = Bounds<Pixels>;
+type Pt = Point<Pixels>;
+type WinView = crate::window::browser_window::BrowserWindowView;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -31,6 +44,11 @@ pub struct Timing {
 pub const LIST_SLIDE: Timing = Timing {
     ms: list_motion::SLIDE_MS,
     curve: CubicBezier::CORE_ANIMATION_DEFAULT,
+};
+
+pub const GROUP_FOLD: Timing = Timing {
+    ms: group_list::motion::FOLD_MS,
+    curve: group_list::motion::FOLD_CURVE,
 };
 
 #[derive(Clone, Debug)]
@@ -48,29 +66,28 @@ pub struct Fill {
 #[derive(Clone, Debug)]
 pub struct StripPair {
     pub key: String,
-    pub title: Bounds<Pixels>,
-    pub close: Option<Bounds<Pixels>>,
+    pub title: BoxPx,
+    pub close: Option<BoxPx>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub n: usize,
     pub rows: Vec<Painted>,
     pub lit: Vec<Lit>,
-    pub views: Vec<Bounds<Pixels>>,
-    pub sidebar: Option<Bounds<Pixels>>,
+    pub views: Vec<BoxPx>,
+    pub sidebar: Option<BoxPx>,
     pub strip: Vec<StripPair>,
-    pub panes: Vec<(String, Bounds<Pixels>)>,
+    pub panes: Vec<(String, BoxPx)>,
     pub blocks: Vec<Block>,
     pub material: Material,
-    pub scale: f32,
 }
 
 #[derive(Clone, Debug)]
 pub struct Glass {
     pub id: u64,
     pub alpha: f32,
-    pub bounds: Bounds<Pixels>,
+    pub bounds: BoxPx,
     pub cutouts: Vec<f32>,
 }
 
@@ -79,13 +96,13 @@ pub struct Material {
     pub glass: Vec<Glass>,
     pub loose_cutouts: usize,
     pub paths: usize,
-    pub painted: Vec<Bounds<Pixels>>,
+    pub painted: Vec<BoxPx>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Block {
     pub key: String,
-    pub bounds: Bounds<Pixels>,
+    pub bounds: BoxPx,
     pub members: HashSet<String>,
     pub clipped: bool,
 }
@@ -95,12 +112,37 @@ impl Frame {
         self.rows.iter().find(|r| r.key.as_ref() == key)
     }
 
-    fn view_of(&self, row: &Painted) -> Option<Bounds<Pixels>> {
+    fn row_top(&self, key: &str) -> Option<f32> {
+        self.row(key).map(|r| pxf(r.bounds.top()))
+    }
+
+    fn pane_left(&self, key: &str) -> Option<f32> {
+        Some(pxf(self.panes.iter().find(|(k, _)| k == key)?.1.left()))
+    }
+
+    fn glass(&self, id: u64) -> Option<&Glass> {
+        self.material.glass.iter().find(|g| g.id == id)
+    }
+
+    fn lit(&self, key: &str) -> Option<&Lit> {
+        self.lit.iter().find(|l| l.key == key)
+    }
+
+    pub(super) fn strip_left(&self, key: &str) -> Option<f32> {
+        Some(pxf(self.strip.iter().find(|p| p.key == key)?.title.left()))
+    }
+
+    fn view_of(&self, row: &Painted) -> Option<BoxPx> {
         let x = row.bounds.center().x;
         self.views
             .iter()
             .copied()
             .find(|v| x >= v.left() && x <= v.right())
+    }
+
+    fn view_span(&self, row: &Painted) -> Option<(f32, f32)> {
+        let ((t, b), (vt, vb)) = (vertical(row.bounds), vertical(self.view_of(row)?));
+        Some((t.max(vt), b.min(vb)))
     }
 }
 
@@ -109,6 +151,16 @@ pub struct Film {
     pub frames: Vec<Frame>,
     pub timing: Option<Timing>,
     pub fresh: HashSet<String>,
+}
+
+impl Film {
+    pub(super) fn map<T>(&self, f: impl Fn(&Frame) -> T) -> Vec<T> {
+        self.frames.iter().map(f).collect()
+    }
+
+    fn uniq<'a, T: Ord, I: IntoIterator<Item = T>>(&'a self, f: impl Fn(&'a Frame) -> I) -> Vec<T> {
+        sorted_unique(self.frames.iter().flat_map(f))
+    }
 }
 
 #[derive(Debug)]
@@ -121,11 +173,34 @@ pub struct Violation {
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "[{}] frame {}: {}: {}",
-            self.interaction, self.frame, self.invariant, self.what
-        )
+        let (i, n, k, w) = (self.interaction, self.frame, self.invariant, &self.what);
+        write!(f, "[{i}] frame {n}: {k}: {w}")
+    }
+}
+
+struct Check<'a> {
+    film: &'a Film,
+    invariant: &'static str,
+    out: Vec<Violation>,
+}
+
+impl<'a> Check<'a> {
+    fn new(film: &'a Film, invariant: &'static str) -> Self {
+        Self {
+            film,
+            invariant,
+            out: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, frame: usize, what: String) {
+        let (interaction, invariant) = (self.film.name, self.invariant);
+        self.out.push(Violation {
+            interaction,
+            frame,
+            invariant,
+            what,
+        });
     }
 }
 
@@ -135,18 +210,241 @@ pub struct Stage {
     pub group: Option<GroupId>,
 }
 
-fn tab_selector(prefix: &str, tab: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{tab}").into_boxed_str())
+impl Stage {
+    fn settle(&self, cx: &mut Cx) {
+        self.browser.redraw(cx);
+        self.browser.settle_rows(cx);
+    }
+
+    fn activate(&self, cx: &mut Cx, ix: usize) {
+        let tab = self.tabs[ix].clone();
+        self.browser.act(cx, Action::ActivateTab { tab });
+        self.browser.redraw(cx);
+    }
+
+    fn tagged(&self, cx: &mut Cx, prefix: &str, tab: &TabId) -> BoxPx {
+        let key = sel(prefix, tab.as_str());
+        self.browser
+            .bounds(cx, key)
+            .unwrap_or_else(|| panic!("{prefix}:{tab:?}"))
+    }
+
+    fn row(&self, cx: &mut Cx, ix: usize) -> BoxPx {
+        self.tagged(cx, "tab-row", &self.tabs[ix])
+    }
+
+    fn pane(&self, cx: &mut Cx, ix: usize) -> BoxPx {
+        self.tagged(cx, "split-pane", &self.tabs[ix])
+    }
+
+    fn center(&self, cx: &mut Cx, name: &'static str) -> Pt {
+        self.browser.bounds(cx, name).expect(name).center()
+    }
+
+    fn drag_onto_row(&self, cx: &mut Cx, from: Pt, nudge_y: f32, row_ix: usize) {
+        let target = self.row(cx, row_ix).center() + point(px(0.), px(8.));
+        let mut v = visual(&self.browser, cx);
+        v.simulate_mouse_down(from, LEFT, NO_MODS);
+        drag_move(&mut v, from + point(px(0.), px(nudge_y)));
+        drag_move(&mut v, target);
+        drag_move(&mut v, target);
+        v.simulate_mouse_up(target, LEFT, NO_MODS);
+    }
 }
 
-fn profiles(stage: &Stage) -> Vec<ProfileId> {
-    stage
-        .browser
-        .state()
-        .profile_order
-        .iter()
-        .cloned()
+pub(super) fn visual(b: &Browser, cx: &mut Cx) -> VisualTestContext {
+    VisualTestContext::from_window(b.handle.into(), cx)
+}
+
+pub(super) fn with_win<T>(
+    b: &Browser,
+    cx: &mut Cx,
+    f: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> T,
+) -> T {
+    cx.update_window(b.handle.into(), |_, w, cx| f(w, cx))
+        .expect("open")
+}
+
+pub(super) fn with_view<T>(
+    b: &Browser,
+    cx: &mut Cx,
+    f: impl FnOnce(&mut WinView, &mut gpui::Window, &mut gpui::Context<WinView>) -> T,
+) -> T {
+    b.handle.update(cx, f).expect("open")
+}
+
+pub(super) fn add_site_tabs(b: &Browser, cx: &mut Cx, count: usize) -> Vec<TabId> {
+    (0..count)
+        .map(|i| b.new_tab(cx, &format!("https://site{i}.test/page")))
         .collect()
+}
+
+pub(super) fn pin_tabs(b: &Browser, cx: &mut Cx, tabs: Vec<TabId>, pin: TabPin) {
+    let act = Action::PinTabs {
+        tabs,
+        pin: Some(pin),
+    };
+    b.act(cx, act);
+}
+
+pub(super) fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+pub(super) fn sel(prefix: &str, tab: &str) -> &'static str {
+    leak(format!("{prefix}:{tab}"))
+}
+
+pub(super) fn pxf(p: Pixels) -> f32 {
+    f32::from(p)
+}
+
+fn horiz(b: BoxPx) -> (f32, f32) {
+    (pxf(b.left()), pxf(b.right()))
+}
+
+fn vertical(b: BoxPx) -> (f32, f32) {
+    (pxf(b.top()), pxf(b.bottom()))
+}
+
+fn h_of(b: BoxPx) -> f32 {
+    pxf(b.size.height)
+}
+
+pub(super) fn rect(x: f32, y: f32, w: f32, h: f32) -> BoxPx {
+    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+}
+
+pub(super) fn unscaled(b: Bounds<gpui::ScaledPixels>, s: f32) -> BoxPx {
+    let (o, sz) = (b.origin, b.size);
+    rect(o.x.0 / s, o.y.0 / s, sz.width.0 / s, sz.height.0 / s)
+}
+
+fn scroll_ev(
+    at: Pt,
+    dx: f32,
+    dy: f32,
+    phase: ScrollPhase,
+    timestamp: Option<Duration>,
+) -> ScrollEvent {
+    let delta = ScrollDelta::Pixels(point(px(dx), px(dy)));
+    ScrollEvent {
+        position: at,
+        delta,
+        gesture_phase: phase,
+        timestamp,
+        ..ScrollEvent::default()
+    }
+}
+
+pub(super) fn scroll_at(b: &Browser, cx: &mut Cx, at: Pt, count: usize, dx: f32, dy: f32) {
+    let mut v = visual(b, cx);
+    v.simulate_mouse_move(at, None, NO_MODS);
+    for _ in 0..count {
+        v.simulate_event(scroll_ev(at, dx, dy, ScrollPhase::default(), None));
+    }
+}
+
+pub(super) fn swipe_at(
+    b: &Browser,
+    cx: &mut Cx,
+    at: Pt,
+    (steps, dx): (usize, f32),
+    dt: Option<Duration>,
+    end: bool,
+) {
+    let mut v = visual(b, cx);
+    let ev = |dx, phase, k| scroll_ev(at, dx, 0.0, phase, dt.map(|d| d * k));
+    v.simulate_mouse_move(at, None, NO_MODS);
+    v.simulate_event(ev(0.0, ScrollPhase::Began, 0));
+    for k in 1..=steps as u32 {
+        v.simulate_event(ev(dx, ScrollPhase::Changed, k));
+    }
+    if end {
+        v.simulate_event(ev(0.0, ScrollPhase::Ended, steps as u32 + 1));
+    }
+}
+
+pub(super) fn hover_redraw(b: &Browser, cx: &mut Cx, at: Pt) {
+    let mut v = visual(b, cx);
+    v.simulate_mouse_move(at, None, NO_MODS);
+    v.run_until_parked();
+    b.redraw(cx);
+}
+
+pub(super) fn update_settings(b: &Browser, cx: &mut Cx, patch: SettingsPatch) {
+    let act = Action::UpdateSettings {
+        patch,
+        from_sync: false,
+    };
+    b.act(cx, act);
+}
+
+pub(super) fn enable_mac_glass(b: &Browser, cx: &mut Cx) {
+    let mut v = visual(b, cx);
+    v.composite_mac_glass(true);
+    v.set_composites_visual_effects(true);
+    crate::look::note_liquid_glass_available(true);
+}
+
+pub(super) fn hover_edge(b: &Browser, cx: &mut Cx) {
+    for over in [true, false, true] {
+        with_view(b, cx, |v, w, cx| v.handle(Msg::EdgeHover(over), w, cx));
+    }
+    cx.run_until_parked();
+}
+
+pub(super) fn new_blank_tab(b: &Browser, cx: &mut Cx, background: bool) -> TabId {
+    let tab = ardia_state::NewTab {
+        background,
+        ..Default::default()
+    };
+    let act = Action::NewTab {
+        window: b.window.clone(),
+        tab,
+    };
+    let out = crate::UiHost::store(b.host.as_ref())
+        .dispatch(act)
+        .expect("new tab");
+    let id = out.tab.expect("tab id");
+    cx.run_until_parked();
+    id
+}
+
+pub(super) fn view_tab_ids(b: &Browser) -> Vec<TabId> {
+    b.state()
+        .view_tabs(b.window.as_str(), None)
+        .into_iter()
+        .map(|t| t.id.clone())
+        .collect()
+}
+
+pub(super) fn overlap_x_amount(a: BoxPx, b: BoxPx) -> f32 {
+    let ((al, ar), (bl, br)) = (horiz(a), horiz(b));
+    ar.min(br) - al.max(bl)
+}
+
+fn drag_move(v: &mut VisualTestContext, at: Pt) {
+    v.simulate_mouse_move(at, LEFT, NO_MODS);
+    v.run_until_parked();
+}
+
+pub(super) fn sorted_unique<T: Ord>(iter: impl Iterator<Item = T>) -> Vec<T> {
+    let mut out: Vec<T> = iter.collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn in_group(state: &ardia_state::BrowserState, key: &str, group_id: &GroupId) -> bool {
+    let mut at = state.group_of(key);
+    while let Some(g) = at {
+        if g.id == *group_id {
+            return true;
+        }
+        at = g.parent_id.as_ref().and_then(|p| state.groups.get(p));
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,54 +453,43 @@ pub enum Pace {
     OnRequest,
 }
 
-fn capture(stage: &Stage, cx: &mut TestAppContext, n: usize) -> Frame {
-    capture_paced(stage, cx, n, Pace::EveryStep).expect("a forced frame is drawn")
+fn capture(stage: &Stage, cx: &mut Cx, n: usize) -> Frame {
+    capture_paced(stage, cx, n, Pace::EveryStep).expect("forced frame")
 }
 
-fn capture_paced(stage: &Stage, cx: &mut TestAppContext, n: usize, pace: Pace) -> Option<Frame> {
+fn capture_paced(stage: &Stage, cx: &mut Cx, n: usize, pace: Pace) -> Option<Frame> {
+    let (b, win) = (&stage.browser, stage.browser.window.as_str());
     paint_log::take();
-    crate::sidebar::group_list::take_shown_blocks(stage.browser.window.as_str());
-    crate::sidebar::group_list::take_clipped_blocks(stage.browser.window.as_str());
-    cx.update_window(stage.browser.handle.into(), |_, window, cx| {
-        window.simulate_next_frame(cx);
+    group_list::take_shown_blocks(win);
+    group_list::take_clipped_blocks(win);
+    with_win(b, cx, |w, cx| {
+        w.simulate_next_frame(cx);
         if pace == Pace::EveryStep {
-            window.refresh();
-            window.draw(cx).clear(cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
         }
-    })
-    .expect("the window is open");
+    });
     cx.run_until_parked();
-    let drawn = paint_log::take();
-    if pace == Pace::OnRequest && drawn.is_empty() {
+    let mut rows = paint_log::take();
+    if pace == Pace::OnRequest && rows.is_empty() {
         return None;
     }
-    let (painted, quads, scale, material) = cx
-        .update_window(stage.browser.handle.into(), |_, window, _| {
-            let scale = window.scale_factor();
-            (
-                drawn,
-                window.painted_quads(),
-                scale,
-                material_of(&window.rendered_scene().flatten_groups(), scale),
-            )
-        })
-        .expect("the window is open");
-    let window_key = stage.browser.window.as_str().to_owned();
-    let views: Vec<Bounds<Pixels>> = profiles(stage)
+    let (quads, scale, material) = with_win(b, cx, |w, _| {
+        let s = w.scale_factor();
+        let mat = material_of(&w.rendered_scene().flatten_groups(), s);
+        (w.painted_quads(), s, mat)
+    });
+    let state = b.state();
+    let views = state
+        .profile_order
         .iter()
-        .map(|p| crate::sidebar::scroll_edge::handle(&format!("{window_key}:{p}")).bounds())
-        .filter(|b| f32::from(b.size.width) > 0.0 && f32::from(b.size.height) > 0.0)
+        .map(|p| crate::sidebar::scroll_edge::handle(&format!("{win}:{p}")).bounds())
+        .filter(|r| pxf(r.size.width) > 0.0 && h_of(*r) > 0.0)
         .collect();
-    let mut last: HashMap<String, usize> = HashMap::new();
-    for (ix, row) in painted.iter().enumerate() {
-        last.insert(row.key.to_string(), ix);
-    }
-    let rows: Vec<Painted> = painted
-        .into_iter()
-        .enumerate()
-        .filter(|(ix, row)| last.get(row.key.as_ref()) == Some(ix))
-        .map(|(_, row)| row)
-        .collect();
+    let mut seen = HashSet::new();
+    rows.reverse();
+    rows.retain(|r| seen.insert(r.key.clone()));
+    rows.reverse();
     let lit = rows
         .iter()
         .filter(|r| r.active)
@@ -211,74 +498,45 @@ fn capture_paced(stage: &Stage, cx: &mut TestAppContext, n: usize, pace: Pace) -
             fill: fill_of(&quads, r.bounds, scale),
         })
         .collect();
-    let mut visual = VisualTestContext::from_window(stage.browser.handle.into(), cx);
-    let sidebar = visual.debug_bounds("sidebar");
-    let state = stage.browser.state();
-    let mut keys: Vec<String> = stage
-        .tabs
-        .iter()
-        .map(|t| t.as_str().to_owned())
-        .chain(
-            state
-                .view_tabs(stage.browser.window.as_str(), None)
-                .into_iter()
-                .map(|t| t.id.as_str().to_owned()),
-        )
-        .collect();
-    keys.sort();
-    keys.dedup();
-    let panes = keys
-        .iter()
-        .filter_map(|key| {
-            let chip = visual.debug_bounds(tab_selector("split-pane", key))?;
-            Some((key.clone(), chip))
-        })
-        .collect();
-    let shown_blocks = crate::sidebar::group_list::take_shown_blocks(stage.browser.window.as_str());
-    let clipped_blocks =
-        crate::sidebar::group_list::take_clipped_blocks(stage.browser.window.as_str());
-    let blocks = state
-        .groups
-        .values()
-        .filter(|g| g.window_id.as_str() == stage.browser.window.as_str())
-        .filter_map(|g| {
-            let bounds = shown_blocks
-                .iter()
-                .find(|(id, _)| *id == g.id)
-                .map(|(_, bounds)| *bounds)?;
+    let mut v = visual(b, cx);
+    let sidebar = v.debug_bounds("sidebar");
+    let mut all = view_tab_ids(b);
+    all.extend_from_slice(&stage.tabs);
+    let keys = sorted_unique(all.iter().map(|t| t.as_str().to_owned()));
+    let (mut panes, mut strip, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
+    for key in &keys {
+        if let Some(chip) = v.debug_bounds(sel("split-pane", key)) {
+            panes.push((key.clone(), chip));
+        }
+        if let Some(title) = v.debug_bounds(sel("strip-title", key)) {
+            let close = v.debug_bounds(sel("strip-close", key));
+            strip.push(StripPair {
+                key: key.clone(),
+                title,
+                close,
+            });
+        }
+    }
+    let shown = group_list::take_shown_blocks(win);
+    let clipped = group_list::take_clipped_blocks(win);
+    for g in state.groups.values() {
+        if g.window_id.as_str() == win
+            && let Some(&(_, bounds)) = shown.iter().find(|(id, _)| *id == g.id)
+        {
             let members = keys
                 .iter()
-                .filter(|key| {
-                    let mut at = state.group_of(key);
-                    while let Some(group) = at {
-                        if group.id == g.id {
-                            return true;
-                        }
-                        at = group
-                            .parent_id
-                            .as_ref()
-                            .and_then(|parent| state.groups.get(parent));
-                    }
-                    false
-                })
+                .filter(|k| in_group(&state, k, &g.id))
                 .cloned()
                 .collect();
-            Some(Block {
-                clipped: clipped_blocks.contains(&g.id),
-                key: g.id.as_str().to_owned(),
+            let (key, clipped) = (g.id.as_str().to_owned(), clipped.contains(&g.id));
+            blocks.push(Block {
+                key,
                 bounds,
                 members,
-            })
-        })
-        .collect();
-    let strip = keys
-        .into_iter()
-        .filter_map(|key| {
-            let title = visual.debug_bounds(tab_selector("strip-title", &key))?;
-            let close = visual.debug_bounds(tab_selector("strip-close", &key));
-            Some(StripPair { key, title, close })
-        })
-        .collect();
+                clipped,
+            });
+        }
+    }
     let frame = Frame {
         n,
         rows,
@@ -289,187 +547,118 @@ fn capture_paced(stage: &Stage, cx: &mut TestAppContext, n: usize, pace: Pace) -
         panes,
         blocks,
         material,
-        scale,
     };
     if std::env::var_os("ARDIA_MOTION_DUMP").is_some() {
-        dump(&frame, &quads);
+        let (n, views, len) = (frame.n, &frame.views, frame.rows.len());
+        eprintln!("-- frame {n} views {views:?} rows {len}");
     }
     Some(frame)
 }
 
-fn unscaled(bounds: Bounds<gpui::ScaledPixels>, scale: f32) -> Bounds<Pixels> {
-    Bounds::new(
-        point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
-        gpui::size(
-            px(bounds.size.width.0 / scale),
-            px(bounds.size.height.0 / scale),
-        ),
-    )
-}
-
 fn material_of(scene: &gpui::Scene, scale: f32) -> Material {
-    let attached: HashSet<_> = scene.attached_native_views().map(|view| view.id).collect();
+    let attached: HashSet<_> = scene.attached_native_views().map(|v| v.id).collect();
     let cutouts: Vec<_> = scene
         .native_views
         .iter()
-        .filter(|view| !attached.contains(&view.id))
+        .filter(|v| !attached.contains(&v.id))
         .collect();
-    let regions = scene
-        .liquid_glass_regions
-        .iter()
-        .map(|region| (region.id, region.order, region.alpha, region.bounds))
-        .chain(
-            scene
-                .visual_effect_regions
-                .iter()
-                .map(|region| (region.id, region.order, region.alpha, region.bounds)),
-        );
-    let glass: Vec<Glass> = regions
-        .map(|(id, order, alpha, bounds)| Glass {
+    let (mut orders, mut glass) = (HashSet::new(), Vec::new());
+    let mut push = |id, order, alpha, b| {
+        orders.insert(order);
+        let c = cutouts
+            .iter()
+            .filter(|c| c.order == order)
+            .map(|c| c.opacity)
+            .collect();
+        glass.push(Glass {
             id,
             alpha,
-            bounds: unscaled(bounds, scale),
-            cutouts: cutouts
-                .iter()
-                .filter(|cut| cut.order == order)
-                .map(|cut| cut.opacity)
-                .collect(),
-        })
-        .collect();
-    let orders: HashSet<_> = scene
-        .liquid_glass_regions
+            bounds: unscaled(b, scale),
+            cutouts: c,
+        });
+    };
+    for r in &scene.liquid_glass_regions {
+        push(r.id, r.order, r.alpha, r.bounds);
+    }
+    for r in &scene.visual_effect_regions {
+        push(r.id, r.order, r.alpha, r.bounds);
+    }
+    let painted = scene
+        .quads
         .iter()
-        .map(|region| region.order)
-        .chain(
-            scene
-                .visual_effect_regions
-                .iter()
-                .map(|region| region.order),
-        )
+        .filter(|q| {
+            q.corner_radii.top_left.0 > 0.0 && q.background.as_solid().is_none_or(|f| f.a > 0.01)
+        })
+        .map(|q| unscaled(q.bounds, scale))
         .collect();
+    let loose_cutouts = cutouts
+        .iter()
+        .filter(|c| !orders.contains(&c.order))
+        .count();
     Material {
         glass,
-        loose_cutouts: cutouts
-            .iter()
-            .filter(|cut| !orders.contains(&cut.order))
-            .count(),
+        loose_cutouts,
         paths: scene.paths.len(),
-        painted: scene
-            .quads
-            .iter()
-            .filter(|quad| {
-                quad.corner_radii.top_left.0 > 0.0
-                    && quad.background.as_solid().is_none_or(|fill| fill.a > 0.01)
-            })
-            .map(|quad| unscaled(quad.bounds, scale))
-            .collect(),
+        painted,
     }
 }
 
-fn dump(frame: &Frame, quads: &[Quad]) {
-    eprintln!("-- frame {} views {:?}", frame.n, frame.views);
-    for row in &frame.rows {
-        eprintln!(
-            "   row {} {:?} y {:.1}..{:.1} x {:.1}..{:.1} clip y {:.1}..{:.1} x {:.1}..{:.1}{}",
-            row.key,
-            row.text,
-            f32::from(row.bounds.top()),
-            f32::from(row.bounds.bottom()),
-            f32::from(row.bounds.left()),
-            f32::from(row.bounds.right()),
-            f32::from(row.clip.top()),
-            f32::from(row.clip.bottom()),
-            f32::from(row.clip.left()),
-            f32::from(row.clip.right()),
-            if row.active { " ACTIVE" } else { "" }
-        );
-        if row.active {
-            let s = frame.scale;
-            for quad in quads.iter().filter(|q| {
-                let top = q.bounds.origin.y.0 / s;
-                let bottom = top + q.bounds.size.height.0 / s;
-                bottom > f32::from(row.bounds.top()) - 1.0
-                    && top < f32::from(row.bounds.bottom()) + 1.0
-                    && q.background.as_solid().is_some_and(|f| f.a > 0.01)
-            }) {
-                eprintln!(
-                    "      quad x {:.1}..{:.1} y {:.1}..{:.1} a {:.3} mask x {:.1}..{:.1} y {:.1}..{:.1}",
-                    quad.bounds.origin.x.0 / s,
-                    (quad.bounds.origin.x.0 + quad.bounds.size.width.0) / s,
-                    quad.bounds.origin.y.0 / s,
-                    (quad.bounds.origin.y.0 + quad.bounds.size.height.0) / s,
-                    quad.background.as_solid().map_or(0.0, |f| f.a),
-                    quad.content_mask.bounds.origin.x.0 / s,
-                    (quad.content_mask.bounds.origin.x.0 + quad.content_mask.bounds.size.width.0)
-                        / s,
-                    quad.content_mask.bounds.origin.y.0 / s,
-                    (quad.content_mask.bounds.origin.y.0 + quad.content_mask.bounds.size.height.0)
-                        / s,
-                );
-            }
+fn fill_of(quads: &[Quad], row: BoxPx, scale: f32) -> Option<Fill> {
+    let ok = |a: gpui::ScaledPixels, b: Pixels, tol: f32| (a.0 / scale - pxf(b)).abs() <= tol;
+    let (mut drift, mut alpha) = (None, 0.0_f32);
+    for q in quads {
+        let Some(solid) = q.background.as_solid().filter(|f| f.a > 0.01) else {
+            continue;
+        };
+        let (o, s) = (q.bounds.origin, q.bounds.size);
+        if ok(o.x, row.origin.x, 4.0)
+            && ok(o.y, row.origin.y, 1.0)
+            && ok(s.width, row.size.width, 1.0)
+            && ok(s.height, row.size.height, 1.0)
+        {
+            drift.get_or_insert(o.x.0 / scale - pxf(row.origin.x));
+            alpha = alpha.max(solid.a);
         }
     }
-}
-
-fn fill_of(quads: &[Quad], row: Bounds<Pixels>, scale: f32) -> Option<Fill> {
-    let near = |a: gpui::ScaledPixels, b: Pixels| (a.0 / scale - f32::from(b)).abs() <= 1.0;
-    let beside = |a: gpui::ScaledPixels, b: Pixels| (a.0 / scale - f32::from(b)).abs() <= 4.0;
-    let pieces: Vec<&Quad> = quads
-        .iter()
-        .filter(|quad| {
-            beside(quad.bounds.origin.x, row.origin.x)
-                && near(quad.bounds.origin.y, row.origin.y)
-                && near(quad.bounds.size.width, row.size.width)
-                && near(quad.bounds.size.height, row.size.height)
-                && quad.background.as_solid().is_some_and(|fill| fill.a > 0.01)
-        })
-        .collect();
-    let first = pieces.first()?;
     Some(Fill {
-        drift: first.bounds.origin.x.0 / scale - f32::from(row.origin.x),
-        alpha: pieces
-            .iter()
-            .filter_map(|q| q.background.as_solid().map(|f| f.a))
-            .fold(0.0, f32::max),
+        drift: drift?,
+        alpha,
     })
 }
 
-fn step(cx: &mut TestAppContext) {
+pub(super) fn step(cx: &mut Cx) {
     motion_clock::advance(FRAME);
     std::thread::sleep(FRAME);
     cx.executor().advance_clock(FRAME);
     cx.run_until_parked();
 }
 
-pub fn shoot(
-    name: &'static str,
-    stage: &Stage,
-    cx: &mut TestAppContext,
-    timing: Option<Timing>,
-    frames: usize,
-    act: impl FnOnce(&Stage, &mut TestAppContext),
-) -> Film {
-    shoot_after(name, stage, cx, (timing, frames), None, act)
-}
-
-pub fn shoot_after(
-    name: &'static str,
-    stage: &Stage,
-    cx: &mut TestAppContext,
-    (timing, frames): (Option<Timing>, usize),
-    lead: Option<Lead>,
-    act: impl FnOnce(&Stage, &mut TestAppContext),
-) -> Film {
+fn begin_recording(stage: &Stage, cx: &mut Cx) -> HashSet<String> {
     paint_log::record(true);
     motion_clock::step_by_hand();
     for _ in 0..SETTLE_FRAMES {
         step(cx);
         capture(stage, cx, 0);
     }
-    let settled = capture(stage, cx, 0);
-    let had: HashSet<String> = settled.rows.iter().map(|r| r.key.to_string()).collect();
+    capture(stage, cx, 0)
+        .rows
+        .iter()
+        .map(|r| r.key.to_string())
+        .collect()
+}
+
+fn record_film(
+    name: &'static str,
+    stage: &Stage,
+    cx: &mut Cx,
+    (timing, frames): (Option<Timing>, usize),
+    lead: Option<Lead>,
+    pace: Pace,
+    act: impl FnOnce(&Stage, &mut Cx),
+) -> Film {
+    let had = begin_recording(stage, cx);
     if let Some(lead) = lead {
-        (lead.act)(stage, cx);
+        lead.act.run(stage, cx);
         for _ in 0..lead.frames {
             step(cx);
             capture(stage, cx, 0);
@@ -477,13 +666,27 @@ pub fn shoot_after(
     }
     let before = capture(stage, cx, 0);
     act(stage, cx);
-    let mut shots = vec![before, capture(stage, cx, 1)];
-    for n in 2..=frames {
-        step(cx);
-        shots.push(capture(stage, cx, n));
+    if pace == Pace::OnRequest {
+        cx.run_until_parked();
+    }
+    let (mut shots, mut held) = (vec![before], 0);
+    for n in 1..=frames {
+        if n > 1 {
+            step(cx);
+        }
+        let frame = capture_paced(stage, cx, n, pace).unwrap_or_else(|| {
+            held += 1;
+            let mut repeat = shots.last().expect("first frame").clone();
+            repeat.n = n;
+            repeat
+        });
+        shots.push(frame);
     }
     paint_log::record(false);
     motion_clock::run_freely();
+    if pace == Pace::OnRequest && std::env::var_os("ARDIA_MOTION_DUMP").is_some() {
+        eprintln!("[{name}] paced: {held} of {frames} steps drew nothing");
+    }
     let fresh = shots
         .iter()
         .flat_map(|f| f.rows.iter().map(|r| r.key.to_string()))
@@ -497,48 +700,49 @@ pub fn shoot_after(
     }
 }
 
+pub fn shoot(
+    name: &'static str,
+    stage: &Stage,
+    cx: &mut Cx,
+    timing: Option<Timing>,
+    frames: usize,
+    act: impl FnOnce(&Stage, &mut Cx),
+) -> Film {
+    shoot_after(name, stage, cx, (timing, frames), None, act)
+}
+
+pub fn shoot_after(
+    name: &'static str,
+    stage: &Stage,
+    cx: &mut Cx,
+    spec: (Option<Timing>, usize),
+    lead: Option<Lead>,
+    act: impl FnOnce(&Stage, &mut Cx),
+) -> Film {
+    record_film(name, stage, cx, spec, lead, Pace::EveryStep, act)
+}
+
 fn spans_minus(base: (f32, f32), cut: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let mut left = vec![base];
     for &(lo, hi) in cut {
         left = left
             .into_iter()
-            .flat_map(|(a, b)| {
-                let mut out = Vec::new();
-                if lo > a {
-                    out.push((a, lo.min(b)));
-                }
-                if hi < b {
-                    out.push((hi.max(a), b));
-                }
-                out.into_iter()
-                    .filter(|(x, y)| y - x > SLOP)
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(|(a, b)| [(a, lo.min(b)), (hi.max(a), b)])
+            .filter(|(x, y)| y - x > SLOP)
             .collect();
     }
     left
 }
 
-fn vertical(b: Bounds<Pixels>) -> (f32, f32) {
-    (f32::from(b.top()), f32::from(b.bottom()))
-}
-
 fn bare_spans(frame: &Frame, row: &Painted, fresh: &HashSet<String>) -> Vec<(f32, f32)> {
-    let Some(view) = frame.view_of(row) else {
+    let Some(inside) = frame.view_span(row) else {
         return Vec::new();
     };
-    if row.stand_in || f32::from(row.clip.size.height) < 1.0 {
+    if row.stand_in || h_of(row.clip) < 1.0 || inside.1 - inside.0 <= SLOP {
         return Vec::new();
     }
-    let (top, bottom) = vertical(row.bounds);
-    let (vt, vb) = vertical(view);
-    let inside = (top.max(vt), bottom.min(vb));
-    if inside.1 - inside.0 <= SLOP {
-        return Vec::new();
-    }
-    let (ct, cb) = vertical(row.clip);
-    let hidden = spans_minus(inside, &[(ct, cb)]);
-    let covers: Vec<(f32, f32)> = frame
+    let hidden = spans_minus(inside, &[vertical(row.clip)]);
+    let covers: Vec<_> = frame
         .rows
         .iter()
         .filter(|r| fresh.contains(r.key.as_ref()) && r.key != row.key)
@@ -546,7 +750,7 @@ fn bare_spans(frame: &Frame, row: &Painted, fresh: &HashSet<String>) -> Vec<(f32
         .collect();
     hidden
         .into_iter()
-        .flat_map(|span| spans_minus(span, &covers))
+        .flat_map(|s| spans_minus(s, &covers))
         .collect()
 }
 
@@ -554,197 +758,112 @@ fn present(frame: &Frame, key: &str, fresh: &HashSet<String>) -> bool {
     let Some(row) = frame.row(key).filter(|r| !r.stand_in) else {
         return false;
     };
-    let full = f32::from(row.bounds.size.height);
-    if full <= 0.0 || f32::from(row.clip.size.height) < 1.0 {
+    let full = h_of(row.bounds);
+    if full <= 0.0 || h_of(row.clip) < 1.0 {
         return false;
     }
     let bare: f32 = bare_spans(frame, row, fresh)
         .iter()
         .map(|(a, b)| b - a)
         .sum();
-    let in_view = frame.view_of(row).is_some_and(|v| {
-        let (top, bottom) = vertical(row.bounds);
-        let (vt, vb) = vertical(v);
-        bottom.min(vb) - top.max(vt) > full * 0.5
-    });
-    in_view && bare < full * 0.5
+    frame
+        .view_span(row)
+        .is_some_and(|(a, b)| b - a > full * 0.5)
+        && bare < full * 0.5
 }
 
 fn curtain(film: &Film, n: usize, row: &Painted, span: (f32, f32)) -> bool {
-    let frame = &film.frames[n];
-    let floor = frame
+    let (bottom, here) = (pxf(row.bounds.bottom()), pxf(row.clip.bottom()));
+    let floor = film.frames[n]
         .view_of(row)
-        .map_or(f32::from(row.bounds.bottom()), |v| {
-            f32::from(row.bounds.bottom()).min(f32::from(v.bottom()))
-        });
-    let here = f32::from(row.clip.bottom());
+        .map_or(bottom, |v| bottom.min(pxf(v.bottom())));
     if (span.1 - floor).abs() > SLOP && (span.0 - here).abs() > SLOP {
         return false;
     }
-    let edge_moves = |m: Option<usize>| {
+    let moved = |m: Option<usize>| {
         m.and_then(|m| film.frames.get(m))
             .and_then(|f| f.row(&row.key))
-            .is_some_and(|r| (f32::from(r.clip.bottom()) - here).abs() > SLOP)
+            .is_some_and(|r| (pxf(r.clip.bottom()) - here).abs() > SLOP)
     };
-    edge_moves(n.checked_sub(1)) || edge_moves(Some(n + 1))
+    moved(n.checked_sub(1)) || moved(Some(n + 1))
 }
 
 pub fn no_placeholders(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut c = Check::new(film, "no placeholders");
     for (ix, frame) in film.frames.iter().enumerate() {
+        let n = frame.n;
         for row in &frame.rows {
-            let bare: Vec<(f32, f32)> = bare_spans(frame, row, &film.fresh)
+            let (k, t) = (&row.key, &row.text);
+            let hidden: f32 = bare_spans(frame, row, &film.fresh)
                 .into_iter()
-                .filter(|span| !curtain(film, ix, row, *span))
-                .collect();
-            let hidden: f32 = bare.iter().map(|(a, b)| b - a).sum();
+                .filter(|s| !curtain(film, ix, row, *s))
+                .map(|(a, b)| b - a)
+                .sum();
             if hidden > 1.0 {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: frame.n,
-                    invariant: "no placeholders",
-                    what: format!(
-                        "row {:?} ({:?}) shows only {:.0}% of itself inside the list: {hidden:.1}pt of it is clipped by {:?} with nothing over it, drawn at {:?}",
-                        row.key,
-                        row.text,
-                        100.0 * (1.0 - hidden / f32::from(row.bounds.size.height)),
-                        row.clip,
-                        row.bounds
-                    ),
-                });
+                let pct = 100.0 * (1.0 - hidden / h_of(row.bounds));
+                let msg = format!("row {k:?} ({t:?}) shows {pct:.0}%: {hidden:.1}pt clipped");
+                c.push(n, msg);
             }
-            if row.text.trim().is_empty() || row.text.as_ref() == "\u{2014}" {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: frame.n,
-                    invariant: "no placeholders",
-                    what: format!("row {:?} is painted with no title", row.key),
-                });
+            if t.trim().is_empty() || t.as_ref() == "\u{2014}" {
+                c.push(n, format!("row {k:?} is painted with no title"));
             }
         }
     }
-    out
+    c.out
 }
 
 pub fn no_flicker(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
-    let keys: HashSet<String> = film
-        .frames
-        .iter()
-        .flat_map(|f| f.rows.iter().map(|r| r.key.to_string()))
-        .collect();
-    let mut keys: Vec<String> = keys.into_iter().collect();
-    keys.sort();
-    for key in &keys {
-        let seen: Vec<bool> = film
-            .frames
-            .iter()
-            .map(|f| present(f, key, &film.fresh))
-            .collect();
-        for n in 0..seen.len().saturating_sub(2) {
-            if seen[n] && !seen[n + 1] && seen[n + 2] {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: film.frames[n + 1].n,
-                    invariant: "no flicker",
-                    what: format!("row {key:?} is shown, gone for one frame, then back"),
-                });
+    let mut c = Check::new(film, "no flicker");
+    for key in film.uniq(|f| f.rows.iter().map(|r| r.key.to_string())) {
+        let seen = film.map(|f| present(f, &key, &film.fresh));
+        for (n, w) in seen.windows(3).enumerate() {
+            if w[0] && !w[1] && w[2] {
+                let msg = format!("row {key:?} flickers out for one frame");
+                c.push(film.frames[n + 1].n, msg);
             }
         }
     }
-    let lit_keys: HashSet<String> = film
-        .frames
-        .iter()
-        .flat_map(|f| f.lit.iter().map(|l| l.key.clone()))
-        .collect();
-    for key in lit_keys {
-        let alpha: Vec<Option<f32>> = film
-            .frames
-            .iter()
-            .map(|f| {
-                f.lit
-                    .iter()
-                    .find(|l| l.key == key)
-                    .map(|l| l.fill.map_or(0.0, |fill| fill.alpha))
-            })
-            .collect();
-        for n in 0..alpha.len().saturating_sub(2) {
-            let (Some(a), Some(b), Some(c)) = (alpha[n], alpha[n + 1], alpha[n + 2]) else {
-                continue;
-            };
-            if b + 0.02 < a && b + 0.02 < c {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: film.frames[n + 1].n,
-                    invariant: "no flicker",
-                    what: format!(
-                        "the selected row {key:?}'s highlight dips from alpha {a:.2} to {b:.2} for one frame, then back to {c:.2}"
-                    ),
-                });
+    for key in film.uniq(|f| f.lit.iter().map(|l| l.key.clone())) {
+        let alpha = film.map(|f| f.lit(&key).map(|l| l.fill.map_or(0.0, |x| x.alpha)));
+        for (n, w) in alpha.windows(3).enumerate() {
+            if let [Some(a), Some(b), Some(x)] = *w
+                && b + 0.02 < a
+                && b + 0.02 < x
+            {
+                let msg = format!("selected row {key:?} highlight dips {a:.2}->{b:.2}->{x:.2}");
+                c.push(film.frames[n + 1].n, msg);
             }
         }
     }
-    out
+    c.out
 }
 
 pub fn continuity(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut c = Check::new(film, "continuity");
     for frame in &film.frames {
+        let n = frame.n;
         for row in frame.rows.iter().filter(|r| r.active && !r.stand_in) {
-            let in_sidebar = frame.sidebar.is_some_and(|side| {
-                f32::from(row.bounds.left()) >= f32::from(side.left()).max(0.0) - SLOP
-                    && f32::from(row.bounds.right()) <= f32::from(side.right()) + SLOP
+            let (k, h, (rl, rr)) = (&row.key, h_of(row.bounds), horiz(row.bounds));
+            let in_sidebar = frame.sidebar.is_some_and(|s| {
+                let (sl, sr) = horiz(s);
+                rl >= sl.max(0.0) - SLOP && rr <= sr + SLOP
             });
-            let unmasked = f32::from(row.bounds.intersect(&row.clip).size.height)
-                >= f32::from(row.bounds.size.height) - SLOP;
-            let shown = in_sidebar
-                && unmasked
-                && frame.view_of(row).is_some_and(|v| {
-                    let (top, bottom) = vertical(row.bounds);
-                    let (vt, vb) = vertical(v);
-                    bottom.min(vb) - top.max(vt) >= f32::from(row.bounds.size.height) - SLOP
-                });
-            let lit = frame
-                .lit
-                .iter()
-                .any(|l| l.key == row.key.as_ref() && l.fill.is_some());
-            let fading_in = film.fresh.contains(row.key.as_ref())
-                && film
-                    .frames
-                    .iter()
-                    .take_while(|f| f.n < frame.n)
-                    .all(|f| f.row(&row.key).is_none());
-            if let Some(fill) = frame
-                .lit
-                .iter()
-                .find(|l| l.key == row.key.as_ref())
-                .and_then(|l| l.fill)
-                .filter(|fill| fill.drift.abs() > 1.0)
-            {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: frame.n,
-                    invariant: "continuity",
-                    what: format!(
-                        "the active row {:?}'s highlight is drawn {:.1}pt off the row it belongs to",
-                        row.key, fill.drift
-                    ),
-                });
+            let unmasked = h_of(row.bounds.intersect(&row.clip)) >= h - SLOP;
+            let in_view = frame.view_span(row).is_some_and(|(a, b)| b - a >= h - SLOP);
+            let fill = frame.lit(k).and_then(|l| l.fill);
+            let mut earlier = film.frames.iter().take_while(|f| f.n < n);
+            let fading_in = film.fresh.contains(k.as_ref()) && earlier.all(|f| f.row(k).is_none());
+            if let Some(f) = fill.filter(|f| f.drift.abs() > 1.0) {
+                let d = f.drift;
+                c.push(n, format!("active row {k:?} highlight drifted {d:.1}pt"));
             }
-            if shown && !lit && !fading_in {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: frame.n,
-                    invariant: "continuity",
-                    what: format!(
-                        "the active row {:?} is in view at {:?} without its highlight",
-                        row.key, row.bounds
-                    ),
-                });
+            if in_sidebar && unmasked && in_view && fill.is_none() && !fading_in {
+                let msg = format!("active row {k:?} in view without highlight");
+                c.push(n, msg);
             }
         }
     }
-    out
+    c.out
 }
 
 fn max_step(timing: Timing) -> f32 {
@@ -757,419 +876,280 @@ fn max_step(timing: Timing) -> f32 {
         .fold(0.0_f64, f64::max) as f32
 }
 
-fn tops(film: &Film, key: &str) -> Vec<Option<f32>> {
-    film.frames
-        .iter()
-        .map(|f| f.row(key).map(|r| f32::from(r.bounds.top())))
-        .collect()
-}
-
 fn moving_keys(film: &Film) -> Vec<String> {
-    let mut keys: Vec<String> = film
-        .frames
-        .iter()
-        .flat_map(|f| f.rows.iter().map(|r| r.key.to_string()))
-        .filter(|k| !film.fresh.contains(k))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    keys.sort();
+    let mut keys = film.uniq(|f| f.rows.iter().map(|r| r.key.to_string()));
+    keys.retain(|k| !film.fresh.contains(k));
     keys
 }
 
-pub fn smooth_motion(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
-    for key in moving_keys(film) {
-        let tops = tops(film, &key);
-        let Some(end) = tops.iter().rev().flatten().next().copied() else {
+fn check_monotonic(
+    film: &Film,
+    (invariant, kind): (&'static str, &str),
+    keys: Vec<String>,
+    at: impl Fn(&Frame, &str) -> Option<f32>,
+    (skip_still, timing): (bool, Option<Timing>),
+) -> Vec<Violation> {
+    let mut c = Check::new(film, invariant);
+    for key in keys {
+        let xs = film.map(|f| at(f, &key));
+        let Some(end) = xs.iter().rev().flatten().next().copied() else {
             continue;
         };
-        let start = tops.iter().flatten().next().copied().unwrap_or(end);
-        let travel = (end - start).abs();
-        if travel <= SLOP {
+        let travel = (end - xs.iter().flatten().next().copied().unwrap_or(end)).abs();
+        if skip_still && travel <= SLOP {
             continue;
         }
-        for n in 1..tops.len() {
-            let (Some(a), Some(b)) = (tops[n - 1], tops[n]) else {
+        let stays = xs.last().is_some_and(Option::is_some);
+        for n in 1..xs.len() {
+            let (Some(a), Some(b)) = (xs[n - 1], xs[n]) else {
                 continue;
             };
             let toward = (end - a).signum();
-            if (b - a) * toward < -SLOP || ((b - end) * toward) > SLOP {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: film.frames[n].n,
-                    invariant: "smooth motion",
-                    what: format!(
-                        "row {key:?} moves from {a:.1} to {b:.1}, away from its target {end:.1}"
-                    ),
-                });
+            if (b - a) * toward < -SLOP || (b - end) * toward > SLOP {
+                let msg = format!("{kind} {key:?} moves {a:.1}->{b:.1}, away from {end:.1}");
+                c.push(film.frames[n].n, msg);
             }
-            let stays_in_view = tops.last().is_some_and(Option::is_some);
-            if let Some(timing) = film.timing.filter(|_| stays_in_view) {
-                let limit = travel * max_step(timing) * 1.15 + 1.0;
-                if (b - a).abs() > limit {
-                    out.push(Violation {
-                        interaction: film.name,
-                        frame: film.frames[n].n,
-                        invariant: "smooth motion",
-                        what: format!(
-                            "row {key:?} jumps {:.1}pt in one frame ({a:.1} to {b:.1}); the curve allows {limit:.1}pt of its {travel:.1}pt",
-                            (b - a).abs()
-                        ),
-                    });
+            if let Some(t) = timing.filter(|_| stays) {
+                let (jump, limit) = ((b - a).abs(), travel * max_step(t) * 1.15 + 1.0);
+                if jump > limit {
+                    let msg = format!(
+                        "{kind} {key:?} jumps {jump:.1}pt ({a:.1}->{b:.1}), limit {limit:.1}pt"
+                    );
+                    c.push(film.frames[n].n, msg);
                 }
             }
         }
     }
-    out
+    c.out
+}
+
+pub fn smooth_motion(film: &Film) -> Vec<Violation> {
+    let (keys, spec) = (moving_keys(film), (true, film.timing));
+    check_monotonic(film, ("smooth motion", "row"), keys, Frame::row_top, spec)
+}
+
+pub fn steady_panes(film: &Film) -> Vec<Violation> {
+    let keys = film.uniq(|f| f.panes.iter().map(|(k, _)| k.clone()));
+    check_monotonic(
+        film,
+        ("steady panes", "split pane"),
+        keys,
+        Frame::pane_left,
+        (false, None),
+    )
 }
 
 pub fn timing(film: &Film) -> Vec<Violation> {
     let Some(timing) = film.timing else {
         return Vec::new();
     };
-    let keys = moving_keys(film);
+    let mut c = Check::new(film, "timing");
+    let (keys, ms) = (moving_keys(film), timing.ms);
     let moved_at = |n: usize| {
         keys.iter().any(|k| {
-            let a = film.frames[n - 1].row(k).map(|r| f32::from(r.bounds.top()));
-            let b = film.frames[n].row(k).map(|r| f32::from(r.bounds.top()));
+            let (a, b) = (film.frames[n - 1].row_top(k), film.frames[n].row_top(k));
             matches!((a, b), (Some(a), Some(b)) if (a - b).abs() > 0.25)
         })
     };
-    let moving: Vec<usize> = (2..film.frames.len()).filter(|&n| moved_at(n)).collect();
-    let Some(&last) = moving.last() else {
-        return vec![Violation {
-            interaction: film.name,
-            frame: 1,
-            invariant: "timing",
-            what: format!("nothing moved, the old app slides rows for {}ms", timing.ms),
-        }];
+    let Some(last) = (2..film.frames.len()).rfind(|&n| moved_at(n)) else {
+        c.push(1, format!("nothing moved, expected {ms}ms slide"));
+        return c.out;
     };
-    let expected = (timing.ms as f64 / FRAME.as_secs_f64() / 1000.0).ceil() as usize;
+    let expected = (ms as f64 / FRAME.as_secs_f64() / 1000.0).ceil() as usize;
     let measured = last - 1;
     if measured.abs_diff(expected) > 1 {
-        return vec![Violation {
-            interaction: film.name,
-            frame: last,
-            invariant: "timing",
-            what: format!(
-                "rows move for {measured} frames after the commit frame, the old app's {}ms curve takes {expected}",
-                timing.ms
-            ),
-        }];
+        let msg = format!("rows move {measured} frames after commit, {ms}ms expects {expected}");
+        c.push(last, msg);
     }
-    Vec::new()
+    c.out
 }
 
 pub fn no_overlaps(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut c = Check::new(film, "no overlaps");
     for frame in &film.frames {
-        for pair in &frame.strip {
-            if let Some(close) = pair.close
-                && f32::from(pair.title.right()) > f32::from(close.left()) + SLOP
-                && f32::from(pair.title.left()) < f32::from(close.right())
+        let n = frame.n;
+        for p in &frame.strip {
+            if let Some(close) = p.close
+                && pxf(p.title.right()) > pxf(close.left()) + SLOP
+                && pxf(p.title.left()) < pxf(close.right())
             {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: frame.n,
-                    invariant: "no overlaps",
-                    what: format!(
-                        "strip tab {:?}: its title runs to {:?}, under the close button at {:?}",
-                        pair.key,
-                        pair.title.right(),
-                        close.left()
-                    ),
-                });
+                let (k, r, l) = (&p.key, p.title.right(), close.left());
+                let msg = format!("strip tab {k:?}: title {r:?} overlaps close {l:?}");
+                c.push(n, msg);
             }
         }
-        let Some(sidebar) = frame.sidebar else {
+        let Some(s) = frame.sidebar else {
             continue;
         };
-        for lit in &frame.lit {
-            if lit.fill.is_none() {
-                continue;
-            }
+        let ((sl, sr), room) = (horiz(s), crate::sidebar::GLOW_ROOM);
+        for lit in frame.lit.iter().filter(|l| l.fill.is_some()) {
             let Some(row) = frame.row(&lit.key).filter(|r| !r.stand_in) else {
                 continue;
             };
-            let (ql, qr) = (f32::from(row.bounds.left()), f32::from(row.bounds.right()));
-            let (ml, mr) = (f32::from(row.clip.left()), f32::from(row.clip.right()));
-            let (sl, sr) = (f32::from(sidebar.left()), f32::from(sidebar.right()));
-            let room = crate::sidebar::GLOW_ROOM;
-            let want_left = (ql - room).max(sl).max(0.0);
-            let want_right = (qr + room).min(sr);
-            if want_right > want_left && (ml > want_left + SLOP || mr < want_right - SLOP) {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: frame.n,
-                    invariant: "no overlaps",
-                    what: format!(
-                        "the selected row {:?} ({ql:.1}..{qr:.1}) is clipped to {ml:.1}..{mr:.1} inside the sidebar ({sl:.1}..{sr:.1}); its glow needs {want_left:.1}..{want_right:.1}, so a seam shows",
-                        lit.key
-                    ),
-                });
+            let ((ql, qr), (ml, mr)) = (horiz(row.bounds), horiz(row.clip));
+            let (wl, wr) = ((ql - room).max(sl).max(0.0), (qr + room).min(sr));
+            if wr > wl && (ml > wl + SLOP || mr < wr - SLOP) {
+                let k = &lit.key;
+                let msg =
+                    format!("selected row {k:?} clipped {ml:.1}..{mr:.1}, needs {wl:.1}..{wr:.1}");
+                c.push(n, msg);
             }
         }
     }
-    out
+    c.out
 }
 
-pub fn steady_panes(film: &Film) -> Vec<Violation> {
-    let mut keys: Vec<String> = film
-        .frames
-        .iter()
-        .flat_map(|f| f.panes.iter().map(|(k, _)| k.clone()))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    keys.sort();
-    let mut out = Vec::new();
-    for key in keys {
-        let lefts: Vec<Option<f32>> = film
-            .frames
-            .iter()
-            .map(|f| {
-                f.panes
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, b)| f32::from(b.left()))
-            })
-            .collect();
-        let Some(end) = lefts.iter().rev().flatten().next().copied() else {
-            continue;
-        };
-        for n in 1..lefts.len() {
-            let (Some(a), Some(b)) = (lefts[n - 1], lefts[n]) else {
-                continue;
-            };
-            let toward = (end - a).signum();
-            if (b - a) * toward < -SLOP || (b - end) * toward > SLOP {
-                out.push(Violation {
-                    interaction: film.name,
-                    frame: film.frames[n].n,
-                    invariant: "steady panes",
-                    what: format!(
-                        "split pane {key:?} slides from {a:.1} to {b:.1}, past or away from where it settles at {end:.1}"
-                    ),
-                });
-            }
-        }
-    }
-    out
+fn shown_rect(row: &Painted) -> Option<BoxPx> {
+    let s = row.bounds.intersect(&row.clip);
+    (!row.stand_in && h_of(s) > SLOP && pxf(s.size.width) > SLOP).then_some(s)
 }
 
-fn shown_rect(row: &Painted) -> Option<Bounds<Pixels>> {
-    if row.stand_in {
-        return None;
-    }
-    let shown = row.bounds.intersect(&row.clip);
-    (f32::from(shown.size.height) > SLOP && f32::from(shown.size.width) > SLOP).then_some(shown)
-}
-
-fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Option<(f32, f32)> {
-    let across = f32::from(a.right()).min(f32::from(b.right()))
-        - f32::from(a.left()).max(f32::from(b.left()));
-    let down = f32::from(a.bottom()).min(f32::from(b.bottom()))
-        - f32::from(a.top()).max(f32::from(b.top()));
-    (across > SLOP && down > SLOP).then_some((across, down))
+fn overlap_y(a: BoxPx, b: BoxPx) -> Option<f32> {
+    let ((at, ab), (bt, bb)) = (vertical(a), vertical(b));
+    let down = ab.min(bb) - at.max(bt);
+    (overlap_x_amount(a, b) > SLOP && down > SLOP).then_some(down)
 }
 
 pub fn rows_apart(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut c = Check::new(film, "rows apart");
     for frame in &film.frames {
-        let shown: Vec<(&Painted, Bounds<Pixels>)> = frame
+        let n = frame.n;
+        let shown: Vec<_> = frame
             .rows
             .iter()
-            .filter_map(|row| Some((row, shown_rect(row)?)))
+            .filter_map(|r| Some((r, shown_rect(r)?)))
             .collect();
-        for (i, (row, rect)) in shown.iter().enumerate() {
-            for (other, other_rect) in &shown[i + 1..] {
-                if let Some((_, down)) = overlap(*rect, *other_rect) {
-                    out.push(Violation {
-                        interaction: film.name,
-                        frame: frame.n,
-                        invariant: "rows apart",
-                        what: format!(
-                            "row {:?} at {:?} and row {:?} at {:?} are drawn {down:.1}pt over each other",
-                            row.key, rect, other.key, other_rect
-                        ),
-                    });
+        for (i, (row, r)) in shown.iter().enumerate() {
+            let k = &row.key;
+            for (other, or) in &shown[i + 1..] {
+                if let Some(down) = overlap_y(*r, *or) {
+                    let o = &other.key;
+                    c.push(n, format!("row {k:?} and {o:?} overlap by {down:.1}pt"));
                 }
             }
             for block in &frame.blocks {
-                if block.members.contains(row.key.as_ref()) {
-                    continue;
-                }
-                if let Some((_, down)) = overlap(*rect, block.bounds) {
-                    out.push(Violation {
-                        interaction: film.name,
-                        frame: frame.n,
-                        invariant: "rows apart",
-                        what: format!(
-                            "row {:?} at {:?} is drawn {down:.1}pt inside group {:?} at {:?}",
-                            row.key, rect, block.key, block.bounds
-                        ),
-                    });
+                if !block.members.contains(k.as_ref())
+                    && let Some(down) = overlap_y(*r, block.bounds)
+                {
+                    let bk = &block.key;
+                    let msg = format!("row {k:?} overlaps group {bk:?} by {down:.1}pt");
+                    c.push(n, msg);
                 }
             }
         }
     }
-    out
+    c.out
+}
+
+fn block_below(frame: &Frame, block: &Block) -> Option<(String, f32)> {
+    let bottom = pxf(block.bounds.bottom());
+    frame
+        .rows
+        .iter()
+        .filter(|r| {
+            !r.stand_in
+                && !block.members.contains(r.key.as_ref())
+                && overlap_x_amount(r.bounds, block.bounds) > SLOP
+                && pxf(r.bounds.top()) >= bottom - SLOP
+        })
+        .min_by(|a, b| pxf(a.bounds.top()).total_cmp(&pxf(b.bounds.top())))
+        .map(|r| (r.key.to_string(), pxf(r.bounds.top()) - bottom))
+}
+
+fn block_lowest(frame: &Frame, block: &Block) -> Option<f32> {
+    let inner = frame
+        .blocks
+        .iter()
+        .filter(|b| {
+            b.key != block.key && !b.members.is_empty() && block.members.is_superset(&b.members)
+        })
+        .map(|b| b.bounds);
+    frame
+        .rows
+        .iter()
+        .filter(|r| !r.stand_in && block.members.contains(r.key.as_ref()))
+        .map(|r| r.bounds.intersect(&r.clip))
+        .chain(inner)
+        .filter(|r| h_of(*r) > 0.0)
+        .map(|r| pxf(r.bottom()))
+        .reduce(f32::max)
 }
 
 pub fn box_tracks_rows(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut c = Check::new(film, "box tracks rows");
     let Some(last) = film.frames.last() else {
-        return out;
+        return c.out;
     };
     for block in &last.blocks {
-        let below = |frame: &Frame, block: &Block| {
-            frame
-                .rows
-                .iter()
-                .filter(|r| !r.stand_in && !block.members.contains(r.key.as_ref()))
-                .filter(|r| overlap_x(r.bounds, block.bounds))
-                .filter(|r| f32::from(r.bounds.top()) >= f32::from(block.bounds.bottom()) - SLOP)
-                .min_by(|a, b| f32::from(a.bounds.top()).total_cmp(&f32::from(b.bounds.top())))
-                .map(|r| {
-                    (
-                        r.key.to_string(),
-                        f32::from(r.bounds.top()) - f32::from(block.bounds.bottom()),
-                    )
-                })
-        };
-        let lowest = |frame: &Frame, block: &Block| {
-            let inner = frame
-                .blocks
-                .iter()
-                .filter(|b| {
-                    b.key != block.key
-                        && !b.members.is_empty()
-                        && block.members.is_superset(&b.members)
-                })
-                .map(|b| b.bounds);
-            frame
-                .rows
-                .iter()
-                .filter(|r| !r.stand_in && block.members.contains(r.key.as_ref()))
-                .map(|r| r.bounds.intersect(&r.clip))
-                .chain(inner)
-                .filter(|rect| f32::from(rect.size.height) > 0.0)
-                .map(|rect| f32::from(rect.bottom()))
-                .fold(None, |acc: Option<f32>, y| {
-                    Some(acc.map_or(y, |a| a.max(y)))
-                })
-        };
-        let inset = lowest(last, block).map(|y| f32::from(block.bounds.bottom()) - y);
-        let next = below(last, block);
+        let bk = &block.key;
+        let inset = block_lowest(last, block).map(|y| pxf(block.bounds.bottom()) - y);
+        let next = block_below(last, block);
         for frame in &film.frames {
-            let Some(here) = frame.blocks.iter().find(|b| b.key == block.key) else {
+            let Some(here) = frame.blocks.iter().find(|b| b.key == *bk) else {
                 continue;
             };
-            if let (Some(inset), Some(y)) = (inset, lowest(frame, here)) {
-                let hang = f32::from(here.bounds.bottom()) - y;
+            let (n, bottom) = (frame.n, pxf(here.bounds.bottom()));
+            if let (Some(inset), Some(y)) = (inset, block_lowest(frame, here)) {
+                let hang = bottom - y;
                 if hang > inset + SLOP {
-                    out.push(Violation {
-                        interaction: film.name,
-                        frame: frame.n,
-                        invariant: "box tracks rows",
-                        what: format!(
-                            "group {:?}'s box edge hangs {hang:.1}pt below its lowest row, which rests {inset:.1}pt above it",
-                            block.key
-                        ),
-                    });
+                    let msg = format!("group {bk:?} box hangs {hang:.1}pt (rest {inset:.1}pt)");
+                    c.push(n, msg);
                 }
             }
-            if let Some((next, settled)) = next.as_ref().map(|(k, g)| (k.as_str(), *g))
-                && let Some(row) = frame.row(next).filter(|r| !r.stand_in)
-                && below(frame, here).is_some_and(|(nearest, _)| nearest == next)
+            if let Some((nk, settled)) = next.as_ref()
+                && let Some(row) = frame.row(nk).filter(|r| !r.stand_in)
                 && !here.clipped
-                && !frame.blocks.iter().any(|parent| {
-                    parent.key != here.key
-                        && parent.members.is_superset(&here.members)
-                        && !parent.members.contains(next)
-                })
-                && !frame.blocks.iter().any(|other| {
-                    other.key != here.key
-                        && !here.members.is_superset(&other.members)
-                        && !other.members.is_superset(&here.members)
-                        && f32::from(other.bounds.top()) >= f32::from(here.bounds.bottom()) - SLOP
-                        && f32::from(other.bounds.top()) < f32::from(row.bounds.top())
-                })
+                && block_below(frame, here).is_some_and(|(nearest, _)| nearest == *nk)
             {
-                let gap = f32::from(row.bounds.top()) - f32::from(here.bounds.bottom());
-                if (gap - settled).abs() > SLOP {
-                    out.push(Violation {
-                        interaction: film.name,
-                        frame: frame.n,
-                        invariant: "box tracks rows",
-                        what: format!(
-                            "group {:?}'s box ends at {:.1} but the row below, {next:?}, sits at {:.1}: a {gap:.1}pt gap where it rests at {settled:.1}pt",
-                            block.key,
-                            f32::from(here.bounds.bottom()),
-                            f32::from(row.bounds.top())
-                        ),
-                    });
+                let row_top = pxf(row.bounds.top());
+                let between = frame.blocks.iter().any(|o| {
+                    o.key != here.key
+                        && ((o.members.is_superset(&here.members) && !o.members.contains(nk))
+                            || (!here.members.is_superset(&o.members)
+                                && !o.members.is_superset(&here.members)
+                                && pxf(o.bounds.top()) >= bottom - SLOP
+                                && pxf(o.bounds.top()) < row_top))
+                });
+                let gap = row_top - bottom;
+                if !between && (gap - settled).abs() > SLOP {
+                    let msg =
+                        format!("group {bk:?} gap to {nk:?} is {gap:.1}pt (rest {settled:.1}pt)");
+                    c.push(n, msg);
                 }
             }
-            for row in frame
-                .rows
-                .iter()
-                .filter(|r| here.members.contains(r.key.as_ref()))
-            {
-                let Some(rect) = shown_rect(row) else {
-                    continue;
-                };
-                if f32::from(rect.bottom()) > f32::from(here.bounds.bottom()) + SLOP {
-                    out.push(Violation {
-                        interaction: film.name,
-                        frame: frame.n,
-                        invariant: "box tracks rows",
-                        what: format!(
-                            "member row {:?} shows down to {:.1}, below its group box's edge at {:.1}",
-                            row.key,
-                            f32::from(rect.bottom()),
-                            f32::from(here.bounds.bottom())
-                        ),
-                    });
+            for row in &frame.rows {
+                if here.members.contains(row.key.as_ref())
+                    && let Some(r) = shown_rect(row)
+                    && pxf(r.bottom()) > bottom + SLOP
+                {
+                    let (rk, rb) = (&row.key, pxf(r.bottom()));
+                    let msg = format!("member {rk:?} bottom {rb:.1} passes edge {bottom:.1}");
+                    c.push(n, msg);
                 }
             }
         }
     }
-    out
-}
-
-fn overlap_x(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
-    f32::from(a.right()).min(f32::from(b.right())) - f32::from(a.left()).max(f32::from(b.left()))
-        > SLOP
+    c.out
 }
 
 pub fn steady_motion(film: &Film) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut c = Check::new(film, "steady motion");
     if film.timing.is_none() {
-        return out;
+        return c.out;
     }
     for key in moving_keys(film) {
-        let tops = tops(film, &key);
-        let mut started = false;
-        let mut stalled: Option<usize> = None;
-        for n in 1..tops.len() {
-            let (Some(a), Some(b)) = (tops[n - 1], tops[n]) else {
+        let ys = film.map(|f| f.row_top(&key));
+        let (mut started, mut stalled): (bool, Option<usize>) = (false, None);
+        for n in 1..ys.len() {
+            let (Some(a), Some(b)) = (ys[n - 1], ys[n]) else {
                 continue;
             };
             let step = (b - a).abs();
             if step > 0.25 {
                 if let Some(at) = stalled.filter(|_| step > 1.0) {
-                    out.push(Violation {
-                        interaction: film.name,
-                        frame: film.frames[at].n,
-                        invariant: "steady motion",
-                        what: format!(
-                            "row {key:?} holds still at {:.1} for a frame, then jumps {step:.1}pt at frame {}",
-                            tops[at].unwrap_or(a),
-                            film.frames[n].n
-                        ),
-                    });
+                    let y = ys[at].unwrap_or(a);
+                    let msg = format!("row {key:?} stalls at {y:.1}, jumps {step:.1}pt");
+                    c.push(film.frames[at].n, msg);
                     stalled = None;
                 }
                 started = true;
@@ -1178,112 +1158,60 @@ pub fn steady_motion(film: &Film) -> Vec<Violation> {
             }
         }
     }
-    out
-}
-
-const GLASS_SLACK: f32 = 1e-4;
-
-fn stands_in(painted: Bounds<Pixels>, glass: Bounds<Pixels>) -> bool {
-    let ratio = |a: Pixels, b: Pixels| f32::from(a) / f32::from(b).max(1.0);
-    painted.intersects(&glass)
-        && (0.9..=1.01).contains(&ratio(painted.size.width, glass.size.width))
-        && (0.9..=1.01).contains(&ratio(painted.size.height, glass.size.height))
+    c.out
 }
 
 pub fn native_glass(film: &Film) -> Vec<Violation> {
-    let flag = |frame: usize, what: String| Violation {
-        interaction: film.name,
-        frame,
-        invariant: "native glass",
-        what,
-    };
-    let mut out = Vec::new();
+    let mut c = Check::new(film, "native glass");
     for frame in &film.frames {
+        let n = frame.n;
         if frame.material.loose_cutouts > 0 {
-            out.push(flag(
-                frame.n,
-                format!(
-                    "{} cutout(s) erase the content with no native glass beneath them",
-                    frame.material.loose_cutouts
-                ),
-            ));
+            let n_lc = frame.material.loose_cutouts;
+            c.push(n, format!("{n_lc} loose cutout(s)"));
         }
-        for glass in &frame.material.glass {
-            if !(glass.alpha > 0.0 && glass.alpha <= 1.0 + GLASS_SLACK) {
-                out.push(flag(
-                    frame.n,
-                    format!("glass {} shows at alpha {}", glass.id, glass.alpha),
-                ));
+        for g in &frame.material.glass {
+            let (id, a) = (g.id, g.alpha);
+            if !(a > 0.0 && a <= 1.0 + GLASS_SLACK) {
+                c.push(n, format!("glass {id} alpha {a}"));
             }
-            if glass.cutouts.is_empty() {
-                out.push(flag(
-                    frame.n,
-                    format!(
-                        "glass {} at alpha {} has no cutout, so what is painted beneath covers it",
-                        glass.id, glass.alpha
-                    ),
-                ));
-            } else if let Some(cut) = glass
-                .cutouts
-                .iter()
-                .find(|cut| (**cut - glass.alpha).abs() > GLASS_SLACK)
-            {
-                out.push(flag(
-                    frame.n,
-                    format!(
-                        "glass {} shows at alpha {} but its cutout erases {cut} of the content beneath",
-                        glass.id, glass.alpha
-                    ),
-                ));
+            if g.cutouts.is_empty() {
+                c.push(n, format!("glass {id} alpha {a} has no cutout"));
+            } else if let Some(cut) = g.cutouts.iter().find(|x| (**x - a).abs() > GLASS_SLACK) {
+                c.push(n, format!("glass {id} alpha {a} mismatches cutout {cut}"));
             }
         }
     }
-    let mut ids: Vec<u64> = film
-        .frames
-        .iter()
-        .flat_map(|f| f.material.glass.iter().map(|g| g.id))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    for id in ids {
-        let shown: Vec<(usize, &Glass)> = film
+    let ratio = |a: Pixels, b: Pixels| (0.9..=1.01).contains(&(pxf(a) / pxf(b).max(1.0)));
+    for id in film.uniq(|f| f.material.glass.iter().map(|g| g.id)) {
+        let shown: Vec<_> = film
             .frames
             .iter()
             .enumerate()
-            .filter_map(|(ix, f)| {
-                f.material
-                    .glass
-                    .iter()
-                    .find(|g| g.id == id)
-                    .map(|g| (ix, g))
-            })
+            .filter_map(|(i, f)| Some((i, f.glass(id)?)))
             .collect();
         let own = shown.iter().map(|(_, g)| g.alpha).fold(0.0, f32::max);
         for (ix, frame) in film.frames.iter().enumerate() {
-            if frame.material.glass.iter().any(|g| g.id == id) {
+            if frame.glass(id).is_some() {
                 continue;
             }
-            let Some((at, nearest)) = shown.iter().min_by_key(|(at, _)| at.abs_diff(ix)) else {
+            let Some(&(at, near)) = shown.iter().min_by_key(|(at, _)| at.abs_diff(ix)) else {
                 continue;
             };
-            let fill = frame
-                .material
-                .painted
-                .iter()
-                .any(|painted| stands_in(*painted, nearest.bounds));
-            let frost = frame.material.paths > film.frames[*at].material.paths;
+            let g = near.bounds;
+            let fill = frame.material.painted.iter().any(|p| {
+                p.intersects(&g)
+                    && ratio(p.size.width, g.size.width)
+                    && ratio(p.size.height, g.size.height)
+            });
+            let frost = frame.material.paths > film.frames[at].material.paths;
             if fill || frost {
-                out.push(flag(
-                    frame.n,
-                    format!(
-                        "glass {id} (alpha {own} at rest) is painted as {} instead of native glass",
-                        if fill { "a fill" } else { "frost" }
-                    ),
-                ));
+                let kind = if fill { "a fill" } else { "frost" };
+                let msg = format!("glass {id} (alpha {own}) painted as {kind}");
+                c.push(frame.n, msg);
             }
         }
     }
-    out
+    c.out
 }
 
 pub type Invariant = fn(&Film) -> Vec<Violation>;
@@ -1309,1070 +1237,485 @@ pub fn verdict(film: &Film) -> Vec<Violation> {
         .collect()
 }
 
-pub fn assert_clean(film: &Film) {
-    let found = verdict(film);
-    assert!(
-        !film.frames.iter().all(|f| f.rows.is_empty()),
-        "[{}] no sidebar row was painted, so nothing was checked",
-        film.name
-    );
-    if !found.is_empty() {
-        let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
-        panic!("{} motion violation(s):\n{}", found.len(), lines.join("\n"));
-    }
+fn join_violations(found: &[Violation]) -> String {
+    found
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn many_tabs(cx: &mut TestAppContext, count: usize) -> Stage {
+pub fn assert_clean(film: &Film) {
+    let found = verdict(film);
+    let any = film.frames.iter().any(|f| !f.rows.is_empty());
+    assert!(any, "[{}] no sidebar row was painted", film.name);
+    let (len, text) = (found.len(), join_violations(&found));
+    assert!(found.is_empty(), "{len} motion violation(s):\n{text}");
+}
+
+fn many_tabs(cx: &mut Cx, count: usize) -> Stage {
     let browser = Browser::open(cx);
-    let tabs: Vec<TabId> = (0..count)
-        .map(|i| browser.new_tab(cx, &format!("https://site{i}.test/page")))
-        .collect();
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    Stage {
+    let tabs = add_site_tabs(&browser, cx, count);
+    let stage = Stage {
         browser,
         tabs,
         group: None,
+    };
+    stage.settle(cx);
+    stage
+}
+
+fn split_two(s: &Stage, cx: &mut Cx, a: TabId, b: TabId) {
+    let act = Action::SplitTabs {
+        tabs: vec![a, b],
+        orientation: Orientation::Horizontal,
+    };
+    s.browser.act(cx, act);
+}
+
+#[derive(Clone, Copy)]
+pub enum Setup {
+    Mid,
+    Many(usize),
+    NextNew,
+    TopNew,
+    TwoProfiles,
+    Group(usize, usize, usize, bool),
+    Glass,
+    PinnedFolder,
+    Split,
+    SplitEmpty,
+    PinSplit,
+    Unpin,
+    SidebarOpen,
+    TopStrip,
+    PeekReady,
+}
+
+impl Setup {
+    pub fn build(self, cx: &mut Cx) -> Stage {
+        use Action::*;
+        match self {
+            Setup::Mid => {
+                let s = many_tabs(cx, 9);
+                s.activate(cx, 3);
+                s
+            }
+            Setup::Many(n) => many_tabs(cx, n),
+            Setup::NextNew | Setup::TopNew => {
+                let s = many_tabs(cx, 9);
+                let (pos, btn) = if matches!(self, Setup::TopNew) {
+                    ("top", "top")
+                } else {
+                    ("nextToCurrent", "bottom")
+                };
+                let patch = SettingsPatch::new()
+                    .set("newTabPosition", pos)
+                    .set("newTabButtonPosition", btn);
+                update_settings(&s.browser, cx, patch);
+                s.activate(cx, 3);
+                s.browser.settle_rows(cx);
+                s
+            }
+            Setup::TwoProfiles => {
+                let s = many_tabs(cx, 3);
+                let b = &s.browser;
+                let win = b.window.as_str();
+                let home = b.state().window(win).expect("window").profile_id.clone();
+                let color = Some(ardia_theme::ProfileColor::Green);
+                let act = CreateProfile {
+                    name: "Work".into(),
+                    color,
+                    icon: None,
+                };
+                b.act(cx, act);
+                let st = b.state();
+                let p = &st.profile_order;
+                let work = p.iter().find(|x| **x != home).cloned().expect("work");
+                let switch = |profile: ProfileId, cx: &mut Cx| {
+                    let act = SwitchProfile {
+                        window: b.window.clone(),
+                        profile,
+                    };
+                    b.act(cx, act);
+                };
+                switch(work, cx);
+                b.new_tab(cx, "https://work-idle.test/");
+                b.new_tab(cx, "https://work-active.test/");
+                switch(home, cx);
+                s.settle(cx);
+                s
+            }
+            Setup::Group(count, end, active_ix, collapsed) => {
+                let mut s = many_tabs(cx, count);
+                let members = s.tabs[1..end].to_vec();
+                let act = CreateGroup {
+                    tabs: members.clone(),
+                    name: "Reading".into(),
+                };
+                s.browser.act(cx, act);
+                s.browser.redraw(cx);
+                let st = s.browser.state();
+                s.group = st.group_of(members[0].as_str()).map(|g| g.id.clone());
+                s.activate(cx, active_ix);
+                if collapsed && let Some(group) = s.group.clone() {
+                    let patch = ardia_state::actions::GroupPatch {
+                        collapsed: Some(true),
+                        ..Default::default()
+                    };
+                    s.browser.act(cx, UpdateGroup { group, patch });
+                    s.browser.redraw(cx);
+                }
+                s.browser.settle_rows(cx);
+                s
+            }
+            Setup::Glass => {
+                let s = Setup::Mid.build(cx);
+                enable_mac_glass(&s.browser, cx);
+                let patch = SettingsPatch::new().set("glassTintAmount", 0.5);
+                update_settings(&s.browser, cx, patch);
+                s.settle(cx);
+                s
+            }
+            Setup::PinnedFolder => {
+                let s = many_tabs(cx, 6);
+                for tab in &s.tabs[..4] {
+                    let act = SetPin {
+                        tab: tab.clone(),
+                        pin: Some(TabPin::TILE),
+                    };
+                    s.browser.act(cx, act);
+                }
+                let (onto, tabs) = (s.tabs[0].clone(), s.tabs[1..4].to_vec());
+                let act = AddToTileFolder {
+                    tabs,
+                    onto,
+                    before: None,
+                };
+                s.browser.act(cx, act);
+                s.activate(cx, 5);
+                s.browser.settle_rows(cx);
+                s
+            }
+            Setup::Split => {
+                let s = Setup::Mid.build(cx);
+                split_two(&s, cx, s.tabs[1].clone(), s.tabs[2].clone());
+                s.settle(cx);
+                s
+            }
+            Setup::SplitEmpty => {
+                let mut s = Setup::Mid.build(cx);
+                let blank = new_blank_tab(&s.browser, cx, true);
+                split_two(&s, cx, s.tabs[1].clone(), blank.clone());
+                s.activate(cx, 1);
+                s.tabs.push(blank);
+                s.settle(cx);
+                s
+            }
+            Setup::PinSplit => {
+                let s = Setup::Split.build(cx);
+                let tabs = vec![s.tabs[1].clone(), s.tabs[2].clone()];
+                pin_tabs(&s.browser, cx, tabs, TabPin::Row);
+                s.settle(cx);
+                s
+            }
+            Setup::Unpin => {
+                let s = Setup::Mid.build(cx);
+                s.browser.keys(cx, "alt-shift-cmd-d");
+                s.settle(cx);
+                s
+            }
+            Setup::SidebarOpen => {
+                let s = Setup::Mid.build(cx);
+                s.browser.keys(cx, "cmd-s");
+                for _ in 0..30 {
+                    std::thread::sleep(FRAME);
+                    s.browser.redraw(cx);
+                }
+                s
+            }
+            Setup::TopStrip => {
+                let s = many_tabs(cx, 3);
+                let act = SetTabLayout {
+                    window: Some(s.browser.window.clone()),
+                    layout: TabLayout::Top,
+                };
+                s.browser.act(cx, act);
+                s.browser.redraw(cx);
+                s
+            }
+            Setup::PeekReady => {
+                let s = Setup::Glass.build(cx);
+                s.browser.keys(cx, "cmd-s");
+                with_view(&s.browser, cx, |v, _, _| v.dock.snap(0.0));
+                s.browser.redraw(cx);
+                s
+            }
+        }
     }
 }
 
-fn activate(stage: &Stage, cx: &mut TestAppContext, tab: &TabId) {
-    stage
-        .browser
-        .act(cx, Action::ActivateTab { tab: tab.clone() });
-    stage.browser.redraw(cx);
+#[derive(Clone, Copy)]
+pub enum Act {
+    Press(&'static str),
+    Click(&'static str),
+    CloseTab,
+    ReorderDrag,
+    ProfileSwipe,
+    Scroll,
+    StripHover,
+    Hold(f32, bool),
+    SplitReorder,
+    Pane(usize, usize),
+    SplitWholeDrag,
+    EmptyPaneClose,
+    EdgeHover,
+    SitePanel,
+    CloseOverlays,
+    ZoomPanel,
 }
 
-fn row_bounds(stage: &Stage, cx: &mut TestAppContext, tab: &TabId) -> Bounds<Pixels> {
-    stage
-        .browser
-        .bounds(cx, tab_selector("tab-row", tab.as_str()))
-        .unwrap_or_else(|| panic!("row {tab:?} is laid out"))
-}
-
-fn click(stage: &Stage, cx: &mut TestAppContext, at: gpui::Point<Pixels>) {
-    let mut visual = VisualTestContext::from_window(stage.browser.handle.into(), cx);
-    visual.simulate_mouse_move(at, None, Modifiers::none());
-    visual.simulate_click(at, Modifiers::none());
-}
-
-fn press(stage: &Stage, cx: &mut TestAppContext, keys: &str) {
-    cx.simulate_keystrokes(
-        stage.browser.handle.into(),
-        &crate::tests::support::chord(keys),
-    );
-}
-
-fn swipe(at: gpui::Point<Pixels>, dx: f32, phase: ScrollPhase) -> ScrollEvent {
-    ScrollEvent {
-        position: at,
-        delta: ScrollDelta::Pixels(point(px(dx), px(0.))),
-        gesture_phase: phase,
-        ..ScrollEvent::default()
+impl Act {
+    pub fn run(self, s: &Stage, cx: &mut Cx) {
+        let send =
+            |cx: &mut Cx, msg: Msg| with_view(&s.browser, cx, |v, w, cx| v.handle(msg, w, cx));
+        match self {
+            Act::Press(k) => {
+                let chord = crate::tests::support::chord(k);
+                cx.simulate_keystrokes(s.browser.handle.into(), &chord);
+            }
+            Act::Click(name) => {
+                let at = s.center(cx, name);
+                let mut v = visual(&s.browser, cx);
+                v.simulate_mouse_move(at, None, NO_MODS);
+                v.simulate_click(at, NO_MODS);
+            }
+            Act::CloseTab => {
+                let row = s.row(cx, 2);
+                let close = point(row.right() - px(17.), row.center().y);
+                hover_redraw(&s.browser, cx, close);
+                visual(&s.browser, cx).simulate_click(close, NO_MODS);
+            }
+            Act::ReorderDrag => {
+                let from = s.row(cx, 1).center();
+                s.drag_onto_row(cx, from, 12.0, 5);
+            }
+            Act::ProfileSwipe => {
+                let at = s.center(cx, "sidebar");
+                swipe_at(&s.browser, cx, at, (12, -24.0), None, true);
+            }
+            Act::Scroll => {
+                let at = s.center(cx, "sidebar-list");
+                scroll_at(&s.browser, cx, at, 10, 0.0, -37.0);
+            }
+            Act::StripHover => {
+                let at = s.tagged(cx, "strip-tab", &s.tabs[0]).center();
+                visual(&s.browser, cx).simulate_mouse_move(at, None, NO_MODS);
+            }
+            Act::Hold(x_frac, split) => {
+                let (from, onto) = (s.row(cx, 5).center(), s.row(cx, 2));
+                let on = point(onto.origin.x + onto.size.width * x_frac, onto.center().y);
+                let mut v = visual(&s.browser, cx);
+                v.simulate_mouse_down(from, LEFT, NO_MODS);
+                drag_move(&mut v, from + point(px(0.), px(-12.)));
+                drag_move(&mut v, on);
+                drag_move(&mut v, on);
+                std::thread::sleep(Duration::from_millis(drag::SPLIT_HOLD_MS + 40));
+                drag_move(&mut v, on + point(px(1.), px(0.)));
+                if split {
+                    let ms = drag::SPLIT_STAGE_MS - drag::SPLIT_HOLD_MS + 40;
+                    std::thread::sleep(Duration::from_millis(ms));
+                    v.simulate_mouse_move(on + point(px(2.), px(0.)), LEFT, NO_MODS);
+                } else {
+                    v.simulate_mouse_up(on + point(px(1.), px(0.)), LEFT, NO_MODS);
+                }
+            }
+            Act::SplitReorder => {
+                let (a, b) = (s.pane(cx, 1).center(), s.pane(cx, 2).center());
+                let mut v = visual(&s.browser, cx);
+                v.simulate_mouse_down(a, LEFT, NO_MODS);
+                drag_move(&mut v, a + point(px(14.), px(0.)));
+                v.simulate_mouse_move(b, LEFT, NO_MODS);
+            }
+            Act::Pane(pane_ix, row_ix) => {
+                let from = s.pane(cx, pane_ix).center();
+                s.drag_onto_row(cx, from, 14.0, row_ix);
+            }
+            Act::SplitWholeDrag => {
+                let a = s.pane(cx, 1);
+                s.drag_onto_row(cx, point(a.center().x, a.bottom() + px(3.)), 14.0, 5);
+            }
+            Act::EmptyPaneClose => {
+                let empty = s.tabs.last().cloned().expect("empty pane");
+                let at = s.tagged(cx, "split-pane", &empty).center();
+                hover_redraw(&s.browser, cx, at);
+                let close = s.tagged(cx, "split-pane-close", &empty).center();
+                visual(&s.browser, cx).simulate_click(close, NO_MODS);
+            }
+            Act::EdgeHover => {
+                for over in [true, false, true] {
+                    send(cx, Msg::EdgeHover(over));
+                }
+            }
+            Act::SitePanel => send(cx, Msg::TogglePopover(Popover::SiteControls)),
+            Act::CloseOverlays => send(cx, Msg::CloseOverlays),
+            Act::ZoomPanel => send(cx, Msg::TogglePopover(Popover::Zoom)),
+        }
     }
 }
-
-fn wheel(at: gpui::Point<Pixels>, dy: f32) -> ScrollEvent {
-    ScrollEvent {
-        position: at,
-        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
-        ..ScrollEvent::default()
-    }
-}
-
-fn mid_list(cx: &mut TestAppContext) -> Stage {
-    let stage = many_tabs(cx, 9);
-    let pick = stage.tabs[3].clone();
-    activate(&stage, cx, &pick);
-    stage
-}
-
-fn two_profiles(cx: &mut TestAppContext) -> Stage {
-    let stage = many_tabs(cx, 3);
-    let browser = &stage.browser;
-    let home = browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .profile_id
-        .clone();
-    browser.act(
-        cx,
-        Action::CreateProfile {
-            name: "Work".into(),
-            color: Some(ardia_theme::ProfileColor::Green),
-            icon: None,
-        },
-    );
-    let work = browser
-        .state()
-        .profile_order
-        .iter()
-        .find(|p| **p != home)
-        .cloned()
-        .expect("the work profile");
-    browser.act(
-        cx,
-        Action::SwitchProfile {
-            window: browser.window.clone(),
-            profile: work,
-        },
-    );
-    browser.new_tab(cx, "https://work-idle.test/");
-    browser.new_tab(cx, "https://work-active.test/");
-    browser.act(
-        cx,
-        Action::SwitchProfile {
-            window: browser.window.clone(),
-            profile: home,
-        },
-    );
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    stage
-}
-
-fn grouped(cx: &mut TestAppContext) -> Stage {
-    let mut stage = many_tabs(cx, 6);
-    let members = vec![stage.tabs[1].clone(), stage.tabs[2].clone()];
-    stage.browser.act(
-        cx,
-        Action::CreateGroup {
-            tabs: members.clone(),
-            name: "Reading".into(),
-        },
-    );
-    stage.browser.redraw(cx);
-    stage.group = stage
-        .browser
-        .state()
-        .group_of(members[0].as_str())
-        .map(|g| g.id.clone());
-    activate(&stage, cx, &stage.tabs[4].clone());
-    stage
-}
-
-fn holding(cx: &mut TestAppContext, active: Option<usize>, collapsed: bool) -> Stage {
-    let mut stage = many_tabs(cx, 7);
-    let members = vec![
-        stage.tabs[1].clone(),
-        stage.tabs[2].clone(),
-        stage.tabs[3].clone(),
-    ];
-    stage.browser.act(
-        cx,
-        Action::CreateGroup {
-            tabs: members.clone(),
-            name: "Reading".into(),
-        },
-    );
-    stage.browser.redraw(cx);
-    stage.group = stage
-        .browser
-        .state()
-        .group_of(members[0].as_str())
-        .map(|g| g.id.clone());
-    let pick = active.map_or_else(|| stage.tabs[5].clone(), |ix| members[ix].clone());
-    activate(&stage, cx, &pick);
-    if collapsed && let Some(group) = stage.group.clone() {
-        stage.browser.act(
-            cx,
-            Action::UpdateGroup {
-                group,
-                patch: ardia_state::actions::GroupPatch {
-                    collapsed: Some(true),
-                    ..Default::default()
-                },
-            },
-        );
-        stage.browser.redraw(cx);
-    }
-    stage.browser.settle_rows(cx);
-    stage
-}
-
-fn click_group_header(stage: &Stage, cx: &mut TestAppContext) {
-    let header = stage
-        .browser
-        .bounds(cx, "group-header")
-        .expect("the group header");
-    click(stage, cx, header.center());
-}
-
-pub const GROUP_FOLD: Timing = Timing {
-    ms: crate::sidebar::group_list::motion::FOLD_MS,
-    curve: crate::sidebar::group_list::motion::FOLD_CURVE,
-};
 
 #[derive(Clone, Copy)]
 pub struct Lead {
-    pub act: fn(&Stage, &mut TestAppContext),
+    pub act: Act,
     pub frames: usize,
 }
 
 pub struct Case {
     pub name: &'static str,
-    pub stage: fn(&mut TestAppContext) -> Stage,
+    pub stage: Setup,
     pub lead: Option<Lead>,
-    pub act: fn(&Stage, &mut TestAppContext),
+    pub act: Act,
     pub frames: usize,
     pub timing: Option<Timing>,
 }
 
-const NEW_TAB_FIRST: Lead = Lead {
-    act: |s, cx| press(s, cx, "cmd-t"),
-    frames: 3,
+const fn c(name: &'static str, stage: Setup, act: Act, frames: usize) -> Case {
+    Case {
+        name,
+        stage,
+        lead: None,
+        act,
+        frames,
+        timing: None,
+    }
+}
+
+const fn slide(name: &'static str, stage: Setup, act: Act) -> Case {
+    c(name, stage, act, 16).timed(LIST_SLIDE)
+}
+
+const fn fold(name: &'static str, ix: usize) -> Case {
+    c(name, Setup::Group(7, 4, ix, false), HDR, 16).timed(GROUP_FOLD)
+}
+
+const fn open(name: &'static str, ix: usize) -> Case {
+    c(name, Setup::Group(7, 4, ix, true), HDR, 16).timed(GROUP_FOLD)
+}
+
+impl Case {
+    const fn timed(mut self, timing: Timing) -> Self {
+        self.timing = Some(timing);
+        self
+    }
+
+    const fn lead(mut self, act: Act, frames: usize) -> Self {
+        self.lead = Some(Lead { act, frames });
+        self
+    }
+}
+
+const CMD_T: Act = Act::Press("cmd-t");
+const PLUS: Act = Act::Click("new-tab-row");
+const HDR: Act = Act::Click("group-header");
+const FOLDER: Act = Act::Click("folder-tile");
+const PIN: Act = Act::Press("alt-shift-cmd-d");
+const SIDE: Act = Act::Press("cmd-s");
+const RING: Act = Act::Hold(0.75, true);
+const GRP_OPEN: Setup = Setup::Group(6, 3, 4, false);
+const GRP_SHUT: Setup = Setup::Group(6, 3, 4, true);
+
+pub const CASES: &[Case] = {
+    use Act::*;
+    use Setup::*;
+    &[
+        slide("new tab next to the current one with cmd-t", NextNew, CMD_T),
+        slide("new tab at the top from the + row", TopNew, PLUS),
+        slide("new tab with cmd-t", Mid, CMD_T),
+        slide("new tab from the + row", Mid, PLUS),
+        slide("close tab", Mid, CloseTab),
+        c("pin", Mid, PIN, 16),
+        c("unpin", Unpin, PIN, 16),
+        c("reorder drag", Mid, ReorderDrag, 20),
+        c("fold a group", GRP_OPEN, HDR, 20),
+        c("fold a group right after a new tab", GRP_OPEN, HDR, 20).lead(CMD_T, 3),
+        c("unfold a group right after a new tab", GRP_SHUT, HDR, 20).lead(CMD_T, 3),
+        c("unfold a group", GRP_SHUT, HDR, 20),
+        fold("fold a group holding the active tab at the top", 1),
+        fold("fold a group holding the active tab in the middle", 2),
+        fold("fold a group holding the active tab at the bottom", 3),
+        fold("fold a group with the active tab outside", 5),
+        open("unfold a group holding the active tab at the top", 1),
+        open("unfold a group holding the active tab in the middle", 2),
+        open("unfold a group holding the active tab at the bottom", 3),
+        open("unfold a group with the active tab outside", 5),
+        c("profile swipe", TwoProfiles, ProfileSwipe, 30),
+        c("scroll", Many(40), Scroll, 10),
+        c("sidebar close", Mid, SIDE, 24),
+        c("sidebar open", SidebarOpen, SIDE, 24),
+        c("command bar", Mid, Press("cmd-l"), 16),
+        c("strip tab hover (w59)", TopStrip, StripHover, 12),
+        c("group on hover", Mid, Hold(0.5, false), 20),
+        c("group ring hands over to split", Mid, RING, 14),
+        c("split pane reorder", Split, SplitReorder, 16),
+        c("split pane drag-out", Split, Pane(1, 4), 20),
+        c("split row whole drag", Split, SplitWholeDrag, 20),
+        c("empty split pane closes", SplitEmpty, EmptyPaneClose, 16),
+        c("pinned split pane drag-out", PinSplit, Pane(2, 5), 20),
+        c("open a pinned folder", PinnedFolder, FOLDER, 16),
+        c("close a pinned folder", PinnedFolder, FOLDER, 12).lead(FOLDER, 16),
+        c("hover sidebar peek", PeekReady, EdgeHover, 30),
+        c("site panel opens", Glass, SitePanel, 24),
+        c("site panel closes with Escape", Glass, CloseOverlays, 20).lead(SitePanel, 24),
+        c("zoom popover opens", Glass, ZoomPanel, 24),
+    ]
 };
-
-fn placed(cx: &mut TestAppContext, position: &str, button: &str) -> Stage {
-    let stage = many_tabs(cx, 9);
-    stage.browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("newTabPosition", position)
-                .set("newTabButtonPosition", button),
-            from_sync: false,
-        },
-    );
-    let pick = stage.tabs[3].clone();
-    activate(&stage, cx, &pick);
-    stage.browser.settle_rows(cx);
-    stage
-}
-
-pub const CASES: &[Case] = &[
-    Case {
-        name: "new tab next to the current one with cmd-t",
-        stage: |cx| placed(cx, "nextToCurrent", "bottom"),
-        lead: None,
-        act: |s, cx| press(s, cx, "cmd-t"),
-        frames: 16,
-        timing: Some(LIST_SLIDE),
-    },
-    Case {
-        name: "new tab at the top from the + row",
-        stage: |cx| placed(cx, "top", "top"),
-        lead: None,
-        act: |s, cx| {
-            let row = s.browser.bounds(cx, "new-tab-row").expect("the + row");
-            click(s, cx, row.center());
-        },
-        frames: 16,
-        timing: Some(LIST_SLIDE),
-    },
-    Case {
-        name: "new tab with cmd-t",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| press(s, cx, "cmd-t"),
-        frames: 16,
-        timing: Some(LIST_SLIDE),
-    },
-    Case {
-        name: "new tab from the + row",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| {
-            let row = s.browser.bounds(cx, "new-tab-row").expect("the + row");
-            click(s, cx, row.center());
-        },
-        frames: 16,
-        timing: Some(LIST_SLIDE),
-    },
-    Case {
-        name: "close tab",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| {
-            let row = row_bounds(s, cx, &s.tabs[2]);
-            let close = point(row.right() - px(6. + 11.), row.center().y);
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_move(close, None, Modifiers::none());
-            visual.run_until_parked();
-            s.browser.redraw(cx);
-            visual.simulate_click(close, Modifiers::none());
-        },
-        frames: 16,
-        timing: Some(LIST_SLIDE),
-    },
-    Case {
-        name: "pin",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| press(s, cx, "alt-shift-cmd-d"),
-        frames: 16,
-        timing: None,
-    },
-    Case {
-        name: "unpin",
-        stage: |cx| {
-            let stage = mid_list(cx);
-            stage.browser.keys(cx, "alt-shift-cmd-d");
-            stage.browser.redraw(cx);
-            stage.browser.settle_rows(cx);
-            stage
-        },
-        lead: None,
-        act: |s, cx| press(s, cx, "alt-shift-cmd-d"),
-        frames: 16,
-        timing: None,
-    },
-    Case {
-        name: "reorder drag",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| {
-            let from = row_bounds(s, cx, &s.tabs[1]);
-            let onto = row_bounds(s, cx, &s.tabs[5]);
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
-            visual.simulate_mouse_move(
-                from.center() + point(px(0.), px(12.)),
-                MouseButton::Left,
-                Modifiers::none(),
-            );
-            visual.run_until_parked();
-            let target = onto.center() + point(px(0.), px(8.));
-            for _ in 0..2 {
-                visual.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
-                visual.run_until_parked();
-            }
-            visual.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "fold a group",
-        stage: grouped,
-        lead: None,
-        act: |s, cx| {
-            let header = s
-                .browser
-                .bounds(cx, "group-header")
-                .expect("the group header");
-            click(s, cx, header.center());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "fold a group right after a new tab",
-        stage: grouped,
-        lead: Some(NEW_TAB_FIRST),
-        act: |s, cx| {
-            let header = s
-                .browser
-                .bounds(cx, "group-header")
-                .expect("the group header");
-            click(s, cx, header.center());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "unfold a group right after a new tab",
-        stage: |cx| {
-            let stage = grouped(cx);
-            if let Some(group) = stage.group.clone() {
-                stage.browser.act(
-                    cx,
-                    Action::UpdateGroup {
-                        group,
-                        patch: ardia_state::actions::GroupPatch {
-                            collapsed: Some(true),
-                            ..Default::default()
-                        },
-                    },
-                );
-            }
-            stage.browser.redraw(cx);
-            stage.browser.settle_rows(cx);
-            stage
-        },
-        lead: Some(NEW_TAB_FIRST),
-        act: |s, cx| {
-            let header = s
-                .browser
-                .bounds(cx, "group-header")
-                .expect("the group header");
-            click(s, cx, header.center());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "unfold a group",
-        stage: |cx| {
-            let stage = grouped(cx);
-            if let Some(group) = stage.group.clone() {
-                stage.browser.act(
-                    cx,
-                    Action::UpdateGroup {
-                        group,
-                        patch: ardia_state::actions::GroupPatch {
-                            collapsed: Some(true),
-                            ..Default::default()
-                        },
-                    },
-                );
-            }
-            stage.browser.redraw(cx);
-            stage.browser.settle_rows(cx);
-            stage
-        },
-        lead: None,
-        act: |s, cx| {
-            let header = s
-                .browser
-                .bounds(cx, "group-header")
-                .expect("the group header");
-            click(s, cx, header.center());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "fold a group holding the active tab at the top",
-        stage: |cx| holding(cx, Some(0), false),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "fold a group holding the active tab in the middle",
-        stage: |cx| holding(cx, Some(1), false),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "fold a group holding the active tab at the bottom",
-        stage: |cx| holding(cx, Some(2), false),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "fold a group with the active tab outside",
-        stage: |cx| holding(cx, None, false),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "unfold a group holding the active tab at the top",
-        stage: |cx| holding(cx, Some(0), true),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "unfold a group holding the active tab in the middle",
-        stage: |cx| holding(cx, Some(1), true),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "unfold a group holding the active tab at the bottom",
-        stage: |cx| holding(cx, Some(2), true),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "unfold a group with the active tab outside",
-        stage: |cx| holding(cx, None, true),
-        lead: None,
-        act: click_group_header,
-        frames: 16,
-        timing: Some(GROUP_FOLD),
-    },
-    Case {
-        name: "profile swipe",
-        stage: two_profiles,
-        lead: None,
-        act: |s, cx| {
-            let at = s
-                .browser
-                .bounds(cx, "sidebar")
-                .expect("the sidebar")
-                .center();
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_move(at, None, Modifiers::none());
-            visual.simulate_event(swipe(at, 0.0, ScrollPhase::Began));
-            for _ in 0..12 {
-                visual.simulate_event(swipe(at, -24.0, ScrollPhase::Changed));
-            }
-            visual.simulate_event(swipe(at, 0.0, ScrollPhase::Ended));
-        },
-        frames: 30,
-        timing: None,
-    },
-    Case {
-        name: "scroll",
-        stage: |cx| many_tabs(cx, 40),
-        lead: None,
-        act: |s, cx| {
-            let at = s
-                .browser
-                .bounds(cx, "sidebar-list")
-                .expect("the list")
-                .center();
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_move(at, None, Modifiers::none());
-            for _ in 0..10 {
-                visual.simulate_event(wheel(at, -37.0));
-            }
-        },
-        frames: 10,
-        timing: None,
-    },
-    Case {
-        name: "sidebar close",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| press(s, cx, "cmd-s"),
-        frames: 24,
-        timing: None,
-    },
-    Case {
-        name: "sidebar open",
-        stage: |cx| {
-            let stage = mid_list(cx);
-            stage.browser.keys(cx, "cmd-s");
-            for _ in 0..30 {
-                std::thread::sleep(FRAME);
-                stage.browser.redraw(cx);
-            }
-            stage
-        },
-        lead: None,
-        act: |s, cx| press(s, cx, "cmd-s"),
-        frames: 24,
-        timing: None,
-    },
-    Case {
-        name: "command bar",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| press(s, cx, "cmd-l"),
-        frames: 16,
-        timing: None,
-    },
-    Case {
-        name: "strip tab hover (w59)",
-        stage: |cx| {
-            let stage = many_tabs(cx, 3);
-            stage.browser.act(
-                cx,
-                Action::SetTabLayout {
-                    window: Some(stage.browser.window.clone()),
-                    layout: TabLayout::Top,
-                },
-            );
-            stage.browser.redraw(cx);
-            stage
-        },
-        lead: None,
-        act: |s, cx| {
-            let chip = s
-                .browser
-                .bounds(cx, tab_selector("strip-tab", s.tabs[0].as_str()))
-                .expect("the strip chip");
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_move(chip.center(), None, Modifiers::none());
-        },
-        frames: 12,
-        timing: None,
-    },
-    Case {
-        name: "group on hover",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| {
-            let from = row_bounds(s, cx, &s.tabs[5]);
-            let onto = row_bounds(s, cx, &s.tabs[2]);
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            hold_on(&mut visual, from.center(), onto.center());
-            visual.simulate_mouse_up(
-                onto.center() + point(px(1.), px(0.)),
-                MouseButton::Left,
-                Modifiers::none(),
-            );
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "group ring hands over to split",
-        stage: mid_list,
-        lead: None,
-        act: |s, cx| {
-            let from = row_bounds(s, cx, &s.tabs[5]);
-            let onto = row_bounds(s, cx, &s.tabs[2]);
-            let right = point(onto.origin.x + onto.size.width * 0.75, onto.center().y);
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            hold_on(&mut visual, from.center(), right);
-            std::thread::sleep(Duration::from_millis(
-                crate::sidebar::drag::SPLIT_STAGE_MS - crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-            ));
-            visual.simulate_mouse_move(
-                right + point(px(2.), px(0.)),
-                MouseButton::Left,
-                Modifiers::none(),
-            );
-        },
-        frames: 14,
-        timing: None,
-    },
-    Case {
-        name: "split pane reorder",
-        stage: split_list,
-        lead: None,
-        act: |s, cx| {
-            let a = pane_bounds(s, cx, &s.tabs[1]);
-            let b = pane_bounds(s, cx, &s.tabs[2]);
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_down(a.center(), MouseButton::Left, Modifiers::none());
-            visual.simulate_mouse_move(
-                a.center() + point(px(14.), px(0.)),
-                MouseButton::Left,
-                Modifiers::none(),
-            );
-            visual.run_until_parked();
-            visual.simulate_mouse_move(b.center(), MouseButton::Left, Modifiers::none());
-        },
-        frames: 16,
-        timing: None,
-    },
-    Case {
-        name: "split pane drag-out",
-        stage: split_list,
-        lead: None,
-        act: |s, cx| {
-            let a = pane_bounds(s, cx, &s.tabs[1]);
-            let onto = row_bounds(s, cx, &s.tabs[4]);
-            let target = onto.center() + point(px(0.), px(8.));
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_down(a.center(), MouseButton::Left, Modifiers::none());
-            visual.simulate_mouse_move(
-                a.center() + point(px(0.), px(14.)),
-                MouseButton::Left,
-                Modifiers::none(),
-            );
-            visual.run_until_parked();
-            for _ in 0..2 {
-                visual.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
-                visual.run_until_parked();
-            }
-            visual.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "split row whole drag",
-        stage: split_list,
-        lead: None,
-        act: |s, cx| {
-            let a = pane_bounds(s, cx, &s.tabs[1]);
-            let onto = row_bounds(s, cx, &s.tabs[5]);
-            let edge = point(a.center().x, a.bottom() + px(3.));
-            let target = onto.center() + point(px(0.), px(8.));
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_down(edge, MouseButton::Left, Modifiers::none());
-            visual.simulate_mouse_move(
-                edge + point(px(0.), px(14.)),
-                MouseButton::Left,
-                Modifiers::none(),
-            );
-            visual.run_until_parked();
-            for _ in 0..2 {
-                visual.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
-                visual.run_until_parked();
-            }
-            visual.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "empty split pane closes",
-        stage: split_with_empty_pane,
-        lead: None,
-        act: |s, cx| {
-            let empty = s.tabs.last().cloned().expect("the empty pane");
-            let at = pane_bounds(s, cx, &empty);
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_move(at.center(), None, Modifiers::none());
-            visual.run_until_parked();
-            s.browser.redraw(cx);
-            let close = s
-                .browser
-                .bounds(cx, tab_selector("split-pane-close", empty.as_str()))
-                .expect("the close button");
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_click(close.center(), Modifiers::none());
-        },
-        frames: 16,
-        timing: None,
-    },
-    Case {
-        name: "pinned split pane drag-out",
-        stage: pinned_split_list,
-        lead: None,
-        act: |s, cx| {
-            let b = pane_bounds(s, cx, &s.tabs[2]);
-            let onto = row_bounds(s, cx, &s.tabs[5]);
-            let target = onto.center() + point(px(0.), px(8.));
-            let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-            visual.simulate_mouse_down(b.center(), MouseButton::Left, Modifiers::none());
-            visual.simulate_mouse_move(
-                b.center() + point(px(0.), px(14.)),
-                MouseButton::Left,
-                Modifiers::none(),
-            );
-            visual.run_until_parked();
-            for _ in 0..2 {
-                visual.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
-                visual.run_until_parked();
-            }
-            visual.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
-        },
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "open a pinned folder",
-        stage: pinned_folder,
-        lead: None,
-        act: click_pinned_folder,
-        frames: 16,
-        timing: None,
-    },
-    Case {
-        name: "close a pinned folder",
-        stage: pinned_folder,
-        lead: Some(Lead {
-            act: click_pinned_folder,
-            frames: 16,
-        }),
-        act: click_pinned_folder,
-        frames: 12,
-        timing: None,
-    },
-    Case {
-        name: "hover sidebar peek",
-        stage: |cx| {
-            let stage = composited(mid_list(cx), cx);
-            stage.browser.keys(cx, "cmd-s");
-            stage
-                .browser
-                .handle
-                .update(cx, |view, _, _| view.dock.snap(0.0))
-                .expect("the window is open");
-            stage.browser.redraw(cx);
-            stage
-        },
-        lead: None,
-        act: |s, cx| {
-            send(s, cx, Msg::EdgeHover(true));
-            send(s, cx, Msg::EdgeHover(false));
-            send(s, cx, Msg::EdgeHover(true));
-        },
-        frames: 30,
-        timing: None,
-    },
-    Case {
-        name: "site panel opens",
-        stage: |cx| composited(mid_list(cx), cx),
-        lead: None,
-        act: |s, cx| send(s, cx, Msg::TogglePopover(Popover::SiteControls)),
-        frames: 24,
-        timing: None,
-    },
-    Case {
-        name: "site panel closes with Escape",
-        stage: |cx| composited(mid_list(cx), cx),
-        lead: Some(Lead {
-            act: |s, cx| send(s, cx, Msg::TogglePopover(Popover::SiteControls)),
-            frames: 24,
-        }),
-        act: |s, cx| send(s, cx, Msg::CloseOverlays),
-        frames: 20,
-        timing: None,
-    },
-    Case {
-        name: "zoom popover opens",
-        stage: |cx| composited(mid_list(cx), cx),
-        lead: None,
-        act: |s, cx| send(s, cx, Msg::TogglePopover(Popover::Zoom)),
-        frames: 24,
-        timing: None,
-    },
-];
-
-fn send(stage: &Stage, cx: &mut TestAppContext, msg: Msg) {
-    stage
-        .browser
-        .handle
-        .update(cx, |view, window, cx| view.handle(msg, window, cx))
-        .expect("the window is open");
-}
-
-fn composited(stage: Stage, cx: &mut TestAppContext) -> Stage {
-    let mut visual = VisualTestContext::from_window(stage.browser.handle.into(), cx);
-    visual.composite_mac_glass(true);
-    visual.set_composites_visual_effects(true);
-    crate::look::note_liquid_glass_available(true);
-    stage.browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new().set("glassTintAmount", 0.5),
-            from_sync: false,
-        },
-    );
-    stage.browser.redraw(cx);
-    stage.browser.settle_rows(cx);
-    stage
-}
-
-fn pinned_folder(cx: &mut TestAppContext) -> Stage {
-    let stage = many_tabs(cx, 6);
-    for tab in &stage.tabs[..4] {
-        stage.browser.act(
-            cx,
-            Action::SetPin {
-                tab: tab.clone(),
-                pin: Some(ardia_state::model::TabPin::TILE),
-            },
-        );
-    }
-    stage.browser.act(
-        cx,
-        Action::AddToTileFolder {
-            tabs: stage.tabs[1..4].to_vec(),
-            onto: stage.tabs[0].clone(),
-            before: None,
-        },
-    );
-    let outside = stage.tabs[5].clone();
-    activate(&stage, cx, &outside);
-    stage.browser.settle_rows(cx);
-    stage
-}
-
-fn click_pinned_folder(stage: &Stage, cx: &mut TestAppContext) {
-    let tile = stage
-        .browser
-        .bounds(cx, "folder-tile")
-        .expect("the pinned folder");
-    click(stage, cx, tile.center());
-}
-
-fn split_list(cx: &mut TestAppContext) -> Stage {
-    let stage = mid_list(cx);
-    stage.browser.act(
-        cx,
-        Action::SplitTabs {
-            tabs: vec![stage.tabs[1].clone(), stage.tabs[2].clone()],
-            orientation: ardia_state::model::Orientation::Horizontal,
-        },
-    );
-    stage.browser.redraw(cx);
-    stage.browser.settle_rows(cx);
-    stage
-}
-
-fn split_with_empty_pane(cx: &mut TestAppContext) -> Stage {
-    let mut stage = mid_list(cx);
-    let blank = crate::UiHost::store(stage.browser.host.as_ref())
-        .dispatch(Action::NewTab {
-            window: stage.browser.window.clone(),
-            tab: ardia_state::NewTab {
-                background: true,
-                ..ardia_state::NewTab::default()
-            },
-        })
-        .ok()
-        .and_then(|o| o.tab)
-        .expect("a blank tab");
-    cx.run_until_parked();
-    stage.browser.act(
-        cx,
-        Action::SplitTabs {
-            tabs: vec![stage.tabs[1].clone(), blank.clone()],
-            orientation: ardia_state::model::Orientation::Horizontal,
-        },
-    );
-    let first = stage.tabs[1].clone();
-    activate(&stage, cx, &first);
-    stage.tabs.push(blank);
-    stage.browser.redraw(cx);
-    stage.browser.settle_rows(cx);
-    stage
-}
-
-fn pinned_split_list(cx: &mut TestAppContext) -> Stage {
-    let stage = split_list(cx);
-    stage.browser.act(
-        cx,
-        Action::PinTabs {
-            tabs: vec![stage.tabs[1].clone(), stage.tabs[2].clone()],
-            pin: Some(ardia_state::model::TabPin::Row),
-        },
-    );
-    stage.browser.redraw(cx);
-    stage.browser.settle_rows(cx);
-    stage
-}
-
-fn pane_bounds(stage: &Stage, cx: &mut TestAppContext, tab: &TabId) -> Bounds<Pixels> {
-    stage
-        .browser
-        .bounds(cx, tab_selector("split-pane", tab.as_str()))
-        .expect("the pane chip")
-}
-
-fn hold_on(visual: &mut VisualTestContext, from: gpui::Point<Pixels>, on: gpui::Point<Pixels>) {
-    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-    visual.simulate_mouse_move(
-        from + point(px(0.), px(-12.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    visual.run_until_parked();
-    for _ in 0..2 {
-        visual.simulate_mouse_move(on, MouseButton::Left, Modifiers::none());
-        visual.run_until_parked();
-    }
-    std::thread::sleep(Duration::from_millis(
-        crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-    ));
-    visual.simulate_mouse_move(
-        on + point(px(1.), px(0.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    visual.run_until_parked();
-}
 
 pub fn case(name: &str) -> &'static Case {
     CASES
         .iter()
         .find(|c| c.name == name)
-        .unwrap_or_else(|| panic!("no motion case named {name:?}"))
+        .unwrap_or_else(|| panic!("no motion case {name:?}"))
 }
 
-pub fn film_of(cx: &mut TestAppContext, name: &str) -> Film {
-    let case = case(name);
-    let stage = (case.stage)(cx);
-    shoot_after(
-        case.name,
-        &stage,
-        cx,
-        (case.timing, case.frames),
-        case.lead,
-        case.act,
-    )
+pub fn film_of(cx: &mut Cx, name: &str) -> Film {
+    let c = case(name);
+    let stage = c.stage.build(cx);
+    shoot_after(c.name, &stage, cx, (c.timing, c.frames), c.lead, |s, cx| {
+        c.act.run(s, cx)
+    })
 }
 
-pub fn paced_film_of(cx: &mut TestAppContext, name: &str) -> Film {
-    let case = case(name);
-    let stage = (case.stage)(cx);
-    std::thread::sleep(
-        crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50),
-    );
+pub fn paced_film_of(cx: &mut Cx, name: &str) -> Film {
+    let c = case(name);
+    let stage = c.stage.build(cx);
+    let wait = crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50);
+    std::thread::sleep(wait);
     cx.run_until_parked();
-    paint_log::record(true);
-    motion_clock::step_by_hand();
-    for _ in 0..SETTLE_FRAMES {
-        step(cx);
-        capture(&stage, cx, 0);
-    }
-    let settled = capture(&stage, cx, 0);
-    let had: HashSet<String> = settled.rows.iter().map(|r| r.key.to_string()).collect();
-    let before = capture(&stage, cx, 0);
-    (case.act)(&stage, cx);
-    cx.run_until_parked();
-    let mut shots = vec![before];
-    let mut held = 0;
-    for n in 1..=case.frames {
-        if n > 1 {
-            step(cx);
-        }
-        match capture_paced(&stage, cx, n, Pace::OnRequest) {
-            Some(frame) => shots.push(frame),
-            None => {
-                held += 1;
-                let mut repeat = shots.last().expect("a first frame").clone();
-                repeat.n = n;
-                shots.push(repeat);
-            }
-        }
-    }
-    paint_log::record(false);
-    motion_clock::run_freely();
-    let fresh = shots
-        .iter()
-        .flat_map(|f| f.rows.iter().map(|r| r.key.to_string()))
-        .filter(|k| !had.contains(k))
-        .collect();
-    if std::env::var_os("ARDIA_MOTION_DUMP").is_some() {
-        eprintln!(
-            "[{}] paced: {held} of {} steps drew nothing",
-            case.name, case.frames
-        );
-    }
-    Film {
-        name: case.name,
-        frames: shots,
-        timing: case.timing,
-        fresh,
-    }
+    let spec = (c.timing, c.frames);
+    record_film(c.name, &stage, cx, spec, None, Pace::OnRequest, |s, cx| {
+        c.act.run(s, cx)
+    })
 }
 
-pub fn check(cx: &mut TestAppContext, name: &str) {
+pub fn check(cx: &mut Cx, name: &str) {
     let film = film_of(cx, name);
     if name == "strip tab hover (w59)" {
-        assert!(
-            film.frames
-                .iter()
-                .any(|f| f.strip.iter().any(|p| p.close.is_some())),
-            "the hovered strip chip shows its close button"
-        );
+        let shown = film
+            .frames
+            .iter()
+            .any(|f| f.strip.iter().any(|p| p.close.is_some()));
+        assert!(shown, "close button shown");
         let found = no_overlaps(&film);
-        assert!(
-            found.is_empty(),
-            "{}",
-            found
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
+        assert!(found.is_empty(), "{}", join_violations(&found));
         return;
     }
     assert_clean(&film);
     if GLASS_CASES.contains(&name) {
-        assert!(
-            film.frames.iter().any(|f| f
-                .material
-                .glass
-                .iter()
-                .any(|g| g.alpha < 1.0 - GLASS_SLACK)),
-            "[{name}] no glass faded, so the material was not checked"
-        );
+        let faded = film
+            .frames
+            .iter()
+            .any(|f| f.material.glass.iter().any(|g| g.alpha < 1.0 - GLASS_SLACK));
+        assert!(faded, "[{name}] no glass faded");
     }
 }
 
@@ -2445,132 +1788,97 @@ motion_cases! {
     the_zoom_popover_opens_as_native_glass => "zoom popover opens",
 }
 
-#[gpui::test]
-fn the_selected_row_stays_lit_and_unclipped_mid_profile_swipe(cx: &mut TestAppContext) {
-    let stage = two_profiles(cx);
-    let film = shoot("profile swipe held (w58)", &stage, cx, None, 10, |s, cx| {
-        let at = s
-            .browser
-            .bounds(cx, "sidebar")
-            .expect("the sidebar")
-            .center();
-        let mut visual = VisualTestContext::from_window(s.browser.handle.into(), cx);
-        visual.simulate_mouse_move(at, None, Modifiers::none());
-        visual.simulate_event(swipe(at, 0.0, ScrollPhase::Began));
-        for _ in 0..8 {
-            visual.simulate_event(swipe(at, -30.0, ScrollPhase::Changed));
-        }
-    });
-    let lit_pages = film
-        .frames
-        .last()
-        .map(|f| f.lit.iter().filter(|l| l.fill.is_some()).count())
-        .unwrap_or(0);
-    assert_eq!(
-        lit_pages, 2,
-        "both pages keep their selected row lit mid-swipe"
-    );
-    assert_clean(&film);
-}
-
-#[test]
-fn the_checker_catches_a_row_clipped_to_a_sliver() {
-    let bounds = |y: f32| Bounds::new(point(px(0.), px(y)), gpui::size(px(200.), px(30.)));
-    let row = |key: &str, y: f32, clip: Bounds<Pixels>| Painted {
-        mark: Mark::Row,
-        key: key.into(),
-        text: "New Tab".into(),
-        icon: true,
-        active: false,
-        stand_in: false,
-        bounds: bounds(y),
-        clip,
-    };
-    let view = Bounds::new(point(px(0.), px(0.)), gpui::size(px(200.), px(400.)));
-    let frame = |n: usize, rows: Vec<Painted>| Frame {
-        n,
-        rows,
-        lit: Vec::new(),
-        views: vec![view],
-        sidebar: None,
-        strip: Vec::new(),
-        panes: Vec::new(),
-        blocks: Vec::new(),
-        material: Material::default(),
-        scale: 2.0,
-    };
-    let settled = frame(
-        0,
-        vec![row("a", 0., view), row("b", 34., view), row("c", 68., view)],
-    );
-    let sliver = frame(
-        1,
-        vec![
-            row("a", 0., view),
-            row("new", 34., view),
-            row("b", 40., bounds(68.)),
-            row("c", 74., bounds(102.)),
-        ],
-    );
-    let film = Film {
-        name: "synthetic insert",
-        frames: vec![settled.clone(), sliver, settled],
-        timing: None,
-        fresh: ["new".to_owned()].into_iter().collect(),
-    };
-    let found = no_placeholders(&film);
-    assert!(
-        found.iter().any(|v| v.what.contains("\"c\"")),
-        "a row clipped to its own slot with nothing over it is a placeholder: {found:?}"
-    );
-    let flicker = no_flicker(&film);
-    assert!(
-        flicker.iter().any(|v| v.what.contains("\"c\"")),
-        "{flicker:?}"
-    );
-}
-
-#[test]
-fn a_row_hidden_only_under_the_new_row_is_fine() {
-    let bounds = |y: f32| Bounds::new(point(px(0.), px(y)), gpui::size(px(200.), px(30.)));
-    let view = Bounds::new(point(px(0.), px(0.)), gpui::size(px(200.), px(400.)));
-    let row = |key: &str, y: f32, clip: Bounds<Pixels>| Painted {
+fn synth_row(key: &str, bounds: BoxPx, clip: BoxPx) -> Painted {
+    Painted {
         mark: Mark::Row,
         key: key.into(),
         text: "Tab".into(),
         icon: true,
         active: false,
         stand_in: false,
-        bounds: bounds(y),
+        bounds,
         clip,
-    };
-    let clip = Bounds::new(point(px(0.), px(64.)), gpui::size(px(200.), px(34.)));
-    let film = Film {
-        name: "synthetic emerge",
-        frames: vec![Frame {
-            n: 1,
-            rows: vec![
-                row("new", 34., view),
-                row("b", 50., clip),
-                row("c", 84., view),
-            ],
-            lit: Vec::new(),
-            views: vec![view],
-            sidebar: None,
-            strip: Vec::new(),
-            panes: Vec::new(),
-            blocks: Vec::new(),
-            material: Material::default(),
-            scale: 2.0,
-        }],
-        timing: None,
-        fresh: ["new".to_owned()].into_iter().collect(),
-    };
-    assert!(
-        no_placeholders(&film).is_empty(),
-        "{:?}",
-        no_placeholders(&film)
+    }
+}
+
+fn synth_film(
+    name: &'static str,
+    frames: Vec<Frame>,
+    timing: Option<Timing>,
+    fresh: &[&str],
+) -> Film {
+    let fresh = fresh.iter().map(|s| (*s).to_owned()).collect();
+    Film {
+        name,
+        frames,
+        timing,
+        fresh,
+    }
+}
+
+fn row_frame(n: usize, view: Option<BoxPx>, rows: Vec<Painted>) -> Frame {
+    Frame {
+        n,
+        rows,
+        views: view.into_iter().collect(),
+        ..Frame::default()
+    }
+}
+
+#[gpui::test]
+fn the_selected_row_stays_lit_and_unclipped_mid_profile_swipe(cx: &mut TestAppContext) {
+    let stage = Setup::TwoProfiles.build(cx);
+    let film = shoot("profile swipe held (w58)", &stage, cx, None, 10, |s, cx| {
+        let at = s.center(cx, "sidebar");
+        swipe_at(&s.browser, cx, at, (8, -30.0), None, false);
+    });
+    let lit = film
+        .frames
+        .last()
+        .map_or(0, |f| f.lit.iter().filter(|l| l.fill.is_some()).count());
+    assert_eq!(lit, 2, "both pages keep their selected row lit mid-swipe");
+    assert_clean(&film);
+}
+
+#[test]
+fn the_checker_catches_a_row_clipped_to_a_sliver() {
+    let v = rect(0., 0., 200., 400.);
+    let r = |k, y, c| synth_row(k, rect(0., y, 200., 30.), c);
+    let settled = row_frame(
+        0,
+        Some(v),
+        vec![r("a", 0., v), r("b", 34., v), r("c", 68., v)],
     );
+    let rows = vec![
+        r("a", 0., v),
+        r("new", 34., v),
+        r("b", 40., rect(0., 68., 200., 30.)),
+        r("c", 74., rect(0., 102., 200., 30.)),
+    ];
+    let frames = vec![settled.clone(), row_frame(1, Some(v), rows), settled];
+    let film = synth_film("synthetic insert", frames, None, &["new"]);
+    for found in [no_placeholders(&film), no_flicker(&film)] {
+        assert!(found.iter().any(|v| v.what.contains("\"c\"")), "{found:?}");
+    }
+}
+
+#[test]
+fn a_row_hidden_only_under_the_new_row_is_fine() {
+    let v = rect(0., 0., 200., 400.);
+    let r = |k, y, c| synth_row(k, rect(0., y, 200., 30.), c);
+    let rows = vec![
+        r("new", 34., v),
+        r("b", 50., rect(0., 64., 200., 34.)),
+        r("c", 84., v),
+    ];
+    let film = synth_film(
+        "synthetic emerge",
+        vec![row_frame(1, Some(v), rows)],
+        None,
+        &["new"],
+    );
+    let found = no_placeholders(&film);
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]
@@ -2582,157 +1890,89 @@ fn the_list_slide_allows_a_bounded_step_per_frame() {
 #[gpui::test]
 fn the_split_pane_reorder_film_sees_the_other_pane_slide(cx: &mut TestAppContext) {
     let film = film_of(cx, "split pane reorder");
-    let Some((stays, _)) = film.frames.last().and_then(|f| f.panes.first()).cloned() else {
-        panic!("no split pane was captured");
-    };
-    let lefts: Vec<f32> = film
+    let (stays, _) = film
         .frames
-        .iter()
-        .filter_map(|f| {
-            f.panes
-                .iter()
-                .find(|(k, _)| *k == stays)
-                .map(|(_, b)| f32::from(b.left()))
-        })
+        .last()
+        .and_then(|f| f.panes.first())
+        .cloned()
+        .expect("split pane");
+    let lefts: Vec<f32> = film
+        .map(|f| f.pane_left(&stays))
+        .into_iter()
+        .flatten()
         .collect();
-    let (Some(first), Some(last)) = (lefts.first(), lefts.last()) else {
-        panic!("no split pane was captured");
-    };
-    assert!(
-        first - last > 20.0,
-        "the other pane slides into the dragged pane's place: {lefts:?}"
-    );
-    assert!(
-        lefts
-            .windows(2)
-            .filter(|w| (w[0] - w[1]).abs() > SLOP)
-            .count()
-            > 2,
-        "it slides over several frames instead of jumping: {lefts:?}"
-    );
+    let (first, last) = (lefts.first().expect("first"), lefts.last().expect("last"));
+    assert!(first - last > 20.0, "other pane slides: {lefts:?}");
+    let steps = lefts
+        .windows(2)
+        .filter(|w| (w[0] - w[1]).abs() > SLOP)
+        .count();
+    assert!(steps > 2, "slides: {lefts:?}");
 }
 
 #[test]
 fn the_checker_catches_a_pane_that_overshoots() {
-    let chip = |x: f32| Bounds::new(point(px(x), px(40.)), gpui::size(px(90.), px(24.)));
-    let frame = |n: usize, x: f32| Frame {
-        n,
-        rows: Vec::new(),
-        lit: Vec::new(),
-        views: Vec::new(),
-        sidebar: None,
-        strip: Vec::new(),
-        panes: vec![("b".into(), chip(x))],
-        blocks: Vec::new(),
-        material: Material::default(),
-        scale: 2.0,
+    let check_xs = |name, xs: &[f32]| {
+        let frames = xs.iter().enumerate().map(|(n, &x)| Frame {
+            n,
+            panes: vec![("b".into(), rect(x, 40., 90., 24.))],
+            ..Default::default()
+        });
+        steady_panes(&synth_film(name, frames.collect(), None, &[]))
     };
-    let film = |name, xs: &[f32]| Film {
-        name,
-        frames: xs.iter().enumerate().map(|(n, x)| frame(n, *x)).collect(),
-        timing: None,
-        fresh: HashSet::new(),
-    };
-    assert!(steady_panes(&film("settles", &[110.0, 60.0, 30.0, 20.0, 20.0])).is_empty());
-    let bounced = steady_panes(&film("bounces", &[110.0, 40.0, 14.0, 22.0, 20.0]));
-    assert!(
-        !bounced.is_empty(),
-        "an overshoot past the resting place is caught"
-    );
+    assert!(check_xs("settles", &[110.0, 60.0, 30.0, 20.0, 20.0]).is_empty());
+    let bounced = check_xs("bounces", &[110.0, 40.0, 14.0, 22.0, 20.0]);
+    assert!(!bounced.is_empty(), "overshoot caught");
 }
 
 #[test]
 fn the_checker_catches_glass_painted_as_a_stand_in_or_cut_as_a_hole() {
-    let panel = Bounds::new(point(px(10.), px(10.)), gpui::size(px(200.), px(300.)));
-    let glass = |alpha: f32, cutouts: Vec<f32>| Glass {
-        id: 7,
-        alpha,
-        bounds: panel,
-        cutouts,
+    let panel = rect(10., 10., 200., 300.);
+    let m0 = Material::default;
+    let mg = |alpha, cutouts| {
+        let g = Glass {
+            id: 7,
+            alpha,
+            bounds: panel,
+            cutouts,
+        };
+        Material {
+            glass: vec![g],
+            ..m0()
+        }
     };
-    let native = |alpha: f32| Material {
-        glass: vec![glass(alpha, vec![alpha; 4])],
-        ..Material::default()
+    let nat = |a| mg(a, vec![a; 4]);
+    let run = |name, mats: Vec<Material>| {
+        let frames = mats.into_iter().enumerate().map(|(n, material)| Frame {
+            n,
+            material,
+            ..Default::default()
+        });
+        native_glass(&synth_film(name, frames.collect(), None, &[]))
     };
-    let film = |name, materials: Vec<Material>| Film {
-        name,
-        frames: materials
-            .into_iter()
-            .enumerate()
-            .map(|(n, material)| Frame {
-                n,
-                rows: Vec::new(),
-                lit: Vec::new(),
-                views: Vec::new(),
-                sidebar: None,
-                strip: Vec::new(),
-                panes: Vec::new(),
-                blocks: Vec::new(),
-                material,
-                scale: 2.0,
-            })
-            .collect(),
-        timing: None,
-        fresh: HashSet::new(),
+    assert!(run("fades", vec![m0(), nat(0.2), nat(0.6), nat(1.0)]).is_empty());
+    let fill = Material {
+        painted: vec![panel],
+        ..m0()
     };
-    let fades = native_glass(&film(
-        "fades",
-        vec![Material::default(), native(0.2), native(0.6), native(1.0)],
-    ));
-    assert!(fades.is_empty(), "{fades:?}");
-    let filled = native_glass(&film(
-        "fill then swap",
-        vec![
-            Material::default(),
-            Material {
-                painted: vec![panel],
-                ..Material::default()
-            },
-            native(1.0),
-        ],
-    ));
-    assert!(
-        filled
-            .iter()
-            .any(|v| v.frame == 1 && v.what.contains("a fill")),
-        "{filled:?}"
-    );
-    let frosted = native_glass(&film(
+    let filled = run("fill then swap", vec![m0(), fill, nat(1.0)]);
+    let hit = filled
+        .iter()
+        .any(|v| v.frame == 1 && v.what.contains("a fill"));
+    assert!(hit, "{filled:?}");
+    let frosted = run(
         "frost then swap",
-        vec![
-            Material {
-                paths: 3,
-                ..Material::default()
-            },
-            native(1.0),
-        ],
-    ));
-    assert!(
-        frosted.iter().any(|v| v.what.contains("frost")),
-        "{frosted:?}"
+        vec![Material { paths: 3, ..m0() }, nat(1.0)],
     );
-    let holes = native_glass(&film(
-        "holes",
-        vec![
-            Material {
-                glass: vec![glass(0.5, Vec::new())],
-                ..Material::default()
-            },
-            Material {
-                loose_cutouts: 2,
-                ..Material::default()
-            },
-            Material {
-                glass: vec![glass(0.5, vec![1.0])],
-                ..Material::default()
-            },
-        ],
-    ));
-    assert_eq!(
-        holes.iter().map(|v| v.frame).collect::<Vec<_>>(),
-        vec![0, 1, 2],
-        "{holes:?}"
-    );
+    let hit = frosted.iter().any(|v| v.what.contains("frost"));
+    assert!(hit, "{frosted:?}");
+    let loose = Material {
+        loose_cutouts: 2,
+        ..m0()
+    };
+    let holes = run("holes", vec![mg(0.5, vec![]), loose, mg(0.5, vec![1.0])]);
+    let frames: Vec<_> = holes.iter().map(|v| v.frame).collect();
+    assert_eq!(frames, vec![0, 1, 2], "{holes:?}");
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -2743,36 +1983,26 @@ pub struct FoldCost {
     pub draw: Duration,
 }
 
-pub fn fold_cost(cx: &mut TestAppContext, name: &str) -> FoldCost {
-    let case = case(name);
-    let stage = (case.stage)(cx);
-    paint_log::record(true);
-    motion_clock::step_by_hand();
-    for _ in 0..SETTLE_FRAMES {
-        step(cx);
-        capture(&stage, cx, 0);
-    }
-    (case.act)(&stage, cx);
+pub fn fold_cost(cx: &mut Cx, name: &str) -> FoldCost {
+    let c = case(name);
+    let stage = c.stage.build(cx);
+    begin_recording(&stage, cx);
+    c.act.run(&stage, cx);
     let mut cost = FoldCost::default();
-    for _ in 0..case.frames {
+    for _ in 0..c.frames {
         step(cx);
         let built = crate::sidebar::tab_row::rows_built();
         paint_log::take();
-        let draw = cx
-            .update_window(stage.browser.handle.into(), |_, window, cx| {
-                window.simulate_next_frame(cx);
-                let at = std::time::Instant::now();
-                window.draw(cx).clear(cx);
-                at.elapsed()
-            })
-            .expect("the window is open");
+        let draw = with_win(&stage.browser, cx, |w, cx| {
+            w.simulate_next_frame(cx);
+            let at = std::time::Instant::now();
+            w.draw(cx).clear(cx);
+            at.elapsed()
+        });
         cx.run_until_parked();
         let painted = paint_log::take().len();
         let built = crate::sidebar::tab_row::rows_built() - built;
-        eprintln!(
-            "FOLDCOST\t{name}\tbuilt {built}\tpainted {painted}\tdraw {:?}",
-            draw
-        );
+        eprintln!("FOLDCOST\t{name}\tbuilt {built}\tpainted {painted}\tdraw {draw:?}");
         cost.frames += 1;
         cost.built += built;
         cost.painted += painted;
@@ -2796,118 +2026,59 @@ fn a_fold_keeping_the_active_tab_is_counted_under_the_consent_it_started_with(
 ) {
     let dir = std::env::temp_dir().join(format!("ardia-ui-fold-counts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
-    std::fs::write(
-        dir.join("telemetry.json"),
-        serde_json::json!({"version": 2, "sharing": true, "installId": "11111111-2222-4333-8444-555555555556", "decidedAt": 1, "askDoneAt": 1, "epoch": "fold-counts-on"}).to_string(),
-    )
-    .expect("doc");
+    let doc = serde_json::json!({"version": 2, "sharing": true, "installId": "11111111-2222-4333-8444-555555555556", "decidedAt": 1, "askDoneAt": 1, "epoch": "fold-counts-on"});
+    std::fs::write(dir.join("telemetry.json"), doc.to_string()).expect("doc");
     let _telemetry = ardia_telemetry::scope::isolated();
-    let _ = ardia_telemetry::client::start(ardia_telemetry::Config {
+    let info = ardia_telemetry::AppInfo {
+        isolated: true,
+        ..Default::default()
+    };
+    let cfg = ardia_telemetry::Config {
         data_dir: dir.clone(),
-        info: ardia_telemetry::AppInfo {
-            isolated: true,
-            ..ardia_telemetry::AppInfo::default()
-        },
+        info,
         url: None,
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
-        io_dir: None,
-    });
+    };
+    let _ = ardia_telemetry::client::start(cfg);
     let on = ardia_telemetry::consent_now();
-    assert!(on.is_some(), "sharing is on for this test");
+    assert!(on.is_some(), "sharing is on");
     let film = film_of(cx, "fold a group holding the active tab at the top");
     assert_clean(&film);
     let fields = ardia_telemetry::counts::take(on.as_ref());
     ardia_telemetry::client::stop();
     let _ = std::fs::remove_dir_all(&dir);
     let field = |name: &str| fields.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
-    assert!(
-        field("sidebar_folds") >= 1,
-        "the fold was counted: {fields:?}"
-    );
-    assert!(
-        field("sidebar_folds_kept") >= 1,
-        "the fold kept the active tab showing: {fields:?}"
-    );
+    assert!(field("sidebar_folds") >= 1, "fold counted: {fields:?}");
+    assert!(field("sidebar_folds_kept") >= 1, "kept counted: {fields:?}");
 }
-
-const PACED_FOLDS: &[&str] = &[
-    "fold a group",
-    "unfold a group",
-    "fold a group holding the active tab at the top",
-    "fold a group holding the active tab in the middle",
-    "fold a group holding the active tab at the bottom",
-    "fold a group with the active tab outside",
-    "unfold a group holding the active tab at the top",
-    "unfold a group holding the active tab in the middle",
-    "unfold a group holding the active tab at the bottom",
-    "unfold a group with the active tab outside",
-];
 
 #[gpui::test]
 fn folds_keep_drawing_when_only_their_own_frame_requests_drive_them(cx: &mut TestAppContext) {
     let mut found = Vec::new();
-    for name in PACED_FOLDS {
-        let film = paced_film_of(cx, name);
-        found.extend(verdict(&film).into_iter().map(|v| v.to_string()));
+    for c in CASES {
+        if c.lead.is_none() && (c.name.starts_with("fold ") || c.name.starts_with("unfold ")) {
+            found.extend(verdict(&paced_film_of(cx, c.name)));
+        }
     }
-    assert!(
-        found.is_empty(),
-        "{} paced violation(s):\n{}",
-        found.len(),
-        found.join("\n")
-    );
+    let (len, text) = (found.len(), join_violations(&found));
+    assert!(found.is_empty(), "{len} paced violation(s):\n{text}");
 }
 
 #[test]
 fn the_checker_catches_a_row_that_holds_for_a_frame_then_jumps() {
-    let row = |top: f32| Painted {
-        mark: Mark::Row,
-        key: "r".into(),
-        text: "Row".into(),
-        icon: false,
-        active: false,
-        stand_in: false,
-        bounds: Bounds::new(point(px(9.), px(top)), gpui::size(px(172.), px(34.))),
-        clip: Bounds::new(point(px(0.), px(0.)), gpui::size(px(190.), px(900.))),
+    let check_tops = |name, tops: &[f32]| {
+        let clip = rect(0., 0., 190., 900.);
+        let frames = tops.iter().enumerate().map(|(n, &top)| {
+            let row = synth_row("r", rect(9., top, 172., 34.), clip);
+            row_frame(n, None, vec![row])
+        });
+        steady_motion(&synth_film(name, frames.collect(), Some(GROUP_FOLD), &[]))
     };
-    let frame = |n: usize, top: f32| Frame {
-        n,
-        rows: vec![row(top)],
-        lit: Vec::new(),
-        views: Vec::new(),
-        sidebar: None,
-        strip: Vec::new(),
-        panes: Vec::new(),
-        blocks: Vec::new(),
-        material: Material::default(),
-        scale: 2.0,
-    };
-    let film = |name, tops: &[f32]| Film {
-        name,
-        frames: tops.iter().enumerate().map(|(n, t)| frame(n, *t)).collect(),
-        timing: Some(GROUP_FOLD),
-        fresh: HashSet::new(),
-    };
-    let eased = [
-        300.0,
-        300.0,
-        262.0,
-        240.0,
-        228.0,
-        231.0 - 7.0,
-        222.0,
-        221.0,
-        220.5,
-        220.5,
-    ];
-    assert!(steady_motion(&film("eases out", &eased)).is_empty());
-    let held = [
-        300.0, 300.0, 262.0, 240.0, 240.0, 226.0, 222.0, 221.0, 220.5, 220.5,
-    ];
-    assert!(
-        !steady_motion(&film("holds then jumps", &held)).is_empty(),
-        "a repeated frame in the middle of a fold followed by a jump is caught"
-    );
+    let eased = [300., 300., 262., 240., 228., 224., 222., 221., 220.5, 220.5];
+    assert!(check_tops("eases out", &eased).is_empty());
+    let held = [300., 300., 262., 240., 240., 226., 222., 221., 220.5, 220.5];
+    let hit = check_tops("holds then jumps", &held);
+    assert!(!hit.is_empty(), "stalled frame then jump caught");
 }

@@ -1,8 +1,13 @@
 package com.ardia.phone
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Rect
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
@@ -17,6 +22,8 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -31,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -39,14 +47,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
@@ -154,7 +166,7 @@ private fun Header(session: PageSummarySession, onClose: () -> Unit) {
             if (session.title.isNotEmpty()) Text(session.title, style = ArdiaType.footnote, color = SystemPalette.secondaryLabel.current, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Box(
-            Modifier.size(44.dp).padding(top = Spacing.tight).clickable(onClick = onClose).semantics { contentDescription = "Close Summary" },
+            Modifier.size(48.dp).clickable(onClick = onClose).padding(top = Spacing.tight).semantics { contentDescription = "Close Summary" },
             contentAlignment = Alignment.Center,
         ) {
             Icon(ArdiaSymbols.xmark, null, Modifier.size(16.dp), tint = SystemPalette.secondaryLabel.current)
@@ -167,7 +179,10 @@ private fun Body(session: PageSummarySession) {
     val secondary = SystemPalette.secondaryLabel.current
     val label = SystemPalette.label.current
     when (val phase = session.phase) {
-        is PageSummarySession.Phase.Failed -> Text(phase.message, style = ArdiaType.body, color = secondary, modifier = Modifier.padding(top = Spacing.tight).semantics { liveRegion = LiveRegionMode.Polite })
+        is PageSummarySession.Phase.Failed -> Column(Modifier.padding(top = Spacing.tight), verticalArrangement = Arrangement.spacedBy(Spacing.small)) {
+            Text(phase.message, style = ArdiaType.body, color = secondary, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            SummaryActions(session, showRetry = true, showShare = false, label = label)
+        }
         else -> {
             if (session.text.isEmpty()) {
                 Row(
@@ -192,13 +207,125 @@ private fun Body(session: PageSummarySession) {
                     }
                 }
             }
-            val note = session.note
-            if (note != null && phase is PageSummarySession.Phase.Done) {
-                Row(Modifier.padding(top = Spacing.hairline).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }, horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
-                    Icon(ArdiaSymbols.sparkles, null, Modifier.size(16.dp).padding(top = 1.dp), tint = secondary)
-                    Text(note, style = ArdiaType.footnote, color = secondary)
+            if (phase is PageSummarySession.Phase.Interrupted) {
+                Column(Modifier.padding(top = Spacing.hairline), verticalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+                    Row(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }, horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+                        Icon(ArdiaSymbols.sparkles, null, Modifier.size(16.dp).padding(top = 1.dp), tint = secondary)
+                        Text(phase.message, style = ArdiaType.footnote, color = secondary)
+                    }
+                    SummaryActions(session, showRetry = true, showShare = session.text.isNotBlank(), label = label)
                 }
             }
+            if (phase is PageSummarySession.Phase.Done) {
+                val note = session.note
+                Column(Modifier.padding(top = Spacing.hairline), verticalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+                    if (note != null) {
+                        Row(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }, horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+                            Icon(ArdiaSymbols.sparkles, null, Modifier.size(16.dp).padding(top = 1.dp), tint = secondary)
+                            Text(note, style = ArdiaType.footnote, color = secondary)
+                        }
+                    }
+                    SummaryActions(session, showRetry = false, showShare = session.text.isNotBlank(), label = label)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SummaryActions(session: PageSummarySession, showRetry: Boolean, showShare: Boolean, label: Color) {
+    val context = LocalContext.current
+    val secondary = SystemPalette.secondaryLabel.current
+    val appContext = context.applicationContext
+    val shareAction = remember(session.id) { "${appContext.packageName}.SUMMARY_SHARED.${session.id}" }
+    val activeReceiver = remember(session.id) { mutableStateOf<BroadcastReceiver?>(null) }
+    DisposableEffect(session.id) {
+        onDispose {
+            activeReceiver.value?.let { runCatching { appContext.unregisterReceiver(it) } }
+            activeReceiver.value = null
+        }
+    }
+    if (!showRetry && !showShare && !session.canUseChatGPTOnPrivate) return
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.hairline)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(Spacing.tight),
+            verticalArrangement = Arrangement.spacedBy(Spacing.tight),
+        ) {
+            if (showRetry) {
+                Box(
+                    Modifier
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Palette.formAccent.current)
+                        .clickable(role = Role.Button) { session.retry() }
+                        .padding(horizontal = Spacing.page),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Try Again", style = ArdiaType.subheadline.semibold, color = Color.White)
+                }
+            }
+            if (showShare) {
+                Box(
+                    Modifier
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(SystemPalette.tertiaryFill.current)
+                        .clickable(role = Role.Button) {
+                            val body = session.shareText()
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, session.title)
+                                putExtra(Intent.EXTRA_TEXT, body)
+                            }
+                            activeReceiver.value?.let { runCatching { appContext.unregisterReceiver(it) } }
+                            val receiver = object : BroadcastReceiver() {
+                                override fun onReceive(ctx: Context?, received: Intent?) {
+                                    runCatching { appContext.unregisterReceiver(this) }
+                                    if (activeReceiver.value === this) activeReceiver.value = null
+                                    PhonePages.report(session.pageId, "page.summaryShared", "isPrivate" to session.isPrivate)
+                                }
+                            }
+                            activeReceiver.value = receiver
+                            ContextCompat.registerReceiver(appContext, receiver, IntentFilter(shareAction), ContextCompat.RECEIVER_NOT_EXPORTED)
+                            val callback = PendingIntent.getBroadcast(
+                                appContext,
+                                session.id.hashCode(),
+                                Intent(shareAction).setPackage(appContext.packageName),
+                                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                            )
+                            val chooser = Intent.createChooser(intent, null, callback.intentSender).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { context.startActivity(chooser) }.onFailure {
+                                runCatching { appContext.unregisterReceiver(receiver) }
+                                if (activeReceiver.value === receiver) activeReceiver.value = null
+                            }
+                        }
+                        .padding(horizontal = Spacing.page),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Share", style = ArdiaType.subheadline.semibold, color = label)
+                }
+            }
+            if (session.canUseChatGPTOnPrivate) {
+                Box(
+                    Modifier
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(SystemPalette.tertiaryFill.current)
+                        .clickable(role = Role.Button) { session.useChatGPTOnPrivate() }
+                        .padding(horizontal = Spacing.page),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Summarize with ChatGPT", style = ArdiaType.subheadline.semibold, color = label)
+                }
+            }
+        }
+        if (session.canUseChatGPTOnPrivate) {
+            Text(
+                "Tapping Summarize with ChatGPT sends this page’s extracted text to OpenAI.",
+                style = ArdiaType.footnote,
+                color = secondary,
+            )
         }
     }
 }

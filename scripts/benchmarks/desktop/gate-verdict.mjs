@@ -21,7 +21,7 @@
 // than its limit (QUICK_GATE_ROWS: the larger of a share of the control's median and an absolute floor).
 // The GPUI app runs no JavaScript, so against it "launch → JS running" is reported as n/a and not judged.
 // Exit 0: every gate row passes; 1: a row fails; 2: a round is invalid; 64: usage.
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -293,4 +293,4 @@ function main() {
   process.exit(v.problems.length ? 2 : v.fails.length ? 1 : 0);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main();
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) main();

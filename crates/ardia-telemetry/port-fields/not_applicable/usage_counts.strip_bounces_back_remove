@@ -1,1 +1,0 @@
-A selection Chromium made because a tab was removed. GPUI never follows Chromium's pick after the tab it left was closed: Ardia's own after-closing rule decides (crates/ardia-app/src/events_pump.rs on_tab_activated, as the old liveTabs.ts:110-113 activePickedOnClose), so such a selection is never applied and can't bounce.

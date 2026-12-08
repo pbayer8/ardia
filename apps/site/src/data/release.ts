@@ -10,6 +10,10 @@ export const DISCORD = "https://discord.gg/TdhuXrbcA6";
 export const RELEASES = `${REPO}/releases/latest`;
 export const DMG = `${REPO}/releases/download/v${VERSION}/Ardia-${VERSION}.dmg`;
 export const NIGHTLY = "/nightly";
+export const NIGHTLY_INTEL = "/nightly-intel";
+const intelRelease = release as { intel?: string };
+export const INTEL_VERSION = intelRelease.intel ?? null;
+export const INTEL_DMG = INTEL_VERSION ? `${REPO}/releases/download/v${INTEL_VERSION}/Ardia-${INTEL_VERSION}-x86_64.dmg` : null;
 const DOWNLOADS = "https://github.com/ardia-browser/ardia/releases/download";
 export const WINDOWS_SETUP = {
   x64: `${DOWNLOADS}/windows-alpha/Ardia-Setup-x64.exe`,

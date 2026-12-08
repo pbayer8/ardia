@@ -1,48 +1,62 @@
 import { defineConfig } from "astro/config";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { constants, gzipSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { constants, gunzipSync, gzipSync } from "node:zlib";
 
-function demo() {
-  const demoDir = fileURLToPath(new URL("../../packages/demo/", import.meta.url));
-  const demoVite = () => import(pathToFileURL(createRequire(join(demoDir, "package.json")).resolve("vite")).href);
-  const demoConfig = (demoBase) => ({ configFile: join(demoDir, "vite.config.ts"), root: demoDir, base: demoBase, clearScreen: false });
-  let demoBase = "/demo/";
-  let demoServer;
+function demoWasmProxy() {
+  const releaseBase = "https://github.com/ardia-browser/ardia/releases/download/web-demo-v1/";
+  const demoDir = fileURLToPath(new URL("./public/demo/", import.meta.url));
+  const indexHtml = readFileSync(join(demoDir, "index.html"), "utf8");
+  const wasmName = indexHtml.match(/WASM_PATH\s*=\s*"\.\/(ardia_web_demo_bg\.[0-9a-f]{8}\.wasm)"/)?.[1];
+  const expectedIntegrity = indexHtml.match(/WASM_INTEGRITY\s*=\s*"(sha256-[A-Za-z0-9+/=]+)"/)?.[1];
+  let cachedGz = null;
+  let cachedRaw = null;
+  const attach = (middlewares) => {
+    if (!wasmName || !expectedIntegrity) return;
+    middlewares.use(async (req, res, next) => {
+      const path = (req.url ?? "").split("?")[0];
+      if (path !== `/demo/${wasmName}`) return next();
+      if (existsSync(join(demoDir, wasmName))) return next();
+      try {
+        if (!cachedGz || !cachedRaw) {
+          const upstream = await fetch(`${releaseBase}${wasmName}.gz`);
+          if (!upstream.ok) {
+            res.statusCode = upstream.status;
+            res.end();
+            return;
+          }
+          const gz = Buffer.from(await upstream.arrayBuffer());
+          const raw = gunzipSync(gz);
+          const actual = `sha256-${createHash("sha256").update(raw).digest("base64")}`;
+          if (actual !== expectedIntegrity) {
+            res.statusCode = 502;
+            res.end("demo wasm integrity mismatch");
+            return;
+          }
+          cachedGz = gz;
+          cachedRaw = raw;
+        }
+        const acceptsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
+        res.setHeader("Content-Type", "application/wasm");
+        res.setHeader("Vary", "Accept-Encoding");
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        if (acceptsGzip) {
+          res.setHeader("Content-Encoding", "gzip");
+          res.end(cachedGz);
+        } else {
+          res.end(cachedRaw);
+        }
+      } catch (err) {
+        res.statusCode = 502;
+        res.end(String(err));
+      }
+    });
+  };
   return {
-    name: "ardia:demo",
-    hooks: {
-      "astro:config:done": ({ config }) => {
-        demoBase = `${config.base.replace(/\/?$/, "/")}demo/`;
-      },
-      "astro:server:setup": async ({ server, logger }) => {
-        const { createServer } = await demoVite();
-        demoServer = await createServer({
-          ...demoConfig(demoBase),
-          logLevel: "warn",
-          server: { middlewareMode: true, hmr: { server: server.httpServer, path: "__demo_hmr" } },
-        });
-        const bare = demoBase.slice(0, -1);
-        server.middlewares.use((req, res, next) => {
-          const path = req.url?.split("?")[0];
-          if (path === bare || path?.startsWith(demoBase)) demoServer.middlewares(req, res, next);
-          else next();
-        });
-        logger.info(`demo served from ${demoBase}`);
-      },
-      "astro:server:done": async () => {
-        await demoServer?.close();
-        demoServer = undefined;
-      },
-      "astro:build:done": async ({ dir, logger }) => {
-        const { build } = await demoVite();
-        const outDir = fileURLToPath(new URL("demo/", dir));
-        await build({ ...demoConfig(demoBase), logLevel: "warn", build: { outDir, emptyOutDir: true } });
-        logger.info(`built the demo into ${outDir}`);
-      },
-    },
+    name: "ardia:demo-wasm-proxy",
+    configureServer: (server) => attach(server.middlewares),
   };
 }
 
@@ -78,5 +92,6 @@ export default defineConfig({
   build: { inlineStylesheets: "auto", assets: "_assets" },
   image: { responsiveStyles: false, domains: ["avatars.githubusercontent.com"] },
   devToolbar: { enabled: false },
-  integrations: [demo(), dist()],
+  vite: { plugins: [demoWasmProxy()] },
+  integrations: [dist()],
 });

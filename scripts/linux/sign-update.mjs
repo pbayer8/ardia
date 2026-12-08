@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, existsSync, realpathSync } from "node:fs";
 import { lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const USAGE = `usage: node scripts/linux/sign-update.mjs --dir DIR --version V (--key PEM | --unsigned) [--public-key PEM]
 
@@ -149,4 +149,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await main();
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await main();

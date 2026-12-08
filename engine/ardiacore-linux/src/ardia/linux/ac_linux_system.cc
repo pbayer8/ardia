@@ -63,6 +63,7 @@ desktop::Install CurrentInstall() {
   install.application_directories = environment.application_directories;
   install.autostart_directory = environment.autostart_directory.value_or(std::string());
   install.search_path = environment.search_path;
+  install.current_desktop = environment.current_desktop;
   base::FilePath executable;
   if (base::PathService::Get(base::FILE_EXE, &executable) && executable.IsAbsolute()) {
     install.executable = executable.value();

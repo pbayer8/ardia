@@ -119,6 +119,8 @@ type PagesNative = {
   clearWebsiteDataSince?(kinds: WebsiteDataKind[], since: number): Promise<void>;
   setInspectable(inspectable: boolean): Promise<void>;
   pictureInPictureSupported?(): boolean;
+  pictureInPictureShown?(automatic: boolean): Promise<boolean>;
+  confirmsWebsiteDataDeletion?(): boolean;
   mediaCommand?(pageId: string, command: PageMediaCommand, seconds: number | null): Promise<boolean>;
   setMediaSettings?(settings: PageMediaSettings): Promise<void>;
 };
@@ -247,6 +249,13 @@ export const pages = {
     return since != null && bounded ? bounded(kinds, since) : native().clearWebsiteData(kinds);
   },
   clearsWebsiteDataSince: (): boolean => typeof native().clearWebsiteDataSince === "function",
+  confirmsWebsiteDataDeletion: (): boolean => {
+    try {
+      return native().confirmsWebsiteDataDeletion?.() ?? true;
+    } catch {
+      return false;
+    }
+  },
   setInspectable: (inspectable: boolean) => native().setInspectable(inspectable),
   reportsMedia: (): boolean => {
     try {
@@ -254,6 +263,10 @@ export const pages = {
     } catch {
       return false;
     }
+  },
+  pictureInPictureShown: async (automatic: boolean): Promise<boolean | null> => {
+    const ask = native().pictureInPictureShown;
+    return ask ? (await ask(automatic)) === true : null;
   },
   pictureInPictureSupported: (): boolean => {
     try {

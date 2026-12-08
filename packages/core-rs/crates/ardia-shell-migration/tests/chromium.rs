@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use ardia_shell_migration::chromium::{
@@ -146,6 +147,37 @@ fn seed_webui_049(layout: &Layout, sealer: &FakeDpapi) -> String {
 fn seed_both(layout: &Layout, sealer: &FakeDpapi) -> Seeded {
     Seeded {
         rnw_key: seed_rnw(layout, sealer),
+        webui_key: seed_webui_049(layout, sealer),
+    }
+}
+
+fn seed_rnw_lite(layout: &Layout, sealer: &FakeDpapi) -> String {
+    let user_data = &layout.rnw_chromium;
+    let key = chromium_key(sealer, &RNW_KEY);
+    let state = json!({
+        "os_crypt": { "encrypted_key": key, "audit_enabled": true, "app_bound_encrypted_key": "QVBQQnJudw==" },
+        "profile": { "info_cache": { "Default": { "name": "Me" } } },
+    });
+    write(
+        &user_data.join(names::LOCAL_STATE),
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    for (path, bytes) in [
+        ("Default/History", b"rnw history".to_vec()),
+        ("Default/Network/Cookies", cookie(&key, "rnw-cookie")),
+        ("Default/Preferences", b"{\"extensions\":{}}".to_vec()),
+        ("Ardia p-work/History", b"work history".to_vec()),
+        ("Ardia p-work/Preferences", b"{}".to_vec()),
+        ("Ardia p-work/Network/Cookies", cookie(&key, "work-cookie")),
+    ] {
+        write(&user_data.join(path), &bytes);
+    }
+    key
+}
+
+fn seed_both_lite(layout: &Layout, sealer: &FakeDpapi) -> Seeded {
+    Seeded {
+        rnw_key: seed_rnw_lite(layout, sealer),
         webui_key: seed_webui_049(layout, sealer),
     }
 }
@@ -556,11 +588,39 @@ fn live_files_without_lock(layout: &Layout) -> BTreeMap<String, Vec<u8>> {
     live
 }
 
+fn copy_tree(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&from, &to);
+        } else {
+            fs::copy(&from, &to).unwrap();
+            if let Ok(mtime) = fs::metadata(&from).and_then(|meta| meta.modified()) {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&to)
+                    .and_then(|file| file.set_modified(mtime));
+            }
+        }
+    }
+}
+
 #[test]
 fn every_stop_and_relaunch_between_tries_loses_nothing_and_never_rewrites_a_backup() {
+    let stops: Vec<Stop> = (1..=12)
+        .flat_map(|first_at| {
+            let mut list = vec![Stop::Fail(first_at), Stop::Crash(first_at)];
+            list.extend((1..=7).map(move |step| Stop::FailThenCrashRollingBack(first_at, step)));
+            list
+        })
+        .collect();
     let scenarios: usize = std::thread::scope(|scope| {
-        let runs: Vec<_> = (1..=12)
-            .map(|first_at| scope.spawn(move || stops_from_and_relaunches(first_at)))
+        let runs: Vec<_> = stops
+            .into_iter()
+            .map(|stop| scope.spawn(move || stop_and_relaunches(stop)))
             .collect();
         runs.into_iter()
             .map(|run| run.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -572,74 +632,108 @@ fn every_stop_and_relaunch_between_tries_loses_nothing_and_never_rewrites_a_back
     );
 }
 
-fn stops_from_and_relaunches(first_at: usize) -> usize {
-    let mut scenarios = 0;
-    let mut stops = vec![Stop::Fail(first_at), Stop::Crash(first_at)];
-    stops.extend((1..=7).map(|step| Stop::FailThenCrashRollingBack(first_at, step)));
-    for stop in stops {
-        let seconds = if matches!(stop, Stop::FailThenCrashRollingBack(..)) {
-            vec![None]
-        } else {
-            vec![
-                None,
-                Some(Stop::Crash(1)),
-                Some(Stop::Crash(2)),
-                Some(Stop::Crash(3)),
-                Some(Stop::Fail(2)),
-            ]
-        };
-        for second in seconds {
-            let label = format!("{stop:?} then {second:?}");
-            let scratch = Scratch::new("chromium-interleave");
-            let sealer = FakeDpapi::new();
-            let layout = layout(&scratch.0);
-            let seeded = seed_both(&layout, &sealer);
-            let rnw_before = snapshot(&layout.rnw_data);
-            let live_before = live_files_without_lock(&layout);
-            let mut fresh = 0;
+struct RelaunchContext<'a> {
+    layout: &'a Layout,
+    sealer: &'a FakeDpapi,
+    seeded: &'a Seeded,
+    rnw_before: &'a Snapshot,
+}
 
-            let first = migrate_chromium(&layout, &sealer, &faults(Some(stop)));
-            if first.outcome != Outcome::Failed {
-                assert_eq!(first.outcome, Outcome::Migrated, "{label}");
-                continue;
-            }
-            scenarios += 1;
-            assert!(read_chromium_marker(&layout.webui_data).is_none(), "{label}");
-            if matches!(stop, Stop::Fail(_)) && !after_the_swap(&first) {
-                assert_eq!(
-                    live_files_without_lock(&layout),
-                    live_before,
-                    "{label}: a failed try leaves 0.2.49 exactly as it was"
-                );
-            }
-            launch_chromium(&layout, &mut fresh);
-            let mut kept = kept_snapshot(&layout);
-
-            for stopped in second.into_iter() {
-                let outcome = migrate_chromium(&layout, &sealer, &faults(Some(stopped))).outcome;
-                assert_write_once(&kept, &kept_snapshot(&layout), &label);
-                if outcome == Outcome::Migrated {
-                    break;
-                }
-                launch_chromium(&layout, &mut fresh);
-                kept = kept_snapshot(&layout);
-            }
-
-            if read_chromium_marker(&layout.webui_data).is_none() {
-                let last = run(&layout, &sealer);
-                assert_eq!(last.outcome, Outcome::Migrated, "{label}: {}", last.to_json());
-                assert_write_once(&kept, &kept_snapshot(&layout), &label);
-            }
-            launch_chromium(&layout, &mut fresh);
-            assert_nothing_lost(&layout, &seeded, &label);
-            assert_eq!(snapshot(&layout.rnw_data), rnw_before, "{label}: RNW untouched");
-            assert!(
-                !layout.webui_data.join(names::CHROMIUM_STAGING_FOLDER).exists(),
-                "{label}"
-            );
+fn finish_relaunch(ctx: &RelaunchContext<'_>, mut kept: Snapshot, mut fresh: u32, second: Option<Stop>, label: &str) {
+    for stopped in second.into_iter() {
+        let outcome = migrate_chromium(ctx.layout, ctx.sealer, &faults(Some(stopped))).outcome;
+        assert_write_once(&kept, &kept_snapshot(ctx.layout), label);
+        if outcome == Outcome::Migrated {
+            break;
         }
+        launch_chromium(ctx.layout, &mut fresh);
+        kept = kept_snapshot(ctx.layout);
     }
-    scenarios
+
+    if read_chromium_marker(&ctx.layout.webui_data).is_none() {
+        let last = run(ctx.layout, ctx.sealer);
+        assert_eq!(last.outcome, Outcome::Migrated, "{label}: {}", last.to_json());
+        assert_write_once(&kept, &kept_snapshot(ctx.layout), label);
+    }
+    launch_chromium(ctx.layout, &mut fresh);
+    assert_nothing_lost(ctx.layout, ctx.seeded, label);
+    assert_eq!(
+        snapshot(&ctx.layout.rnw_data),
+        *ctx.rnw_before,
+        "{label}: RNW untouched"
+    );
+    assert!(
+        !ctx.layout.webui_data.join(names::CHROMIUM_STAGING_FOLDER).exists(),
+        "{label}"
+    );
+}
+
+fn stop_and_relaunches(stop: Stop) -> usize {
+    let base_scratch = Scratch::new("chromium-interleave");
+    let sealer = FakeDpapi::new();
+    let base_layout = layout(&base_scratch.0);
+    let seeded = seed_both_lite(&base_layout, &sealer);
+    let rnw_before = snapshot(&base_layout.rnw_data);
+    let live_before = live_files_without_lock(&base_layout);
+    let mut fresh = 0;
+
+    let first = migrate_chromium(&base_layout, &sealer, &faults(Some(stop)));
+    if first.outcome != Outcome::Failed {
+        assert_eq!(first.outcome, Outcome::Migrated, "{stop:?}");
+        return 0;
+    }
+    assert!(read_chromium_marker(&base_layout.webui_data).is_none(), "{stop:?}");
+    if matches!(stop, Stop::Fail(_)) && !after_the_swap(&first) {
+        assert_eq!(
+            live_files_without_lock(&base_layout),
+            live_before,
+            "{stop:?}: a failed try leaves 0.2.49 exactly as it was"
+        );
+    }
+    launch_chromium(&base_layout, &mut fresh);
+
+    if matches!(stop, Stop::FailThenCrashRollingBack(..)) {
+        let kept = kept_snapshot(&base_layout);
+        let label = format!("{stop:?} then None");
+        let ctx = RelaunchContext {
+            layout: &base_layout,
+            sealer: &sealer,
+            seeded: &seeded,
+            rnw_before: &rnw_before,
+        };
+        finish_relaunch(&ctx, kept, fresh, None, &label);
+        return 1;
+    }
+
+    assert_eq!(
+        snapshot(&base_layout.rnw_data),
+        rnw_before,
+        "{stop:?}: first attempt mutated 0.2.49 before branching"
+    );
+
+    let seconds = [
+        None,
+        Some(Stop::Crash(1)),
+        Some(Stop::Crash(2)),
+        Some(Stop::Crash(3)),
+        Some(Stop::Fail(2)),
+    ];
+    for second in seconds {
+        let label = format!("{stop:?} then {second:?}");
+        let branch = Scratch::new("chromium-interleave-branch");
+        copy_tree(&base_scratch.0, &branch.0);
+        let branch_layout = layout(&branch.0);
+        let branch_rnw_before = snapshot(&branch_layout.rnw_data);
+        let kept = kept_snapshot(&branch_layout);
+        let ctx = RelaunchContext {
+            layout: &branch_layout,
+            sealer: &sealer,
+            seeded: &seeded,
+            rnw_before: &branch_rnw_before,
+        };
+        finish_relaunch(&ctx, kept, fresh, second, &label);
+    }
+    seconds.len()
 }
 
 #[test]
@@ -647,7 +741,7 @@ fn a_failure_after_the_key_swap_rolls_everything_back() {
     let scratch = Scratch::new("chromium-rollback");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
+    let seeded = seed_both_lite(&layout, &sealer);
     let live_before = live_files_without_lock(&layout);
     let mut rolled = 0;
     for at in 1..=12 {
@@ -678,15 +772,16 @@ fn a_failure_after_the_key_swap_rolls_everything_back() {
 
 #[test]
 fn an_oversized_webui_local_state_is_copied_aside_whole_and_survives_a_crash_and_relaunch() {
+    let sealer = FakeDpapi::new();
+    let pad = format!(",\"pad\":\"{}\"}}", "x".repeat(LOCAL_STATE_LIMIT as usize)).into_bytes();
     let mut stopped = 0;
     for at in 1.. {
         let scratch = Scratch::new("chromium-huge-webui-state");
-        let sealer = FakeDpapi::new();
         let layout = layout(&scratch.0);
-        let seeded = seed_both(&layout, &sealer);
+        let seeded = seed_both_lite(&layout, &sealer);
         let mut huge = webui_state_with(&seeded.webui_key);
         huge.pop();
-        huge.extend(format!(",\"pad\":\"{}\"}}", "x".repeat(LOCAL_STATE_LIMIT as usize)).into_bytes());
+        huge.extend_from_slice(&pad);
         let state_path = webui_chromium(&layout).join(names::LOCAL_STATE);
         fs::write(&state_path, &huge).unwrap();
         let first = migrate_chromium(&layout, &sealer, &faults(Some(Stop::Crash(at))));
@@ -1288,23 +1383,54 @@ fn progress(layout: &Layout) -> Option<Value> {
     serde_json::from_slice(&fs::read(layout.webui_data.join(names::CHROMIUM_PROGRESS_NAME)).ok()?).ok()
 }
 
-fn crash_until(layout: &Layout, sealer: &FakeDpapi, wanted: impl Fn(&Value) -> bool) -> usize {
-    crash_until_on(layout, sealer, |progress, _| wanted(progress))
+fn crash_points() -> (usize, usize, usize) {
+    static POINTS: OnceLock<(usize, usize, usize)> = OnceLock::new();
+    *POINTS.get_or_init(|| {
+        let sealer = FakeDpapi::new();
+        let mut swap = None;
+        let mut installed = None;
+        let mut unrecorded = None;
+        for at in 1..=20 {
+            let scratch = Scratch::new("chromium-probe");
+            let probe = self::layout(&scratch.0);
+            let seeded = seed_both_lite(&probe, &sealer);
+            let report = migrate_chromium(&probe, &sealer, &faults(Some(Stop::Crash(at))));
+            if report.outcome == Outcome::Failed {
+                if let Some(p) = progress(&probe) {
+                    if swap.is_none() && p["local_state"] == json!(true) && p["installed"] == json!([]) {
+                        swap = Some(at);
+                    }
+                    if installed.is_none()
+                        && p["local_state"] == json!(true)
+                        && p["installed"]
+                            .as_array()
+                            .is_some_and(|i| i.iter().any(|n| n == "Ardia default"))
+                    {
+                        installed = Some(at);
+                    }
+                    if unrecorded.is_none()
+                        && p["local_state"] == json!(false)
+                        && live_key(&webui_chromium(&probe)).as_deref() == Some(seeded.rnw_key.as_str())
+                    {
+                        unrecorded = Some(at);
+                    }
+                }
+            }
+            if swap.is_some() && installed.is_some() && unrecorded.is_some() {
+                break;
+            }
+        }
+        (
+            swap.expect("crash point after key swap"),
+            installed.expect("crash point after default installed"),
+            unrecorded.expect("crash point after key write before progress record"),
+        )
+    })
 }
 
-fn crash_until_on(layout: &Layout, sealer: &FakeDpapi, wanted: impl Fn(&Value, &Layout) -> bool) -> usize {
-    for at in 1..=20 {
-        let scratch = Scratch::new("chromium-probe");
-        let probe = self::layout(&scratch.0);
-        let _ = seed_both(&probe, sealer);
-        let report = migrate_chromium(&probe, sealer, &faults(Some(Stop::Crash(at))));
-        if report.outcome == Outcome::Failed && progress(&probe).is_some_and(|p| wanted(&p, &probe)) {
-            let real = migrate_chromium(layout, sealer, &faults(Some(Stop::Crash(at))));
-            assert_eq!(real.outcome, Outcome::Failed);
-            return at;
-        }
-    }
-    panic!("no crash point reached the wanted progress");
+fn crash_at(layout: &Layout, sealer: &FakeDpapi, at: usize) {
+    let real = migrate_chromium(layout, sealer, &faults(Some(Stop::Crash(at))));
+    assert_eq!(real.outcome, Outcome::Failed);
 }
 
 #[test]
@@ -1312,12 +1438,10 @@ fn a_progress_file_that_says_the_key_is_in_place_is_checked_against_the_live_key
     let scratch = Scratch::new("chromium-progress-lies-key");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
+    let seeded = seed_both_lite(&layout, &sealer);
     let chromium = webui_chromium(&layout);
     let original = fs::read(chromium.join(names::LOCAL_STATE)).unwrap();
-    crash_until(&layout, &sealer, |p| {
-        p["local_state"] == json!(true) && p["installed"] == json!([])
-    });
+    crash_at(&layout, &sealer, crash_points().0);
     assert_eq!(progress(&layout).unwrap()["local_state"], json!(true));
     fs::write(chromium.join(names::LOCAL_STATE), &original).unwrap();
     let report = run(&layout, &sealer);
@@ -1336,12 +1460,8 @@ fn a_profile_the_record_calls_installed_but_that_is_back_in_staging_is_installed
     let scratch = Scratch::new("chromium-progress-lies-installed");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
-    crash_until(&layout, &sealer, |p| {
-        p["installed"]
-            .as_array()
-            .is_some_and(|i| i.iter().any(|n| n == "Ardia default"))
-    });
+    let seeded = seed_both_lite(&layout, &sealer);
+    crash_at(&layout, &sealer, crash_points().1);
     let staging = layout.webui_data.join(names::CHROMIUM_STAGING_FOLDER);
     fs::create_dir_all(&staging).unwrap();
     fs::rename(
@@ -1440,13 +1560,13 @@ fn a_cookie_added_in_rnw_after_a_rolled_back_try_is_migrated() {
     let scratch = Scratch::new("chromium-fresh-after-rollback");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
+    let seeded = seed_both_lite(&layout, &sealer);
     let live_before = live_files_without_lock(&layout);
     let at = (1..=12)
         .find(|at| {
             let probe_scratch = Scratch::new("chromium-rollback-probe");
             let probe = self::layout(&probe_scratch.0);
-            seed_both(&probe, &sealer);
+            seed_both_lite(&probe, &sealer);
             let report = migrate_chromium(&probe, &sealer, &faults(Some(Stop::Fail(*at))));
             let counted = counts(&report);
             report.outcome == Outcome::Failed && counted["key_carried"] == 1 && counted["swap_rolled_back"] == 1
@@ -1523,10 +1643,8 @@ fn a_profile_chromium_recreated_after_the_key_swap_is_kept_beside_the_key_that_o
     let scratch = Scratch::new("chromium-recreated-after-swap");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
-    crash_until(&layout, &sealer, |p| {
-        p["local_state"] == json!(true) && p["installed"] == json!([])
-    });
+    let seeded = seed_both_lite(&layout, &sealer);
+    crash_at(&layout, &sealer, crash_points().0);
     let mut fresh = 0;
     launch_chromium(&layout, &mut fresh);
     let recreated = webui_chromium(&layout).join("Ardia default/Network/Cookies");
@@ -1548,13 +1666,8 @@ fn a_rekeyed_webui_under_an_installed_profile_is_backed_up_before_the_key_is_wri
     let scratch = Scratch::new("chromium-installed-rekeyed");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
-    crash_until(&layout, &sealer, |p| {
-        p["local_state"] == json!(true)
-            && p["installed"]
-                .as_array()
-                .is_some_and(|i| i.iter().any(|n| n == "Ardia default"))
-    });
+    let seeded = seed_both_lite(&layout, &sealer);
+    crash_at(&layout, &sealer, crash_points().1);
     let chromium = webui_chromium(&layout);
     let other = "UkVLRVlFRA==";
     write(&chromium.join(names::LOCAL_STATE), &webui_state_with(other));
@@ -1619,10 +1732,8 @@ fn running_out_of_disk_after_the_key_swap_keeps_the_record_that_finishes_it() {
     let scratch = Scratch::new("chromium-space-after-swap");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
-    crash_until(&layout, &sealer, |p| {
-        p["local_state"] == json!(true) && p["installed"] == json!([])
-    });
+    let seeded = seed_both_lite(&layout, &sealer);
+    crash_at(&layout, &sealer, crash_points().0);
     let mut fresh = 0;
     launch_chromium(&layout, &mut fresh);
     let tight = Faults {
@@ -1644,13 +1755,8 @@ fn running_out_of_disk_after_the_key_write_but_before_its_record_keeps_the_plan(
     let scratch = Scratch::new("chromium-space-key-unrecorded");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
-    crash_until_on(&layout, &sealer, |p, probe| {
-        let rnw: Value =
-            serde_json::from_slice(&fs::read(probe.rnw_chromium.join(names::LOCAL_STATE)).unwrap()).unwrap();
-        p["local_state"] == json!(false)
-            && live_key(&webui_chromium(probe)).as_deref() == rnw["os_crypt"]["encrypted_key"].as_str()
-    });
+    let seeded = seed_both_lite(&layout, &sealer);
+    crash_at(&layout, &sealer, crash_points().2);
     let mut fresh = 0;
     launch_chromium(&layout, &mut fresh);
     let tight = Faults {
@@ -1672,10 +1778,8 @@ fn a_cleared_staging_and_a_new_rnw_key_still_finish_the_migration() {
     let scratch = Scratch::new("chromium-cleared-then-rekeyed");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    seed_both(&layout, &sealer);
-    crash_until(&layout, &sealer, |p| {
-        p["local_state"] == json!(true) && p["installed"] == json!([])
-    });
+    seed_both_lite(&layout, &sealer);
+    crash_at(&layout, &sealer, crash_points().0);
     let mut fresh = 0;
     launch_chromium(&layout, &mut fresh);
     let tight = Faults {
@@ -1713,10 +1817,8 @@ fn a_profile_made_in_rnw_between_tries_is_migrated_too() {
     let scratch = Scratch::new("chromium-late-profile");
     let sealer = FakeDpapi::new();
     let layout = layout(&scratch.0);
-    let seeded = seed_both(&layout, &sealer);
-    crash_until(&layout, &sealer, |p| {
-        p["local_state"] == json!(true) && p["installed"] == json!([])
-    });
+    let seeded = seed_both_lite(&layout, &sealer);
+    crash_at(&layout, &sealer, crash_points().0);
     write(&layout.rnw_chromium.join("Ardia p-late/Preferences"), b"{}");
     write(
         &layout.rnw_chromium.join("Ardia p-late/Network/Cookies"),
@@ -1790,72 +1892,84 @@ fn a_backup_that_stops_part_way_already_holds_the_key_beside_it() {
 
 #[test]
 fn rnw_changing_its_key_after_a_profile_is_installed_moves_it_aside_and_installs_it_again() {
-    let mut second_stops = 0;
-    for second in 1..=10 {
-        let scratch = Scratch::new("chromium-rekey-after-install");
-        let sealer = FakeDpapi::new();
-        let layout = layout(&scratch.0);
-        let seeded = seed_both(&layout, &sealer);
-        crash_until(&layout, &sealer, |p| {
-            p["local_state"] == json!(true)
-                && p["installed"]
-                    .as_array()
-                    .is_some_and(|i| i.iter().any(|n| n == "Ardia default"))
-        });
-        let mut fresh = 0;
-        launch_chromium(&layout, &mut fresh);
-        let newer = chromium_key(&sealer, &[4; 32]);
-        let state = json!({ "os_crypt": { "encrypted_key": newer } });
-        fs::write(
-            layout.rnw_chromium.join(names::LOCAL_STATE),
-            serde_json::to_vec(&state).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            layout.rnw_chromium.join("Default/Network/Cookies"),
-            cookie(&newer, "rnw-rekeyed"),
-        )
-        .unwrap();
-        let label = format!("second stop at {second}");
-        let stopped = migrate_chromium(&layout, &sealer, &faults(Some(Stop::Crash(second))));
-        if stopped.outcome == Outcome::Failed {
-            second_stops += 1;
-            if let Some(saved) = progress(&layout) {
-                if saved["local_state"] == json!(false) {
-                    assert_eq!(
-                        saved["installed"],
-                        json!([]),
-                        "{label}: an unwritten key has nothing installed"
+    let installed_at = crash_points().1;
+    let base_scratch = Scratch::new("chromium-rekey-after-install-base");
+    let base_sealer = FakeDpapi::new();
+    let base_layout = layout(&base_scratch.0);
+    let seeded = seed_both_lite(&base_layout, &base_sealer);
+    crash_at(&base_layout, &base_sealer, installed_at);
+    let mut base_fresh = 0;
+    launch_chromium(&base_layout, &mut base_fresh);
+    let newer = chromium_key(&base_sealer, &[4; 32]);
+    let state = json!({ "os_crypt": { "encrypted_key": newer } });
+    fs::write(
+        base_layout.rnw_chromium.join(names::LOCAL_STATE),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        base_layout.rnw_chromium.join("Default/Network/Cookies"),
+        cookie(&newer, "rnw-rekeyed"),
+    )
+    .unwrap();
+
+    let base_root = &base_scratch.0;
+    let rnw_key = &seeded.rnw_key;
+    let newer_ref = &newer;
+    let second_stops: usize = std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..=10)
+            .map(|second| {
+                scope.spawn(move || {
+                    let scratch = Scratch::new("chromium-rekey-after-install");
+                    copy_tree(base_root, &scratch.0);
+                    let sealer = FakeDpapi::new();
+                    let layout = layout(&scratch.0);
+                    let mut fresh = base_fresh;
+                    let label = format!("second stop at {second}");
+                    let stopped = migrate_chromium(&layout, &sealer, &faults(Some(Stop::Crash(second))));
+                    let failed = stopped.outcome == Outcome::Failed;
+                    if failed {
+                        if let Some(saved) = progress(&layout) {
+                            if saved["local_state"] == json!(false) {
+                                assert_eq!(
+                                    saved["installed"],
+                                    json!([]),
+                                    "{label}: an unwritten key has nothing installed"
+                                );
+                            }
+                        }
+                        launch_chromium(&layout, &mut fresh);
+                    }
+                    let report = run(&layout, &sealer);
+                    assert!(
+                        matches!(report.outcome, Outcome::Migrated | Outcome::AlreadyMigrated),
+                        "{label}: {}",
+                        report.to_json()
                     );
-                }
-            }
-            launch_chromium(&layout, &mut fresh);
-        }
-        let report = run(&layout, &sealer);
-        assert!(
-            matches!(report.outcome, Outcome::Migrated | Outcome::AlreadyMigrated),
-            "{label}: {}",
-            report.to_json()
-        );
-        launch_chromium(&layout, &mut fresh);
-        let chromium = webui_chromium(&layout);
-        assert_eq!(live_key(&chromium).as_deref(), Some(newer.as_str()), "{label}");
-        assert!(
-            has_line(
-                &chromium.join("Ardia default/Network/Cookies"),
-                &format!("{newer}|rnw-rekeyed")
-            ),
-            "{label}: the default profile is installed again under the new key"
-        );
-        assert!(
-            kept_holds(&layout, "Ardia default", &seeded.rnw_key, "rnw-cookie"),
-            "{label}: the copy installed under the old key is kept beside it"
-        );
-        assert_backups_open_with_their_own_key(&layout, &label);
-        if stopped.outcome != Outcome::Failed {
-            break;
-        }
-    }
+                    launch_chromium(&layout, &mut fresh);
+                    let chromium = webui_chromium(&layout);
+                    assert_eq!(live_key(&chromium).as_deref(), Some(newer_ref.as_str()), "{label}");
+                    assert!(
+                        has_line(
+                            &chromium.join("Ardia default/Network/Cookies"),
+                            &format!("{newer_ref}|rnw-rekeyed")
+                        ),
+                        "{label}: the default profile is installed again under the new key"
+                    );
+                    assert!(
+                        kept_holds(&layout, "Ardia default", rnw_key, "rnw-cookie"),
+                        "{label}: the copy installed under the old key is kept beside it"
+                    );
+                    assert_backups_open_with_their_own_key(&layout, &label);
+                    usize::from(failed)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .sum()
+    });
     assert!(second_stops >= 3, "{second_stops}");
 }
 

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "base/process/process.h"
 #include "base/win/windows_types.h"
@@ -63,12 +64,13 @@ extern void (*g_ardia_win_add_main_parts)(ChromeBrowserMainParts* main_parts);
 
 extern HWND (*g_ardia_win_prompt_window)();
 
-extern bool (*g_ardia_win_external_protocol_dialog)(
+extern bool (*g_ardia_external_protocol_dialog)(
     const GURL& url,
     content::WebContents* web_contents,
     bool has_user_gesture,
     const std::optional<url::Origin>& initiating_origin,
-    content::WeakDocumentPtr initiator_document);
+    content::WeakDocumentPtr initiator_document,
+    const std::u16string& program_name);
 
 extern bool (*g_ardia_win_open_as_offer)(
     BrowserWindowInterface* browser,

@@ -41,7 +41,6 @@ fn sharing_on(tag: &str) -> Sharing {
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
-        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some(), "sharing is on for this test");
@@ -699,4 +698,74 @@ fn little_ardia_toast_reflow_slides_upper_toast_down_on_stepped_clock(cx: &mut T
         (settled_y - lower_before).abs() < gpui::px(0.5),
         "surviving upper toast should settle at bottom slot ({lower_before:?}), got {settled_y:?}"
     );
+}
+
+#[gpui::test]
+fn little_ardia_hands_desktop_undo_and_redo_to_the_app(cx: &mut TestAppContext) {
+    use crate::window::command_home::{CommandHome, home_of};
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, false);
+    let window = handle
+        .read_with(cx, |view, _| view.window_id().clone())
+        .expect("open");
+    for id in ["std:undo:", "std:redo:"] {
+        let runs_in_the_app = home_of(id) == Some(CommandHome::App);
+        assert_eq!(crate::little_ardia::handles_command(id), runs_in_the_app);
+        host.take_calls();
+        let action = crate::keybindings::RunCommand::new(id.to_owned());
+        handle
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(action), cx)
+            })
+            .expect("open");
+        cx.run_until_parked();
+        let forwarded = host.take_calls().into_iter().any(|call| {
+            matches!(
+                &call,
+                crate::mock::HostCall::AppCommand { window: sent, command }
+                    if sent == &window && command == id
+            )
+        });
+        assert_eq!(forwarded, runs_in_the_app, "{id}");
+    }
+}
+
+#[gpui::test]
+fn little_ardia_runs_the_shortcuts_a_linux_page_hands_it_and_ignores_new_tab(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, false);
+    let window = handle
+        .read_with(cx, |view, _| view.window_id().clone())
+        .expect("open");
+    let run = |cx: &mut TestAppContext, id: &str| {
+        let action = crate::keybindings::RunReservedCommand::new(id.to_owned());
+        handle
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(action), cx)
+            })
+            .expect("open");
+        cx.run_until_parked();
+    };
+    let before = host.calls().len();
+    run(cx, "newTab");
+    assert_eq!(
+        host.calls().len(),
+        before,
+        "Little Ardia has no new tab, so Ctrl+T must stay with its page"
+    );
+    assert!(!crate::little_ardia::handles_command("newTab"));
+    for id in ["openSettings", "closeTab"] {
+        assert!(crate::little_ardia::handles_command(id), "{id}");
+    }
+    run(cx, "openSettings");
+    assert!(host.calls().iter().any(|call| matches!(
+        call,
+        crate::mock::HostCall::Utility(crate::UtilityWindowKind::Settings)
+    )));
+    run(cx, "closeTab");
+    assert!(host.calls().iter().any(
+        |call| matches!(call, crate::mock::HostCall::CloseWindow(closed) if closed == &window)
+    ));
 }

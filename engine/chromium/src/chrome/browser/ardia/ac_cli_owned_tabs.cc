@@ -13,6 +13,7 @@
 #include "base/no_destructor.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
+#include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
@@ -56,6 +57,7 @@ void NoteCliOwnedTarget(const std::string& target_id) {
     return;
   }
   OwnedTabs()[target_id] = std::make_unique<OwnedTab>(target_id, contents);
+  EnsureOwnedTabInterceptors(contents);
 }
 
 void ForgetCliOwnedTarget(const std::string& target_id) {

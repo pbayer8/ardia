@@ -1,1 +1,0 @@
-React Native Animated runs going past their deadline (stripSlides.ts); GPUI computes each slide from the motion clock every frame.

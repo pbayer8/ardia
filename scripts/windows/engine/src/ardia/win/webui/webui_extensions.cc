@@ -17,6 +17,7 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
+#include "chrome/browser/extensions/api/side_panel/side_panel_service.h"
 #include "chrome/browser/extensions/extension_action_runner.h"
 #include "chrome/browser/extensions/extension_tab_util.h"
 #include "chrome/browser/profiles/profile.h"
@@ -359,13 +360,27 @@ void ShellHostView::ExtensionActionStates(const std::string& profile,
         false, Failure("ERR_PROFILE_WINDOW",
                        "The tab is not this profile's tab in this window"));
   }
+  std::optional<base::DictValue> states = ExtensionActionStatesOf(contents, *ids);
+  if (!states) {
+    return std::move(done).Run(
+        false, Failure("ERR_EXTENSION_REQUEST", "Invalid extension id"));
+  }
+  std::move(done).Run(true,
+                      base::Value(base::WriteJson(*states).value_or("{}")));
+}
+
+std::optional<base::DictValue> ExtensionActionStatesOf(
+    content::WebContents* contents,
+    const base::ListValue& ids) {
+  if (!contents || ids.size() > ext::kMaxActionIds) {
+    return std::nullopt;
+  }
   content::BrowserContext* context = contents->GetBrowserContext();
   const int tab_id = extensions::ExtensionTabUtil::GetTabId(contents);
   base::DictValue states;
-  for (const base::Value& id : *ids) {
+  for (const base::Value& id : ids) {
     if (!id.is_string() || !ext::ValidExtensionId(id.GetString())) {
-      return std::move(done).Run(
-          false, Failure("ERR_EXTENSION_REQUEST", "Invalid extension id"));
+      return std::nullopt;
     }
     const extensions::Extension* extension =
         EnabledExtension(context, id.GetString());
@@ -390,8 +405,28 @@ void ShellHostView::ExtensionActionStates(const std::string& profile,
     facts.icon = PngDataUrl(icon);
     states.Set(id.GetString(), ext::ActionState(facts));
   }
-  std::move(done).Run(true,
-                      base::Value(base::WriteJson(states).value_or("{}")));
+  return states;
+}
+
+std::string ExtensionSidePanelUrl(content::WebContents* contents,
+                                  const std::string& extension_id) {
+  if (!contents || !ext::ValidExtensionId(extension_id)) {
+    return "";
+  }
+  content::BrowserContext* context = contents->GetBrowserContext();
+  const extensions::Extension* extension =
+      EnabledExtension(context, extension_id);
+  auto* service =
+      extension ? extensions::SidePanelService::Get(context) : nullptr;
+  if (!service) {
+    return "";
+  }
+  const auto options = service->GetOptions(
+      *extension, extensions::ExtensionTabUtil::GetTabId(contents));
+  if (!options.path || !options.enabled.value_or(false)) {
+    return "";
+  }
+  return extension->GetResourceURL(*options.path).spec();
 }
 
 }

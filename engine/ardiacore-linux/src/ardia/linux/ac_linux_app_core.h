@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "ardia/desktop/ac_desktop_layout_sync.h"
 #include "ardia/linux/public/ardia_engine_api.h"
@@ -95,6 +96,34 @@ class AttachedWindows {
  private:
   std::set<uint64_t> handles_;
 };
+
+inline constexpr uint64_t kFirstHiddenParent = uint64_t{1} << 62;
+inline constexpr uint64_t kHiddenParentEnd = uint64_t{1} << 63;
+
+bool IsHiddenParent(uint64_t handle);
+
+class HiddenParents {
+ public:
+  std::optional<uint64_t> Mint();
+
+ private:
+  uint64_t minted_ = 0;
+};
+
+template <typename Hosted>
+std::vector<typename Hosted::key_type> PagesOfHiddenParent(const Hosted& hosted,
+                                                           uint64_t parent) {
+  std::vector<typename Hosted::key_type> pages;
+  if (!IsHiddenParent(parent)) {
+    return pages;
+  }
+  for (const auto& [page, state] : hosted) {
+    if (state.parent == parent) {
+      pages.push_back(page);
+    }
+  }
+  return pages;
+}
 
 using FrameRect = ardia::desktop_layout_sync::PixelRect;
 

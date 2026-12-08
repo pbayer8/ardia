@@ -38,6 +38,7 @@ def core_rs_flags(test, directory):
 
 VALUES = r'''
 #pragma once
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -134,6 +135,8 @@ class DictValue {
   DictValue&& Set(std::string_view key, DictValue&& value) && { Set(key, std::move(value)); return std::move(*this); }
   Value* Set(std::string_view key, std::string_view value) & { return Set(key, Value(value)); }
   DictValue&& Set(std::string_view key, std::string_view value) && { Set(key, value); return std::move(*this); }
+  template <class Flag> requires std::same_as<Flag, bool>
+  Value* Set(std::string_view key, Flag value) & { return Set(key, Value(value)); }
   bool Remove(std::string_view key) { return entries_.erase(std::string(key)) != 0; }
   DictValue Clone() const {
     DictValue result;

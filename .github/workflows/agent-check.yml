@@ -110,7 +110,11 @@ jobs:
           npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/ast-grep" @ast-grep/cli@0.51.3
           echo "$RUNNER_TEMP/ast-grep/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Run
-        run: bash -c "$AGENT_COMMAND"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            exec dbus-run-session -- bash -c 'printf ardia-ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec bash -c "$AGENT_COMMAND"'
+          fi
+          exec bash -c "$AGENT_COMMAND"
       - name: Pack the artifact
         if: inputs.artifact != ''
         run: |

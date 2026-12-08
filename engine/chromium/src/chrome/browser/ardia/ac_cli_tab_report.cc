@@ -1,12 +1,17 @@
 // Copyright 2026 Ardia. Apache-2.0.
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "base/json/json_writer.h"
+#include "base/strings/utf_string_conversions.h"
 #include "chrome/browser/ardia/ac_cli_ops.h"
+#include "chrome/browser/ardia/ac_cli_page_delta.h"
 #include "chrome/browser/ardia/ac_cli_page_model.h"
 #include "chrome/browser/ardia/ac_cli_tab_ops.h"
 #include "content/public/browser/render_frame_host.h"
@@ -192,9 +197,14 @@ base::DictValue RenderSnapshot(const PageModel& model,
       row.Set("redacted", true);
     }
     row.Set("box", BoxValue(item.box));
+    row.Set("bounds", BoundsValue(item.box));
     row.Set("depth", item.depth - base_depth);
     if (item.frame > 0) {
       row.Set("frame", item.frame);
+      if (static_cast<size_t>(item.frame) < model.frames.size() &&
+          !model.frames[item.frame].token.empty()) {
+        row.Set("frameToken", model.frames[item.frame].token);
+      }
     }
     if (item.disabled) {
       row.Set("disabled", true);
@@ -234,6 +244,19 @@ base::DictValue RenderSnapshot(const PageModel& model,
   CliCounts().snapshot_refs += listed.size();
   base::DictValue out;
   out.Set("generation", refs->generation());
+  const uint64_t main_nav_seq =
+      model.main_nav_seq > 0 ? model.main_nav_seq : refs->main_nav_seq();
+  if (main_nav_seq <=
+      static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    out.Set("mainNavSeq", static_cast<int>(main_nav_seq));
+  } else {
+    out.Set("mainNavSeq", static_cast<double>(main_nav_seq));
+  }
+  if (!model.main_frame_id.empty()) {
+    out.Set("frameId", model.main_frame_id);
+  } else if (!model.frames.empty() && !model.frames[0].token.empty()) {
+    out.Set("frameId", model.frames[0].token);
+  }
   out.Set("viewport", base::ListValue()
                           .Append(std::round(model.viewport.width()))
                           .Append(std::round(model.viewport.height())));
@@ -263,6 +286,154 @@ base::DictValue RenderSnapshot(const PageModel& model,
     out.Set("occlusion", static_cast<int>(render.checks));
   }
   return out;
+}
+
+base::DictValue RenderSnapshotFromRecord(const PageModel& model,
+                                         const PageSnapshotRecord& record,
+                                         const std::map<int, int>& occluded_by,
+                                         const SnapshotRender& render) {
+  base::ListValue listed;
+  int interactive = 0;
+  for (const PageSnapshotItem& item : record.items) {
+    if (item.interactive) {
+      ++interactive;
+    }
+    listed.Append(SerializeSnapshotItem(item));
+  }
+  CliCounts().snapshot_refs += listed.size();
+  base::DictValue out;
+  out.Set("generation", record.ref_generation);
+  out.Set("mainNavSeq", static_cast<double>(record.main_nav_seq));
+  if (!record.frame_id.empty()) {
+    out.Set("frameId", record.frame_id);
+  }
+  out.Set("viewport", base::ListValue()
+                          .Append(std::round(record.viewport.width()))
+                          .Append(std::round(record.viewport.height())));
+  out.Set("scope", record.scope);
+  if (record.scope == "modal" && !record.modal_ref.empty()) {
+    ++CliCounts().snapshots_modal;
+    base::DictValue modal;
+    modal.Set("ref", record.modal_ref);
+    modal.Set("name", record.modal_name);
+    out.Set("modal", std::move(modal));
+  }
+  if (!record.focused_ref.empty()) {
+    out.Set("focused", record.focused_ref);
+  }
+  out.Set("refs", std::move(listed));
+  out.Set("truncated", record.truncated);
+  out.Set("counts", base::DictValue()
+                        .Set("nodes", static_cast<int>(model.items.size()))
+                        .Set("frames", static_cast<int>(model.frames.size()))
+                        .Set("interactive", interactive)
+                        .Set("occluded",
+                             static_cast<int>(occluded_by.size()))
+                        .Set("framesTruncated", model.frames_truncated));
+  if (render.occlusion_unavailable) {
+    out.Set("occlusion", "unavailable");
+  } else if (render.occlusion) {
+    out.Set("occlusion", static_cast<int>(render.checks));
+  }
+  return out;
+}
+
+base::DictValue FinalizeTabSnapshot(content::WebContents* contents,
+                                    const PageModel& model,
+                                    RefStore* refs,
+                                    const std::map<int, int>& occluded_by,
+                                    const SnapshotRender& render,
+                                    std::optional<uint64_t> since_gen,
+                                    bool delta_only,
+                                    size_t max_delta_bytes,
+                                    bool allow_file_pages,
+                                    bool geometry_only) {
+  PageDeltaCache::CreateForWebContents(contents);
+  PageDeltaCache* cache = PageDeltaCache::FromWebContents(contents);
+  const std::string url = SafePageUrl(contents->GetLastCommittedURL());
+  const std::string title =
+      ClippedUtf8(base::UTF16ToUTF8(contents->GetTitle()), 512);
+  PageSnapshotRecord record =
+      CaptureSnapshotRecord(model, refs, occluded_by, render, url, title);
+
+  if (geometry_only) {
+    cache->UpdateLatestObserved(std::move(record));
+    return base::DictValue();
+  }
+
+  if (delta_only || since_gen.has_value()) {
+    base::DictValue delta = cache->BuildDelta(since_gen, record, max_delta_bytes);
+    bool full_required = delta.FindBool("fullRequired").value_or(false);
+    const bool unchanged = delta.FindBool("unchanged").value_or(false);
+    if (!full_required) {
+      const uint64_t final_gen =
+          unchanged ? since_gen.value_or(cache->latest_gen())
+                    : cache->next_gen();
+      delta.Set("snapshotGen", static_cast<double>(final_gen));
+      if (!delta_only) {
+        delta.Set("delta", true);
+      }
+      if (!allow_file_pages) {
+        delta.Set("allowFilePages", false);
+      }
+      std::optional<std::string> final_json = base::WriteJson(delta);
+      if (!final_json || final_json->size() > max_delta_bytes) {
+        delta = FullRequiredPageDelta(record, since_gen, "oversized");
+        full_required = true;
+      }
+    }
+    if (full_required) {
+      ++CliCounts().page_deltas_full_fallback;
+    } else if (unchanged) {
+      ++CliCounts().page_deltas_unchanged;
+    }
+    if (delta_only) {
+      if (full_required) {
+        delta.Set("snapshotGen", static_cast<double>(cache->latest_gen()));
+        if (!allow_file_pages) {
+          delta.Set("allowFilePages", false);
+        }
+        FitFullRequiredToBudget(&delta, max_delta_bytes);
+        return delta;
+      }
+      if (unchanged) {
+        cache->UpdateLatestObserved(std::move(record));
+      } else {
+        const uint64_t snapshot_gen = cache->Record(std::move(record));
+        delta.Set("snapshotGen", static_cast<double>(snapshot_gen));
+      }
+      return delta;
+    }
+    if (!full_required) {
+      ++CliCounts().page_deltas;
+      if (unchanged) {
+        cache->UpdateLatestObserved(std::move(record));
+      } else {
+        const uint64_t snapshot_gen = cache->Record(std::move(record));
+        delta.Set("snapshotGen", static_cast<double>(snapshot_gen));
+      }
+      return delta;
+    }
+    base::DictValue full =
+        RenderSnapshotFromRecord(model, record, occluded_by, render);
+    const uint64_t snapshot_gen = cache->Record(std::move(record));
+    full.Set("snapshotGen", static_cast<double>(snapshot_gen));
+    full.Set("url", url);
+    full.Set("title", title);
+    full.Set("fullRequired", true);
+    if (const std::string* reason = delta.FindString("reason")) {
+      full.Set("fullReason", *reason);
+    }
+    return full;
+  }
+
+  base::DictValue full =
+      RenderSnapshotFromRecord(model, record, occluded_by, render);
+  const uint64_t snapshot_gen = cache->Record(std::move(record));
+  full.Set("snapshotGen", static_cast<double>(snapshot_gen));
+  full.Set("url", url);
+  full.Set("title", title);
+  return full;
 }
 
 }

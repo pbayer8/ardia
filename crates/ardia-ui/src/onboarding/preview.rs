@@ -441,21 +441,21 @@ impl OnboardingWindowView {
                     .font_weight(FontWeight::LIGHT)
                     .italic()
                     .text_color(ink.title)
-                    .child("Hello!"),
+                    .child(crate::i18n::t("Hello!")),
             )
             .child(if lines.is_empty() {
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .line_height(px(17.))
                     .text_color(ink.subtitle)
-                    .child("Glad you're here. Make yourself at home. Your tabs, bookmarks and pins are ready.")
+                    .child(crate::i18n::t("Glad you're here. Make yourself at home. Your tabs, bookmarks and pins are ready."))
                     .into_any_element()
             } else {
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(space::XS))
-                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(ink.subtitle).child("You picked:"))
+                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(ink.subtitle).child(crate::i18n::t("You picked:")))
                     .children(lines.into_iter().map(|line| {
                         div()
                             .flex()
@@ -482,7 +482,7 @@ impl OnboardingWindowView {
                     .text_size(px(8.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(ink.progress_track)
-                    .child("WELCOME"),
+                    .child(crate::i18n::t("WELCOME")),
             );
         div()
             .w(px(340.))
@@ -848,7 +848,7 @@ impl OnboardingWindowView {
                                 .text_size(px(crate::primitives::tokens::type_size::large()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(hsla(t.text_primary))
-                                .child("New Tab"),
+                                .child(crate::i18n::t("New Tab")),
                         )
                         .into_any_element(),
                 )),

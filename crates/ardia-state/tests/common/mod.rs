@@ -232,17 +232,31 @@ pub fn check_invariants(state: &BrowserState) {
             "split {id} has {} panes",
             panes.len()
         );
-        let first = &state.tabs[&panes[0]];
+        let mut slot_total = 0.0;
         for slot in &split.slots {
-            let mut sizes = vec![slot.size()];
-            if let ardia_state::splits::SplitSlot::Stack { stack_sizes, .. } = slot {
-                sizes.extend(stack_sizes);
-            }
+            let size = slot.size();
             assert!(
-                sizes.iter().all(|s| s.is_finite() && *s > 0.0),
-                "split {id} has a slot sized {sizes:?}"
+                size.is_finite() && size > 0.0,
+                "split {id} has invalid slot size {size}"
             );
+            slot_total += size;
+            if let ardia_state::splits::SplitSlot::Stack { stack_sizes, .. } = slot {
+                assert!(
+                    stack_sizes.iter().all(|s| s.is_finite() && *s > 0.0),
+                    "split {id} has invalid stack sizes {stack_sizes:?}"
+                );
+                let stack_sum: f64 = stack_sizes.iter().sum();
+                assert!(
+                    (stack_sum - 1.0).abs() <= 1e-4,
+                    "split {id} stack sizes sum to {stack_sum}"
+                );
+            }
         }
+        assert!(
+            (slot_total - 1.0).abs() <= 1e-4,
+            "split {id} slot sizes sum to {slot_total}"
+        );
+        let first = &state.tabs[&panes[0]];
         for p in &panes {
             let tab = state
                 .tabs
@@ -272,6 +286,20 @@ pub fn check_invariants(state: &BrowserState) {
     }
     for (id, group) in state.groups.iter() {
         assert!(!group.tab_ids.is_empty(), "group {id} is empty");
+        let depth = ardia_state::groups::depth(&state.groups, id.as_str());
+        assert!(
+            depth <= ardia_state::groups::MAX_GROUP_DEPTH,
+            "group {id} exceeds max depth: {depth}"
+        );
+        let mut seen_groups = std::collections::HashSet::from([id]);
+        let mut cursor = group.parent_id.as_ref();
+        while let Some(parent) = cursor {
+            assert!(
+                seen_groups.insert(parent),
+                "group {id} has a cycle through {parent}"
+            );
+            cursor = state.groups.get(parent).and_then(|g| g.parent_id.as_ref());
+        }
         for t in &group.tab_ids {
             let tab = state
                 .tabs

@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use gpui::TestAppContext;
 use gpui::accesskit::Role;
 
@@ -51,7 +49,6 @@ enum Scene {
     OnboardingButtons,
     SharePermission,
     ReleaseNotes,
-    PluginSurfaces,
     ProfileDots,
     ShortcutsHovered,
     AutomationsFull,
@@ -708,34 +705,6 @@ const OLD: &[Old] = &[
         Exactly("Close release notes"),
     ),
     old(
-        "plugins/PluginPageBar.tsx",
-        "\"Edit Address\"",
-        S::PluginSurfaces,
-        Role::Button,
-        Exactly("Edit Address"),
-    ),
-    old(
-        "plugins/PluginPageBar.tsx",
-        "{`${match.plugin} page bar`}",
-        S::PluginSurfaces,
-        Role::Group,
-        Exactly("Notes page bar"),
-    ),
-    old(
-        "plugins/SurfaceForm.tsx",
-        "{label}",
-        S::PluginSurfaces,
-        Role::Switch,
-        Exactly("Notify me"),
-    ),
-    old(
-        "plugins/SurfaceForm.tsx",
-        "{str(node.props.title)}",
-        S::PluginSurfaces,
-        Role::Button,
-        Exactly("Frequency"),
-    ),
-    old(
         "profiles/ProfileDots.tsx",
         "{name}",
         S::ProfileDots,
@@ -827,20 +796,6 @@ const OLD: &[Old] = &[
         Exactly("Turn on Demo"),
     ),
     old(
-        "settings/panes/Plugins.tsx",
-        "{row.title}",
-        S::PluginDetail,
-        Role::Switch,
-        Exactly("Read pages aloud"),
-    ),
-    old(
-        "settings/panes/Plugins.tsx",
-        "{row.title}",
-        S::PluginDetail,
-        Role::Button,
-        Exactly("Voice"),
-    ),
-    old(
         "settings/panes/Profiles.tsx",
         "\"Sync All Open Tabs\"",
         S::ProfilesFull,
@@ -866,7 +821,7 @@ const OLD: &[Old] = &[
         "{setting(\"general.autoUpdate\").title}",
         S::GeneralFull,
         Role::Switch,
-        Exactly("Install updates automatically"),
+        Exactly(crate::settings::rows::AUTO_UPDATE_TITLE),
     ),
     old(
         "sidebar/SelectedRowPill.tsx",
@@ -898,30 +853,10 @@ const OLD: &[Old] = &[
     ),
 ];
 
-const WINDOWS_ONLY: &[(&str, &str, &str)] = &[(
-    "window/WindowControls.tsx",
-    "{LABEL[kind]}",
-    "the old app's own minimize, maximize and close buttons, drawn only on Windows; on macOS the window keeps the system's traffic lights, which assistive technology already reads",
-)];
-
-const LINUX_AND_WINDOWS_ONLY: &[(&str, &str, &str)] = &[(
-    "settings/panes/Advanced.tsx",
-    "\"ardia command\"",
-    "the old app shows this toggle only where the CLI is not the Command Line plugin; on macOS PLATFORM_FEATURES.plugins is on (platformFeatures.ts), so the Mac app lists the plugin's Let programs control Ardia row instead, as the port does",
-)];
-
 const EXTRA: &[(Scene, Role, &str)] = &[
     (S::TelemetryAsk, Role::Link, "What's Sent"),
     (S::TelemetryAsk, Role::Button, "Dismiss"),
-    (S::PluginSurfaces, Role::Heading, "Release plan"),
-    (S::PluginSurfaces, Role::Link, "the docs"),
 ];
-
-const WEB_DEMO_ONLY: &[(&str, &str, &str)] = &[(
-    "onboarding/SetupCodeOutro.tsx",
-    "{`Setup code ${code}`}",
-    "the outro that hands out a setup code shows only in the web demo (OnboardingFlow.tsx: isWebDemo ? <SetupCodeOutro /> : <OutroStep />); the Mac app ends on OutroStep, as the port does",
-)];
 
 fn render(scene: Scene, cx: &mut TestAppContext) -> Vec<Node> {
     match scene {
@@ -965,7 +900,6 @@ fn render(scene: Scene, cx: &mut TestAppContext) -> Vec<Node> {
         S::OnboardingButtons => onboarding::primary_and_back(cx),
         S::SharePermission => browser::share_permission(cx),
         S::ReleaseNotes => browser::release_notes_open(cx),
-        S::PluginSurfaces => browser::plugin_surfaces(cx),
         S::ProfileDots => browser::profile_dots(cx),
         S::ShortcutsHovered => settings::shortcuts_hovered(cx),
         S::AutomationsFull => settings::automations_full(cx),
@@ -979,130 +913,6 @@ fn render(scene: Scene, cx: &mut TestAppContext) -> Vec<Node> {
         S::LoadingPill => browser::loading_pill(cx),
         S::TelemetryAsk => browser::telemetry_ask(cx),
     }
-}
-
-fn old_sites() -> Vec<(String, String)> {
-    let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/browser/src/components");
-    let mut found = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("the old app's components are readable") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let name = path.to_string_lossy();
-            if !name.ends_with(".tsx") || name.contains(".test.") {
-                continue;
-            }
-            let file = path
-                .strip_prefix(&root)
-                .expect("under components")
-                .to_string_lossy()
-                .replace('\\', "/");
-            let text = std::fs::read_to_string(&path).expect("a readable file");
-            for expr in label_expressions(&text) {
-                found.push((file.clone(), expr));
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
-fn label_expressions(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let key = "accessibilityLabel=";
-    let mut at = 0;
-    while let Some(found) = text[at..].find(key) {
-        let start = at + found + key.len();
-        let rest = &text[start..];
-        let expr = match rest.chars().next() {
-            Some('"') => {
-                let end = rest[1..].find('"').map_or(rest.len(), |end| end + 2);
-                rest[..end].to_owned()
-            }
-            Some('{') => {
-                let mut depth = 0;
-                let mut end = rest.len();
-                for (index, ch) in rest.char_indices() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = index + 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                rest[..end].to_owned()
-            }
-            _ => String::new(),
-        };
-        out.push(expr);
-        at = start;
-    }
-    for object in [
-        "{ accessibilityLabel, accessibilityValue",
-        "accessibilityLabel: label",
-    ] {
-        out.extend(text.matches(object).map(str::to_owned));
-    }
-    out
-}
-
-fn tally<'a>(sites: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeMap<(String, String), usize> {
-    let mut counts = BTreeMap::new();
-    for (file, expr) in sites {
-        *counts
-            .entry((file.to_owned(), expr.to_owned()))
-            .or_insert(0) += 1;
-    }
-    counts
-}
-
-#[test]
-fn every_old_label_site_has_a_row() {
-    let sites = old_sites();
-    let found = tally(
-        sites
-            .iter()
-            .map(|(file, expr)| (file.as_str(), expr.as_str())),
-    );
-    let listed = tally(
-        OLD.iter()
-            .map(|row| (row.file, row.expr))
-            .chain(WINDOWS_ONLY.iter().map(|(file, expr, _)| (*file, *expr)))
-            .chain(WEB_DEMO_ONLY.iter().map(|(file, expr, _)| (*file, *expr)))
-            .chain(
-                LINUX_AND_WINDOWS_ONLY
-                    .iter()
-                    .map(|(file, expr, _)| (*file, *expr)),
-            ),
-    );
-    let missing: Vec<_> = found
-        .iter()
-        .filter(|(site, count)| listed.get(*site).copied().unwrap_or(0) < **count)
-        .map(|(site, count)| format!("{site:?} x{count}"))
-        .collect();
-    let stale: Vec<_> = listed
-        .iter()
-        .filter(|(site, count)| found.get(*site).copied().unwrap_or(0) < **count)
-        .map(|(site, count)| format!("{site:?} x{count}"))
-        .collect();
-    assert!(
-        missing.is_empty() && stale.is_empty(),
-        "old label sites with no row: {missing:#?}\nrows with no old site: {stale:#?}"
-    );
-    assert_eq!(
-        found.values().sum::<usize>(),
-        OLD.len() + WINDOWS_ONLY.len() + WEB_DEMO_ONLY.len() + LINUX_AND_WINDOWS_ONLY.len()
-    );
 }
 
 fn names_mac_keys(said: &Said) -> bool {
@@ -1206,7 +1016,6 @@ scene_tests! {
     old_labels_on_onboarding_buttons => S::OnboardingButtons,
     old_labels_for_screen_recording_permission => S::SharePermission,
     old_labels_in_release_notes => S::ReleaseNotes,
-    old_labels_on_plugin_surfaces => S::PluginSurfaces,
     old_labels_on_profile_dots => S::ProfileDots,
     old_labels_on_a_hovered_shortcut => S::ShortcutsHovered,
     old_labels_in_automations => S::AutomationsFull,

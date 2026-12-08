@@ -128,6 +128,7 @@ internal class WebViewPage(
         }
     }
     private var pendingVisit: VisitKind? = null
+    private var unvisited: Pair<String, VisitKind>? = savedBundle?.let(::readUnvisited)
     private val coverNavigation = PageCoverNavigation<Navigation, NavigationPage>(SystemClock::uptimeMillis)
     internal val coverNavigationAborted = coverNavigation.aborted
 
@@ -163,6 +164,10 @@ internal class WebViewPage(
         return true
     }
     private var lastCommitAt = Long.MIN_VALUE / 2
+    internal var startedDocuments = 0L
+        private set
+    internal var visibleDocument = 0L
+        private set
     private var lastCommittedUrl: String? = null
     internal val logins = com.ardia.logins.PageLogins(engine.appContext, isPrivate, committedUrl = { lastCommittedUrl }, tabId = id)
     private var failedUrl: String? = null
@@ -172,7 +177,8 @@ internal class WebViewPage(
     private val pageTouched = MutableStateFlow(false)
     private var touchReleasedAt = Long.MIN_VALUE
     private var lastScrolledAt = 0L
-    private var toneScrollRevision = 0L
+    private val mutableScrollRevision = MutableStateFlow(0L)
+    override val scrollRevision: StateFlow<Long> = mutableScrollRevision
     private var toneCopies = 0
     private var lastTouchY = 0f
     internal val answeredSignIns = HashSet<String>()
@@ -234,6 +240,7 @@ internal class WebViewPage(
         val url = mutableState.value.url
         val pending = pendingUrl
         pendingUrl = null
+        failedUrl = null
         when {
             popup != null -> {
                 pendingVisit = VisitKind.Link
@@ -487,13 +494,13 @@ internal class WebViewPage(
         val currentOrigin = IntArray(2)
         val scrollX = web.scrollX
         val scrollY = web.scrollY
-        val scrolled = toneScrollRevision
+        val scrolled = mutableScrollRevision.value
         val contentVersion = viewVersion
         val unchanged = {
             web.getLocationInWindow(currentOrigin)
             webView === web && viewVersion == contentVersion &&
                 web.width == width && web.height == height && web.scrollX == scrollX && web.scrollY == scrollY &&
-                toneScrollRevision == scrolled && currentOrigin.contentEquals(origin) && currentToneRoute(web) == route
+                mutableScrollRevision.value == scrolled && currentOrigin.contentEquals(origin) && currentToneRoute(web) == route
         }
         lastToneRoute = route
         val topPixels = sampleBand(web, top, route) ?: return@withContext null
@@ -799,6 +806,19 @@ internal class WebViewPage(
             web.saveState(bundle)
         }
         bundle.putBoolean(DESKTOP_SITE_KEY, desktopSite)
+        unvisited?.let { (url, kind) ->
+            bundle.putString(UNVISITED_URL_KEY, url)
+            bundle.putString(UNVISITED_KIND_KEY, kind.name)
+        }
+    }
+
+    private fun readUnvisited(bundle: Bundle): Pair<String, VisitKind>? {
+        val url = bundle.getString(UNVISITED_URL_KEY) ?: return null
+        val kind = bundle.getString(UNVISITED_KIND_KEY)
+            ?.let { name -> VisitKind.entries.firstOrNull { it.name == name } }
+            ?.takeIf { it != VisitKind.Restored }
+            ?: return null
+        return url to kind
     }
 
     private fun tearDown(web: WebView) {
@@ -923,6 +943,7 @@ internal class WebViewPage(
 
     internal fun pageStarted(web: WebView, url: String) {
         if (web !== webView) return
+        startedDocuments += 1
         coverNavigation.legacyPageStarted(url)
         logins.navigated()
         logins.documentStarted()
@@ -1018,7 +1039,9 @@ internal class WebViewPage(
     }
 
     internal fun pageCommitVisible(web: WebView) {
-        if (web === webView) logins.commitVisible(web)
+        if (web !== webView) return
+        visibleDocument = startedDocuments
+        logins.commitVisible(web)
     }
 
     internal fun scaleChanged(web: WebView) {
@@ -1040,16 +1063,34 @@ internal class WebViewPage(
         val sinceLastCommit = now - lastCommitAt
         lastCommitAt = now
         update { it.copy(url = url, canGoBack = web.canGoBack(), canGoForward = web.canGoForward()) }
-        if (isReload) return
+        if (!ErrorPages.takesFromPage(failedUrl)) {
+            val reloaded = previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url)
+            val held = unvisited
+            unvisited = when {
+                kind != null && kind != VisitKind.Restored -> url to kind
+                reloaded -> held
+                (isReload || kind == VisitKind.Restored) && held != null -> url to held.second
+                kind == VisitKind.Restored -> null
+                else -> url to VisitKind.Link
+            }
+            return
+        }
+        val moved = previous == null || BrowserUrl.withoutFragment(previous) != BrowserUrl.withoutFragment(url)
+        val retried = unvisited?.takeIf {
+            ((isReload || kind == VisitKind.Restored) && moved) || BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url)
+        }?.second
+        unvisited = null
+        if (isReload && retried == null) return
         val visit = when {
+            kind != null && kind != VisitKind.Restored -> kind
+            retried != null -> retried
             kind != null -> kind
             previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url) -> null
             previous != null && sinceLastCommit < CLIENT_REDIRECT_WINDOW_MILLIS -> VisitKind.Redirect
             else -> VisitKind.Link
         }
         if (visit == null) return
-        val title = if (ErrorPages.takesFromPage(failedUrl)) cleanTitle(web.title, url) else mutableState.value.title
-        mutableEvents.tryEmit(PageEvent.Visited(url, title, visit))
+        mutableEvents.tryEmit(PageEvent.Visited(url, cleanTitle(web.title, url), visit))
     }
 
     private fun rendererNavigationKind(hasGesture: Boolean): VisitKind = when {
@@ -1302,7 +1343,7 @@ internal class WebViewPage(
 
     internal fun scrolled(web: WebView, scrollY: Int) {
         if (web !== webView) return
-        toneScrollRevision += 1
+        mutableScrollRevision.value += 1
         lastScrolledAt = SystemClock.uptimeMillis()
         val atTop = scrollY <= 1
         if (scrollSource != ROOT_SCROLLER) {
@@ -1325,7 +1366,7 @@ internal class WebViewPage(
 
     internal fun innerScrolled(web: WebView, scroll: TouchScrollers.InnerScroll) {
         if (web !== webView) return
-        toneScrollRevision += 1
+        mutableScrollRevision.value += 1
         lastScrolledAt = SystemClock.uptimeMillis()
         if (isNavigatingHistory) {
             scrollSource = null
@@ -1461,6 +1502,8 @@ internal class WebViewPage(
         private const val SAVED_STATE_LIMIT = 512 * 1024
         private const val LOG_TAG = "ArdiaPages"
         private const val DESKTOP_SITE_KEY = "ardia.desktopSite"
+        private const val UNVISITED_URL_KEY = "ardia.unvisitedUrl"
+        private const val UNVISITED_KIND_KEY = "ardia.unvisitedKind"
         private const val FIT_WIDTH_DELAY_MILLIS = 300L
         private const val FIT_WIDTH_LATER_MILLIS = 2_000L
         private const val DESKTOP_FINISHED = "pageFinished"

@@ -1,1 +1,0 @@
-Windows only: snapKeyHandedBack with afterMenu comes from the Windows WebUI shell (docs/windows.md); the Mac app never emitted it.

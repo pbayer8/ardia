@@ -166,6 +166,11 @@ impl<P: Clone> PinHandoffs<P> {
         }
     }
 
+    pub fn picture_of(&self, s: &BrowserState, tab: &TabId) -> Option<P> {
+        holder_of_page(s.tabs.get(tab).map(|t| &**t))?;
+        self.frames.get(tab).cloned()
+    }
+
     pub fn forget_stale(&mut self, s: &BrowserState) -> bool {
         let before = self.frames.len();
         let bridged: Vec<TabId> = self.bridges.values().map(|(c, _)| c.clone()).collect();

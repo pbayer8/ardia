@@ -5,27 +5,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-final class SearchStagePanelView: ExpoView {
-  var takesTouches = true
-  var onResize: (() -> Void)?
-  private var placedSize: CGSize = .zero
-
-  var content: UIView? {
-    subviews.first { !($0 is UIImageView) }
-  }
-
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    guard bounds.size != placedSize else { return }
-    placedSize = bounds.size
-    onResize?()
-  }
-
-  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-    takesTouches ? super.hitTest(point, with: event) : nil
-  }
-}
-
 final class SearchStageView: ExpoView {
   enum Exit: String {
     case morph
@@ -49,6 +28,7 @@ final class SearchStageView: ExpoView {
   private var contentIsLate = false
   private(set) var isStarted = false
   private var contentGaveUp = false
+  private var pendingAnchor: StageAnchor?
   private var startWaiters: [() -> Void] = []
   var fieldCenter = BrowseLayout.stageFieldCenter(fieldHeight: BrowseLayout.searchFieldHeight)
   var commandTop: CGFloat?
@@ -103,6 +83,8 @@ final class SearchStageView: ExpoView {
   static let settleDeadline: Duration = .milliseconds(1500)
   static let stillReleaseSpeed: CGFloat = 1
   private static let commandBarTuckedScale: CGFloat = 0.96
+  private static let panelTuckedScale: CGFloat = 0.94
+  private static let panelTuckedDrop: CGFloat = 36
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
@@ -150,6 +132,7 @@ final class SearchStageView: ExpoView {
     dropMorph()
     if let panel { emergence?.end(on: panel) }
     emergence = nil
+    pendingAnchor = nil
     keyboardHeight = 0
     isShown = false
     isClosing = false
@@ -203,10 +186,11 @@ final class SearchStageView: ExpoView {
   private var offscreenDrop: CGFloat { trayHeight + BrowseLayout.sheetTopRadius }
   private var safeBottom: CGFloat { window?.safeAreaInsets.bottom ?? 0 }
 
-  private var liveLift: CGFloat {
-    let restsWithoutKeyboard = hasLanded && !keyboardUp && !isClosing
-    return restsWithoutKeyboard ? max(anticipatedLift ?? keyboardHeight, safeBottom) : keyboardHeight
+  private var liftState: StageLiftState {
+    StageLiftState(keyboardHeight: keyboardHeight, safeBottom: safeBottom, anticipated: anticipatedLift, hasLanded: hasLanded, isShown: isShown, isClosing: isClosing, reduceMotion: reduceMotion)
   }
+
+  private var liveLift: CGFloat { liftState.lift }
 
   private func stopAnticipating() {
     anticipationTask?.cancel()
@@ -224,13 +208,21 @@ final class SearchStageView: ExpoView {
     if let emergence, !isUp, !isClosing {
       return emergence.restingOffset(trayHeight: trayHeight, stageBottom: bounds.maxY) + dragOffset
     }
-    let restingDrop = isUp || isDeparting || reduceMotion ? 0 : offscreenDrop
+    let restingDrop: CGFloat
+    if isUp || isDeparting || reduceMotion {
+      restingDrop = 0
+    } else if isClosing {
+      restingDrop = offscreenDrop
+    } else {
+      restingDrop = Self.panelTuckedDrop
+    }
     return -(heldLift ?? liveLift) + dragOffset + restingDrop + departure
   }
 
   private var trayAlpha: CGFloat {
     if !isStarted || isDeparting || morph?.isShown == true { return 0 }
-    return isUp || (!reduceMotion && !isCommandBar) ? 1 : 0
+    if isUp { return 1 }
+    return !reduceMotion && !isCommandBar && (emergence != nil || isClosing) ? 1 : 0
   }
 
   var hasSettled: Bool {
@@ -259,7 +251,9 @@ final class SearchStageView: ExpoView {
     stopAnticipating()
     dropMorph()
     endEmergence()
-    face = nil
+    let anchor = resolveAnchor()
+    face = anchor.flatMap(renderFace(of:))
+    pendingAnchor = anchor
     if PhoneTestBuild.isOn { NSLog("PAGELAB time stage present %.0f", Date().timeIntervalSince1970 * 1000) }
     move(.immediate) { [self] in
       isShown = true
@@ -291,11 +285,12 @@ final class SearchStageView: ExpoView {
     guard isShown, !isStarted, !isClosing, contentIsLaidOut || contentGaveUp, let panel else { return }
     isStarted = true
     holdReveals()
-    place()
-    focusField()
-    releaseStartWaiters()
-    guard !hasLanded else { return }
-    if focusNativeId != nil, !isCommandBar, let predicted = predictedKeyboardHeight {
+    if let anchor = pendingAnchor, !keyboardUp, !isCommandBar, !reduceMotion {
+      revealsContents = false
+      emergence = StageEmergence(pill: convert(anchor.frame, from: nil), fieldCenter: fieldCenter, corners: corners, place: cardPlace, face: face?.makeView(), on: panel)
+    }
+    pendingAnchor = nil
+    if !hasLanded, focusNativeId != nil, !isCommandBar, let predicted = predictedKeyboardHeight {
       anticipatedLift = predicted
       anticipationTask = Task { [weak self] in
         try? await Task.sleep(for: Self.keyboardAnticipation)
@@ -303,7 +298,11 @@ final class SearchStageView: ExpoView {
         self.settleWithoutKeyboard()
       }
     }
-    rise = move(.immediate) { [self] in self.hasLanded = true }
+    place()
+    focusField()
+    releaseStartWaiters()
+    guard !hasLanded else { return }
+    rise = move(reduceMotion ? .timing(Motion.stageReduced) : .spring(Motion.stageOpenSpring, velocity: 0)) { [self] in self.hasLanded = true }
   }
 
   private var keyboardGeometry: StageKeyboardGeometry? {
@@ -326,7 +325,7 @@ final class SearchStageView: ExpoView {
   private func settleWithoutKeyboard() {
     anticipationTask?.cancel()
     anticipationTask = nil
-    guard anticipatedLift != nil else { return }
+    guard liftState.settlesAnticipation else { return }
     stopRise()
     move(.spring(Motion.smoothSpring, velocity: 0)) { [self] in self.anticipatedLift = nil }
   }
@@ -358,7 +357,7 @@ final class SearchStageView: ExpoView {
   func close(_ exit: Exit, velocity: CGFloat) {
     guard isShown, !isClosing else { return }
     settledReported = false
-    if anticipatedLift != nil, !keyboardUp { heldLift = heldLift ?? liveLift }
+    if liftState.holdsLiftOnClose { heldLift = heldLift ?? liveLift }
     stopAnticipating()
     landingTask?.cancel()
     releaseTask?.cancel()
@@ -404,6 +403,7 @@ final class SearchStageView: ExpoView {
     stopWaitingForContent()
     handOffMorph()
     endEmergence()
+    pendingAnchor = nil
     move(.immediate) { [self] in
       isShown = false
       isClosing = false
@@ -432,14 +432,14 @@ final class SearchStageView: ExpoView {
     guard window != nil else { return }
     let height = move.height
     if height > 0, isShown, !isClosing, searchFieldFocused, let geometry = keyboardGeometry { Self.keyboardMemory = StageKeyboardMemory(height: height, geometry: geometry) }
-    stopAnticipating()
+    if !liftState.keepsAnticipation(whenKeyboardMovesTo: height) { stopAnticipating() }
     keyboardHeight = height
     if isShown, keyboardUp, !isClosing, !hasLanded {
       landingTask?.cancel()
       hasLanded = true
     }
     stopRise()
-    if !isHoldingLift, let held = heldLift, abs(liveLift - held) < 2 {
+    if !isHoldingLift, liftState.releasesHeldLiftOnKeyboardMatch, let held = heldLift, abs(liveLift - held) < 2 {
       heldLift = nil
     }
     if move.duration > 0 {
@@ -543,11 +543,14 @@ final class SearchStageView: ExpoView {
       }
       return nil
     case .spring(let spring, let velocity):
-      UIView.animate(springDuration: spring.duration, bounce: spring.bounce, initialSpringVelocity: velocity, delay: 0, options: [.allowUserInteraction]) {
+      let animator = UIViewPropertyAnimator(duration: 0, timingParameters: spring.stageTimingParameters(initialVelocity: velocity))
+      animator.addAnimations {
         changes()
         self.place()
       }
-      return nil
+      animator.isUserInteractionEnabled = true
+      animator.startAnimation()
+      return animator
     case .timing(let timing):
       let animator = timing.stageAnimator {
         changes()
@@ -561,7 +564,7 @@ final class SearchStageView: ExpoView {
   private func place() {
     guard window != nil, let panel, panel.window != nil else { return }
     let lift = heldLift ?? liveLift
-    let scale: CGFloat = isCommandBar && !isUp && !reduceMotion ? Self.commandBarTuckedScale : 1
+    let scale: CGFloat = !isUp && !isClosing && !reduceMotion ? (isCommandBar ? Self.commandBarTuckedScale : (emergence == nil ? Self.panelTuckedScale : 1)) : 1
     let height = panel.bounds.height
     let pivot = isCommandBar ? -height / 2 : height / 2
     panel.isHidden = !isShown

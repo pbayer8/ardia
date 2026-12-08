@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { GPUI_PHASES, NEW_WINDOW_MARK, clientFromSignature, gpuiOps, gpuiPhaseProblems, gpuiSeedSession, isGpuiApp, readyForGpui } from "./gpui-driver.mjs";
+import { GPUI_PHASES, GpuiControl, NEW_WINDOW_MARK, SOCKET, clientFromSignature, gpuiOps, gpuiPhaseProblems, gpuiSeedSession, isGpuiApp, readyForGpui, socketPathLimit, socketPathProblem } from "./gpui-driver.mjs";
 import { buildSeed } from "./seed.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -43,6 +43,56 @@ test("native-bench refuses a GPUI run with a JS-only phase before it prepares or
     assert.equal(r.status, 64, r.stderr);
     assert.match(r.stderr, /can't run newtabkey/);
     assert.throws(() => statSync(join(out, ".tools")), /ENOENT/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const dataDirWithSocketBytes = (bytes) => `/${"d".repeat(bytes - SOCKET.length - 2)}`;
+
+test("the control socket path limit is the platform's sun_path size less its terminator, and Windows pipes have none", () => {
+  assert.equal(socketPathLimit("darwin"), 103);
+  assert.equal(socketPathLimit("linux"), 107);
+  assert.equal(socketPathLimit("freebsd"), 103);
+  assert.equal(socketPathLimit("win32"), null);
+  for (const [platform, limit] of [["darwin", 103], ["linux", 107]]) {
+    const fits = dataDirWithSocketBytes(limit);
+    assert.equal(Buffer.byteLength(join(fits, SOCKET)), limit);
+    assert.equal(socketPathProblem(fits, platform), "", platform);
+    assert.match(socketPathProblem(`${fits}d`, platform), new RegExp(`${limit + 1} bytes, past ${platform}'s ${limit}-byte Unix socket path limit`));
+  }
+  assert.equal(socketPathProblem(dataDirWithSocketBytes(106), "linux"), "");
+  assert.equal(socketPathProblem(dataDirWithSocketBytes(400), "win32"), "");
+});
+
+test("GpuiControl.open names a socket path past the limit at once instead of waiting for it", { skip: process.platform === "win32" && "Windows uses a named pipe" }, async () => {
+  const started = Date.now();
+  await assert.rejects(GpuiControl.open(dataDirWithSocketBytes(socketPathLimit() + 1), { timeoutMs: 30_000 }), /-byte Unix socket path limit/);
+  assert.ok(Date.now() - started < 1000);
+});
+
+test("native-bench refuses a GPUI run whose template's control socket path is too long before it prepares or launches anything", () => {
+  const dir = scratch();
+  try {
+    const app = fakeGpuiApp(dir);
+    const out = join(dir, "o".repeat(120));
+    const r = spawnSync(process.execPath, [join(here, "native-bench.mjs"), "--app", app, "--out", out, "--only", "launch"], { encoding: "utf8", timeout: 30_000 });
+    assert.equal(r.status, 64, r.stderr);
+    assert.match(r.stderr, /template\/ArdiaControl\.sock is \d+ bytes, past \w+'s \d+-byte Unix socket path limit/);
+    assert.throws(() => statSync(join(out, ".tools")), /ENOENT/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("native-bench leaves the template's socket path alone for a seeded template, which it writes without launching", () => {
+  const dir = scratch();
+  try {
+    const app = fakeGpuiApp(dir);
+    const out = join(dir, "o".repeat(120));
+    const r = spawnSync(process.execPath, [join(here, "native-bench.mjs"), "--app", app, "--out", out, "--seed", "big", "--only", "prepare"], { encoding: "utf8", timeout: 60_000 });
+    assert.notEqual(r.status, 64, r.stderr);
+    assert.doesNotMatch(r.stderr, /Unix socket path limit/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

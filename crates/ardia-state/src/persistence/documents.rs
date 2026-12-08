@@ -63,6 +63,133 @@ fn usable(read: DocRead) -> Option<Fields> {
     }
 }
 
+enum VersionCheck {
+    Missing,
+    Usable,
+    Newer,
+    Unusable,
+}
+
+enum VersionProbe {
+    Object(Option<Value>),
+    NotObject,
+}
+
+struct FieldMatch<'a>(&'a str);
+
+impl<'de> serde::de::DeserializeSeed<'de> for FieldMatch<'_> {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        struct KeyVisitor<'a>(&'a str);
+
+        impl serde::de::Visitor<'_> for KeyVisitor<'_> {
+            type Value = bool;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<bool, E> {
+                Ok(value == self.0)
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor(self.0))
+    }
+}
+
+struct VersionSeed<'a>(&'a str);
+
+impl<'de> serde::de::DeserializeSeed<'de> for VersionSeed<'_> {
+    type Value = VersionProbe;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<VersionProbe, D::Error> {
+        struct ProbeVisitor<'a>(&'a str);
+
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor<'_> {
+            type Value = VersionProbe;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON document")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<VersionProbe, E> {
+                Ok(VersionProbe::NotObject)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<VersionProbe, E> {
+                Ok(VersionProbe::NotObject)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<VersionProbe, E> {
+                Ok(VersionProbe::NotObject)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<VersionProbe, E> {
+                Ok(VersionProbe::NotObject)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<VersionProbe, E> {
+                Ok(VersionProbe::NotObject)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<VersionProbe, E> {
+                Ok(VersionProbe::NotObject)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<VersionProbe, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(VersionProbe::NotObject)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<VersionProbe, A::Error> {
+                let mut found = None;
+                while let Some(matched) = map.next_key_seed(FieldMatch(self.0))? {
+                    if matched {
+                        found = Some(map.next_value::<Value>()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(VersionProbe::Object(found))
+            }
+        }
+
+        deserializer.deserialize_any(ProbeVisitor(self.0))
+    }
+}
+
+fn check_versioned(dir: &DataDir, name: &str, field: &str, version: u64) -> VersionCheck {
+    let bytes = match dir.read(name, Limits::DOCUMENT.max_bytes) {
+        Ok(None) => return VersionCheck::Missing,
+        Ok(Some(bytes)) => bytes,
+        Err(_) => return VersionCheck::Unusable,
+    };
+    let probe =
+        match crate::persistence::guard::parse_with(&bytes, Limits::DOCUMENT, VersionSeed(field)) {
+            Ok(probe) => probe,
+            Err(_) => return VersionCheck::Unusable,
+        };
+    let VersionProbe::Object(found) = probe else {
+        return VersionCheck::Unusable;
+    };
+    match version_field(found.as_ref()) {
+        Some(from) if from > version => VersionCheck::Newer,
+        Some(_) => VersionCheck::Usable,
+        None => VersionCheck::Unusable,
+    }
+}
+
 pub fn write_versioned(
     dir: &DataDir,
     name: &str,
@@ -90,12 +217,12 @@ fn write_versioned_serializable<T: Serialize>(
     version: u64,
     body: &T,
 ) -> Result<Option<usize>, PersistError> {
-    match read_versioned(dir, name, field, version) {
-        DocRead::Newer => return Ok(None),
-        DocRead::Unusable(_) => {
+    match check_versioned(dir, name, field, version) {
+        VersionCheck::Newer => return Ok(None),
+        VersionCheck::Unusable => {
             dir.keep_aside(name, crate::store::now_ms())?;
         }
-        DocRead::Missing | DocRead::Usable { .. } => {}
+        VersionCheck::Missing | VersionCheck::Usable => {}
     }
     let bytes = serde_json::to_vec(body).map_err(std::io::Error::other)?;
     dir.write_atomic(name, &bytes)?;
@@ -767,5 +894,75 @@ mod tests {
         }
         let backups = load_pin_backups(&data);
         assert_eq!((backups.len(), backups[0].at), (MAX_PIN_BACKUPS, 5));
+    }
+
+    #[test]
+    fn streaming_version_probe_handles_edge_cases() {
+        let (_t, data) = dir();
+        assert!(matches!(
+            check_versioned(&data, BOOKMARKS_CACHE, "version", BOOKMARKS_CACHE_VERSION),
+            VersionCheck::Missing
+        ));
+
+        data.write_atomic(
+            BOOKMARKS_CACHE,
+            br#"{"trees":{},"version":1,"\u0076ersion":99}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_versioned(&data, BOOKMARKS_CACHE, "version", BOOKMARKS_CACHE_VERSION),
+            VersionCheck::Newer
+        ));
+        assert!(
+            !write_versioned(
+                &data,
+                BOOKMARKS_CACHE,
+                "version",
+                BOOKMARKS_CACHE_VERSION,
+                json!({"trees": {}}),
+            )
+            .unwrap()
+        );
+
+        data.write_atomic(BOOKMARKS_CACHE, br#"{"version":99,"version":1,"trees":{}}"#)
+            .unwrap();
+        assert!(matches!(
+            check_versioned(&data, BOOKMARKS_CACHE, "version", BOOKMARKS_CACHE_VERSION),
+            VersionCheck::Usable
+        ));
+
+        data.write_atomic(BOOKMARKS_CACHE, br#"{"trees":{}}"#)
+            .unwrap();
+        assert!(matches!(
+            check_versioned(&data, BOOKMARKS_CACHE, "version", BOOKMARKS_CACHE_VERSION),
+            VersionCheck::Usable
+        ));
+
+        for bad in [
+            b"[1, 2, 3]".as_slice(),
+            br#"{"version":1,"trees":{}} trailing"#.as_slice(),
+            br#"{"version":1,"trees":{"#.as_slice(),
+            br#"{"version":"bad","trees":{}}"#.as_slice(),
+        ] {
+            data.write_atomic(BOOKMARKS_CACHE, bad).unwrap();
+            assert!(matches!(
+                check_versioned(&data, BOOKMARKS_CACHE, "version", BOOKMARKS_CACHE_VERSION),
+                VersionCheck::Unusable
+            ));
+        }
+
+        data.write_atomic(BOOKMARKS_CACHE, br#"{"version": 1, "trees": {"#)
+            .unwrap();
+        assert!(
+            write_versioned(
+                &data,
+                BOOKMARKS_CACHE,
+                "version",
+                BOOKMARKS_CACHE_VERSION,
+                json!({"trees": {}}),
+            )
+            .unwrap()
+        );
+        assert_eq!(data.list("bookmarks-cache-unreadable-").len(), 1);
     }
 }

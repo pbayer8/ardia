@@ -104,6 +104,13 @@ impl SettingsDestination {
         }
     }
 
+    pub fn site_search(profile: ProfileId) -> Self {
+        SettingsDestination {
+            detail: Some(Detail::SiteSearch),
+            ..Self::profile(profile)
+        }
+    }
+
     pub fn plugin(name: &str) -> Self {
         SettingsDestination {
             detail: Some(Detail::Plugin(name.to_owned())),
@@ -136,6 +143,10 @@ impl SettingsDestination {
             },
             "searchengines" | "otherengines" => SettingsDestination {
                 detail: Some(Detail::OtherEngines),
+                ..Self::profiles_with(profile)
+            },
+            "sitesearch" => SettingsDestination {
+                detail: Some(Detail::SiteSearch),
                 ..Self::profiles_with(profile)
             },
             "filterlists" => SettingsDestination {
@@ -208,6 +219,7 @@ impl SettingsDestination {
             (Some(Detail::Addresses), _) => "settings_opens_to_addresses",
             (Some(Detail::Cards), _) => "settings_opens_to_cards",
             (Some(Detail::OtherEngines), _) => "settings_opens_to_search_engines",
+            (Some(Detail::SiteSearch), _) => "settings_opens_to_site_search",
             (Some(Detail::Plugin(_)), _) => "settings_opens_to_plugin",
             (_, Some(EXTENSIONS_ROW)) => "settings_opens_to_extensions",
             (None, _) if self.profile.is_some() => "settings_opens_to_profile",

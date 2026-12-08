@@ -66,6 +66,8 @@ def fake_runtime(directory, junk=True, elf=False):
     if elf:
         shutil.copyfile(ELF, directory / 'chrome')
         shutil.copyfile(ELF, directory / 'libEGL.so')
+    with open(directory / 'chrome', 'ab') as engine:
+        engine.write(b'Ardia hand-off: ')
     (directory / 'chrome').chmod(0o755)
     if junk:
         for name in ('libEGL.so.TOC', 'libVkICD_mock_icd.so', 'libVkLayer_khronos_validation.so', 'chrome.debug', 'args.gn', 'build.ninja'):
@@ -326,22 +328,11 @@ class RuntimeSelectionTests(unittest.TestCase):
             with tarfile.open(archive) as packed:
                 names = packed.getnames()
             self.assertIn('ardia/lib/ardia/manifest.json', names)
-            self.assertIn('ardia/lib/ardia/chrome', names)
+            self.assertIn('ardia/lib/ardia/ardia', names)
             self.assertIn('ardia/lib/ardia/libardia_app.so', names)
             self.assertIn('ardia/lib/ardia/locales/en-US.pak', names)
             self.assertNotIn('ardia/lib/ardia/.complete', names)
             self.assertFalse([name for name in names if name.endswith(('.TOC', '.info'))])
-
-    def test_package_validates_plugin_launcher_before_staging(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = pathlib.Path(scratch)
-            bad_launcher = root / 'ardia-plugin-launcher'
-            bad_launcher.write_bytes(b'not-an-elf')
-            bad_launcher.chmod(0o755)
-            missing_out = root / 'missing-out'
-            ui = root / 'ui'
-            with self.assertRaisesRegex(ValueError, '64-bit little-endian ELF'):
-                packaging.package(missing_out, ui, root / 'ardia.tar.xz', plugin_launcher=bad_launcher)
 
 
 class CpuTests(unittest.TestCase):

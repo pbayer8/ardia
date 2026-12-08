@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createExport, exportCommit, removeExport } from "../../scripts/bundle-export.ts";
 import { nativeState } from "../../scripts/bundle-guard.ts";
 
@@ -28,7 +29,7 @@ function repo() {
   write("pnpm-lock.yaml", "lockfileVersion: 9\n");
   write("apps/phone/pnpm-workspace.yaml", "packages: []\n");
   write("apps/phone/pnpm-lock.yaml", "lockfileVersion: 9\n");
-  write("patches/a.patch", "x\n");
+  write("apps/phone/patches/a.patch", "x\n");
   write("apps/phone/index.js", "require('./src/App');\n");
   write("apps/phone/src/App.tsx", "export default 'first';\n");
   write("apps/phone/android/app/build.gradle", "native\n");
@@ -53,7 +54,7 @@ test("an export holds the commit's JavaScript, not an edit in the working tree, 
   assert.equal(exportCommit(made.dir), first);
   assert.equal(read(made.dir, "apps/phone/src/App.tsx"), "export default 'first';\n");
   assert.equal(fs.existsSync(path.join(made.dir, "apps/phone/src/New.tsx")), false);
-  for (const kept of ["apps/phone/pnpm-workspace.yaml", "apps/phone/pnpm-lock.yaml", "patches/a.patch", "apps/phone/index.js", "packages/phone/src/index.ts", "packages/core/src/index.ts"]) {
+  for (const kept of ["apps/phone/pnpm-workspace.yaml", "apps/phone/pnpm-lock.yaml", "apps/phone/patches/a.patch", "apps/phone/index.js", "packages/phone/src/index.ts", "packages/core/src/index.ts"]) {
     assert.ok(fs.existsSync(path.join(made.dir, kept)), kept);
   }
   for (const left of ["apps/phone/android", "packages/phone/android", "apps/browser", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"]) {
@@ -99,4 +100,23 @@ test("the native state names HEAD and a half-edited or freshly written native fi
   write("packages/phone/android/Module.kt", "half\n");
   write("apps/phone/src/App.tsx", "javascript is not native\n");
   assert.equal(nativeState(root, Date.now() - 60_000), `${first}, dirty (1: packages/phone/android/Module.kt), written during the build (1: packages/phone/android/Module.kt)`);
+  write("apps/phone/patches/a.patch", "updated\n");
+  assert.equal(
+    nativeState(root, Date.now() - 60_000),
+    `${first}, dirty (2: apps/phone/patches/a.patch, packages/phone/android/Module.kt), written during the build (2: apps/phone/patches/a.patch, packages/phone/android/Module.kt)`,
+  );
+});
+
+test("an export of the real repository succeeds and includes apps/phone/patches", () => {
+  const repoRoot = fileURLToPath(new URL("../../../..", import.meta.url));
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-export-real-"));
+  made.push(parent);
+  const exported = createExport(repoRoot, "HEAD", { install: false, parent });
+  assert.ok(fs.existsSync(path.join(exported.dir, "apps/phone/pnpm-workspace.yaml")));
+  assert.ok(fs.existsSync(path.join(exported.dir, "apps/phone/pnpm-lock.yaml")));
+  assert.ok(fs.existsSync(path.join(exported.dir, "apps/phone/patches")));
+  assert.equal(fs.existsSync(path.join(exported.dir, "apps/phone/android")), false);
+  assert.equal(fs.existsSync(path.join(exported.dir, "apps/phone/ios")), false);
+  removeExport(exported.dir);
+  assert.equal(fs.existsSync(exported.dir), false);
 });

@@ -14,6 +14,7 @@ pub use engines::{
     CustomSearchEngine, ExtensionSearchEngine, SearchEngine, all_engines, built_in_engines,
     engine_by_id,
 };
+pub use site_search::{CustomSiteSearch, custom_site_searches_from, validate_site_search};
 pub use suggest::{
     CommandAction, OpenTabRow, PageRow, SuggestOptions, Suggestion, SuggestionIndex,
     SuggestionResult, build_suggestions,

@@ -7,7 +7,7 @@ use gpui::{
 use crate::host_data::{ExtensionInstallView, ExtensionList};
 use crate::msg::Msg;
 use crate::popovers::panel::{pill, primary_pill};
-use crate::primitives::controls::{Checkbox, shadow};
+use crate::primitives::controls::Checkbox;
 use crate::scale::px;
 use crate::window::chrome::Chrome;
 
@@ -46,16 +46,9 @@ fn dialog(
                 .on_click(c.emit.click(dismiss)),
         )
         .child(
-            div()
-                .id("dialog-surface")
-                .relative()
+            crate::primitives::controls::glass_panel("dialog-surface", p.glass, radius::sheet(), p)
                 .w(px(DIALOG_WIDTH))
                 .p(px(space::XXL))
-                .rounded(px(radius::sheet()))
-                .bg(p.popover_fill)
-                .border(px(0.5))
-                .border_color(p.popover_border)
-                .shadow(vec![shadow(p.shadow, 10., 24.)])
                 .text_color(p.text)
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex()
@@ -151,7 +144,7 @@ pub fn install_dialog(c: &Chrome, install: &ExtensionInstallView) -> AnyElement 
                 .mt(px(space::XL))
                 .mb(px(space::S))
                 .text_size(px(TypeSize::Body.points()))
-                .child("It can:")
+                .child(crate::i18n::t("It can:"))
                 .into_any_element(),
         );
         body.push(
@@ -206,7 +199,7 @@ pub fn pin_dialog(c: &Chrome, list: &ExtensionList) -> AnyElement {
                 .mt(px(space::L))
                 .text_size(px(TypeSize::Body.points()))
                 .text_color(p.text_tertiary)
-                .child("No extensions are turned on.")
+                .child(crate::i18n::t("No extensions are turned on."))
                 .into_any_element(),
         );
     } else {

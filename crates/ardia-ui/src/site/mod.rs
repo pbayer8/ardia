@@ -233,9 +233,18 @@ impl BrowserWindowView {
                 self.site.device_selected = Some((chooser, index));
             }
             SiteMsg::OfferRemember(on) => self.site.offer_remember = on,
-            SiteMsg::OpenIn(tab, Some(engine)) => self.host.open_page_in(tab, engine),
-            SiteMsg::OpenIn(tab, None) => self.host.reset_page_engine(tab),
-            SiteMsg::TogglePageEngine(tab) => self.host.toggle_page_engine(tab),
+            SiteMsg::OpenIn(tab, Some(engine)) => {
+                self.host
+                    .page_engine_command(crate::host::PageEngineCommand::OpenIn { tab, engine });
+            }
+            SiteMsg::OpenIn(tab, None) => {
+                self.host
+                    .page_engine_command(crate::host::PageEngineCommand::Reset(tab));
+            }
+            SiteMsg::TogglePageEngine(tab) => {
+                self.host
+                    .page_engine_command(crate::host::PageEngineCommand::Toggle(tab));
+            }
             SiteMsg::Expand(section) => {
                 let tab = self.active_tab().map(|t| t.id.clone());
                 let current = tab

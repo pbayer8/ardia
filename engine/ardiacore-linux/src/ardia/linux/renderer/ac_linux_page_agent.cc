@@ -4,6 +4,7 @@
 #include <string>
 #include <tuple>
 
+#include "ardia/core/ac_page_script_report.h"
 #include "ardia/linux/ac_linux_page_messages.h"
 #include "ardia/linux/mojom/page.mojom.h"
 #include "ardia/linux/page_script.h"
@@ -21,6 +22,7 @@
 #include "mojo/public/cpp/bindings/associated_remote.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+#include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
 #include "third_party/blink/public/platform/web_isolated_world_info.h"
 #include "third_party/blink/public/platform/web_security_origin.h"
@@ -81,10 +83,27 @@ class LinuxPageAgent : public content::RenderFrameObserver,
 
   void OnDestruct() override { delete this; }
 
-  void DidCommitProvisionalLoad(ui::PageTransition) override { Forget(); }
+  void DidCommitProvisionalLoad(ui::PageTransition) override {
+    Forget();
+    blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+    if (frame && frame->IsOutermostMainFrame()) {
+      page_script_.Committed(frame->GetDocument().Token());
+      MaybeReportPageScript();
+    }
+  }
 
   void WillReleaseScriptContext(v8::Local<v8::Context>, int32_t world_id) override {
-    if (world_id == ISOLATED_WORLD_ID_ARDIA_PAGE || world_id == 0) Forget();
+    if (world_id == ISOLATED_WORLD_ID_ARDIA_PAGE || world_id == 0) {
+      if (std::optional<blink::DocumentToken> reported = page_script_.Released();
+          reported && host_.is_bound()) {
+        blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+        if (frame && frame->IsOutermostMainFrame() &&
+            !frame->GetDocument().IsPrerendering()) {
+          host_->NotePageScript(*reported, 0);
+        }
+      }
+      Forget();
+    }
   }
 
   void RunAtDocumentStart() {
@@ -136,6 +155,7 @@ class LinuxPageAgent : public content::RenderFrameObserver,
         blink::WebScriptSource(blink::WebString::FromUtf8(kArdiaLinuxPageScript), blink::WebURL(GURL("ardia://page-script"))),
         blink::BackForwardCacheAware::kAllow);
     if (!alive || install.IsEmpty() || !install->IsFunction()) return;
+    const int32_t script_id = install.As<v8::Function>()->ScriptId();
     v8::Local<v8::Context> context = frame->GetScriptContextFromWorldId(isolate, ISOLATED_WORLD_ID_ARDIA_PAGE);
     if (context.IsEmpty()) return;
     v8::Context::Scope context_scope(context);
@@ -151,6 +171,27 @@ class LinuxPageAgent : public content::RenderFrameObserver,
     }
     receive_.Reset(isolate, receive.As<v8::Function>());
     context_.Reset(isolate, context);
+    if (frame->IsOutermostMainFrame()) {
+      page_script_.Installed(frame->GetDocument().Token(), script_id);
+      MaybeReportPageScript();
+    }
+  }
+
+  void MaybeReportPageScript() {
+    blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+    if (!frame || !frame->IsOutermostMainFrame()) return;
+    blink::WebDocument document = frame->GetDocument();
+    if (!page_script_.Ready(document.Token())) return;
+    if (document.IsPrerendering()) {
+      document.AddPostPrerenderingActivationStep(base::BindOnce(
+          &LinuxPageAgent::MaybeReportPageScript, weak_factory_.GetWeakPtr()));
+      return;
+    }
+    if (!host_.is_bound()) {
+      render_frame()->GetRemoteAssociatedInterfaces()->GetInterface(&host_);
+    }
+    auto [reported, script_id] = page_script_.Take();
+    host_->NotePageScript(reported, script_id);
   }
 
   void Post(gin::Arguments* args) {
@@ -197,6 +238,7 @@ class LinuxPageAgent : public content::RenderFrameObserver,
   mojo::AssociatedRemote<linux_page::mojom::PageHost> host_;
   v8::Global<v8::Function> receive_;
   v8::Global<v8::Context> context_;
+  ardiacore::PageScriptReport<blink::DocumentToken> page_script_;
   raw_ptr<content::RenderFrame> registered_frame_;
   base::WeakPtrFactory<LinuxPageAgent> post_weak_factory_{this};
   base::WeakPtrFactory<LinuxPageAgent> weak_factory_{this};

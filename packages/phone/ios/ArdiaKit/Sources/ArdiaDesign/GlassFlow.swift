@@ -335,9 +335,17 @@ public enum GlassFlowRules {
   public static let documentRefreshLongest: TimeInterval = 16
   public static let documentRefreshGrowth: Double = 4
   public static let documentRefreshAfterTouch: TimeInterval = 0.6
+  public static let documentCostMultiplier: Double = 20
+  public static let documentStillQuiet: TimeInterval = 0.25
 
   public static func documentRefresh(unchanged: Int) -> TimeInterval {
     min(documentRefresh * pow(documentRefreshGrowth, Double(min(max(unchanged, 0), 8))), documentRefreshLongest)
+  }
+
+  public static func documentRefresh(unchanged: Int, lastDuration: TimeInterval) -> TimeInterval {
+    let base = documentRefresh(unchanged: unchanged)
+    guard lastDuration > 0 else { return base }
+    return min(max(base, lastDuration * documentCostMultiplier), documentRefreshLongest)
   }
 
   public static func documentWanted(hasImage: Bool, still: Bool, age: TimeInterval, needed: CGRect, placed: CGRect, document: CGRect, velocity: CGFloat, refresh: TimeInterval = documentRefresh) -> Bool {
@@ -432,5 +440,53 @@ public enum GlassFlowRules {
   public static func recaptureNow(changed: Bool, quietFrames: Int, sinceCapture: TimeInterval, gap: TimeInterval) -> Bool {
     guard changed else { return false }
     return sinceCapture >= gap || quietFrames >= quietFramesForRecapture
+  }
+}
+
+public struct GlassDocumentPacing: Equatable, Sendable {
+  public private(set) var nextRefreshAt: TimeInterval = 0
+  public private(set) var lastDuration: TimeInterval = 0
+  public private(set) var lastArea: CGRect = .null
+
+  public init() {}
+
+  public mutating func reset() {
+    nextRefreshAt = 0
+    lastDuration = 0
+    lastArea = .null
+  }
+
+  public mutating func record(duration: TimeInterval, unchanged: Int, area: CGRect, now: TimeInterval) {
+    lastDuration = max(duration, 0)
+    lastArea = area
+    nextRefreshAt = now + GlassFlowRules.documentRefresh(unchanged: unchanged, lastDuration: lastDuration)
+  }
+
+  public mutating func recordInvalidated(duration: TimeInterval, area: CGRect, now: TimeInterval) {
+    lastDuration = max(duration, 0)
+    lastArea = area
+    if nextRefreshAt == 0 {
+      nextRefreshAt = now + GlassFlowRules.documentRefreshAfterTouch
+    }
+  }
+
+  public mutating func contentChanged(takenAt: TimeInterval) {
+    guard nextRefreshAt > 0 else { return }
+    let base = GlassFlowRules.documentRefresh(unchanged: 0, lastDuration: lastDuration)
+    nextRefreshAt = min(nextRefreshAt, takenAt + base)
+  }
+
+  public mutating func nudge(now: TimeInterval, unchanged: Int) {
+    let refresh = GlassFlowRules.documentRefresh(unchanged: unchanged, lastDuration: lastDuration)
+    nextRefreshAt = max(now + GlassFlowRules.documentRefreshAfterTouch, min(nextRefreshAt, now + refresh))
+  }
+
+  public mutating func refreshSoon(now: TimeInterval) {
+    nextRefreshAt = min(nextRefreshAt, now + GlassFlowRules.documentRefreshAfterTouch)
+  }
+
+  public func allows(now: TimeInterval, needsCoverage: Bool, area: CGRect) -> Bool {
+    if needsCoverage && area != lastArea { return true }
+    return now >= nextRefreshAt
   }
 }

@@ -6,9 +6,9 @@ use ardia_state::ProfileId;
 
 pub use crate::swipe_pager::{
     CANCEL_DOMINANCE, Gate, Phase, RELEASE_VELOCITY, RUBBER_COEFFICIENT, RUBBER_LIMIT,
-    SETTLE_RESPONSE, START_DISTANCE, START_DOMINANCE, WHEEL_BURST, WHEEL_COOLDOWN, banded,
-    banded_between, critically_damped, release_target, rubber_band, sample_velocity, settle_omega,
-    start_gate, stray_phase,
+    SETTLE_RESPONSE, START_DISTANCE, START_DOMINANCE, WHEEL_BURST, WHEEL_COOLDOWN, WHEEL_QUIET,
+    banded, banded_between, critically_damped, release_target, rubber_band, sample_velocity,
+    settle_omega, start_gate, stray_phase,
 };
 use crate::swipe_pager::{REST, SwipePager, Track, WheelBurst};
 
@@ -41,6 +41,14 @@ struct Pages {
     detent: usize,
 }
 
+fn profile_wheel() -> WheelBurst {
+    if cfg!(target_os = "linux") {
+        WheelBurst::held_until_quiet(WHEEL_QUIET)
+    } else {
+        WheelBurst::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pager {
     profile: Option<ProfileId>,
@@ -58,7 +66,7 @@ impl Default for Pager {
             swipe: SwipePager::new(TRACKING_SCALE, 0.0),
             pages: None,
             index: 0,
-            wheel: WheelBurst::default(),
+            wheel: profile_wheel(),
             own_switch: None,
         }
     }
@@ -244,11 +252,21 @@ impl Pager {
         self.own_switch = Some(profile.clone());
     }
 
-    pub fn wheel(&mut self, dx: f32, lines: bool, now: Instant) -> Option<i32> {
-        if lines {
-            self.wheel.read_line(dx, now)
+    pub fn wheel(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        lines: bool,
+        now: Instant,
+        accept: impl FnOnce(i32) -> bool,
+    ) -> Option<i32> {
+        if dx.abs() <= dy.abs() {
+            self.wheel.keep_holding(now);
+            None
+        } else if lines {
+            self.wheel.read_line_toward(dx, now, accept)
         } else {
-            self.wheel.read(dx, WHEEL_THRESHOLD, now)
+            self.wheel.read_toward(dx, WHEEL_THRESHOLD, now, accept)
         }
     }
 }
@@ -571,17 +589,17 @@ mod tests {
     fn a_wheel_burst_pages_once_then_cools_down() {
         let now = crate::sidebar::motion_clock::now();
         let mut pager = Pager::default();
-        assert_eq!(pager.wheel(-0.6, false, now), None);
+        assert_eq!(pager.wheel(-0.6, 0.0, false, now, any), None);
         assert_eq!(
-            pager.wheel(-0.6, false, now + Duration::from_millis(20)),
+            pager.wheel(-0.6, 0.0, false, now + Duration::from_millis(20), any),
             Some(1)
         );
         assert_eq!(
-            pager.wheel(-5.0, false, now + Duration::from_millis(100)),
+            pager.wheel(-5.0, 0.0, false, now + Duration::from_millis(100), any),
             None
         );
         assert_eq!(
-            pager.wheel(3.0, false, now + Duration::from_millis(400)),
+            pager.wheel(3.0, 0.0, false, now + Duration::from_millis(400), any),
             Some(-1)
         );
     }
@@ -590,13 +608,13 @@ mod tests {
     fn a_line_notch_uses_its_direction_after_uncommitted_pixel_input() {
         let now = crate::sidebar::motion_clock::now();
         let mut pager = Pager::default();
-        assert_eq!(pager.wheel(0.5, false, now), None);
+        assert_eq!(pager.wheel(0.5, 0.0, false, now, any), None);
         assert_eq!(
-            pager.wheel(-0.1, true, now + Duration::from_millis(20)),
+            pager.wheel(-0.1, 0.0, true, now + Duration::from_millis(20), any),
             Some(1)
         );
         assert_eq!(
-            pager.wheel(-0.6, false, now + Duration::from_millis(30)),
+            pager.wheel(-0.6, 0.0, false, now + Duration::from_millis(30), any),
             None
         );
     }
@@ -608,20 +626,164 @@ mod tests {
         for (i, step) in [1, 1, -1].into_iter().enumerate() {
             let at = now + Duration::from_millis(600 * i as u64);
             assert_eq!(
-                pager.wheel(-step as f32, true, at),
+                pager.wheel(-step as f32, 0.0, true, at, any),
                 Some(step),
                 "notch {i}, 600 ms after the last, pages on its own"
             );
         }
         let fast = now + Duration::from_secs(5);
-        assert_eq!(pager.wheel(-1.0, true, fast), Some(1));
+        assert_eq!(pager.wheel(-1.0, 0.0, true, fast, any), Some(1));
         for ms in [16, 32, 48, 64] {
             assert_eq!(
-                pager.wheel(-1.0, true, fast + Duration::from_millis(ms)),
+                pager.wheel(-1.0, 0.0, true, fast + Duration::from_millis(ms), any),
                 None,
                 "a fast spin pages once, then cools down"
             );
         }
+    }
+
+    struct Stream {
+        span: Duration,
+        every: Duration,
+        delta: (f32, f32),
+        lines: bool,
+        accept: fn(i32) -> bool,
+    }
+
+    fn stream(span_ms: u64, every_ms: u64, dx: f32, lines: bool) -> Stream {
+        Stream {
+            span: Duration::from_millis(span_ms),
+            every: Duration::from_millis(every_ms),
+            delta: (dx, 0.0),
+            lines,
+            accept: any,
+        }
+    }
+
+    fn unphased_swipe(pager: &mut Pager, from: Instant, stream: Stream) -> Vec<i32> {
+        let mut pages = Vec::new();
+        let mut at = Duration::ZERO;
+        let (dx, dy) = stream.delta;
+        while at <= stream.span {
+            pages.extend(pager.wheel(dx, dy, stream.lines, from + at, stream.accept));
+            at += stream.every;
+        }
+        pages
+    }
+
+    fn any(_: i32) -> bool {
+        true
+    }
+
+    fn first_of_three(step: i32) -> bool {
+        (0..3).contains(&step)
+    }
+
+    fn linux_pager() -> Pager {
+        Pager {
+            wheel: WheelBurst::held_until_quiet(WHEEL_QUIET),
+            ..Pager::default()
+        }
+    }
+
+    #[test]
+    fn one_unphased_x11_touchpad_swipe_pages_at_most_one_profile() {
+        let now = crate::sidebar::motion_clock::now();
+        let mut held = linux_pager();
+        assert_eq!(
+            unphased_swipe(&mut held, now, stream(1200, 8, -0.15, true)),
+            vec![1],
+            "an X11 smooth-scroll swipe arrives as phaseless Lines events and must page once"
+        );
+        let mut cooled = Pager {
+            wheel: WheelBurst::default(),
+            ..Pager::default()
+        };
+        assert!(
+            unphased_swipe(&mut cooled, now, stream(1200, 8, -0.15, true)).len() > 3,
+            "a cooldown alone re-arms mid-swipe and blows through every profile"
+        );
+    }
+
+    #[test]
+    fn one_unphased_wayland_touchpad_swipe_pages_at_most_one_profile() {
+        let now = crate::sidebar::motion_clock::now();
+        let mut pager = linux_pager();
+        assert_eq!(
+            unphased_swipe(&mut pager, now, stream(900, 10, 6.0, false)),
+            vec![-1],
+            "a Wayland finger swipe arrives as phaseless Pixels events and must page once"
+        );
+    }
+
+    #[test]
+    fn lifting_between_linux_swipes_pages_once_per_swipe() {
+        let now = crate::sidebar::motion_clock::now();
+        let ms = Duration::from_millis;
+        let mut pager = linux_pager();
+        let first = unphased_swipe(&mut pager, now, stream(600, 8, -6.0, false));
+        let lift = now + ms(600) + WHEEL_QUIET + ms(40);
+        let second = unphased_swipe(&mut pager, lift, stream(600, 8, -6.0, false));
+        let back = lift + ms(600) + WHEEL_QUIET + ms(40);
+        let third = unphased_swipe(&mut pager, back, stream(600, 8, 6.0, false));
+        assert_eq!((first, second, third), (vec![1], vec![1], vec![-1]));
+    }
+
+    #[test]
+    fn a_pause_inside_the_quiet_window_stays_one_linux_swipe() {
+        let now = crate::sidebar::motion_clock::now();
+        let ms = Duration::from_millis;
+        let mut pager = linux_pager();
+        let first = unphased_swipe(&mut pager, now, stream(300, 8, -0.2, true));
+        let resume = now + ms(296) + WHEEL_QUIET;
+        let rest = unphased_swipe(&mut pager, resume, stream(500, 8, -0.2, true));
+        assert_eq!((first, rest), (vec![1], vec![]));
+    }
+
+    #[test]
+    fn a_refused_step_past_the_first_profile_leaves_the_reversal_free() {
+        let now = crate::sidebar::motion_clock::now();
+        let ms = Duration::from_millis;
+        let mut pager = linux_pager();
+        let outward = Stream {
+            accept: first_of_three,
+            ..stream(400, 8, 6.0, false)
+        };
+        assert_eq!(unphased_swipe(&mut pager, now, outward), Vec::<i32>::new());
+        let inward = Stream {
+            accept: first_of_three,
+            ..stream(400, 8, -6.0, false)
+        };
+        assert_eq!(
+            unphased_swipe(&mut pager, now + ms(408), inward),
+            vec![1],
+            "an outward step with no profile to land on must not hold the inward reversal"
+        );
+    }
+
+    #[test]
+    fn a_cross_axis_stretch_inside_one_linux_swipe_keeps_the_hold() {
+        let now = crate::sidebar::motion_clock::now();
+        let ms = Duration::from_millis;
+        let mut pager = linux_pager();
+        let across = unphased_swipe(&mut pager, now, stream(200, 8, -6.0, false));
+        let down = Stream {
+            delta: (0.5, -8.0),
+            ..stream(300, 8, 0.0, false)
+        };
+        let vertical = unphased_swipe(&mut pager, now + ms(208), down);
+        let back_across = unphased_swipe(&mut pager, now + ms(516), stream(300, 8, -6.0, false));
+        assert_eq!((across, vertical, back_across), (vec![1], vec![], vec![]));
+    }
+
+    #[test]
+    fn only_linux_holds_the_wheel_until_quiet() {
+        let expected = if cfg!(target_os = "linux") {
+            WheelBurst::held_until_quiet(WHEEL_QUIET)
+        } else {
+            WheelBurst::default()
+        };
+        assert_eq!(Pager::default().wheel, expected);
     }
 
     #[test]

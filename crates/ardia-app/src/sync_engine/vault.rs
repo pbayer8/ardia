@@ -20,6 +20,19 @@ pub fn icloud_drive(home: &Path) -> PathBuf {
     home.join("Library/Mobile Documents/com~apple~CloudDocs")
 }
 
+pub fn icloud_default_folder(home: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") || home.as_os_str().is_empty() {
+        return None;
+    }
+    let drive = icloud_drive(home);
+    let folder = drive.join(FOLDER_NAME);
+    let legacy = drive.join(LEGACY_FOLDER_NAME);
+    if !folder.exists() && has_sync_data(&legacy) {
+        return Some(legacy);
+    }
+    Some(folder)
+}
+
 pub fn has_sync_data(folder: &Path) -> bool {
     std::fs::read_dir(folder).is_ok_and(|entries| {
         entries

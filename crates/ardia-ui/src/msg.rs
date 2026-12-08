@@ -1,11 +1,11 @@
 use std::rc::Rc;
 
-use ardia_engine::{DownloadCommand, PermissionResult};
+use ardia_engine::{AutofillPromptAction, DownloadCommand, PasswordPromptAction, PermissionResult};
 use ardia_state::windows::Popover;
 use ardia_state::{Action, GroupId, ProfileId, SplitId, TabId, WindowId};
 use gpui::{App, ClickEvent, Context, Pixels, Point, SharedString, WeakEntity, Window};
 
-use crate::host::{UiHost, UtilityWindowKind};
+use crate::host::{CastCommand, UiHost, UtilityWindowKind};
 use crate::settings::rows::Pane;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,12 +85,7 @@ pub enum Msg {
     EditPinnedUrl(TabId),
     NewTileFolder(TabId),
     RenameTileFolder(String),
-    PluginMenu {
-        plugin: String,
-        command: String,
-        context: serde_json::Map<String, serde_json::Value>,
-    },
-    Cast(TabId),
+    Cast(CastCommand),
     Share(TabId),
     CopyScreenshot(TabId),
     Download {
@@ -123,13 +118,13 @@ pub enum Msg {
     Password {
         tab: TabId,
         generation: u64,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
     },
     Autofill {
         tab: TabId,
         prompt: i64,
-        action: String,
+        action: AutofillPromptAction,
     },
     Extension {
         tab: TabId,
@@ -154,19 +149,6 @@ pub enum Msg {
     PinDialog(bool),
     DropFiles(Vec<String>),
     CloseSidePanel,
-    StopCastRoute(String),
-    StartCasting {
-        tab: TabId,
-        device: String,
-    },
-    StopCasting {
-        tab: TabId,
-        device: String,
-    },
-    CastSource {
-        tab: TabId,
-        screen: bool,
-    },
     Utility(UtilityWindowKind),
     SettingsAt(Pane),
     SettingsTo(crate::settings::SettingsDestination),
@@ -187,6 +169,12 @@ pub enum Msg {
     ReturnHoverFieldFocus(gpui::FocusHandle),
     CloseTab(TabId),
     PressTabClose(TabId),
+    MiddlePressTab(TabId),
+    MiddleReleaseTab {
+        tab: TabId,
+        direct_close: bool,
+    },
+    MiddleCancelTab(TabId),
     ClearUnpinned,
     UndoClear,
     DismissToast(u64),
@@ -307,24 +295,7 @@ impl Msg {
                     host.toggle_media_pip(tab);
                 }
             }
-            Msg::PluginMenu {
-                plugin,
-                command,
-                context,
-            } => match (window, host.plugins()) {
-                (Some(window), Some(plugins)) => {
-                    plugins.run_menu_command(window, &plugin, &command, context);
-                }
-                (None, _) => {
-                    return Some(Msg::PluginMenu {
-                        plugin,
-                        command,
-                        context,
-                    });
-                }
-                _ => {}
-            },
-            Msg::Cast(tab) => host.show_cast(tab),
+            Msg::Cast(command) => host.cast_command(command),
             Msg::Share(tab) => host.share_tab(tab),
             Msg::CopyScreenshot(tab) => host.copy_screenshot(tab),
             Msg::Download { id, command } => host.download_command(id, command),
@@ -350,50 +321,92 @@ impl Msg {
                 prompt,
                 action,
             } => host.resolve_autofill_prompt(tab, prompt, action),
-            Msg::Extension { tab, extension } => host.execute_extension_action(tab, extension),
+            Msg::Extension { tab, extension } => {
+                host.extension_command(crate::host::ExtensionCommand::ExecuteAction {
+                    tab,
+                    extension_id: extension,
+                });
+            }
             Msg::PinExtension { extension, pinned } => match window {
-                Some(window) => host.set_extension_pinned(window.clone(), extension, pinned),
+                Some(window) => {
+                    host.extension_command(crate::host::ExtensionCommand::SetPinned {
+                        window: window.clone(),
+                        extension_id: extension,
+                        pinned,
+                    });
+                }
                 None => return Some(Msg::PinExtension { extension, pinned }),
             },
-            Msg::StopCastRoute(route) => host.stop_cast_route(route),
             Msg::ResolveInstall { request, accepted } => {
-                host.resolve_extension_install(request, accepted)
+                host.extension_command(crate::host::ExtensionCommand::ResolveInstall {
+                    request_id: request,
+                    accepted,
+                });
             }
             Msg::DropFiles(paths) => match window {
                 Some(window) => {
                     for path in crate::host_data::crx_paths(&paths) {
-                        host.install_crx(window.clone(), path);
+                        host.extension_command(crate::host::ExtensionCommand::InstallCrx {
+                            window: window.clone(),
+                            path,
+                        });
                     }
                 }
                 None => return Some(Msg::DropFiles(paths)),
             },
             Msg::PinDialog(open) => match window {
-                Some(window) => host.set_pin_dialog(window.clone(), open),
+                Some(window) => {
+                    host.extension_command(crate::host::ExtensionCommand::SetPinDialog {
+                        window: window.clone(),
+                        open,
+                    });
+                }
                 None => return Some(Msg::PinDialog(open)),
             },
             Msg::MoveExtension { extension, to } => match window {
-                Some(window) => host.move_extension(window.clone(), extension, to),
+                Some(window) => {
+                    host.extension_command(crate::host::ExtensionCommand::Move {
+                        window: window.clone(),
+                        extension_id: extension,
+                        to,
+                    });
+                }
                 None => return Some(Msg::MoveExtension { extension, to }),
             },
             Msg::ToggleSidePanel(extension) => match window {
-                Some(window) => host.toggle_side_panel(window.clone(), extension),
+                Some(window) => {
+                    host.extension_command(crate::host::ExtensionCommand::ToggleSidePanel {
+                        window: window.clone(),
+                        extension_id: extension,
+                    });
+                }
                 None => return Some(Msg::ToggleSidePanel(extension)),
             },
             Msg::CloseSidePanel => match window {
-                Some(window) => host.close_side_panel(window.clone()),
+                Some(window) => {
+                    host.extension_command(crate::host::ExtensionCommand::CloseSidePanel(
+                        window.clone(),
+                    ));
+                }
                 None => return Some(Msg::CloseSidePanel),
             },
             Msg::RemoveExtension(extension) => match window {
-                Some(window) => host.remove_extension(window.clone(), extension),
+                Some(window) => {
+                    host.extension_command(crate::host::ExtensionCommand::Remove {
+                        window: window.clone(),
+                        extension_id: extension,
+                    });
+                }
                 None => return Some(Msg::RemoveExtension(extension)),
             },
             Msg::CloseExtensionPopup => match window {
-                Some(window) => host.close_extension_popup(window.clone()),
+                Some(window) => {
+                    host.extension_command(crate::host::ExtensionCommand::ClosePopup(
+                        window.clone(),
+                    ));
+                }
                 None => return Some(Msg::CloseExtensionPopup),
             },
-            Msg::StartCasting { tab, device } => host.start_casting(tab, device),
-            Msg::StopCasting { tab, device } => host.stop_casting(tab, device),
-            Msg::CastSource { tab, screen } => host.set_cast_source(tab, screen),
             Msg::Utility(kind) => host.open_utility_window(kind),
             Msg::SettingsAt(pane) => {
                 crate::settings::request_pane(pane, cx);
@@ -408,7 +421,9 @@ impl Msg {
                 crate::settings::request_profile_settings(profile, cx);
                 host.open_utility_window(UtilityWindowKind::Settings);
             }
-            Msg::Import { source, profile } => host.start_import(source, profile),
+            Msg::Import { source, profile } => {
+                host.import_command(crate::host::ImportCommand::Start { source, profile });
+            }
             Msg::Live(command) => host.live_command(command),
             Msg::Calendar(command) => host.calendar_command(command),
             Msg::Report(command) => host.report_command(command),
@@ -448,6 +463,16 @@ impl Emit {
     #[cfg(test)]
     pub fn inert() -> Self {
         Emit(Rc::new(|_, _, _| {}))
+    }
+
+    #[cfg(test)]
+    pub fn recording() -> (Self, Rc<std::cell::RefCell<Vec<Msg>>>) {
+        let sent = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = Rc::clone(&sent);
+        (
+            Emit(Rc::new(move |msg, _, _| sink.borrow_mut().push(msg))),
+            sent,
+        )
     }
 
     pub fn send(&self, msg: Msg, window: &mut Window, cx: &mut App) {

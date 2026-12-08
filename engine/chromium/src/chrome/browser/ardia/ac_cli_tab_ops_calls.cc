@@ -1,11 +1,15 @@
 // Copyright 2026 Ardia. Apache-2.0.
 
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include "base/functional/bind.h"
 #include "chrome/browser/ardia/ac_cli_ops.h"
+#include "chrome/browser/ardia/ac_cli_page_delta.h"
+#include "chrome/browser/ardia/ac_cli_screenshot_som.h"
 #include "chrome/browser/ardia/ac_cli_tab_ops.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "content/public/browser/web_contents.h"
@@ -20,33 +24,57 @@ content::WebContents* TabFrom(const base::DictValue& args) {
 }
 
 bool ReadOwner(const ArgsCall& call, TabOpArgs* args, std::string* error) {
-  args->owner = call.String("owner");
-  if (!args->owner.empty() && !ValidCliOwner(args->owner)) {
-    *error = "bad owner";
-    return false;
+  if (const base::Value* owner = call.args().Find("owner")) {
+    if (!owner->is_string()) {
+      *error = "bad owner";
+      return false;
+    }
+    args->owner = owner->GetString();
+    if (!args->owner.empty() && !ValidCliOwner(args->owner)) {
+      *error = "bad owner";
+      return false;
+    }
+  }
+  if (const base::Value* allow = call.args().Find("allowFilePages")) {
+    if (!allow->is_bool()) {
+      *error = "allowFilePages must be true or false";
+      return false;
+    }
+    args->allow_file_pages = allow->GetBool();
+  } else {
+    args->allow_file_pages = true;
   }
   return true;
 }
 
 bool ReadTarget(const ArgsCall& call, TabOpArgs* args, std::string* error) {
-  args->ref = call.String("ref");
-  if (args->ref.size() > 32) {
-    *error = "bad ref";
-    return false;
+  if (const base::Value* ref = call.args().Find("ref")) {
+    if (!ref->is_string() || ref->GetString().size() > 32) {
+      *error = "bad ref";
+      return false;
+    }
+    args->ref = ref->GetString();
   }
-  const std::optional<double> x = call.args().FindDouble("x");
-  const std::optional<double> y = call.args().FindDouble("y");
-  if (x.has_value() != y.has_value()) {
+  const base::Value* xv = call.args().Find("x");
+  const base::Value* yv = call.args().Find("y");
+  if ((xv != nullptr) != (yv != nullptr)) {
     *error = "give both x and y";
     return false;
   }
-  if (x) {
-    if (!std::isfinite(*x) || !std::isfinite(*y) || std::abs(*x) > 1e6 ||
-        std::abs(*y) > 1e6) {
+  if (xv) {
+    if (!(xv->is_int() || xv->is_double()) ||
+        !(yv->is_int() || yv->is_double())) {
+      *error = "x and y must be numbers";
+      return false;
+    }
+    const double x = xv->GetDouble();
+    const double y = yv->GetDouble();
+    if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > 1e6 ||
+        std::abs(y) > 1e6) {
       *error = "that point is outside the page";
       return false;
     }
-    args->point = gfx::PointF(*x, *y);
+    args->point = gfx::PointF(x, y);
   }
   if (args->ref.empty() == !args->point.has_value()) {
     *error = "give a ref or a point (x, y), not both";
@@ -55,7 +83,142 @@ bool ReadTarget(const ArgsCall& call, TabOpArgs* args, std::string* error) {
   return true;
 }
 
+bool ReadWholeSize(const base::Value* v, size_t min, size_t max, size_t* out) {
+  if (!v || !(v->is_int() || v->is_double())) {
+    return false;
+  }
+  const double number = v->GetDouble();
+  if (!std::isfinite(number) || number != std::floor(number) ||
+      number < static_cast<double>(min) || number > static_cast<double>(max)) {
+    return false;
+  }
+  *out = static_cast<size_t>(number);
+  return true;
 }
+
+bool ReadSnapshotOptions(const ArgsCall& call,
+                         TabOpArgs* args,
+                         std::string* error) {
+  if (const base::Value* v = call.args().Find("maxRefs")) {
+    if (!ReadWholeSize(v, 1, 2000, &args->max_refs)) {
+      *error = "maxRefs must be 1 to 2000";
+      return false;
+    }
+  }
+  if (const base::Value* v = call.args().Find("maxTextBytes")) {
+    if (!ReadWholeSize(v, 1024, 512 * 1024, &args->max_text)) {
+      *error = "maxTextBytes must be 1024 to 524288";
+      return false;
+    }
+  }
+  if (const base::Value* since = call.args().Find("sinceGen")) {
+    constexpr double kMaxGen = 9007199254740991.0;
+    if (!(since->is_int() || since->is_double())) {
+      *error = "sinceGen must be a non-negative whole number";
+      return false;
+    }
+    const double number = since->GetDouble();
+    if (!std::isfinite(number) || number < 0 || number > kMaxGen ||
+        number != std::floor(number)) {
+      *error = "sinceGen must be a non-negative whole number";
+      return false;
+    }
+    args->since_gen = static_cast<uint64_t>(number);
+  }
+  if (const base::Value* v = call.args().Find("maxDeltaBytes")) {
+    if (!ReadWholeSize(v, 4096, kMaxPageDeltaBytes, &args->max_delta_bytes)) {
+      *error = "maxDeltaBytes must be 4096 to 262144";
+      return false;
+    }
+  }
+  const auto read_bool = [&](const char* key, bool* out) -> bool {
+    if (const base::Value* v = call.args().Find(key)) {
+      if (!v->is_bool()) {
+        *error = std::string(key) + " must be true or false";
+        return false;
+      }
+      *out = v->GetBool();
+    }
+    return true;
+  };
+  if (!read_bool("interactiveOnly", &args->interactive_only) ||
+      !read_bool("wholePage", &args->whole_page) ||
+      !read_bool("occlusion", &args->occlusion)) {
+    return false;
+  }
+  return true;
+}
+
+}
+
+base::ScopedClosureRunner RefreshScreenshotGeometry(
+    content::WebContents* contents,
+    const ScreenshotOptions& options,
+    ScreenshotGeometryDone done) {
+  TabOpArgs args;
+  args.kind = TabOpKind::kSnapshot;
+  args.owner = options.owner;
+  args.ref = options.ref;
+  args.interactive_only = true;
+  args.occlusion = false;
+  args.max_refs = 2000;
+  args.max_text = 64 * 1024;
+  args.allow_file_pages = options.allow_file_pages;
+  args.geometry_only = true;
+  base::WeakPtr<content::WebContents> weak_contents = contents->GetWeakPtr();
+  return StartTabOpCallback(
+      contents, std::move(args),
+      base::BindOnce(
+          [](base::WeakPtr<content::WebContents> contents, std::string ref,
+             bool want_marks, ScreenshotGeometryDone done,
+             base::expected<base::DictValue, std::string> outcome) {
+            if (!outcome.has_value()) {
+              return std::move(done).Run(base::unexpected(outcome.error()));
+            }
+            if (!contents || contents->IsBeingDestroyed()) {
+              return std::move(done).Run(base::unexpected("the tab closed"));
+            }
+            const PageDeltaCache* cache =
+                PageDeltaCache::FromWebContents(contents.get());
+            const PageSnapshotRecord* latest =
+                cache ? cache->latest_geometry() : nullptr;
+            RefreshedScreenshotGeometry geo;
+            geo.main_nav_seq = RefStore::MainNavSeqOf(contents.get());
+            if (latest) {
+              geo.viewport = latest->viewport;
+            }
+            if (!ref.empty()) {
+              if (outcome->FindBool("refOffscreen").value_or(true)) {
+                return std::move(done).Run(base::unexpected(
+                    "ref is currently offscreen; scroll it into view"));
+              }
+              const base::DictValue* rb = outcome->FindDict("refBox");
+              if (!rb) {
+                return std::move(done).Run(base::unexpected(
+                    "unknown or stale ref; take a new snapshot"));
+              }
+              const double rx = rb->FindDouble("x").value_or(0.0);
+              const double ry = rb->FindDouble("y").value_or(0.0);
+              const double rw = rb->FindDouble("width").value_or(0.0);
+              const double rh = rb->FindDouble("height").value_or(0.0);
+              if (rw <= 0.0 || rh <= 0.0) {
+                return std::move(done).Run(base::unexpected(
+                    "ref is currently offscreen; scroll it into view"));
+              }
+              geo.ref_box = gfx::RectF(static_cast<float>(rx),
+                                       static_cast<float>(ry),
+                                       static_cast<float>(rw),
+                                       static_cast<float>(rh));
+            }
+            if (want_marks) {
+              geo.som_items =
+                  PageDeltaCache::LatestVisibleInteractiveOf(contents.get());
+            }
+            std::move(done).Run(std::move(geo));
+          },
+          weak_contents, options.ref, options.marks, std::move(done)));
+}
+
 }
 
 AC_ARGS_CALL(ac_cli_snapshot) {
@@ -66,25 +229,27 @@ AC_ARGS_CALL(ac_cli_snapshot) {
   }
   ardia::TabOpArgs args;
   std::string error;
-  if (!ardia::ReadOwner(call, &args, &error)) {
+  if (!ardia::ReadOwner(call, &args, &error) ||
+      !ardia::ReadSnapshotOptions(call, &args, &error)) {
     return out.Error(error);
   }
   args.kind = ardia::TabOpKind::kSnapshot;
-  if (std::optional<int> limit = call.args().FindInt("maxRefs")) {
-    if (*limit < 1 || *limit > 2000) {
-      return out.Error("maxRefs must be 1 to 2000");
-    }
-    args.max_refs = static_cast<size_t>(*limit);
+  ardia::StartTabOp(contents, std::move(args), std::move(out));
+}
+
+AC_ARGS_CALL(ac_cli_page_delta) {
+  ardia::Reply out = call.TakeReply();
+  content::WebContents* contents = ardia::TabFrom(call.args());
+  if (!contents) {
+    return out.Error("no such tab");
   }
-  if (std::optional<int> limit = call.args().FindInt("maxTextBytes")) {
-    if (*limit < 1024 || *limit > 512 * 1024) {
-      return out.Error("maxTextBytes must be 1024 to 524288");
-    }
-    args.max_text = static_cast<size_t>(*limit);
+  ardia::TabOpArgs args;
+  std::string error;
+  if (!ardia::ReadOwner(call, &args, &error) ||
+      !ardia::ReadSnapshotOptions(call, &args, &error)) {
+    return out.Error(error);
   }
-  args.interactive_only = call.Bool("interactiveOnly");
-  args.whole_page = call.Bool("wholePage");
-  args.occlusion = call.Bool("occlusion", true);
+  args.kind = ardia::TabOpKind::kPageDelta;
   ardia::StartTabOp(contents, std::move(args), std::move(out));
 }
 

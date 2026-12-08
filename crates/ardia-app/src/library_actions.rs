@@ -48,12 +48,13 @@ fn trash_the_downloaded_file(
     let crate::native_ui::Trashed::Moved { landed } = trashed else {
         return false;
     };
-    let Some((landed, seen)) = landed.and_then(|landed| {
-        let seen = FileIdentity::without_following(&landed)?;
-        Some((landed, seen))
-    }) else {
+    let Some(landed) = landed else {
         ardia_telemetry::counts::count(TRASH_LANDING_UNKNOWN);
         return true;
+    };
+    let Some(seen) = identity_without_following(&landed) else {
+        ardia_telemetry::counts::count(TRASH_LANDING_UNKNOWN);
+        return false;
     };
     if seen.same_file(&downloaded) {
         return true;
@@ -87,22 +88,48 @@ fn downloaded_file(shown: Option<&Download>, download: &Download) -> Option<File
     }
 }
 
-pub(crate) fn put_back(landed: &str, seen: FileIdentity, to: &str) -> bool {
-    let Some(folder) = std::path::Path::new(landed).parent() else {
+fn identity_without_following(path: &std::path::Path) -> Option<FileIdentity> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|found| FileIdentity::from_metadata(&found))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        FileIdentity::of_file(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(crate) fn put_back(landed: impl AsRef<std::path::Path>, seen: FileIdentity, to: &str) -> bool {
+    let landed = landed.as_ref();
+    let Some(folder) = landed.parent() else {
         return false;
     };
     let mut tag = uuid::Uuid::new_v4().simple().to_string();
     tag.truncate(12);
-    let held = folder
-        .join(format!("Ardia put back {tag}"))
-        .to_string_lossy()
-        .into_owned();
+    let held = folder.join(format!("Ardia put back {tag}"));
     if !exclusive_rename_path(landed, &held) {
         return false;
     }
-    let still_seen =
-        FileIdentity::without_following(&held).is_some_and(|entry| entry.same_file(&seen));
-    if still_seen && exclusive_rename_path(&held, to) {
+    let still_seen = identity_without_following(&held).is_some_and(|entry| entry.same_file(&seen));
+    if still_seen && exclusive_rename_path(&held, std::path::Path::new(to)) {
         return true;
     }
     if !exclusive_rename_path(&held, landed) {
@@ -114,39 +141,46 @@ pub(crate) fn put_back(landed: &str, seen: FileIdentity, to: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn exclusive_rename_path(from: &str, to: &str) -> bool {
+pub(crate) fn exclusive_rename_path(
+    from: impl AsRef<std::path::Path>,
+    to: impl AsRef<std::path::Path>,
+) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let c_path =
-        |path: &str| std::ffi::CString::new(std::path::Path::new(path).as_os_str().as_bytes());
-    let (Ok(c_from), Ok(c_to)) = (c_path(from), c_path(to)) else {
+    let c_path = |path: &std::path::Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+    let (Ok(c_from), Ok(c_to)) = (c_path(from.as_ref()), c_path(to.as_ref())) else {
         return false;
     };
     exclusive_rename(&c_from, &c_to)
 }
 
 #[cfg(windows)]
-fn exclusive_rename_path(from: &str, to: &str) -> bool {
+pub(crate) fn exclusive_rename_path(
+    from: impl AsRef<std::path::Path>,
+    to: impl AsRef<std::path::Path>,
+) -> bool {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
-    if from.contains('\0') || to.contains('\0') {
-        return false;
-    }
-    let encode = |path: &str| -> Vec<u16> {
-        std::ffi::OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    let encode = |path: &std::path::Path| -> Option<Vec<u16>> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return None;
+        }
+        Some(wide.into_iter().chain(std::iter::once(0)).collect())
     };
-    let from = encode(from);
-    let to = encode(to);
+    let (Some(from), Some(to)) = (encode(from.as_ref()), encode(to.as_ref())) else {
+        return false;
+    };
     unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) != 0 }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn exclusive_rename_path(_: &str, _: &str) -> bool {
+pub(crate) fn exclusive_rename_path(
+    _: impl AsRef<std::path::Path>,
+    _: impl AsRef<std::path::Path>,
+) -> bool {
     false
 }
 
@@ -173,18 +207,79 @@ fn exclusive_rename(_: &std::ffi::CStr, _: &std::ffi::CStr) -> bool {
     false
 }
 
+fn regular_file_identity(path: &std::path::Path) -> Option<FileIdentity> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| FileIdentity::from_metadata(&meta))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return None;
+        }
+        FileIdentity::of_file(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 fn trash_by_path(
     request: &TrashRequest,
     current: Option<&ardia_state::downloads::Download>,
     move_to_trash: crate::native_ui::MoveToTrash,
 ) -> bool {
-    let regular = std::fs::symlink_metadata(request.path()).is_ok_and(|entry| entry.is_file());
-    if !request.still_names(current) || !regular {
+    let before = regular_file_identity(std::path::Path::new(request.path()));
+    let Some(before) = before.filter(|_| request.still_names(current)) else {
         ardia_telemetry::counts::count("download_trash_skipped_changed");
         return false;
-    }
+    };
     ardia_telemetry::counts::count("download_trash_unrecorded_by_path");
-    move_to_trash(request.path()).moved()
+    match move_to_trash(request.path()) {
+        crate::native_ui::Trashed::NotMoved => false,
+        crate::native_ui::Trashed::Moved { landed: None } => {
+            ardia_telemetry::counts::count(TRASH_LANDING_UNKNOWN);
+            false
+        }
+        crate::native_ui::Trashed::Moved {
+            landed: Some(landed),
+        } => {
+            let Some(seen) = identity_without_following(&landed) else {
+                ardia_telemetry::counts::count(TRASH_LANDING_UNKNOWN);
+                return false;
+            };
+            if seen.same_file(&before) {
+                return true;
+            }
+            ardia_telemetry::counts::count(TRASH_SWAP_SEEN);
+            if put_back(&landed, seen, request.path()) {
+                log::warn!(
+                    "another file took the download's place as it moved to the Trash, so it was put back"
+                );
+            } else {
+                ardia_telemetry::counts::count(TRASH_PUT_BACK_FAILED);
+                log::warn!(
+                    "another file took the download's place as it moved to the Trash and couldn't be put back"
+                );
+            }
+            false
+        }
+    }
 }
 
 const ARCHIVE_ENDINGS: [&str; 13] = [
@@ -259,14 +354,22 @@ pub struct FileIcons {
     requests: u64,
 }
 
+enum IconLookup {
+    Miss,
+    Hit(Option<Arc<gpui::Image>>),
+}
+
 impl FileIcons {
-    fn look(&self, key: &str, now: Instant) -> Option<Option<Arc<gpui::Image>>> {
-        match self.entries.get(key)? {
-            FileIconEntry::Drawn(icon) => Some(Some(Arc::clone(icon))),
-            FileIconEntry::Waiting(_) => Some(None),
-            FileIconEntry::Failed(at) => {
-                (now.saturating_duration_since(*at) < FILE_ICON_RETRY).then_some(None)
+    fn look(&self, key: &str, now: Instant) -> IconLookup {
+        match self.entries.get(key) {
+            Some(FileIconEntry::Drawn(icon)) => IconLookup::Hit(Some(Arc::clone(icon))),
+            Some(FileIconEntry::Waiting(_)) => IconLookup::Hit(None),
+            Some(FileIconEntry::Failed(at))
+                if now.saturating_duration_since(*at) < FILE_ICON_RETRY =>
+            {
+                IconLookup::Hit(None)
             }
+            Some(FileIconEntry::Failed(_)) | None => IconLookup::Miss,
         }
     }
 
@@ -394,7 +497,7 @@ impl AppCoordinator {
         let key = format!("{path}@{points}");
         let asked = {
             let mut bridge = self.bridge.lock();
-            if let Some(found) = bridge.file_icons.look(&key, now) {
+            if let IconLookup::Hit(found) = bridge.file_icons.look(&key, now) {
                 return found;
             }
             bridge.file_icons.queue(FileIconJob {
@@ -479,19 +582,7 @@ impl AppCoordinator {
     }
 
     pub fn open_file_path(&self, path: &str) -> bool {
-        #[cfg(target_os = "macos")]
-        match ardia_engine::macos::platform::open_path(std::path::Path::new(path)) {
-            Ok(opened) => opened,
-            Err(problem) => {
-                log::warn!("couldn't open a download: {problem}");
-                false
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            log::info!("opening {path} isn't supported here yet");
-            false
-        }
+        crate::native_ui::open_file_path(path)
     }
 
     pub fn open_download_file(&self, path: &str) -> bool {
@@ -658,16 +749,24 @@ impl AppCoordinator {
         Some(reply)
     }
 
-    #[cfg(target_os = "macos")]
     pub fn ask_attached(
         &self,
         window: &mut gpui::Window,
+        cx: &mut gpui::App,
         question: Confirmation,
     ) -> oneshot::Receiver<bool> {
         if let Some(reply) = self.test_confirm(&question) {
             return reply;
         }
-        self.ask_with_parent(sheet_parent(window), question)
+        #[cfg(target_os = "macos")]
+        {
+            let _ = cx;
+            self.ask_with_parent(sheet_parent(window), question)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            ardia_ui::prompt_confirmation(window, cx, &question)
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1366,5 +1465,74 @@ mod tests {
             browsing_data_kinds(&request),
             vec![BrowsingDataKind::SiteData, BrowsingDataKind::Cache]
         );
+    }
+
+    #[test]
+    fn an_unverifiable_supplied_trash_landing_fails_closed() {
+        let _started = crate::telemetry::test_client::start(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("report.pdf");
+        std::fs::write(&file, b"pdf").expect("file");
+        let path = file.to_string_lossy().into_owned();
+        let mut download: Download = serde_json::from_value(serde_json::json!({
+            "id": "dl-unverifiable",
+            "url": "https://files.example/report.pdf",
+            "filename": "report.pdf",
+            "path": path,
+            "state": "finished",
+            "received": 3.0,
+            "total": 3.0,
+            "startTime": 1000.0,
+        }))
+        .expect("download");
+        download.file = FileIdentity::without_following(&download.path);
+        assert!(download.file.is_some());
+        let (app, _engine) = downloads_app("unverifiable-landing");
+        app.store()
+            .dispatch(Action::UpsertDownload {
+                download: Box::new(download.clone()),
+            })
+            .expect("upsert");
+        let request = TrashRequest { download };
+        fn vanished_landing(_: &str) -> crate::native_ui::Trashed {
+            crate::native_ui::Trashed::Moved {
+                landed: Some(std::path::PathBuf::from(
+                    "/nonexistent/ardia-trash-landing-missing",
+                )),
+            }
+        }
+        let _ = taken(TRASH_LANDING_UNKNOWN);
+        assert!(!trash_the_downloaded_file(
+            app.store(),
+            &request,
+            vanished_landing
+        ));
+        assert_eq!(taken(TRASH_LANDING_UNKNOWN), 1);
+
+        let mut unrecorded = request.download;
+        unrecorded.id = "dl-unrecorded-unverifiable".into();
+        unrecorded.file = None;
+        app.store()
+            .dispatch(Action::UpsertDownload {
+                download: Box::new(unrecorded.clone()),
+            })
+            .expect("upsert unrecorded");
+        let unrecorded_request = TrashRequest {
+            download: unrecorded,
+        };
+        assert!(!trash_the_downloaded_file(
+            app.store(),
+            &unrecorded_request,
+            vanished_landing
+        ));
+        assert_eq!(taken(TRASH_LANDING_UNKNOWN), 1);
+        fn landed_somewhere(_: &str) -> crate::native_ui::Trashed {
+            crate::native_ui::Trashed::Moved { landed: None }
+        }
+        assert!(
+            !trash_the_downloaded_file(app.store(), &unrecorded_request, landed_somewhere),
+            "a move nothing can check never stands for an unrecorded download"
+        );
+        assert_eq!(taken(TRASH_LANDING_UNKNOWN), 1);
     }
 }

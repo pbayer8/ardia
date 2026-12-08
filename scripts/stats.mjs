@@ -94,7 +94,7 @@ const attempt = async (name, fn) => {
 const windowRows = () =>
   clickhouse(`SELECT event, distinct_id, toUnixTimestamp(timestamp), properties['$referring_domain'], properties['$device_type'],
       properties['$os'], properties['$geoip_country_code'], properties['outcome'],
-      if(${APP}, 'app', 'site'), properties['$app_version'],
+      if(${APP}, 'app', 'site'), if(event = '$exception' AND properties['crashed_version'] != '', properties['crashed_version'], properties['$app_version']),
       if(event = '$exception', properties['$exception_values'], ''), if(event = '$exception', substring(properties['$exception_list'], 1, 4000), ''),
       if(event = '$exception', properties['$raw_user_agent'], ''), ${MAC_DEVICE.replaceAll("{p}", "properties")}
     FROM telemetry.events

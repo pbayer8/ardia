@@ -8,7 +8,6 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
-use crate::plugins::PluginService;
 
 pub const MAX_FILE: usize = 1 << 20;
 pub const CONFIG_FILE: &str = "config.json";
@@ -17,7 +16,6 @@ pub const CONFIG_FILE: &str = "config.json";
 pub enum ThemeName {
     Own,
     File(String),
-    Plugin { plugin: String, id: String },
 }
 
 impl ThemeName {
@@ -25,7 +23,6 @@ impl ThemeName {
         match self {
             ThemeName::Own => String::new(),
             ThemeName::File(name) => name.clone(),
-            ThemeName::Plugin { plugin, id } => format!("plugin:{plugin}/{id}"),
         }
     }
 }
@@ -38,31 +35,14 @@ fn file_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-fn plugin_key(name: &str) -> Option<ThemeName> {
-    let (plugin, id) = name.strip_prefix("plugin:")?.split_once('/')?;
-    let plugin_ok = (1..=40).contains(&plugin.len())
-        && plugin
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && plugin
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    let id_ok = (1..=40).contains(&id.len())
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    (plugin_ok && id_ok).then(|| ThemeName::Plugin {
-        plugin: plugin.to_owned(),
-        id: id.to_owned(),
-    })
-}
-
 pub fn theme_name(value: Option<&Value>) -> Result<ThemeName, String> {
     match value {
         None | Some(Value::Null) => Ok(ThemeName::Own),
-        Some(Value::String(name)) => plugin_key(name)
-            .or_else(|| file_name(name).then(|| ThemeName::File(name.clone())))
+        Some(Value::String(name)) if name.starts_with("plugin:") => Err(format!(
+            "{CONFIG_FILE}: plugin themes ({name}) are no longer supported; set theme to null or choose a file under themes/"
+        )),
+        Some(Value::String(name)) => file_name(name)
+            .then(|| ThemeName::File(name.clone()))
             .ok_or_else(|| format!("{CONFIG_FILE}: theme {name} isn't a theme name")),
         Some(_) => Err(format!("{CONFIG_FILE}: theme must be a theme name or null")),
     }
@@ -115,15 +95,12 @@ pub fn read_regular(path: &Path) -> Read {
 #[derive(Default)]
 struct Shown {
     name: Option<ThemeName>,
-    plugin_mark: Option<String>,
-    plugin_pending: bool,
     last_good: HashMap<String, ThemeRoles>,
     problems: Vec<String>,
 }
 
 pub struct ConfigTheme {
     config_dir: PathBuf,
-    plugins: Box<dyn Fn() -> Option<Arc<PluginService>> + Send + Sync>,
     on_change: Box<dyn Fn() + Send + Sync>,
     shown: Mutex<Shown>,
     reconciling: Mutex<()>,
@@ -145,14 +122,9 @@ type WidthHook = Box<dyn Fn(f32) + Send + Sync>;
 type ProblemsHook = Box<dyn Fn(Vec<String>) + Send + Sync>;
 
 impl ConfigTheme {
-    pub fn new(
-        config_dir: PathBuf,
-        plugins: impl Fn() -> Option<Arc<PluginService>> + Send + Sync + 'static,
-        on_change: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(config_dir: PathBuf, on_change: impl Fn() + Send + Sync + 'static) -> Self {
         ConfigTheme {
             config_dir,
-            plugins: Box::new(plugins),
             on_change: Box::new(on_change),
             shown: Mutex::new(Shown::default()),
             reconciling: Mutex::new(()),
@@ -260,42 +232,22 @@ impl ConfigTheme {
         name: &ThemeName,
         last_good: &mut HashMap<String, ThemeRoles>,
         problems: &mut Vec<String>,
-    ) -> (Option<ThemeRoles>, Option<String>, bool) {
+    ) -> Option<ThemeRoles> {
         let key = name.key();
-        let (file, text, mark) = match name {
-            ThemeName::Own => return (None, None, false),
+        let (file, text) = match name {
+            ThemeName::Own => return None,
             ThemeName::File(theme) => {
                 let file = format!("themes/{theme}.json");
                 match read_regular(&self.config_dir.join(&file)) {
                     Read::Missing => {
                         problems.push(format!("{CONFIG_FILE}: theme {theme} has no file {file}"));
-                        return (None, None, false);
+                        return None;
                     }
                     Read::Problem(why) => {
                         problems.push(format!("{file}: {why}"));
-                        return (last_good.get(&key).cloned(), None, false);
+                        return last_good.get(&key).cloned();
                     }
-                    Read::Text(text) => (file, text, None),
-                }
-            }
-            ThemeName::Plugin { plugin, id } => {
-                let service = (self.plugins)();
-                if service.as_ref().is_some_and(|s| s.is_discovering()) {
-                    return (None, None, true);
-                }
-                let mark = service.as_ref().and_then(|s| s.theme_mark(plugin, id));
-                let Some(service) = service.filter(|_| mark.is_some()) else {
-                    problems.push(format!(
-                        "{CONFIG_FILE}: theme {key} needs the {plugin} plugin turned on with a theme {id}"
-                    ));
-                    return (None, None, false);
-                };
-                match service.theme_text(plugin, id) {
-                    Ok((file, text)) => (file, text, mark),
-                    Err(reason) => {
-                        problems.push(format!("{CONFIG_FILE}: theme {key}: {reason}"));
-                        return (last_good.get(&key).cloned(), mark, false);
-                    }
+                    Read::Text(text) => (file, text),
                 }
             }
         };
@@ -304,9 +256,9 @@ impl ConfigTheme {
         match parsed.roles {
             Some(roles) => {
                 last_good.insert(key, roles.clone());
-                (Some(roles), mark, false)
+                Some(roles)
             }
-            None => (last_good.get(&key).cloned(), mark, false),
+            None => last_good.get(&key).cloned(),
         }
     }
 
@@ -341,13 +293,11 @@ impl ConfigTheme {
             shown.name = Some(name.clone());
             (name, std::mem::take(&mut shown.last_good))
         };
-        let (roles, mark, plugin_pending) = self.roles_of(&name, &mut last_good, &mut problems);
+        let roles = self.roles_of(&name, &mut last_good, &mut problems);
         self.follow_links(&name);
         let key = name.key();
         let mut shown = self.shown.lock();
         shown.last_good = last_good;
-        shown.plugin_mark = mark;
-        shown.plugin_pending = plugin_pending;
         if shown.problems != problems {
             for problem in &problems {
                 log::warn!("[config] {problem}");
@@ -359,9 +309,6 @@ impl ConfigTheme {
             return false;
         }
         self.tell_problems(&problems);
-        if plugin_pending {
-            return false;
-        }
         let look = roles.as_ref().and_then(|r| r.look.clone());
         let (changed, next_sidebar_width) = {
             #[cfg(test)]
@@ -403,24 +350,6 @@ impl ConfigTheme {
         changed
     }
 
-    pub fn plugins_changed(&self) -> bool {
-        let _one_at_a_time = self.reconciling.lock();
-        let (plugin, id, mark, pending) = {
-            let shown = self.shown.lock();
-            match &shown.name {
-                Some(ThemeName::Plugin { plugin, id }) => (
-                    plugin.clone(),
-                    id.clone(),
-                    shown.plugin_mark.clone(),
-                    shown.plugin_pending,
-                ),
-                _ => return false,
-            }
-        };
-        let now = (self.plugins)().and_then(|s| s.theme_mark(&plugin, &id));
-        (pending || now != mark) && self.reconcile_held()
-    }
-
     pub(crate) fn watch_paths(&self, name: &ThemeName) -> Vec<String> {
         let mut paths = vec![self.config_dir.clone(), self.config_dir.join("themes")];
         let mut linked = vec![
@@ -430,11 +359,6 @@ impl ConfigTheme {
         match name {
             ThemeName::File(theme) => {
                 linked.push(self.config_dir.join(format!("themes/{theme}.json")));
-            }
-            ThemeName::Plugin { plugin, .. } => {
-                if let Some(folder) = (self.plugins)().and_then(|s| s.theme_folder(plugin)) {
-                    paths.push(folder);
-                }
             }
             ThemeName::Own => {}
         }
@@ -555,17 +479,13 @@ pub(crate) fn read_at_launch(theme: &ConfigTheme, coordinator: &Weak<AppCoordina
 }
 
 pub fn wired(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) -> Arc<ConfigTheme> {
-    let plugins: Weak<AppCoordinator> = Arc::downgrade(coordinator);
     let signal: Weak<AppCoordinator> = Arc::downgrade(coordinator);
-    let theme = Arc::new(ConfigTheme::new(
-        config_dir,
-        move || plugins.upgrade().and_then(|c| c.plugin_service()),
-        move || {
-            if let Some(c) = signal.upgrade() {
-                c.signal.emit(HostTopics::PLUGINS);
-            }
-        },
-    ));
+    let theme = Arc::new(ConfigTheme::new(config_dir, move || {
+        if let Some(c) = signal.upgrade() {
+            c.theme_stale();
+            c.signal.emit(HostTopics::PLUGINS);
+        }
+    }));
     let sizer: Weak<AppCoordinator> = Arc::downgrade(coordinator);
     theme.on_sidebar_width(move |width| {
         if let Some(c) = sizer.upgrade() {
@@ -625,25 +545,6 @@ pub fn wired(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) -> Arc<Conf
         }
     });
     theme
-}
-
-pub fn plugins_changed(coordinator: &AppCoordinator) {
-    let current = CURRENT.lock().clone();
-    let Some(theme) = current else {
-        return;
-    };
-    if !matches!(theme.shown_name(), Some(ThemeName::Plugin { .. })) {
-        return;
-    }
-    coordinator.post(move |_| {
-        let carried = crate::counted::carried();
-        let _ = std::thread::Builder::new()
-            .name("config-theme".into())
-            .spawn(move || {
-                let _counting = carried.enter();
-                theme.plugins_changed();
-            });
-    });
 }
 
 pub fn stop() {
@@ -710,48 +611,18 @@ mod tests {
             theme_name(Some(&json!("nord-2_b"))),
             Ok(ThemeName::File("nord-2_b".into()))
         );
-        assert_eq!(
-            theme_name(Some(&json!("plugin:w102probe/dusk"))),
-            Ok(ThemeName::Plugin {
-                plugin: "w102probe".into(),
-                id: "dusk".into()
-            })
-        );
         for bad in [
             json!("Nord"),
             json!("-x"),
             json!("../x"),
             json!("plugin:A/b"),
+            json!("plugin:w102probe/dusk"),
             json!(1),
         ] {
             assert!(theme_name(Some(&bad)).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn plugin_theme_waits_for_discovery_without_false_problem() {
-        let _isolated = isolated_base_theme();
-        let dir = tempfile::tempdir().unwrap();
-        let data = std::fs::canonicalize(dir.path()).unwrap();
-        let config_dir = data.join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join(CONFIG_FILE),
-            r#"{"theme":"plugin:demo/dusk"}"#,
-        )
-        .unwrap();
-        let service = crate::plugins::PluginService::new(
-            crate::plugins::PluginFolders::new(data, config_dir.clone()),
-            Arc::new(crate::plugins::CoordinatorEnv::new(Weak::new())),
-        );
-        service.begin_async_start();
-        let shared = Arc::clone(&service);
-        let theme = ConfigTheme::new(config_dir, move || Some(Arc::clone(&shared)), || {});
-        assert!(!theme.reconcile());
-        assert!(theme.problems().is_empty());
-
-        service.finish_discovery();
-        assert!(!theme.plugins_changed());
-        assert_eq!(theme.problems().len(), 1);
+        let retired = theme_name(Some(&json!("plugin:w102probe/dusk"))).unwrap_err();
+        assert!(retired.contains("no longer supported"));
+        assert!(retired.contains("null"));
     }
 }

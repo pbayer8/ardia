@@ -55,12 +55,31 @@ pub const BUSY_TAB_KEEP: &str = "busyTabKeep:";
 pub const QUOTE_LINK_ACTION: &str = "copyQuoteLink:";
 pub const PASSWORD_APP_OPEN: &str = "openPasswordApp:";
 pub const PASSWORD_APP_DISMISS: &str = "passwordAppPairing.dismiss";
+pub const PASSWORD_APP_COPY: &str = "passwordAppPairing.copyCommand";
+
+pub fn is_password_app_action(action: &str) -> bool {
+    action.starts_with(PASSWORD_APP_OPEN) || action == PASSWORD_APP_COPY
+}
+pub const GPU_RELAUNCH_ACTION: &str = "gpuAccess.relaunch";
+pub const GPU_LATER_ACTION: &str = "gpuAccess.later";
 
 pub fn toast_buttons(action: &str) -> Vec<(&'static str, String)> {
     if action.starts_with(PASSWORD_APP_OPEN) {
         return vec![
             ("Open 1Password", action.to_owned()),
             ("Dismiss", PASSWORD_APP_DISMISS.to_owned()),
+        ];
+    }
+    if action == PASSWORD_APP_COPY {
+        return vec![
+            ("Copy Command", PASSWORD_APP_COPY.to_owned()),
+            ("Dismiss", PASSWORD_APP_DISMISS.to_owned()),
+        ];
+    }
+    if action == GPU_RELAUNCH_ACTION {
+        return vec![
+            ("Relaunch", GPU_RELAUNCH_ACTION.to_owned()),
+            ("Not Now", GPU_LATER_ACTION.to_owned()),
         ];
     }
     match action.strip_prefix(BUSY_TAB_ACTION) {
@@ -199,7 +218,10 @@ pub fn shown_toasts<'a>(
         .filter(move |toast| still_shown(state, &window.id, toast))
 }
 
-pub fn note_stacked_arrivals(live: &[u64], seen: &mut std::collections::HashSet<u64>) -> usize {
+pub fn note_stacked_arrivals<S: std::hash::BuildHasher>(
+    live: &[u64],
+    seen: &mut std::collections::HashSet<u64, S>,
+) -> usize {
     let mut showing = live.iter().any(|id| seen.contains(id));
     let mut stacked = 0;
     for id in live {
@@ -572,7 +594,7 @@ pub fn title_lines(toast: &Toast) -> Option<usize> {
     let action = toast.action.as_deref()?;
     if action.starts_with(BUSY_TAB_ACTION) {
         Some(BUSY_TAB_TITLE_LINES)
-    } else if action.starts_with(PASSWORD_APP_OPEN) {
+    } else if is_password_app_action(action) || action == GPU_RELAUNCH_ACTION {
         Some(1)
     } else {
         None

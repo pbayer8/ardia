@@ -17,6 +17,8 @@ object SwiftEasing {
     val easeInOut: Easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
     val linear: Easing = LinearEasing
     val logoSpin: Easing = CubicBezierEasing(0.12f, 0.7f, 0.25f, 1f)
+    val incognitoLidDrop: Easing = CubicBezierEasing(0.24f, 0.15f, 0.35f, 1f)
+    val incognitoLidSettle: Easing = CubicBezierEasing(0.25f, 0f, 0.32f, 1f)
 }
 
 @Immutable
@@ -79,4 +81,6 @@ object Motion {
     val reducedFade = ArdiaTween(200, SwiftEasing.easeInOut)
     val reducedSettle = ArdiaTween(200, SwiftEasing.easeOut)
     val logoReset = ArdiaTween(300, SwiftEasing.easeOut)
+    const val incognitoLidCloseMillis = 260
+    const val incognitoLidOpenMillis = 280
 }

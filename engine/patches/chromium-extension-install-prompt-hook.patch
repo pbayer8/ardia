@@ -23,7 +23,7 @@
  static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
  
  using extensions::Extension;
-@@ -289,6 +298,14 @@
+@@ -291,6 +300,14 @@
    if (AutoConfirmPromptIfEnabled())
      return;
  

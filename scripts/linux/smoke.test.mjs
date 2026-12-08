@@ -125,6 +125,7 @@ test("a .deb is root-owned with a setuid root helper, the launcher link, the pol
   const line = (mode, path, extra = "") => `${mode} root/root 10 2026-11-15 10:00 ${path}${extra}`;
   const good = [
     line("drwxr-xr-x", "./usr/lib/ardia/"),
+    line("-rwxr-xr-x", "./usr/lib/ardia/ardia"),
     line("-rwxr-xr-x", "./usr/lib/ardia/chrome"),
     line("-rwxr-xr-x", "./usr/lib/ardia/ardia-launch"),
     line("-rwsr-xr-x", "./usr/lib/ardia/chrome-sandbox"),
@@ -138,10 +139,11 @@ test("a .deb is root-owned with a setuid root helper, the launcher link, the pol
   ];
   const fields = { Package: "ardia", Architecture: "amd64" };
   assert.deepEqual(debLayoutProblems(good.join("\n"), fields), []);
-  const broken = good.map((entry) => entry.replace("-rwsr-xr-x root/root", "-rwxr-xr-x root/root").replace("./usr/share/ardia/apparmor/ardia", "./usr/share/ardia/other"));
+  const broken = good.filter((entry) => !entry.endsWith("/lib/ardia/chrome")).map((entry) => entry.replace("-rwsr-xr-x root/root", "-rwxr-xr-x root/root").replace("./usr/share/ardia/apparmor/ardia", "./usr/share/ardia/other"));
   const problems = debLayoutProblems(`${broken.join("\n")}\n${line("-rw-r--r--", "./usr/x").replace("root/root", "user/user")}`, { ...fields, Architecture: "arm64" });
-  assert.equal(problems.length, 4, problems.join("\n"));
+  assert.equal(problems.length, 5, problems.join("\n"));
   assert.ok(problems.some((p) => p.includes("chrome-sandbox is not setuid root")));
+  assert.ok(problems.some((p) => p.includes("./usr/lib/ardia/chrome is missing")));
   assert.ok(problems.some((p) => p.includes("apparmor/ardia is missing")));
   assert.ok(problems.some((p) => p.includes("owned by user/user")));
 });
@@ -150,6 +152,7 @@ test("an .rpm is root-owned with a setuid root helper, the launcher link, the po
   const line = (mode, path, extra = "", owner = "root     root") => `${mode}    1 ${owner}                   10 Nov 23 10:00 ${path}${extra}`;
   const good = [
     line("drwxr-xr-x", "/usr/lib/ardia"),
+    line("-rwxr-xr-x", "/usr/lib/ardia/ardia"),
     line("-rwxr-xr-x", "/usr/lib/ardia/chrome"),
     line("-rwxr-xr-x", "/usr/lib/ardia/ardia-launch"),
     line("-rwsr-xr-x", "/usr/lib/ardia/chrome-sandbox"),
@@ -164,10 +167,11 @@ test("an .rpm is root-owned with a setuid root helper, the launcher link, the po
   ];
   const fields = { name: "ardia", arch: "x86_64", scripts: "postinstall scriptlet (using /bin/sh):\n  install -m 0644 /usr/share/ardia/apparmor/ardia /etc/apparmor.d/ardia\n" };
   assert.deepEqual(rpmLayoutProblems(good.join("\n"), fields), []);
-  const broken = good.filter((entry) => !entry.endsWith("/copyright") && !entry.endsWith("/ardia-little.desktop")).map((entry) => entry.replace("-rwsr-xr-x", "-rwxr-xr-x"));
+  const broken = good.filter((entry) => !entry.endsWith("/copyright") && !entry.endsWith("/ardia-little.desktop") && !entry.endsWith("/lib/ardia/chrome")).map((entry) => entry.replace("-rwsr-xr-x", "-rwxr-xr-x"));
   const problems = rpmLayoutProblems(`${broken.join("\n")}\n${line("-rw-r--r--", "/usr/x", "", "user     user")}`, { name: "ardia", arch: "aarch64", scripts: "" });
-  assert.equal(problems.length, 6, problems.join("\n"));
+  assert.equal(problems.length, 7, problems.join("\n"));
   assert.ok(problems.some((p) => p.includes("ardia-little.desktop is missing")));
+  assert.ok(problems.some((p) => p.includes("/usr/lib/ardia/chrome is missing")));
   assert.ok(problems.some((p) => p.includes("chrome-sandbox is not setuid root")));
   assert.ok(problems.some((p) => p.includes("copyright is missing")));
   assert.ok(problems.some((p) => p.includes("owned by user/user")));

@@ -1,1 +1,0 @@
-Watched a React Native Animated listener report values outside 0 to 1 (SidebarDock.tsx, usePeek.ts); GPUI's Motion clamps and its curves never overshoot.

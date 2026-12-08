@@ -3,7 +3,7 @@ import { bangDocument, bangTable, findBang, joinBangTables, readBangDocument, sl
 import { cleanUrl } from "./cleanUrl.ts";
 import { allEngines, engineById, parseSuggestions, suggestRequestUrl, validSearchTemplate, type CustomSearchEngine, type SearchEngine } from "./engines.ts";
 import { breadcrumb, fixupUrl, searchUrlFor, urlForDisplay } from "./omnibox.ts";
-import { findScope, type SearchScope } from "./siteSearch.ts";
+import { customSiteSearchesFrom, findScope, withoutEngineShortcuts, type CustomSiteSearch, type SearchScope } from "./siteSearch.ts";
 import { buildSuggestions, prepareSuggestions, type SuggestionResult, type SuggestionSource } from "./suggest.ts";
 
 export * from "./index.ts";
@@ -24,7 +24,12 @@ class HostURL {
 const scope = globalThis as { URL?: unknown };
 if (typeof scope.URL === "undefined") scope.URL = HostURL;
 
-type MobileSearch = { engineId?: string | null; customUrl?: string | null; customEngines?: CustomSearchEngine[] | null };
+type MobileSearch = {
+  engineId?: string | null;
+  customUrl?: string | null;
+  customEngines?: CustomSearchEngine[] | null;
+  customSites?: CustomSiteSearch[] | null;
+};
 type MobileSuggestOptions = {
   currentUrl?: string | null;
   currentTabId?: string | null;
@@ -39,6 +44,7 @@ type MobileResolution = { kind: "url" | "search" | "bang"; url: string; query: s
 
 let source: SuggestionSource = { tabs: [], history: [], bookmarks: [] };
 let engines: SearchEngine[] = allEngines();
+let customSites: CustomSiteSearch[] = [];
 let engine: SearchEngine = engines[0]!;
 let bangs: BangTable | null = null;
 
@@ -67,6 +73,10 @@ export function mobileSetSearch(search: MobileSearch): { id: string; name: strin
   const list = allEngines(search.customEngines ?? []);
   if (validSearchTemplate(search.customUrl)) list.push({ id: "custom", name: "Custom", keyword: "custom", url: search.customUrl, custom: true });
   engines = list;
+  customSites = withoutEngineShortcuts(
+    customSiteSearchesFrom(search.customSites ?? []),
+    list.filter((e) => e.custom),
+  );
   engine = engineById(engines, search.engineId ?? undefined);
   return { id: engine.id, name: engine.name, url: engine.url, suggests: Boolean(engine.suggestUrl) };
 }
@@ -128,7 +138,7 @@ export function mobileParseRemote(body: string): string[] {
 }
 
 export function mobileFindScope(text: string): SearchScope | null {
-  return findScope(text, { engines, hosts: [] });
+  return findScope(text, { engines, customSites, hosts: [] });
 }
 
 export function mobileClean(url: string): string {

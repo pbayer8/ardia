@@ -11,11 +11,12 @@ use calloop::ping::Ping;
 use collections::{FxHashMap, HashMap};
 use futures::channel::oneshot::Receiver;
 
+use anyhow::Context as _;
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
-    Proxy,
+    Connection, Proxy,
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
@@ -36,11 +37,11 @@ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    FrameRequestSource, GpuSpecs, Modifiers, NativeViewInputStep, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -61,12 +62,13 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
+    key_down_before_native_view: Option<Box<dyn FnMut(gpui::KeyDownEvent) -> bool>>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RawWindow {
-    window: *mut c_void,
-    display: *mut c_void,
+pub(crate) struct RawWindow {
+    pub(crate) window: *mut c_void,
+    pub(crate) display: *mut c_void,
 }
 
 // Safety: The raw pointers in RawWindow point to Wayland surface/display
@@ -106,6 +108,7 @@ pub struct WaylandWindowState {
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
+    role: crate::linux::toplevel_role::ToplevelRole,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
     appearance: WindowAppearance,
@@ -114,10 +117,11 @@ pub struct WaylandWindowState {
     viewport: Option<wp_viewport::WpViewport>,
     outputs: HashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
-    globals: Globals,
+    pub(crate) globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    pub(crate) renderer: Option<WgpuRenderer>,
+    pub(crate) fast_composition: crate::fast::composition::wayland::Composition,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -129,7 +133,7 @@ pub struct WaylandWindowState {
     visibility: WindowVisibility,
     tiling: Tiling,
     window_bounds: Bounds<Pixels>,
-    client: WaylandClientStatePtr,
+    pub(crate) client: WaylandClientStatePtr,
     handle: AnyWindowHandle,
     active: bool,
     hovered: bool,
@@ -138,10 +142,14 @@ pub struct WaylandWindowState {
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
+    interactive_resize: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
+    hosts_native_views: bool,
+    native_view_input: Option<Vec<NativeViewInputStep>>,
+    staged_native_view_input: Option<Option<Vec<NativeViewInputStep>>>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -263,25 +271,28 @@ impl WaylandSurfaceState {
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
-        if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
+        let role = crate::linux::toplevel_role::ToplevelRole::of(&params.kind);
+        if role.parented {
             toplevel.set_parent(xdg_parent.as_ref());
         }
 
-        let dialog = if params.kind == WindowKind::Dialog {
-            let dialog = globals.dialog.as_ref().map(|dialog| {
+        let dialog = if role.dialog {
+            globals.dialog.as_ref().map(|dialog| {
                 let xdg_dialog = dialog.get_xdg_dialog(&toplevel, &globals.qh, ());
-                xdg_dialog.set_modal();
+                if role.modal {
+                    xdg_dialog.set_modal();
+                }
                 xdg_dialog
-            });
-
-            if let Some(parent) = parent.as_ref() {
-                parent.add_child(surface.id(), true);
-            }
-
-            dialog
+            })
         } else {
             None
         };
+
+        if role.modal
+            && let Some(parent) = parent.as_ref()
+        {
+            parent.add_child(surface.id(), true);
+        }
 
         if let Some(size) = params.window_min_size {
             toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
@@ -551,6 +562,7 @@ pub struct WaylandWindowStatePtr {
     callbacks: Rc<RefCell<Callbacks>>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
+    native_views: Rc<super::WaylandNativeViews>,
 }
 
 impl WaylandWindowState {
@@ -607,9 +619,16 @@ impl WaylandWindowState {
         }
 
         Ok(Self {
+            fast_composition: crate::fast::composition::wayland::Composition::new(
+                &globals,
+                &client,
+                &surface,
+                options.bounds.size,
+            ),
             surface_state,
             parent,
             children: FxHashMap::default(),
+            role: crate::linux::toplevel_role::ToplevelRole::of(&options.kind),
             surface,
             app_id: options.app_id,
             kde_blur: None,
@@ -631,6 +650,7 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
+            interactive_resize: false,
             client,
             appearance,
             handle,
@@ -643,6 +663,9 @@ impl WaylandWindowState {
             window_controls: WindowControls::default(),
             client_inset: None,
             client_corner_radii: Corners::default(),
+            hosts_native_views: false,
+            native_view_input: None,
+            staged_native_view_input: None,
             accesskit_adapter: None,
         })
     }
@@ -650,6 +673,7 @@ impl WaylandWindowState {
     pub fn is_transparent(&self) -> bool {
         self.decorations == WindowDecorations::Client
             || self.background_appearance != WindowBackgroundAppearance::Opaque
+            || self.hosts_native_views
     }
 
     fn update_subpixel_layout(&mut self) {
@@ -774,6 +798,14 @@ pub enum ImeInput {
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.0.frame_loop.set(FrameLoop::Parked);
+        let surface = NonNull::new(self.0.surface().id().as_ptr().cast::<c_void>());
+        if let (Some(host), Some(surface)) = (self.0.native_views.host(), surface) {
+            host.window_closing(surface.as_ptr() as usize as u64);
+        }
+        self.0.native_views.detach_all();
+        if let Some(surface) = surface {
+            super::forget_shell(surface);
+        }
 
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
@@ -784,6 +816,7 @@ impl Drop for WaylandWindow {
 
         let client = state.client.clone();
 
+        crate::fast::composition::wayland::Composition::destroy(&state.fast_composition);
         state.renderer.take();
 
         // Destroy blur first, this has no dependencies.
@@ -829,7 +862,7 @@ impl Drop for WaylandWindow {
 }
 
 impl WaylandWindow {
-    fn borrow(&self) -> Ref<'_, WaylandWindowState> {
+    pub(crate) fn borrow(&self) -> Ref<'_, WaylandWindowState> {
         self.0.state.borrow()
     }
 
@@ -869,6 +902,48 @@ impl WaylandWindow {
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
         let frame_ping = globals.frame_ping.clone();
+        let native_views = super::WaylandNativeViews::new(
+            Connection::from_backend(
+                surface
+                    .backend()
+                    .upgrade()
+                    .context("the Wayland connection closed")?,
+            ),
+            surface.clone(),
+            globals.subcompositor.clone(),
+            globals.qh.clone(),
+            super::attached_host(),
+            globals
+                .viewporter
+                .clone()
+                .map(|viewporter| super::native_views::BackdropGlobals {
+                    compositor: globals.compositor.clone(),
+                    viewporter,
+                    single_pixel_buffer: globals.single_pixel_buffer.clone(),
+                    shm: globals.shm.clone(),
+                }),
+        );
+        native_views.set_keyboard_released(Box::new({
+            let client = client.clone();
+            move || client.native_view_gave_back_keyboard()
+        }));
+        let shell = match (
+            surface_state.xdg_surface(),
+            NonNull::new(surface.id().as_ptr().cast::<c_void>()),
+        ) {
+            (Some(xdg_surface), Some(surface_ptr)) => {
+                NonNull::new(xdg_surface.id().as_ptr().cast::<c_void>()).map(|xdg_surface| {
+                    super::WaylandShellSurfaces {
+                        surface: surface_ptr,
+                        xdg_surface,
+                        toplevel: surface_state.toplevel().and_then(|toplevel| {
+                            NonNull::new(toplevel.id().as_ptr().cast::<c_void>())
+                        }),
+                    }
+                })
+            }
+            _ => None,
+        };
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
@@ -886,7 +961,23 @@ impl WaylandWindow {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
+            native_views,
         });
+        this.0.native_views.set_page_committed(Box::new({
+            let frame_loop = Rc::downgrade(&this.0.frame_loop);
+            let frame_ping = this.0.frame_ping.clone();
+            move || {
+                if let Some(frame_loop) = frame_loop.upgrade()
+                    && frame_loop.get() == FrameLoop::RetryScheduled
+                {
+                    frame_loop.set(FrameLoop::Scheduled);
+                    frame_ping.ping();
+                }
+            }
+        }));
+        if let Some(shell) = shell {
+            super::remember_shell(shell);
+        }
 
         // Kick things off
         surface.commit();
@@ -896,6 +987,38 @@ impl WaylandWindow {
 }
 
 impl WaylandWindowStatePtr {
+    pub(crate) fn is_floating(&self) -> bool {
+        self.state.borrow().role.parented
+    }
+
+    fn follow_floating_parent(&self) {
+        let (role, client) = {
+            let state = self.state.borrow();
+            (state.role, state.client.clone())
+        };
+        if !role.parented || role.modal {
+            return;
+        }
+        let Some(parent) = client.floating_parent_for(self) else {
+            return;
+        };
+        let Some(parent_toplevel) = parent.toplevel() else {
+            return;
+        };
+        let mut state = self.state.borrow_mut();
+        if state
+            .parent
+            .as_ref()
+            .is_some_and(|current| current.ptr_eq(&parent))
+        {
+            return;
+        }
+        if let Some(toplevel) = state.surface_state.toplevel() {
+            toplevel.set_parent(Some(&parent_toplevel));
+        }
+        state.parent = Some(parent);
+    }
+
     pub fn handle(&self) -> AnyWindowHandle {
         self.state.borrow().handle
     }
@@ -931,6 +1054,61 @@ impl WaylandWindowStatePtr {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub(crate) fn native_keyboard(&self) -> bool {
+        self.native_views.has_keyboard()
+    }
+
+    pub(crate) fn has_native_views(&self) -> bool {
+        self.native_views.has_views()
+    }
+
+    pub(crate) fn offer_key_before_native_view(&self, event: gpui::KeyDownEvent) -> bool {
+        let callback = self
+            .callbacks
+            .borrow_mut()
+            .key_down_before_native_view
+            .take();
+        let Some(mut callback) = callback else {
+            return false;
+        };
+        let used = callback(event);
+        let mut callbacks = self.callbacks.borrow_mut();
+        if callbacks.key_down_before_native_view.is_none() {
+            callbacks.key_down_before_native_view = Some(callback);
+        }
+        used
+    }
+
+    pub(crate) fn cancel_native_activation(&self) {
+        self.native_views.cancel_pending_activation();
+    }
+
+    pub(crate) fn claim_native_key(&self, time: u32, key: u32) {
+        if let Some(host) = self.native_views.host() {
+            host.claim_native_key(time, key);
+        }
+    }
+
+    fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
+        let client = self.state.borrow().client.clone();
+        if self.native_views.focused() != id {
+            client.set_keyboard_moved_in_batch(true);
+        }
+        match id {
+            Some(_) => {
+                client.native_view_took_keyboard();
+                self.native_views.set_focused(id);
+            }
+            None => {
+                let had_page = self.native_views.has_keyboard();
+                self.native_views.set_focused(None);
+                if had_page {
+                    client.native_view_gave_back_keyboard();
+                }
+            }
+        }
     }
 
     pub fn add_child(&self, child: ObjectId, blocking: bool) {
@@ -1065,17 +1243,23 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    fn request_redraw(&self) {
+    pub(crate) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
     }
 
-    fn update_ime_enabled(&self) {
+    pub(crate) fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
-        if !state.active {
+        let active = state.active;
+        let client = state.client.clone();
+        if !crate::linux::should_sync_ime_for_window(
+            active,
+            self.native_keyboard(),
+            client.ime_waiting_for_host_release(),
+            client.text_input_entered(),
+        ) {
             return;
         }
-        let client = state.client.clone();
         let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
             let accepts_text_input = input_handler.query_accepts_text_input();
@@ -1123,6 +1307,7 @@ impl WaylandWindowStatePtr {
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
                     // Limit interactive resizes to once per vblank
+                    state.interactive_resize = configure.resizing;
                     let throttled = configure.resizing && state.resize_throttle;
                     if throttled {
                         state.surface_state.ack_configure(serial);
@@ -1547,6 +1732,11 @@ impl WaylandWindowStatePtr {
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(device_bounds.size);
             }
+            crate::fast::composition::wayland::Composition::resize(
+                &state.fast_composition,
+                device_bounds.size,
+                state.scale,
+            );
             (state.bounds.size, state.scale)
         };
 
@@ -1558,7 +1748,7 @@ impl WaylandWindowStatePtr {
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            crate::fast::wayland_viewport::set_destination(viewport, size);
         }
         update_window(state);
     }
@@ -1608,6 +1798,10 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    pub(crate) fn catches_page_click(&self, position: Point<Pixels>) -> bool {
+        catches_page_click(self.state.borrow().native_view_input.as_deref(), position)
+    }
+
     pub fn handle_input(&self, input: PlatformInput) {
         if self.is_blocked() {
             return;
@@ -1634,6 +1828,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_focused(&self, focus: bool) {
+        crate::fast::popup_host::wayland::activated(self, focus);
         self.state.borrow_mut().active = focus;
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
@@ -1642,6 +1837,9 @@ impl WaylandWindowStatePtr {
         }
         if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
+        }
+        if focus {
+            self.update_ime_enabled();
         }
     }
 
@@ -1892,6 +2090,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
+        self.0.follow_floating_parent();
         let state = self.borrow();
         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
         {
@@ -2046,6 +2245,30 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().should_close = Some(callback);
     }
 
+    unsafe fn attach_native_view(
+        &self,
+        id: gpui::NativeViewId,
+        view: NonNull<c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        self.0.native_views.attach(id, view)
+    }
+
+    fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
+        self.0.set_focused_native_view(id);
+    }
+
+    fn native_view_placements_shown(&self) -> bool {
+        self.0.native_views.placements_shown()
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(gpui::KeyDownEvent) -> bool>) {
+        self.0.callbacks.borrow_mut().key_down_before_native_view = Some(callback);
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
+        self.0.native_views.set_focused_callback(callback);
+    }
+
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
@@ -2062,8 +2285,29 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, scene: &Scene) -> bool {
+        let hosts_native_views = self.0.native_views.has_views();
+        if self.borrow().hosts_native_views != hosts_native_views {
+            let mut state = self.borrow_mut();
+            state.hosts_native_views = hosts_native_views;
+            update_window(state);
+        }
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        let window_area = inset_by_tiling(
+            state.bounds.map_origin(|_| px(0.0)),
+            state.inset(),
+            state.tiling,
+        );
+        let window_area = Bounds::from_corners(
+            gpui::point(
+                f32::from(window_area.origin.x).floor() as i32,
+                f32::from(window_area.origin.y).floor() as i32,
+            ),
+            gpui::point(
+                f32::from(window_area.right()).ceil() as i32,
+                f32::from(window_area.bottom()).ceil() as i32,
+            ),
+        );
         let Some(renderer) = &mut state.renderer else {
             return false;
         };
@@ -2080,7 +2324,11 @@ impl PlatformWindow for WaylandWindow {
                     .cast::<std::ffi::c_void>(),
             };
             match renderer.recover(&raw_window) {
-                Ok(()) => {}
+                Ok(()) => {
+                    crate::fast::composition::wayland::Composition::renderers_lost(
+                        &state.fast_composition,
+                    );
+                }
                 Err(err) => {
                     log::warn!("GPU recovery failed, will retry on next frame: {err}");
                 }
@@ -2090,13 +2338,50 @@ impl PlatformWindow for WaylandWindow {
             return false;
         }
 
+        let native_views = &self.0.native_views;
+        native_views.set_scale(state.scale);
+        native_views.set_window_area(window_area);
+        native_views.set_synchronized(state.interactive_resize);
+        if !state.interactive_resize
+            && native_views
+                .hold_for_resize(scene, Instant::now())
+                .is_some()
+        {
+            state.presentation = state.presentation.failed();
+            self.0.frame_loop.set(FrameLoop::RescheduleRequested);
+            return false;
+        }
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        let drew = renderer.draw(scene);
+        let scale = state.scale;
+        let surface = &state.surface;
+        let globals = &state.globals;
+        let staged_input = &mut state.staged_native_view_input;
+        let applied_input = &mut state.native_view_input;
+        let drew = present_frame(
+            &mut *renderer,
+            |renderer| renderer.acquire_frame(),
+            |renderer, frame| {
+                let shown = native_views.shown(scene);
+                renderer.set_native_view_holes(
+                    hosts_native_views.then_some(gpui_wgpu::NativeViewHoles { scale, shown }),
+                );
+                renderer.render_acquired(frame, scene)
+            },
+            |_| {
+                if let Some(steps) = staged_input.take() {
+                    apply_input_region(surface, globals, steps.as_deref());
+                    *applied_input = steps;
+                }
+                native_views.place(scene);
+            },
+            |renderer, frame| renderer.present_rendered(frame),
+            || native_views.after_commit(),
+        );
         if drew {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
@@ -2109,6 +2394,29 @@ impl PlatformWindow for WaylandWindow {
             state.redraw_requested = true;
         }
         drew
+    }
+
+    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
+        crate::fast::composition::wayland::draw_composed(self, scene)
+    }
+
+    fn enable_window_composition(&self) -> anyhow::Result<()> {
+        crate::fast::composition::wayland::enable_window_composition(self)
+    }
+
+    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
+        crate::fast::composition::wayland::create_native_surface(self)
+    }
+
+    fn set_composition_order(
+        &self,
+        fast_surfaces: &[gpui::PlatformCompositionSurface],
+    ) -> anyhow::Result<()> {
+        crate::fast::composition::wayland::set_composition_order(self, fast_surfaces)
+    }
+
+    fn popup_host(&self) -> Option<&dyn gpui::PlatformPopupHost> {
+        Some(self)
     }
 
     fn schedule_frame(&self) {
@@ -2216,6 +2524,33 @@ impl PlatformWindow for WaylandWindow {
         // waits for the next frame, which could be the very click we want to
         // allow passing through.
         state.surface.commit();
+    }
+
+    fn take_native_view_waits_gave_up(&self) -> u32 {
+        self.0.native_views.take_resize_waits_gave_up()
+    }
+
+    fn routes_native_view_input(&self) -> bool {
+        let state = self.borrow();
+        self.0.native_views.has_views()
+            || state.native_view_input.is_some()
+            || state
+                .staged_native_view_input
+                .as_ref()
+                .is_some_and(Option::is_some)
+    }
+
+    fn set_native_view_input(&self, steps: &[NativeViewInputStep]) {
+        let mut state = self.borrow_mut();
+        let steps = (!steps.is_empty()).then(|| steps.to_vec());
+        let current = state
+            .staged_native_view_input
+            .as_ref()
+            .unwrap_or(&state.native_view_input);
+        if *current == steps {
+            return;
+        }
+        state.staged_native_view_input = Some(steps);
     }
 
     fn window_decorations(&self) -> Decorations {
@@ -2418,6 +2753,87 @@ fn double_click_zooms(is_resizable: bool, is_fullscreen: bool) -> bool {
 }
 
 #[cfg(test)]
+mod input_region_tests {
+    use super::{covering_rect, rounded_rect};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_page_gives_up_only_whole_pixels_and_an_overlay_takes_every_pixel_it_touches() {
+        let bounds = Bounds {
+            origin: point(px(10.4), px(20.6)),
+            size: size(px(99.8), px(59.5)),
+        };
+        assert_eq!(rounded_rect(bounds), [10, 21, 100, 59]);
+        assert_eq!(covering_rect(bounds), [10, 20, 101, 61]);
+    }
+}
+
+#[cfg(test)]
+mod present_frame_tests {
+    use super::present_frame;
+
+    #[derive(Default)]
+    struct Surface {
+        staged_position: Option<i32>,
+        position: i32,
+        hole: i32,
+        acquires: bool,
+        renders: bool,
+        shown: Vec<(i32, i32)>,
+        reported: usize,
+    }
+
+    impl Surface {
+        fn commit(&mut self, hole: Option<i32>) {
+            if let Some(position) = self.staged_position.take() {
+                self.position = position;
+            }
+            if let Some(hole) = hole {
+                self.hole = hole;
+            }
+            self.shown.push((self.position, self.hole));
+        }
+
+        fn frame(&mut self, position: i32, acquires: bool, renders: bool) {
+            self.acquires = acquires;
+            self.renders = renders;
+            let drew = present_frame(
+                &mut *self,
+                |surface| surface.acquires.then_some(position),
+                |surface, _| surface.renders,
+                |surface| surface.staged_position = Some(position),
+                |surface, hole| surface.commit(Some(hole)),
+                || {},
+            );
+            if drew {
+                self.reported += 1;
+            } else {
+                self.commit(None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_that_fails_to_acquire_or_render_stages_nothing_a_retry_commit_could_show() {
+        let mut surface = Surface::default();
+        surface.frame(10, true, true);
+        surface.frame(20, false, true);
+        surface.frame(20, true, false);
+        surface.frame(20, true, true);
+        assert_eq!(surface.shown, [(10, 10), (10, 10), (10, 10), (20, 20)]);
+        assert!(
+            surface
+                .shown
+                .iter()
+                .all(|(position, hole)| position == hole),
+            "every commit shows the page where its hole is: {:?}",
+            surface.shown
+        );
+        assert_eq!(surface.reported, 2);
+    }
+}
+
+#[cfg(test)]
 mod double_click_tests {
     use super::double_click_zooms;
 
@@ -2494,6 +2910,89 @@ mod rounded_rect_tests {
     }
 }
 
+fn present_frame<Renderer, Frame>(
+    renderer: Renderer,
+    acquire: impl FnOnce(&mut Renderer) -> Option<Frame>,
+    render: impl FnOnce(&mut Renderer, &Frame) -> bool,
+    stage: impl FnOnce(&mut Renderer),
+    present: impl FnOnce(&mut Renderer, Frame),
+    committed: impl FnOnce(),
+) -> bool {
+    let mut renderer = renderer;
+    let Some(frame) = acquire(&mut renderer) else {
+        return false;
+    };
+    if !render(&mut renderer, &frame) {
+        return false;
+    }
+    stage(&mut renderer);
+    present(&mut renderer, frame);
+    committed();
+    true
+}
+
+pub(crate) fn catches_page_click(
+    steps: Option<&[NativeViewInputStep]>,
+    position: Point<Pixels>,
+) -> bool {
+    steps.unwrap_or_default().iter().any(|step| {
+        matches!(step, NativeViewInputStep::ScrollThrough(bounds) if bounds.contains(&position))
+    })
+}
+
+fn apply_input_region(
+    surface: &wl_surface::WlSurface,
+    globals: &Globals,
+    steps: Option<&[NativeViewInputStep]>,
+) {
+    let Some(steps) = steps else {
+        surface.set_input_region(None);
+        return;
+    };
+    let region = globals.compositor.create_region(&globals.qh, ());
+    region.add(0, 0, WHOLE_SURFACE, WHOLE_SURFACE);
+    for step in steps {
+        match *step {
+            NativeViewInputStep::ToView(bounds) => {
+                let [x, y, width, height] = rounded_rect(bounds);
+                region.subtract(x, y, width, height);
+            }
+            NativeViewInputStep::ToWindow(bounds) => {
+                let [x, y, width, height] = covering_rect(bounds);
+                region.add(x, y, width, height);
+            }
+            NativeViewInputStep::ScrollThrough(_) => {}
+        }
+    }
+    surface.set_input_region(Some(&region));
+    region.destroy();
+}
+
+const WHOLE_SURFACE: i32 = 1 << 24;
+
+fn rounded_rect(bounds: Bounds<Pixels>) -> [i32; 4] {
+    let edge = |value: Pixels| f32::from(value).round() as i32;
+    let left = edge(bounds.left());
+    let top = edge(bounds.top());
+    [
+        left,
+        top,
+        edge(bounds.right()).saturating_sub(left),
+        edge(bounds.bottom()).saturating_sub(top),
+    ]
+}
+
+fn covering_rect(bounds: Bounds<Pixels>) -> [i32; 4] {
+    let left = f32::from(bounds.left()).floor() as i32;
+    let top = f32::from(bounds.top()).floor() as i32;
+    [
+        left,
+        top,
+        (f32::from(bounds.right()).ceil() as i32).saturating_sub(left),
+        (f32::from(bounds.bottom()).ceil() as i32).saturating_sub(top),
+    ]
+}
+
 fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 
@@ -2518,6 +3017,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     // so don't promise the compositor an opaque region.
     if state.background_appearance == WindowBackgroundAppearance::Opaque
         && state.decorations == WindowDecorations::Server
+        && !state.hosts_native_views
     {
         region.add(
             area.origin.x,

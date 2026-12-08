@@ -20,6 +20,40 @@ pub fn set_fraud_warnings(on: bool) -> bool {
     changed
 }
 
+static DEFAULT_ZOOM: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1.0f64.to_bits());
+
+pub fn default_zoom() -> f64 {
+    f64::from_bits(DEFAULT_ZOOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_default_zoom(zoom: f64) -> bool {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return false;
+    }
+    let changed =
+        DEFAULT_ZOOM.swap(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed) != zoom.to_bits();
+    #[cfg(target_os = "macos")]
+    if changed {
+        mac::follow_default_zoom(zoom);
+    }
+    changed
+}
+
+pub fn opening_zoom(stored: Option<f64>, carried: f64, default: f64) -> (f64, bool) {
+    if let Some(stored) = stored {
+        return (stored, false);
+    }
+    if carried.is_finite() && carried > 0.0 && (carried - default).abs() >= 0.001 {
+        return (carried, true);
+    }
+    (default, false)
+}
+
+pub fn without_default_zooms<K>(zooms: &mut std::collections::HashMap<K, f64>, default: f64) {
+    zooms.retain(|_, kept| (*kept - default).abs() >= 0.001);
+}
+
 #[derive(Clone)]
 pub struct PageSpec {
     pub tab: TabId,
@@ -822,7 +856,7 @@ mod mac {
 
             #[unsafe(method(ardiaSaveHistory))]
             fn save_history(&self) {
-                save_history_now(self);
+                run_scheduled_history_save(self);
             }
 
             #[unsafe(method(ardiaLoadUrl:))]
@@ -970,10 +1004,12 @@ mod mac {
                     if let Some(web) = self.web() {
                         let state: isize = unsafe { msg_send![&*web, fullscreenState] };
                         let on = matches!(state, 1 | 2);
-                        if let Some(moved) = ardia_ui::window::native_views::set_held_elsewhere(
-                            handle_of(&web),
-                            state != 0,
-                        ) {
+                        if let ardia_ui::window::native_views::HeldRelease::Deferred(moved) =
+                            ardia_ui::window::native_views::set_held_elsewhere(
+                                handle_of(&web),
+                                state != 0,
+                            )
+                        {
                             crate::webkit::telemetry::note_webkit_count_for(
                                 moved.as_ref(),
                                 "fullscreenMovedWithTab",
@@ -1079,6 +1115,7 @@ mod mac {
                 let zoom = stored_zoom(&profile, &host);
                 if (unsafe { web.pageZoom() } - zoom).abs() > 0.001 {
                     unsafe { web.setPageZoom(zoom) };
+                    self.emit(WebKitEvent::Zoom(zoom));
                 }
             }
             self.ivars().find.borrow_mut().active = 0;
@@ -1309,6 +1346,12 @@ mod mac {
     struct Page {
         web: Retained<WKWebView>,
         delegate: Retained<PageDelegate>,
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            self.delegate.unwatch(&self.web);
+        }
     }
 
     struct PopupDecision {
@@ -1562,13 +1605,16 @@ mod mac {
         }
     }
 
-    fn stored_zoom(profile: &str, host: &str) -> f64 {
+    fn stored_override(profile: &str, host: &str) -> Option<f64> {
         ZOOMS.with(|z| {
             z.borrow()
                 .get(&(profile.to_owned(), host.to_owned()))
                 .copied()
-                .unwrap_or(1.0)
         })
+    }
+
+    fn stored_zoom(profile: &str, host: &str) -> f64 {
+        stored_override(profile, host).unwrap_or_else(super::default_zoom)
     }
 
     fn store_zoom(profile: &str, host: &str, zoom: f64) {
@@ -1578,7 +1624,7 @@ mod mac {
         ZOOMS.with(|z| {
             let mut z = z.borrow_mut();
             let key = (profile.to_owned(), host.to_owned());
-            if (zoom - 1.0).abs() < 0.001 {
+            if (zoom - super::default_zoom()).abs() < 0.001 {
                 z.remove(&key);
             } else {
                 z.insert(key, zoom);
@@ -1717,6 +1763,7 @@ mod mac {
                 &NSString::from_str("ardia"),
             );
             crate::webkit::content_rules::attach(&controller);
+            crate::webkit::plugin_scripts::attach(&controller, private);
             crate::webkit::services::install(&controller);
             config.setUserContentController(&controller);
             config.setApplicationNameForUserAgent(Some(&NSString::from_str(&application_name(
@@ -1748,6 +1795,7 @@ mod mac {
             }
         }
         delegate.watch(web);
+        crate::webkit::plugin_scripts::attach_view(web);
         stamp_history(delegate);
     }
 
@@ -2283,9 +2331,17 @@ mod mac {
         prepare(&web, &delegate, spec.inspectable && !spec.private);
         apply_mute(&web, spec.muted);
         let host = host_of(&spec.url);
-        if spec.zoom.is_finite() && spec.zoom > 0.0 {
-            store_zoom(&spec.profile, &host, spec.zoom);
-            unsafe { web.setPageZoom(spec.zoom) };
+        let (zoom, carried) = super::opening_zoom(
+            stored_override(&spec.profile, &host),
+            spec.zoom,
+            super::default_zoom(),
+        );
+        if carried {
+            store_zoom(&spec.profile, &host, zoom);
+        }
+        unsafe { web.setPageZoom(zoom) };
+        if (zoom - spec.zoom).abs() > 0.001 {
+            delegate.emit(WebKitEvent::Zoom(zoom));
         }
         let restored = restore_history(&web, &delegate, &spec);
         let handle = handle_of(&web);
@@ -2852,7 +2908,11 @@ mod mac {
             if direction == 0 {
                 let _: () = unsafe { msg_send![&*page.web, setMagnification: 1.0f64] };
             }
-            let next = next_zoom(unsafe { page.web.pageZoom() }, direction);
+            let next = if direction == 0 {
+                super::default_zoom()
+            } else {
+                next_zoom(unsafe { page.web.pageZoom() }, direction)
+            };
             apply_zoom(page, next);
         });
     }
@@ -3302,6 +3362,24 @@ mod mac {
         store_zoom(profile, host, zoom);
     }
 
+    pub(super) fn follow_default_zoom(zoom: f64) {
+        ZOOMS.with(|z| super::without_default_zooms(&mut z.borrow_mut(), zoom));
+        PAGES.with(|pages| {
+            for page in pages.borrow().values() {
+                let host = host_of(&current_url(&page.web));
+                let profile = page.delegate.ivars().profile.borrow().clone();
+                let overridden = ZOOMS.with(|z| z.borrow().contains_key(&(profile, host.clone())));
+                if host.is_empty() || overridden {
+                    continue;
+                }
+                if (unsafe { page.web.pageZoom() } - zoom).abs() > 0.001 {
+                    unsafe { page.web.setPageZoom(zoom) };
+                    page.delegate.emit(WebKitEvent::Zoom(zoom));
+                }
+            }
+        });
+    }
+
     pub fn count() -> usize {
         PAGES.with(|pages| pages.borrow().len())
     }
@@ -3583,7 +3661,8 @@ pub use stub::*;
 #[cfg(target_os = "macos")]
 pub use mac::{
     capture_history, close_main_pump, copy_history, flush_history, forget_external_asks,
-    history_saved_by, keep_copied_history, open_blocked, resolve_external, set_history_dir,
+    history_save_scheduled, history_saved_by, keep_copied_history, open_blocked, resolve_external,
+    set_history_dir,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3621,6 +3700,11 @@ pub fn keep_copied_history(_: impl Fn(&TabId) -> bool) {}
 pub fn close_main_pump() {}
 
 #[cfg(not(target_os = "macos"))]
+pub fn history_save_scheduled(_: &TabId) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn history_saved_by(_: std::time::Instant) -> ardia_state::settled::Settled {
     ardia_state::settled::Settled::DONE
 }
@@ -3632,6 +3716,25 @@ pub fn profile_of(_: &TabId) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_opening_page_keeps_its_hosts_zoom_and_never_saves_an_untouched_one() {
+        assert_eq!(super::opening_zoom(Some(1.5), 1.0, 1.25), (1.5, false));
+        assert_eq!(super::opening_zoom(Some(1.5), 1.25, 1.25), (1.5, false));
+        assert_eq!(super::opening_zoom(None, 1.25, 1.25), (1.25, false));
+        assert_eq!(super::opening_zoom(None, 1.5, 1.25), (1.5, true));
+        assert_eq!(super::opening_zoom(None, f64::NAN, 1.25), (1.25, false));
+        assert_eq!(super::opening_zoom(None, 0.0, 1.25), (1.25, false));
+    }
+
+    #[test]
+    fn a_new_default_drops_only_the_site_zooms_that_match_it() {
+        let mut zooms = std::collections::HashMap::from([("a", 1.25), ("b", 1.5), ("c", 1.2504)]);
+        super::without_default_zooms(&mut zooms, 1.25);
+        let mut kept: Vec<_> = zooms.into_iter().collect();
+        kept.sort_by(|x, y| x.0.cmp(y.0));
+        assert_eq!(kept, [("b", 1.5)]);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_classes_match_their_protocols() {

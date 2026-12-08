@@ -176,6 +176,10 @@ pub(crate) fn token_of(stamp: Option<&str>) -> Token {
     stamp.and_then(ardia_telemetry::Consent::from_epoch)
 }
 
+pub(crate) fn deliver_stamped(stamp: &Option<std::sync::Arc<str>>, run: &mut dyn FnMut()) {
+    counting_under(token_of(stamp.as_deref()), run)
+}
+
 pub(crate) fn carry_consent_with_updates(store: &ardia_state::BrowserStore) {
     store.carry_with_each_update(stamp, |stamp, run| {
         counting_under(token_of(stamp.as_deref()), run)
@@ -183,7 +187,7 @@ pub(crate) fn carry_consent_with_updates(store: &ardia_state::BrowserStore) {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Carried(Token);
+pub struct Carried(Token);
 
 pub(crate) fn carried() -> Carried {
     Carried(token())

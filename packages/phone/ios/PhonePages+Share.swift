@@ -7,29 +7,50 @@ extension PhonePages {
   func share(_ pageID: String, address: String, title: String) async -> String? {
     guard BrowserURL.isSyncable(address), let target = URL(string: address) else { return nil }
     var items: [Any] = [SharedPageLink(url: target, title: title)]
-    if let webView = page(pageID)?.webView {
+    if let page = page(pageID), let webView = page.webView {
       let info = UIPrintInfo.printInfo()
       info.outputType = .general
       info.jobName = title.isEmpty ? (BrowserURL.host(of: address) ?? address) : title
       items.append(info)
       items.append(webView.viewPrintFormatter())
+      if !page.isPrivate { items.append(webView) }
     }
     let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+    guard let top = await Self.presenterForShare() else { return nil }
     return await withCheckedContinuation { continuation in
       let answer = ShareAnswer(continuation)
       controller.completionWithItemsHandler = { activity, completed, _, _ in
         guard completed || activity == nil else { return }
         answer.give(completed ? activity?.rawValue : nil)
       }
-      if !Self.presentAnchored(controller) { answer.give(nil) }
+      if !Self.presentAnchored(controller, on: top) { answer.give(nil) }
     }
   }
 
+  @MainActor
+  private static func presenterForShare() async -> UIViewController? {
+    for _ in 0..<20 {
+      let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+      guard var top = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController else { return nil }
+      while let presented = top.presentedViewController, !presented.isBeingDismissed { top = presented }
+      if let dismissing = top.presentedViewController {
+        if let coordinator = dismissing.transitionCoordinator ?? top.transitionCoordinator {
+          await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            coordinator.animate(alongsideTransition: nil) { _ in continuation.resume() }
+          }
+        } else {
+          try? await Task.sleep(nanoseconds: 16_000_000)
+        }
+        continue
+      }
+      return top.viewIfLoaded?.window != nil ? top : nil
+    }
+    return nil
+  }
+
   @discardableResult
-  static func presentAnchored(_ controller: UIViewController) -> Bool {
-    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-    guard var top = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController else { return false }
-    while let presented = top.presentedViewController, !presented.isBeingDismissed { top = presented }
+  static func presentAnchored(_ controller: UIViewController, on top: UIViewController) -> Bool {
+    guard top.presentedViewController == nil, top.viewIfLoaded?.window != nil else { return false }
     if let popover = controller.popoverPresentationController {
       popover.sourceView = top.view
       popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY, width: 0, height: 0)

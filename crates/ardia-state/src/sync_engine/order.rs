@@ -10,34 +10,43 @@ fn digit(c: Option<u8>) -> usize {
 }
 
 fn position_between(a: &[u8], b: Option<&[u8]>) -> Vec<u8> {
-    if let Some(b) = b {
-        if a >= b {
-            return a.to_vec();
+    let mut a = a;
+    let mut b = b;
+    let mut out = Vec::new();
+    loop {
+        if let Some(bb) = b {
+            if a >= bb {
+                out.extend_from_slice(a);
+                return out;
+            }
+            let mut n = 0;
+            while n < bb.len() && a.get(n).copied().unwrap_or(b'0') == bb[n] {
+                n += 1;
+            }
+            if n > 0 {
+                out.extend_from_slice(&bb[..n]);
+                a = a.get(n..).unwrap_or(&[]);
+                b = Some(&bb[n..]);
+                continue;
+            }
         }
-        let mut n = 0;
-        while n < b.len() && a.get(n).copied().unwrap_or(b'0') == b[n] {
-            n += 1;
-        }
-        if n > 0 {
-            let mut out = b[..n].to_vec();
-            out.extend(position_between(a.get(n..).unwrap_or(&[]), Some(&b[n..])));
+        let da = digit(a.first().copied());
+        let db = b.map_or(BASE, |b| digit(b.first().copied()));
+        if db > da + 1 {
+            let mid = ((da + db) as f64 / 2.0).round() as usize;
+            out.push(DIGITS[mid.min(BASE - 1)]);
             return out;
         }
+        if let Some(bb) = b
+            && bb.len() > 1
+        {
+            out.extend_from_slice(&bb[..1]);
+            return out;
+        }
+        out.push(DIGITS[da]);
+        a = a.get(1..).unwrap_or(&[]);
+        b = None;
     }
-    let da = digit(a.first().copied());
-    let db = b.map_or(BASE, |b| digit(b.first().copied()));
-    if db > da + 1 {
-        let mid = ((da + db) as f64 / 2.0).round() as usize;
-        return vec![DIGITS[mid.min(BASE - 1)]];
-    }
-    if let Some(b) = b
-        && b.len() > 1
-    {
-        return b[..1].to_vec();
-    }
-    let mut out = vec![DIGITS[da]];
-    out.extend(position_between(a.get(1..).unwrap_or(&[]), None));
-    out
 }
 
 pub fn assign_positions(existing: &[Option<&str>]) -> Vec<String> {
@@ -182,6 +191,14 @@ mod tests {
             assign(&[Some("z"), Some("z0"), None, Some("zz")]),
             vec!["z", "zV", "zk", "zz"]
         );
+    }
+
+    #[test]
+    fn long_anchor_position_does_not_exhaust_the_stack() {
+        let anchor = "z".repeat(100_000);
+        let positions = assign(&[Some(anchor.as_str()), None]);
+        assert_eq!(positions[0], anchor);
+        assert_eq!(positions[1], format!("{anchor}V"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 package com.ardia.logins
 
-data class LoginFieldReport(val token: String, val field: String, val password: Boolean)
+data class LoginFieldReport(val token: String, val field: String, val password: Boolean, val usernameOnly: Boolean = false)
 
 data class LoginFillAck(val token: String, val field: String, val wrote: Boolean)
 
@@ -8,8 +8,9 @@ object LoginFields {
     const val PREFIX = "loginField:"
     const val HIDE = "loginField:hide"
     const val FILL = "loginFill:"
+    const val FILL_USERNAME = "loginFillUsername:"
     private const val MOST_REPORT = 140
-    private val REPORT = Regex("^loginField:\\{\"t\":\"([0-9a-f]{32})\",\"f\":\"([0-9a-f]{32})\",\"p\":(true|false)\\}$")
+    private val REPORT = Regex("^loginField:\\{\"t\":\"([0-9a-f]{32})\",\"f\":\"([0-9a-f]{32})\",\"p\":(true|false(?:,\"u\":true)?)\\}$")
 
     const val FILLED = "loginFilled:"
     const val REFUSED = "loginFillRefused:"
@@ -26,7 +27,8 @@ object LoginFields {
     fun parse(data: String?): LoginFieldReport? {
         if (data == null || data.length > MOST_REPORT) return null
         val match = REPORT.matchEntire(data) ?: return null
-        return LoginFieldReport(match.groupValues[1], match.groupValues[2], match.groupValues[3] == "true")
+        val kind = match.groupValues[3]
+        return LoginFieldReport(match.groupValues[1], match.groupValues[2], kind == "true", kind == "false,\"u\":true")
     }
 
     fun pageOrigin(committedUrl: String?, frameOrigin: String?): PageOrigin? {
@@ -48,6 +50,13 @@ object LoginFields {
         for (char in username) escape(out, char)
         out.append("\",\"p\":\"")
         for (char in password) escape(out, char)
+        return out.append("\"}").toString()
+    }
+
+    fun fillUsername(token: String, field: String, username: String): String {
+        val out = StringBuilder(FILL_USERNAME.length + 96 + username.length * 2)
+        out.append(FILL_USERNAME).append("{\"t\":\"").append(token).append("\",\"f\":\"").append(field).append("\",\"u\":\"")
+        for (char in username) escape(out, char)
         return out.append("\"}").toString()
     }
 

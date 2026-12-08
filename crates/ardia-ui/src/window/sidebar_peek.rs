@@ -141,7 +141,6 @@ pub(crate) struct PeekHolders {
     pub menu: bool,
     pub rename: bool,
     pub icon_picker: bool,
-    pub hover_card: bool,
     pub resize: bool,
     pub downloads: bool,
     pub popover: bool,
@@ -153,7 +152,6 @@ impl PeekHolders {
         self.menu
             || self.rename
             || self.icon_picker
-            || self.hover_card
             || self.resize
             || self.downloads
             || self.popover
@@ -187,21 +185,25 @@ impl BrowserWindowView {
             menu: self.ui.menu.is_some(),
             rename: self.ui.rename.is_some(),
             icon_picker: crate::sidebar::icon_picker::is_open(id),
-            hover_card: crate::sidebar::hover_card::pointer_on_card(id),
             resize: self.ui.sidebar_drag.is_some(),
             downloads: chrome.is_some_and(|c| c.downloads_open)
                 || matches!(popover, Some(Popover::Downloads)),
             popover: field_in_sidebar
                 && popover.is_some_and(|p| !matches!(p, Popover::Downloads | Popover::History)),
-            history_menu: field_in_sidebar && matches!(popover, Some(Popover::History)),
+            history_menu: field_in_sidebar
+                && (matches!(popover, Some(Popover::History)) || self.overlays.history_open()),
         }
     }
 
-    fn sidebar_peek_held(&self) -> bool {
+    fn sidebar_peek_held(&self, window: &Window) -> bool {
         self.sidebar_edge.peek.pointer_at_edge()
             || self.ui.peek_hover
             || self.sidebar_edge.empty.shown
             || (self.panel.is_open() && self.panel.variant == crate::omnibox::Variant::Dropdown)
+            || crate::sidebar::hover_card::pointer_on_card(
+                self.window_id.as_str(),
+                window.mouse_position(),
+            )
             || self.peek_holders().hold()
     }
 
@@ -263,7 +265,7 @@ impl BrowserWindowView {
         cx: &mut Context<Self>,
     ) {
         self.ui.peek_hover = hovered;
-        let held = self.sidebar_peek_held();
+        let held = self.sidebar_peek_held(window);
         let at = self
             .sidebar_edge
             .peek
@@ -374,7 +376,7 @@ impl BrowserWindowView {
     }
 
     fn sidebar_close_due(&mut self, at: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        let held = self.sidebar_peek_held();
+        let held = self.sidebar_peek_held(window);
         self.sidebar_edge.timer = None;
         if self.sidebar_edge.peek.due(at, held) {
             self.ui.url_hover = false;
@@ -446,7 +448,7 @@ impl BrowserWindowView {
             edge.strip_over = over;
             edge.arm = edge.arm.seen(EdgeSource::Strip, over);
         }
-        let held = self.sidebar_peek_held();
+        let held = self.sidebar_peek_held(window);
         if let Some(at) = self
             .sidebar_edge
             .peek

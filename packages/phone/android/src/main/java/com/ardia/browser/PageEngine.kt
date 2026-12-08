@@ -2,6 +2,7 @@ package com.ardia.browser
 
 import android.content.Context
 import android.view.View
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -32,6 +33,7 @@ interface Page : AutoCloseable {
     val find: StateFlow<FindResult?>
     val fullscreen: StateFlow<FullscreenVideo?>
     val events: SharedFlow<PageEvent>
+    val scrollRevision: StateFlow<Long> get() = NO_SCROLL_REVISION
 
     fun load(url: String)
 
@@ -75,6 +77,7 @@ interface Page : AutoCloseable {
 
     companion object {
         const val SNAPSHOT_WIDTH = 600
+        private val NO_SCROLL_REVISION: StateFlow<Long> = MutableStateFlow(0L)
     }
 }
 

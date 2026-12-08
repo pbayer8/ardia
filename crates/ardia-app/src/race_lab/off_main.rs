@@ -20,11 +20,11 @@ mod trash {
         folder
     }
 
-    fn into_trash(path: &str) -> String {
+    fn into_trash(path: &str) -> std::path::PathBuf {
         let name = std::path::Path::new(path).file_name().expect("name");
         let landed = trash_folder(path).join(name);
         std::fs::rename(path, &landed).expect("moved to the trash");
-        landed.to_string_lossy().into_owned()
+        landed
     }
 
     fn pretend_to_move(path: &str) -> Trashed {

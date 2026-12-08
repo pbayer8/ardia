@@ -76,7 +76,13 @@ For each fix:
      `Ardia-Nightly.dmg` behind https://ardia.dev/nightly; it checks all of them), then refreshes the Windows update
      feed (step 5e), and the Homebrew tap's `ardia@nightly` cask when the `HOMEBREW_TAP_TOKEN` secret is set
      (otherwise run `update-tap.sh <version>` yourself, step 5c). Locally the same is `git tag v<version> && git push
-     origin main v<version>` and `publish.sh <version>` after `release.sh`.
+     origin main v<version>` and `.claude/skills/release/scripts/publish.sh <version>` after `release.sh`.
+   - Intel Mac: the same run builds the `x86_64` app in `intel-build`/`intel-sign` when a `mac-x64` engine is published
+     for the commit, and `intel-publish` adds `Ardia-<version>-x86_64.*`, `appcast-x86_64.xml` and
+     `Ardia-Nightly-x86_64.dmg` (https://ardia.dev/nightly-intel) to the release (the run summary says when it's
+     skipped). Locally: `ARDIA_ARCH=x86_64 scripts/release.sh <version>`, then
+     `ARDIA_ARCH=x86_64 .claude/skills/release/scripts/publish.sh <version>` after the Apple Silicon publish
+     (`.agents/guides/releasing-reference.md` › Intel Macs).
    - Site: pushing the notes redeploys it (`.github/workflows/deploy.yml`), so the after-update tab finds the nightly's
      entry; check the deploy run finished (no claims or screenshots). The Mac nightly link and the Windows installers
      (`windows-alpha`) never change. The Linux download is versioned: once the release is published, run
@@ -532,7 +538,11 @@ removed on Fedora 43, AlmaLinux 9 and openSUSE Tumbleweed, and the Flatpak insta
 `ardia-bin-<version>.src.tar.gz` (the Arch PKGBUILD), `ardia-cli-<version>-linux-x64.tar.gz` (the pinned `ardia`
 command, renamed for this version) and their `.sha256` files to the release, nightly or stable. A `.deb`, `.rpm` or
 Flatpak that fails its install test (or, for the `.rpm`, its build or smoke gate, and for the Flatpak, its build) is dropped (`deb dropped`, `rpm dropped`,
-`flatpak dropped` in `provenance.txt`) and the rest still ships. That needs the Linux engine for the release commit's engine
+`flatpak dropped` in `provenance.txt`) and the rest still ships. The `linux-rpm-sign` job signs the `.rpm` with the
+`LINUX_RPM_GPG_PRIVATE_KEY` secret and builds its dnf and zypper repository (`scripts/linux/rpm/sign-release.sh`); when
+it fails, `publish` drops the `.rpm` rather than ship it unsigned, and `scripts/linux/release-assets.sh` refuses an `.rpm` whose
+sha256 isn't the one on its `rpm signed` provenance line, or a `repomd.xml` and `.asc` that aren't the pair on its `rpm repo` line. A stable also carries the repository metadata (`ardia-rpm-repodata-*`, what
+`https://ardia.dev/rpm/stable/` redirects to), or the previous stable's when it has no signed `.rpm` (`scripts/linux/rpm/previous-repodata.sh`; if carrying the previous metadata fails, `publish.sh` warns and still publishes without it, so check the log and upload it with `--clobber` if needed). That needs the Linux engine for the release commit's engine
 key (`engine/engine-key.sh --platform linux`) published in ardia-browser/ardia. Without it the `linux` job fails, the Mac release
 still ships, and `publish` warns that Linux was skipped. After a stable release the `aur` job moves the AUR package
 `ardia-bin` to it (`scripts/linux/arch/publish-aur.sh`) when the `AUR_SSH_PRIVATE_KEY` secret is set; a dry run, or a
@@ -556,10 +566,42 @@ run `scripts/linux/release.sh <version>` and the `gh release upload` line it pri
 `scripts/linux/arch/publish-aur.sh <version> --package <tarball>`. `--engine nearest` or
 `--allow-dirty` make test builds, never releases (`scripts/linux/linux-ci.md` › Linux releases).
 
-### 5e. Windows installers
+### 5e. Windows installers and update feed
 
-None until Windows runs on the GPUI app (#5416): the Release workflow has no Windows job, and installed Windows apps
-stay on the last `windows-alpha` build. Say so in the report.
+Dispatched with `windows=true`, the Release workflow's `windows` job builds both installers and `windows-sign` writes
+and signs `windows-update.json` (version, build from `Ardia.build.json`, and per CPU the installer's release URL,
+SHA-256 and size) with the `LINUX_UPDATE_ED_PRIVATE_KEY` secret (the Windows and Linux feeds share one pinned key,
+`scripts/windows/windows-update.pem`), checks it against both installers with `ardia-update-verify`, and wraps both in
+one envelope, `windows-update.feed` ("ardia-windows-update 1" and a newline, the 64-byte signature, the manifest), so a
+feed and its signature can never drift apart. `publish.sh` puts it on the latest stable release, where installed GPUI
+Windows apps read it (`releases/latest/download/windows-update-<channel>.feed`, `crates/ardia-app/src/windows_updates.rs`):
+a stable attaches it as `windows-update-stable.feed` and `windows-update-nightly.feed` (keeping the live nightly feed
+instead when its build is newer), a nightly uploads it over `windows-update-nightly.feed` unless the live one's build
+is already at or past it. A stable without Windows files carries both live feeds over, so `latest` never loses them.
+A live feed that is listed but won't download, or that `scripts/release/windows-feed-check.mjs` refuses (not signed by
+the pinned key, a manifest installed apps would refuse, or a nightly on the stable feed), stops the publish, and after
+publishing `publish.sh` downloads each feed it put up and fails when the live bytes differ. Report whether both feeds moved.
+
+When `windows-sign` failed, the release ships without the feed and installed apps keep offering the build before it.
+Sign it by hand from the run's `windows-release-*` artifacts (each downloads into its own folder), holding the publish
+lock (`publish-lock.sh`) so no publish moves the feeds meanwhile:
+
+```bash
+gh run download <run id> -R ardia-browser/ardia -p 'windows-release-*' -D /tmp/win-artifacts
+mkdir -p /tmp/win && cp /tmp/win-artifacts/windows-release-*/* /tmp/win/
+node scripts/windows/sign-update.mjs --release-dir /tmp/win --version <version> --key <pem> --verify-bin packages/core-rs/target/release/ardia-update-verify
+scripts/release/restore-windows-feeds.sh <version> /tmp/win/windows-update.feed
+```
+
+`restore-windows-feeds.sh` first holds the feed to `windows-feed-check.mjs` (signed by the pinned key, or
+`--public-key`, with a manifest installed apps of that channel accept), then compares each destination on the latest
+stable release by itself: the feed goes over
+`windows-update-nightly.feed`, and for a stable over `windows-update-stable.feed` too, each only when that live build
+is older, so a stable restores an older stable feed while a newer live nightly feed stays. A feed the release
+doesn't list counts as build 0 (the first Windows release), and a listed feed that won't download or open stops it
+before anything uploads. Each destination uploads by itself, and it then downloads each one back and fails, printing
+the command that puts it back, when the live bytes differ (an upload that errors but left the right bytes live is only
+noted).
 
 ## 6. Deploy the site
 
@@ -572,7 +614,10 @@ older version until this step. After a stable publish, point both at it:
 ```
 
 It reads the published DMG's size from GitHub, writes `apps/site/src/data/release.json` (`VERSION` and `DMG_SIZE`
-in `release.ts` come from it, and `linux`, the Linux download, when the release has its tarball) and rewrites the README's links, labels and sizes. Commit both. If a release changes a
+in `release.ts` come from it, `linux`, the Linux download, when the release has its tarball, and `intel`, the Intel Mac
+download, when it has `Ardia-<version>-x86_64.dmg`) and rewrites the README's links, labels and sizes. Commit both. The
+Intel DMG lands only when the Release workflow's `intel-publish` job finishes, after `publish`: run this once that job
+is done, or run it again then, or the Intel download stays on the previous version. If a release changes a
 claim on the landing page (below), change the README's matching line too.
 
 **Bring the landing page's claims up to date.** The home page makes specific promises; a release can make
@@ -635,7 +680,7 @@ The SEO data follows `release.json` and the notes by itself, with no extra step;
 - If `og.png` changes, its URL's `?v=` hash changes with it, so X and others fetch the new card.
 
 Deploying makes things public. Never cut or publish a nightly or stable release unless the owner explicitly asks for
-a release in that request; scheduled and background jobs open a PR with the `full-stop` skill and stop for the owner.
+a release in that request; scheduled and background jobs open a PR and stop there for the owner.
 Once the owner has asked for the release, deploy the site as part of it; for site changes outside a release, ask
 first.
 

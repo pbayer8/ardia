@@ -3,16 +3,14 @@
 series_win.py takes them, and lists every problem with the file and line it comes from:
 
 - the patch lists (engine/patches/series, scripts/windows/engine/series-win) parse, each patch Windows applies exists,
-  each `skip` names a shared patch, and the patches Windows applies, in order, are accepted-patches.txt;
-- ardia-layer-win.patch applies to engine/chromium/src/chrome/browser/ardia without fuzz;
+  and the patches Windows applies, in order, are accepted-patches.txt;
 - the layer's BUILD.gn has what the Windows build file is made from, the sources Windows compiles from it are
   accepted-layer-sources.txt and all exist, and every engine call in the Windows call table is defined in one of them;
 - engine/ardiacore's ac_launch_switches.cc still has what launch_switches_source() turns into the Windows copy;
 - the Windows engine key (engine/engine-key.sh --platform win, from key-inputs.json) hashes every repository file this
   build reads. It is observed, not listed. Under an audit hook that records each file opened, each folder listed and
   each path handed to a subprocess, in a scratch tree removed afterwards, three parts of the build run for real:
-  series_win.py apply against an empty tree with its patching stubbed out (the patches series-win skips, read only for
-  the report, aside); the offline game's packer, inline.py; and 03-helium.py's resources stage with its icon making
+  series_win.py apply against an empty tree with its patching stubbed out; the offline game's packer, inline.py; and 03-helium.py's resources stage with its icon making
   and copying stubbed out, which names the resource lists the branding reads, each of which key-inputs.json must list.
   The build steps (0?-*, toolchain.sh, debuggers.sh) are followed through the scripts they source and run, as named
   through $AC_MAC_BUILD_DIR, $AC_WIN_BUILD_DIR, $AC_REPO, the script's own folder, or a variable the script sets to
@@ -79,11 +77,6 @@ def patch_names(problems):
     for name, path in named:
         if not os.path.isfile(path):
             problems.append(f'{os.path.relpath(path, build.REPO)}: the Windows series applies `{name}`, which is not a file')
-    shared = set(attempt(problems, lambda: build.chromium_lines(os.path.join(build.PATCHES, 'series'), build.SERIES_TAGS)) or [])
-    for skip in sorted(build.skipped()):
-        if skip not in shared:
-            problems.append(f'{os.path.relpath(os.path.join(build.HERE, "series-win"), build.REPO)}: `skip {skip}` names no patch of '
-                            'engine/patches/series, so the patch it was meant to leave out may now apply under another name')
     return [name for name, _ in named]
 
 
@@ -91,7 +84,7 @@ def layer_sources(problems):
     text = attempt(problems, build.ardia_build_file)
     sources = attempt(problems, lambda: build.windows_sources(text)) if text is not None else None
     with tempfile.TemporaryDirectory() as scratch:
-        work = attempt(problems, lambda: build.patched_layer(os.path.join(scratch, 'ardia')))
+        work = attempt(problems, lambda: build.overlaid_layer(os.path.join(scratch, 'ardia')))
         if work is None or sources is None:
             return sources
         for rel in sources:
@@ -287,9 +280,8 @@ def declared_inputs(problems):
     for listing in observed['resource_lists']:
         if listing not in declared['resource_lists']:
             problems.append(f'{where}: 03-helium.py brands with {listing}, which resource_lists does not name')
-    report_only = {f'engine/patches/{name}' for name in build.skipped()}
     for path in observed['files']:
-        if path not in report_only and not hashed(path):
+        if not hashed(path):
             problems.append(f'{where}: the Windows build reads {path}, which the Windows key does not hash')
     for folder in observed['folders']:
         if not hashed(folder):

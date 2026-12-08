@@ -8,7 +8,7 @@
  #include "base/command_line.h"
  #include "base/compiler_specific.h"
  #include "base/cpu.h"
-@@ -1192,6 +1193,14 @@
+@@ -1194,6 +1195,22 @@
  }
 
  std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
@@ -16,8 +16,16 @@
 +  auto* ardia_command = base::CommandLine::ForCurrentProcess();
 +  std::string ardia_features =
 +      ardia_command->GetSwitchValueASCII(switches::kEnableFeatures);
-+  if (!ardia_features.empty()) ardia_features += ",";
-+  ardia_features += "BrowserInitiatedAutomaticPictureInPicture,WebContentsDiscard,WebUICodeCache";
++  for (const char* ardia_feature : {"BrowserInitiatedAutomaticPictureInPicture",
++                                    "WebContentsDiscard", "WebUICodeCache"}) {
++    if (("," + ardia_features + ",").find(std::string(",") + ardia_feature + ",") !=
++        std::string::npos) {
++      continue;
++    }
++    if (!ardia_features.empty()) ardia_features += ",";
++    ardia_features += ardia_feature;
++  }
++  ardia_command->RemoveSwitch(switches::kEnableFeatures);
 +  ardia_command->AppendSwitchASCII(switches::kEnableFeatures, ardia_features);
 +#endif
    crash_reporter::InitializeCrashKeys();
@@ -92,7 +100,7 @@
        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
            FROM_HERE,
            base::BindOnce(
-@@ -626,6 +630,9 @@
+@@ -638,6 +642,9 @@
    auto_picture_in_picture_activation_time_ =
        clock_->NowTicks() + blink::kActivationLifespan;
    auto_pip_trigger_reason_ = GetAutoPipReason();

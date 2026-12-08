@@ -1,7 +1,7 @@
 diff --git a/chrome/browser/sessions/session_service_base.cc b/chrome/browser/sessions/session_service_base.cc
 --- a/chrome/browser/sessions/session_service_base.cc
 +++ b/chrome/browser/sessions/session_service_base.cc
-@@ -74,6 +74,11 @@
+@@ -75,6 +75,11 @@
  #include "ui/ozone/public/ozone_platform.h"
  #include "ui/ozone/public/platform_session_manager.h"
  #endif
@@ -13,7 +13,7 @@ diff --git a/chrome/browser/sessions/session_service_base.cc b/chrome/browser/se
  
  using base::Time;
  using content::NavigationEntry;
-@@ -849,6 +854,11 @@
+@@ -866,6 +871,11 @@
      return false;
    }
  

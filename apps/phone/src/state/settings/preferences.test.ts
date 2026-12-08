@@ -117,3 +117,15 @@ test("the phone's interface style is Glass by default, a saved Match My Mac from
   assert.equal(parsePreferences({ "settings.interfaceStyle": "classic" }).interfaceStyle, "classic");
   assert.equal(acceptsPreference("interfaceStyle", "matchMac"), false);
 });
+
+test("Clear data on exit is off by default on every phone and saved under its own key", () => {
+  for (const platform of [undefined, "ios", "android"]) {
+    assert.equal(defaultPreferences(platform).clearsDataOnExit, false);
+    assert.equal(parsePreferences({}, platform).clearsDataOnExit, false);
+    assert.equal(parsePreferences({ "privacy.clearDataOnExit": "maybe" }, platform).clearsDataOnExit, false);
+    assert.equal(parsePreferences({ "privacy.clearDataOnExit": "true" }, platform).clearsDataOnExit, true);
+  }
+  assert.equal(PREFERENCE_KEYS.clearsDataOnExit, "privacy.clearDataOnExit");
+  assert.equal(serializePreference<"clearsDataOnExit">(true), "true");
+  assert.equal(acceptsPreference("clearsDataOnExit", "false"), true);
+});

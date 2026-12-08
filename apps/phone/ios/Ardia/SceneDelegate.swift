@@ -7,6 +7,7 @@ import UIKit
 class SceneDelegate: ExpoAppSceneDelegate {
   override func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
     super.scene(scene, willConnectTo: session, options: connectionOptions)
+    PhoneDisplayCorner.warm(in: window)
     WindowControlsClearance.install(in: window)
     let links = PhoneSystemLinks.shared
     for context in connectionOptions.urlContexts { links.receive(url: context.url) }
@@ -31,6 +32,7 @@ class SceneDelegate: ExpoAppSceneDelegate {
     let window = UIWindow(windowScene: windowScene)
     self.window = window
     provider.window = window
+    PhoneDisplayCorner.warm(in: window)
     factory.startReactNative(withModuleName: provider.reactNativeFactoryModuleName, in: window, initialProperties: initialProperties, launchOptions: nil)
     WindowControlsClearance.install(in: window)
     return true

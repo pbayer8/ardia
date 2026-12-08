@@ -2,6 +2,7 @@
 
 #include "chrome/browser/ardia/ac_cli_hit_probe.h"
 #include "chrome/browser/ardia/ac_cli_hit_probe_internal.h"
+#include "chrome/browser/ardia/ac_cli_mojo_hit_probe.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,24 +33,16 @@
 namespace ardia {
 namespace {
 
-using cli_hit_probe_internal::Clipped;
-using cli_hit_probe_internal::FrameWithId;
-using cli_hit_probe_internal::IsClickType;
-using cli_hit_probe_internal::IsDocumentElement;
-using cli_hit_probe_internal::kGroup;
-using cli_hit_probe_internal::kInside;
-using cli_hit_probe_internal::kPath;
-using cli_hit_probe_internal::kWorld;
-using cli_hit_probe_internal::ObjectId;
-using cli_hit_probe_internal::ProbeCounts;
-using cli_hit_probe_internal::ScrollOf;
+using namespace cli_hit_probe_internal;
 
 using Outcome = base::expected<base::DictValue, std::string>;
 
 constexpr base::TimeDelta kProbeDeadline = base::Seconds(3);
 constexpr size_t kMaxAncestors = 32;
+constexpr size_t kAncestorWaveSize = 4;
 constexpr int kMaxProbesInFlight = 4;
 constexpr int kMaxRescrolls = 3;
+constexpr size_t kMaxProbeReplyBytes = 4 * 1024 * 1024;
 void Answer(PageSignalReply reply, Outcome outcome) {
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(std::move(reply), std::move(outcome)));
@@ -79,6 +72,12 @@ class HitProbe : public content::DevToolsAgentHostClient,
   void DispatchProtocolMessage(content::DevToolsAgentHost* agent_host,
                                base::span<const uint8_t> message) override {
     if (done_) {
+      return;
+    }
+    if (message.size() > kMaxProbeReplyBytes) {
+      if (base::as_string_view(message).starts_with("{\"id\":")) {
+        Fail("ardia: a hit-test reply was too big to read");
+      }
       return;
     }
     std::optional<cli_hit_probe_internal::ProbeReply> reply =
@@ -142,6 +141,7 @@ class HitProbe : public content::DevToolsAgentHostClient,
     Next done;
     Failed failed;
   };
+
 
   HitProbe(content::WebContents* contents,
            double x,
@@ -209,10 +209,7 @@ class HitProbe : public content::DevToolsAgentHostClient,
     }
     const int id = next_id_++;
     std::optional<std::string> json =
-        base::WriteJson(base::DictValue()
-                            .Set("id", id)
-                            .Set("method", method)
-                            .Set("params", std::move(params)));
+        base::WriteJson(CdpCommandEnvelope(id, method, std::move(params)));
     if (!json) {
       return Fail("ardia: couldn't write a command");
     }
@@ -222,25 +219,23 @@ class HitProbe : public content::DevToolsAgentHostClient,
   }
 
   void StepFailed(const std::string& method, const std::string& error) {
-    Fail(base::StrCat({"ardia: ", method, " failed: ", Clipped(error, 256)}));
+    Fail(FormatProbeStepError(method, error));
   }
 
   void GotMetrics(base::DictValue result) {
-    const auto [page_x, page_y] = ScrollOf(result);
-    scroll_ = {page_x, page_y};
+    const std::optional<std::pair<double, double>> scroll = ScrollOf(result);
+    if (!scroll) {
+      return Fail("ardia: the page's scroll position couldn't be read");
+    }
+    scroll_ = *scroll;
+    const auto [page_x, page_y] = *scroll;
     const double doc_x = std::round(page_x + x_);
     const double doc_y = std::round(page_y + y_);
-    if (!std::isfinite(doc_x) || !std::isfinite(doc_y) ||
-        std::abs(doc_x) > kMaxHitCoordinate ||
-        std::abs(doc_y) > kMaxHitCoordinate) {
+    if (!HitCoordinateValid(doc_x, doc_y, kMaxHitCoordinate)) {
       return Fail("ardia: that point is outside the page");
     }
     Send("DOM.getNodeForLocation",
-         base::DictValue()
-             .Set("x", static_cast<int>(doc_x))
-             .Set("y", static_cast<int>(doc_y))
-             .Set("includeUserAgentShadowDOM", false)
-             .Set("ignorePointerEventsNone", false),
+         LocationParams(static_cast<int>(doc_x), static_cast<int>(doc_y)),
          base::BindOnce(&HitProbe::GotHit, weak_factory_.GetWeakPtr()));
   }
 
@@ -257,7 +252,11 @@ class HitProbe : public content::DevToolsAgentHostClient,
   }
 
   void CheckedScroll(base::DictValue result) {
-    if (ScrollOf(result) != scroll_) {
+    const std::optional<std::pair<double, double>> scroll = ScrollOf(result);
+    if (!scroll) {
+      return Fail("ardia: the page's scroll position couldn't be read");
+    }
+    if (*scroll != scroll_) {
       if (++rescrolls_ > kMaxRescrolls) {
         return Fail("ardia: the page kept scrolling during the hit test");
       }
@@ -280,19 +279,10 @@ class HitProbe : public content::DevToolsAgentHostClient,
     content::RenderFrameHost* child =
         owned ? FrameWithId(web_contents(), *owned) : nullptr;
     if (child && child->IsCrossProcessSubframe()) {
-      ++ProbeCounts().remote_frames;
-      out_.Set("remoteFrame", base::DictValue().Set("frameId", *owned));
-      out_.Set("unsupported", "remote-frame");
-      if (target_ && *target_ == hit_) {
-        out_.Set("occluded", false);
-      }
+      MarkRemoteFrame(out_, *owned, target_ && *target_ == hit_);
       return End(std::move(out_));
     }
-    Send("Page.createIsolatedWorld",
-         base::DictValue()
-             .Set("frameId", frame_id_)
-             .Set("worldName", kWorld)
-             .Set("grantUniveralAccess", false),
+    Send("Page.createIsolatedWorld", WorldParams(frame_id_),
          base::BindOnce(&HitProbe::GotWorld, weak_factory_.GetWeakPtr()));
   }
 
@@ -302,11 +292,7 @@ class HitProbe : public content::DevToolsAgentHostClient,
       return Fail("ardia: couldn't reach the frame at that point");
     }
     world_ = *context;
-    Send("DOM.resolveNode",
-         base::DictValue()
-             .Set("backendNodeId", hit_)
-             .Set("executionContextId", world_)
-             .Set("objectGroup", kGroup),
+    Send("DOM.resolveNode", ResolveBackendParams(hit_, world_),
          base::BindOnce(&HitProbe::GotHitObject, weak_factory_.GetWeakPtr()));
   }
 
@@ -345,21 +331,14 @@ class HitProbe : public content::DevToolsAgentHostClient,
       return Fail("ardia: that backendNodeId isn't a node of this tab");
     }
     target_node_ = (*ids)[0].GetInt();
-    Send(
-        "DOM.resolveNode",
-        base::DictValue()
-            .Set("nodeId", target_node_)
-            .Set("executionContextId", world_)
-            .Set("objectGroup", kGroup),
-        base::BindOnce(&HitProbe::GotTargetObject, weak_factory_.GetWeakPtr()),
-        base::BindOnce(&HitProbe::TargetElsewhere, weak_factory_.GetWeakPtr()));
+    Send("DOM.resolveNode", ResolveNodeParams(target_node_, world_),
+         base::BindOnce(&HitProbe::GotTargetObject, weak_factory_.GetWeakPtr()),
+         base::BindOnce(&HitProbe::TargetElsewhere,
+                        weak_factory_.GetWeakPtr()));
   }
 
   void TargetElsewhere(const std::string& error) {
-    Send("DOM.resolveNode",
-         base::DictValue()
-             .Set("nodeId", target_node_)
-             .Set("objectGroup", kGroup),
+    Send("DOM.resolveNode", ResolveNodeParams(target_node_, 0),
          base::BindOnce(&HitProbe::TargetInOtherFrame,
                         weak_factory_.GetWeakPtr()),
          base::BindOnce(&HitProbe::TargetGone, weak_factory_.GetWeakPtr()));
@@ -382,53 +361,24 @@ class HitProbe : public content::DevToolsAgentHostClient,
     if (!object) {
       return TargetGone(std::string());
     }
-    Send("Runtime.callFunctionOn",
-         base::DictValue()
-             .Set("objectId", *object)
-             .Set("functionDeclaration", kInside)
-             .Set("arguments", base::ListValue().Append(base::DictValue().Set(
-                                   "objectId", hit_object_)))
-             .Set("returnByValue", true)
-             .Set("silent", true),
+    Send("Runtime.callFunctionOn", InsideCallParams(*object, hit_object_),
          base::BindOnce(&HitProbe::GotInside, weak_factory_.GetWeakPtr()));
   }
 
   void GotInside(base::DictValue result) {
-    const base::DictValue* value = result.FindDict("result");
-    if (!value || result.FindDict("exceptionDetails")) {
+    if (!ApplyInsideResult(result, out_)) {
       return Fail(
           "ardia: couldn't compare the node with the one at that point");
     }
-    const std::string* frame = value->FindString("value");
-    if (frame && *frame == "other-frame") {
-      MarkOccluded(true, false);
-      return WalkPath();
-    }
-    MarkOccluded(!value->FindBool("value").value_or(false), true);
     WalkPath();
   }
 
   void MarkOccluded(bool occluded, bool target_found) {
-    out_.Set("occluded", occluded);
-    if (!target_found) {
-      out_.Set("targetInOtherFrame", true);
-    }
-    if (occluded) {
-      ++ProbeCounts().occluded;
-      if (const base::DictValue* hit = out_.FindDict("hit")) {
-        out_.Set("blockedBy", hit->Clone());
-      }
-    }
+    MarkHitOccluded(out_, occluded, target_found);
   }
 
   void WalkPath() {
-    Send("Runtime.callFunctionOn",
-         base::DictValue()
-             .Set("objectId", hit_object_)
-             .Set("functionDeclaration", kPath)
-             .Set("returnByValue", false)
-             .Set("objectGroup", kGroup)
-             .Set("silent", true),
+    Send("Runtime.callFunctionOn", PathCallParams(hit_object_),
          base::BindOnce(&HitProbe::GotPath, weak_factory_.GetWeakPtr()));
   }
 
@@ -444,99 +394,117 @@ class HitProbe : public content::DevToolsAgentHostClient,
 
   void GotAncestors(base::DictValue result) {
     ancestors_ = cli_hit_probe_internal::AncestorObjects(result, kMaxAncestors);
-    NextAncestor();
-  }
-
-  void NextAncestor() {
-    if (depth_ >= ancestors_.size()) {
+    if (ancestors_.empty()) {
       return Finish();
     }
-    Send(
-        "DOM.describeNode",
-        base::DictValue().Set("objectId", ancestors_[depth_]),
-        base::BindOnce(&HitProbe::GotAncestorNode, weak_factory_.GetWeakPtr()));
+    info_.clear();
+    info_.resize(ancestors_.size());
+    prefix_checked_ = 0;
+    wave_end_ = 0;
+    StartWave();
   }
 
-  void GotAncestorNode(base::DictValue result) {
-    const base::DictValue* node = result.FindDict("node");
-    std::optional<int> backend =
-        node ? node->FindInt("backendNodeId") : std::nullopt;
-    const std::string* name = node ? node->FindString("nodeName") : nullptr;
-    if (!backend || !name) {
-      ++depth_;
-      return NextAncestor();
+  void StartWave() {
+    wave_start_ = wave_end_;
+    wave_end_ = std::min(wave_start_ + kAncestorWaveSize, info_.size());
+    for (size_t i = wave_start_; i < wave_end_ && !done_; ++i) {
+      Send("DOM.describeNode",
+           base::DictValue().Set("objectId", ancestors_[i]),
+           base::BindOnce(&HitProbe::GotAncestorNode,
+                          weak_factory_.GetWeakPtr(), i),
+           base::BindOnce(&HitProbe::AncestorFailed,
+                          weak_factory_.GetWeakPtr(), i,
+                          std::string("DOM.describeNode")));
     }
-    if (depth_ == 0) {
-      if (base::DictValue* hit = out_.FindDict("hit")) {
-        hit->Set("nodeName", Clipped(*name, 64));
-      }
-      if (base::DictValue* blocked = out_.FindDict("blockedBy")) {
-        blocked->Set("nodeName", Clipped(*name, 64));
+  }
+
+  void SlotDone(size_t index) {
+    info_[index].finalized = true;
+    if (done_ || TryAdvancePrefix()) {
+      return;
+    }
+    for (size_t i = wave_start_; i < wave_end_; ++i) {
+      if (!info_[i].finalized) {
+        return;
       }
     }
-    current_backend_ = *backend;
-    current_name_ = Clipped(*name, 64);
-    Send("DOM.resolveNode",
-         base::DictValue()
-             .Set("backendNodeId", current_backend_)
-             .Set("objectGroup", kGroup),
+    if (wave_end_ < info_.size()) {
+      StartWave();
+    }
+  }
+
+  void AncestorFailed(size_t index,
+                      std::string method,
+                      const std::string& error) {
+    if (done_) {
+      return;
+    }
+    if (info_[index].error.empty()) {
+      info_[index].error = FormatProbeStepError(method, error);
+    }
+    SlotDone(index);
+  }
+
+  void GotAncestorNode(size_t index, base::DictValue result) {
+    if (done_) {
+      return;
+    }
+    ParseAncestorNode(result, index, info_[index], out_);
+    if (info_[index].finalized) {
+      return SlotDone(index);
+    }
+    Send("DOM.resolveNode", ResolveBackendParams(info_[index].backend, 0),
          base::BindOnce(&HitProbe::GotMainWorldObject,
-                        weak_factory_.GetWeakPtr()));
+                        weak_factory_.GetWeakPtr(), index),
+         base::BindOnce(&HitProbe::AncestorFailed, weak_factory_.GetWeakPtr(),
+                        index, std::string("DOM.resolveNode")));
   }
 
-  void GotMainWorldObject(base::DictValue result) {
+  void GotMainWorldObject(size_t index, base::DictValue result) {
+    if (done_) {
+      return;
+    }
     const std::string* object = ObjectId(result);
-    if (!object) {
-      ++depth_;
-      return NextAncestor();
+    if (!object || index < prefix_checked_) {
+      return SlotDone(index);
     }
+    info_[index].main_object = *object;
     Send("DOMDebugger.getEventListeners",
-         base::DictValue().Set("objectId", *object),
-         base::BindOnce(&HitProbe::GotListeners, weak_factory_.GetWeakPtr()));
+         base::DictValue().Set("objectId", info_[index].main_object),
+         base::BindOnce(&HitProbe::GotListeners, weak_factory_.GetWeakPtr(),
+                        index),
+         base::BindOnce(&HitProbe::AncestorFailed, weak_factory_.GetWeakPtr(),
+                        index, std::string("DOMDebugger.getEventListeners")));
   }
 
-  void GotListeners(base::DictValue result) {
-    base::ListValue types;
-    if (const base::ListValue* listeners = result.FindList("listeners")) {
-      for (const base::Value& listener : *listeners) {
-        const base::DictValue* dict = listener.GetIfDict();
-        const std::string* type = dict ? dict->FindString("type") : nullptr;
-        if (type && IsClickType(*type) && !types.contains(*type)) {
-          types.Append(*type);
-        }
-      }
+  void GotListeners(size_t index, base::DictValue result) {
+    if (done_) {
+      return;
     }
-    if (!types.empty()) {
-      base::DictValue holder = base::DictValue()
-                                   .Set("backendNodeId", current_backend_)
-                                   .Set("nodeName", current_name_)
-                                   .Set("depth", static_cast<int>(depth_))
-                                   .Set("types", std::move(types));
-      if (!IsDocumentElement(current_name_)) {
-        out_.Set("hasClickListener", true);
-        out_.Set("listener", std::move(holder));
-        return Finish();
-      }
-      if (!out_.Find("delegatedTo")) {
-        out_.Set("delegatedTo", std::move(holder));
-      }
+    CollectClickTypes(result, info_[index].click_types);
+    SlotDone(index);
+  }
+
+  bool TryAdvancePrefix() {
+    std::string error;
+    const PrefixOutcome step =
+        AdvanceAncestorPrefix(info_, prefix_checked_, depth_, out_, error);
+    if (step == PrefixOutcome::kFailed) {
+      Fail(std::move(error));
+      return true;
     }
-    ++depth_;
-    NextAncestor();
+    if (step == PrefixOutcome::kFinished) {
+      Finish();
+      return true;
+    }
+    return false;
   }
 
   void Finish() {
     if (done_) {
       return;
     }
-    if (!out_.Find("hasClickListener")) {
-      out_.Set("hasClickListener", false);
-    }
-    out_.Set("delegated",
-             out_.Find("delegatedTo") != nullptr &&
-                 !out_.FindBool("hasClickListener").value_or(false));
-    out_.Set("ancestorsChecked",
-             static_cast<int>(std::min(depth_ + 1, ancestors_.size())));
+    FinalizeHitProbeDict(out_, depth_, ancestors_.size());
     End(std::move(out_));
   }
 
@@ -576,9 +544,11 @@ class HitProbe : public content::DevToolsAgentHostClient,
   int world_ = 0;
   std::string hit_object_;
   std::vector<std::string> ancestors_;
+  std::vector<AncestorInfo> info_;
+  size_t wave_start_ = 0;
+  size_t wave_end_ = 0;
+  size_t prefix_checked_ = 0;
   size_t depth_ = 0;
-  int current_backend_ = 0;
-  std::string current_name_;
   base::DictValue out_;
   base::OneShotTimer deadline_;
   base::WeakPtrFactory<HitProbe> weak_factory_{this};
@@ -591,7 +561,8 @@ base::ScopedClosureRunner StartHitProbe(content::WebContents* contents,
                                         double y,
                                         std::optional<int> target,
                                         PageSignalReply reply) {
-  return HitProbe::Start(contents, x, y, target, std::move(reply));
+  return StartHitProbeWithMojoFallback(contents, x, y, target, std::move(reply),
+                                       base::BindOnce(&HitProbe::Start));
 }
 
 }

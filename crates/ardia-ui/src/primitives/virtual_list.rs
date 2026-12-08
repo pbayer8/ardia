@@ -291,6 +291,19 @@ pub fn owned_scroll_handle(key: impl Into<SharedString>, owner: &str) -> ScrollH
     scroll_handle(key)
 }
 
+pub fn remembered_with_prefix(prefix: &str) -> Vec<SharedString> {
+    let mut keys: Vec<SharedString> = HANDLES.with(|handles| {
+        handles
+            .borrow()
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
+    });
+    keys.sort();
+    keys
+}
+
 pub fn forget(key: &str) {
     let key = SharedString::from(key.to_owned());
     LISTS.with(|l| l.borrow_mut().remove(&key));

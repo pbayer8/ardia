@@ -625,17 +625,10 @@ fn row_data(
     searching: bool,
 ) -> Option<RowData> {
     let node = tree.get(id.as_str())?;
-    let (title, url, favicon, folder) = match node {
-        BookmarkNode::Url {
-            title,
-            url,
-            favicon,
-            ..
-        } => {
-            let shown = if title.is_empty() { url } else { title };
-            (shown.clone(), Some(url.clone()), favicon.clone(), false)
-        }
-        BookmarkNode::Folder { title, .. } => (title.clone(), None, None, true),
+    let title = node.label().to_owned();
+    let (url, favicon, folder) = match node {
+        BookmarkNode::Url { url, favicon, .. } => (Some(url.clone()), favicon.clone(), false),
+        BookmarkNode::Folder { .. } => (None, None, true),
     };
     let detail = if searching {
         let mut path = edits::ancestor_titles(tree, id.as_str());
@@ -759,7 +752,7 @@ impl RenderOnce for BookmarksPage {
         let folder_title = tree
             .as_deref()
             .zip(folder.as_ref())
-            .and_then(|(tree, f)| tree.get(f.as_str()).map(|n| n.title().to_owned()))
+            .and_then(|(tree, f)| tree.get(f.as_str()).map(|n| n.label().to_owned()))
             .unwrap_or_default();
         let into_folder = match &state.drop {
             Some(Drop::Into(id)) => Some(id.clone()),
@@ -904,7 +897,7 @@ fn header(
                 .text_size(px(22.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child("Bookmarks"),
+                .child(crate::i18n::t("Bookmarks")),
         )
         .child(
             div().flex_1().flex().justify_center().child(
@@ -1579,7 +1572,7 @@ fn menu_view(
         "bookmark-menu",
         &items,
         menu.at,
-        false,
+        ctx.p.glass,
         &ctx.p,
         alternate,
         menu.open_in,

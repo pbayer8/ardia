@@ -2,7 +2,8 @@
 set -euo pipefail
 
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
-pin="$root/packages/ardiacore/scripts/ubol.sh"
+pin="$root/crates/ardia-app/resources/ubol-webkit.sh"
+ubol="$root/target/ubol-webkit"
 repo="uBlockOrigin/uBOL-home"
 current="$(sed -n 's/^UBOL_VERSION="\(.*\)"$/\1/p' "$pin")"
 [ -n "$current" ] || { echo "error: no UBOL_VERSION in $pin" >&2; exit 1; }
@@ -25,7 +26,7 @@ print(*out)
 
 if [ "$latest" = "$current" ]; then
   echo "uBOL $current is the latest release"
-  "$pin"
+  UBOL_VENDOR_DIR="$ubol" "$pin"
   exit 0
 fi
 if [ "$(printf '%s\n%s\n' "$current" "$latest" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" != "$latest" ]; then
@@ -39,7 +40,6 @@ fi
 [ "$digest" != "-" ] || { echo "error: GitHub gives no digest for $url; not updating" >&2; exit 1; }
 [ "$chromium_digest" != "-" ] || { echo "error: GitHub gives no digest for $chromium_url; not updating" >&2; exit 1; }
 
-ubol="$root/packages/ardiacore/vendor/ubol-webkit"
 zip="$ubol/uBOLite_$latest.safari.zip"
 mkdir -p "$ubol"
 echo "Downloading $url"
@@ -67,7 +67,7 @@ mv "$chromium_zip.part" "$chromium_zip"
 old_pin="$(cat "$pin")"
 restore_pin() { printf '%s\n' "$old_pin" > "$pin"; echo "error: uBOL $latest didn't convert; the pin stays at $current" >&2; exit 1; }
 sed -i '' "s/^UBOL_VERSION=\".*\"$/UBOL_VERSION=\"$latest\"/; s/^UBOL_SHA256=\".*\"$/UBOL_SHA256=\"$sha\"/; s/^UBOL_CHROMIUM_SHA256=\".*\"$/UBOL_CHROMIUM_SHA256=\"$chromium_sha\"/" "$pin"
-"$pin" || restore_pin
+UBOL_VENDOR_DIR="$ubol" "$pin" || restore_pin
 [ "$(cut -d- -f1 "$ubol/.version")" = "$latest" ] || restore_pin
 echo "uBOL $current -> $latest (sha256 $sha)"
-echo "Commit it: git add packages/ardiacore/scripts/ubol.sh && git commit -m \"WebKit content blocker: uBlock Origin Lite $latest\""
+echo "Commit it: git add crates/ardia-app/resources/ubol-webkit.sh && git commit -m \"WebKit content blocker: uBlock Origin Lite $latest\""

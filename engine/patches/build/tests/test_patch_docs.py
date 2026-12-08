@@ -14,13 +14,13 @@ ENGINE_DOC = REPO / 'spec/engine/build.md'
 WINDOWS_DOC = REPO / 'spec/engine/build-windows.md'
 
 ENGINE_HEADER = ('Patch', 'What it does', 'Removable when')
-WINDOWS_HEADER = ('Patch', 'Line', 'What it does', 'Removable when')
+WINDOWS_HEADER = ('Patch', 'What it does', 'Removable when')
+SURVEY_HEADER = ('Patch', 'On the Windows tree', 'Touches', 'Windows')
 PATCH_CELL = re.compile(r'^`([^`\s]+\.patch)`$')
 UNESCAPED_PIPE = re.compile(r'(?<!\\)\|')
 DELIMITER_CELL = re.compile(r'^:?-{3,}:?$')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 COMMENT_OPEN = re.compile(r'^ {0,3}<!--')
-SERIES_TAGS = ('all', 'mac', 'linux')
 
 
 def load_series_win():
@@ -38,12 +38,57 @@ def series_patches(text):
             if fields and fields[0] == 'chromium']
 
 
-def windows_shared_patches(series_text, takes=()):
-    return series_win.series_lines(series_text, 'engine/patches/series', takes=takes)
+def selector_problems(text, where='engine/patches/series'):
+    problems = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        fields = raw.split('#', 1)[0].split()
+        if len(fields) == 3 and fields[0] in ('chromium', 'layer') and series_win.selector_tags(fields[2]) is None:
+            problems.append(f'{where}:{n}: unknown platform `{fields[2]}`: all, or one or more of '
+                            f'{", ".join(series_win.ENGINES)} joined by commas')
+    return problems
 
 
-def windows_own_patches(series_win_text):
-    return series_win.series_lines(series_win_text, 'scripts/windows/engine/series-win')
+def series_selectors(text):
+    out = {}
+    for raw in text.splitlines():
+        fields = raw.split('#', 1)[0].split()
+        if len(fields) in (2, 3) and fields[0] == 'chromium':
+            out[fields[1]] = fields[2] if len(fields) == 3 else 'all'
+    return out
+
+
+def windows_status(selector):
+    if selector == 'all':
+        return 'applies'
+    if 'win' in selector.split(','):
+        return f'applies (`{selector}`)'
+    return f'left out (`{selector}`)'
+
+
+def survey_problems(series_text, doc_text, where='spec/engine/build-windows.md'):
+    rows, problems = table(doc_text, SURVEY_HEADER, where)
+    if rows is None:
+        return problems
+    selectors = series_selectors(series_text)
+    problems += duplicates(rows, where)
+    problems += empty_cells(rows, ('Touches', 'Windows'), where)
+    for name in sorted(set(selectors) - {name for name, _, _ in rows}):
+        problems.append(f'{where}: `{name}` has no row in the table of shared lines on Windows')
+    for name, row, line in rows:
+        if name not in selectors:
+            problems.append(f'{where}:{line}: `{name}` is not a chromium line of engine/patches/series')
+        elif row['On the Windows tree'] != windows_status(selectors[name]):
+            problems.append(f'{where}:{line}: `{name}` says `{row["On the Windows tree"]}` where its series line '
+                            f'makes it `{windows_status(selectors[name])}`')
+    return problems
+
+
+def windows_own_patches(series_win_text, problems):
+    try:
+        return series_win.series_lines(series_win_text, 'scripts/windows/engine/series-win')
+    except series_win.InputError as error:
+        problems.append(str(error))
+        return []
 
 
 def cells(row):
@@ -162,6 +207,7 @@ def engine_problems(series_text, doc_text, patch_files, where='spec/engine/build
         return problems
     listed = set(series_patches(series_text))
     documented = {name for name, _, _ in rows}
+    problems += selector_problems(series_text)
     problems += duplicates(rows, where)
     problems += empty_cells(rows, ('What it does', 'Removable when'), where)
     for name in sorted(patch_files - listed):
@@ -178,41 +224,23 @@ def engine_problems(series_text, doc_text, patch_files, where='spec/engine/build
     return problems
 
 
-def windows_problems(series_win_text, series_text, doc_text, win_patch_files, where='spec/engine/build-windows.md'):
+def windows_problems(series_win_text, doc_text, win_patch_files, where='spec/engine/build-windows.md'):
     rows, problems = table(doc_text, WINDOWS_HEADER, where)
     if rows is None:
         return problems
-    own = set(windows_own_patches(series_win_text))
-    skips = series_win.skip_names(series_win_text)
-    takes = series_win.take_names(series_win_text)
-    selected = set(windows_shared_patches(series_text))
-    every_shared = set(series_patches(series_text))
-    kinds = {**{name: 'skip' for name in skips}, **{name: 'take' for name in takes}, **{name: 'chromium' for name in own}}
+    own = set(windows_own_patches(series_win_text, problems))
     documented = {name for name, _, _ in rows}
     problems += duplicates(rows, where)
     problems += empty_cells(rows, ('What it does', 'Removable when'), where)
-    for name in sorted(skips & own):
-        problems.append(f'series-win both skips and applies `{name}`')
-    for name in sorted(takes - every_shared):
-        problems.append(f'series-win takes `{name}`, but it is not in engine/patches/series')
-    for name in sorted(takes & selected):
-        problems.append(f'series-win takes `{name}`, which a Windows tree applies already')
-    for name in sorted(skips - selected):
-        reason = 'a Windows tree never takes it (a `linux` line)' if name in every_shared \
-            else 'it is not in engine/patches/series'
-        problems.append(f'series-win skips `{name}`, but {reason}')
     for name in sorted(win_patch_files - own):
         problems.append(f'scripts/windows/engine/patches/{name} has no chromium line in series-win')
     for name in sorted(own - win_patch_files):
         problems.append(f'series-win names `{name}`, which is not in scripts/windows/engine/patches')
-    for name in sorted((set(kinds) | win_patch_files) - documented):
+    for name in sorted((own | win_patch_files) - documented):
         problems.append(f'{where}: `{name}` has no row')
-    for name, row, line in rows:
-        kind = kinds.get(name)
-        if kind is None:
+    for name, _, line in rows:
+        if name not in own:
             problems.append(f'{where}:{line}: `{name}` is not a line of series-win')
-        elif row['Line'] != kind:
-            problems.append(f'{where}:{line}: `{name}` says `{row["Line"]}` where series-win has `{kind}`')
     return problems
 
 
@@ -230,10 +258,10 @@ ENGINE_DOC_SAMPLE = '''# Doc
 After.
 '''
 
-WINDOWS_DOC_SAMPLE = '''| Patch | Line | What it does | Removable when |
-|---|---|---|---|
-| `chromium-b.patch` | skip | Mac only | With the Mac patch |
-| `chromium-win-c.patch` | chromium | Does c | Never |
+WINDOWS_DOC_SAMPLE = '''| Patch | What it does | Removable when |
+|---|---|---|
+| `chromium-win-b.patch` | Does b | With the host |
+| `chromium-win-c.patch` | Does c | Never |
 '''
 
 
@@ -244,8 +272,12 @@ class RealDocs(unittest.TestCase):
         self.assertEqual(problems, [], '\n' + '\n'.join(problems))
 
     def test_every_series_win_line_has_a_row_saying_when_it_can_go(self):
-        problems = windows_problems(SERIES_WIN.read_text(encoding='utf-8'), SERIES.read_text(encoding='utf-8'),
-                                    WINDOWS_DOC.read_text(encoding='utf-8'), patch_names(WIN_PATCHES))
+        problems = windows_problems(SERIES_WIN.read_text(encoding='utf-8'), WINDOWS_DOC.read_text(encoding='utf-8'),
+                                    patch_names(WIN_PATCHES))
+        self.assertEqual(problems, [], '\n' + '\n'.join(problems))
+
+    def test_every_shared_line_says_what_windows_does_with_it(self):
+        problems = survey_problems(SERIES.read_text(encoding='utf-8'), WINDOWS_DOC.read_text(encoding='utf-8'))
         self.assertEqual(problems, [], '\n' + '\n'.join(problems))
 
     def test_the_checks_read_real_patches(self):
@@ -382,13 +414,11 @@ class EngineChecker(unittest.TestCase):
 
 
 class WindowsChecker(unittest.TestCase):
-    series = 'chromium chromium-a.patch\nchromium chromium-b.patch mac\nchromium chromium-l.patch linux\n'
-    series_win = 'skip chromium-b.patch\nchromium chromium-win-c.patch\n'
-    files = {'chromium-win-c.patch'}
+    series_win = 'chromium chromium-win-b.patch\nchromium chromium-win-c.patch\n'
+    files = {'chromium-win-b.patch', 'chromium-win-c.patch'}
 
-    def check(self, series_win=None, doc=WINDOWS_DOC_SAMPLE, files=None, series=None):
-        return windows_problems(self.series_win if series_win is None else series_win,
-                                self.series if series is None else series, doc,
+    def check(self, series_win=None, doc=WINDOWS_DOC_SAMPLE, files=None):
+        return windows_problems(self.series_win if series_win is None else series_win, doc,
                                 self.files if files is None else files, 'doc')
 
     def test_a_complete_table_passes(self):
@@ -406,67 +436,71 @@ class WindowsChecker(unittest.TestCase):
 
     def test_an_empty_series_win_fails_though_every_row_is_there(self):
         self.assertEqual(self.check(series_win=''),
-                         ['scripts/windows/engine/patches/chromium-win-c.patch has no chromium line in series-win',
-                          'doc:3: `chromium-b.patch` is not a line of series-win',
+                         ['scripts/windows/engine/patches/chromium-win-b.patch has no chromium line in series-win',
+                          'scripts/windows/engine/patches/chromium-win-c.patch has no chromium line in series-win',
+                          'doc:3: `chromium-win-b.patch` is not a line of series-win',
                           'doc:4: `chromium-win-c.patch` is not a line of series-win'])
 
-    def test_a_skip_of_a_linux_only_patch_fails(self):
-        self.assertEqual(self.check(series='chromium chromium-a.patch\nchromium chromium-b.patch linux\n'),
-                         ['series-win skips `chromium-b.patch`, but a Windows tree never takes it (a `linux` line)'])
-
-    def test_a_skip_of_nothing_fails(self):
-        self.assertEqual(self.check(series='chromium chromium-a.patch\n'),
-                         ['series-win skips `chromium-b.patch`, but it is not in engine/patches/series'])
-
-    def test_an_untagged_patch_can_be_skipped(self):
-        self.assertEqual(self.check(series='chromium chromium-b.patch\n'), [])
-
-    def test_a_patch_both_skipped_and_applied_fails(self):
-        self.assertIn('series-win both skips and applies `chromium-win-c.patch`',
-                      self.check(series_win=self.series_win + 'skip chromium-win-c.patch\n'))
-
-    def test_a_take_of_a_linux_line_needs_a_take_row(self):
-        series_win = self.series_win + 'take chromium-l.patch\n'
-        self.assertEqual(self.check(series_win=series_win), ['doc: `chromium-l.patch` has no row'])
-        doc = WINDOWS_DOC_SAMPLE + '| `chromium-l.patch` | take | Linux hooks | Series sets |\n'
-        self.assertEqual(self.check(series_win=series_win, doc=doc), [])
-        self.assertEqual(self.check(series_win=series_win, doc=doc.replace('| take |', '| chromium |')),
-                         ['doc:5: `chromium-l.patch` says `chromium` where series-win has `take`'])
-
-    def test_a_take_of_a_line_windows_applies_or_of_nothing_fails(self):
-        doc = WINDOWS_DOC_SAMPLE + '| `chromium-a.patch` | take | Shared | Never |\n'
-        self.assertEqual(self.check(series_win=self.series_win + 'take chromium-a.patch\n', doc=doc),
-                         ['series-win takes `chromium-a.patch`, which a Windows tree applies already'])
-        doc = WINDOWS_DOC_SAMPLE + '| `chromium-z.patch` | take | Gone | Never |\n'
-        self.assertEqual(self.check(series_win=self.series_win + 'take chromium-z.patch\n', doc=doc),
-                         ['series-win takes `chromium-z.patch`, but it is not in engine/patches/series'])
+    def test_a_skip_or_take_line_fails(self):
+        for line in ('skip chromium-a.patch\n', 'take chromium-l.patch\n'):
+            problems = self.check(series_win=line + self.series_win)
+            self.assertEqual(len(problems), 5, problems)
+            self.assertIn('expected a `chromium` or `layer` line', problems[0])
 
     def test_an_empty_removable_when_fails(self):
-        self.assertEqual(self.check(doc=WINDOWS_DOC_SAMPLE.replace('With the Mac patch', '')),
-                         ['doc:3: `chromium-b.patch` has an empty Removable when'])
+        self.assertEqual(self.check(doc=WINDOWS_DOC_SAMPLE.replace('With the host', '')),
+                         ['doc:3: `chromium-win-b.patch` has an empty Removable when'])
 
     def test_a_row_for_a_removed_line_fails(self):
-        self.assertEqual(self.check(series_win='chromium chromium-win-c.patch\n'),
-                         ['doc:3: `chromium-b.patch` is not a line of series-win'])
-
-    def test_a_wrong_line_kind_fails(self):
-        self.assertEqual(self.check(doc=WINDOWS_DOC_SAMPLE.replace('| skip |', '| chromium |')),
-                         ['doc:3: `chromium-b.patch` says `chromium` where series-win has `skip`'])
+        self.assertEqual(self.check(series_win='chromium chromium-win-c.patch\n', files={'chromium-win-c.patch'}),
+                         ['doc:3: `chromium-win-b.patch` is not a line of series-win'])
 
     def test_a_windows_patch_missing_from_disk_fails(self):
-        self.assertEqual(self.check(files=set()),
+        self.assertEqual(self.check(files={'chromium-win-b.patch'}),
                          ['series-win names `chromium-win-c.patch`, which is not in scripts/windows/engine/patches'])
 
     def test_prose_in_place_of_the_delimiter_row_fails(self):
-        self.assertEqual(len(self.check(doc=WINDOWS_DOC_SAMPLE.replace('|---|---|---|---|', 'Prose.'))), 1)
+        self.assertEqual(len(self.check(doc=WINDOWS_DOC_SAMPLE.replace('|---|---|---|', 'Prose.'))), 1)
 
     def test_a_table_inside_a_code_fence_fails(self):
         self.assertEqual(len(self.check(doc='```\n' + WINDOWS_DOC_SAMPLE + '```\n')), 1)
 
     def test_a_table_inside_an_html_comment_fails(self):
         self.assertEqual(self.check(doc='<!--\n' + WINDOWS_DOC_SAMPLE + '-->\n'),
-                         ['doc:2: the table headed `| Patch | Line | What it does | Removable when |` is inside an HTML comment'])
+                         ['doc:2: the table headed `| Patch | What it does | Removable when |` is inside an HTML comment'])
 
+
+class SurveyChecker(unittest.TestCase):
+    series = 'chromium chromium-a.patch\nchromium chromium-b.patch mac\nchromium chromium-c.patch linux,win\n'
+    doc = '''| Patch | On the Windows tree | Touches | Windows |
+|---|---|---|---|
+| `chromium-a.patch` | applies | OS-neutral | As on the Mac |
+| `chromium-b.patch` | left out (`mac`) | Mac only | Mac code |
+| `chromium-c.patch` | applies (`linux,win`) | OS-neutral | Null hooks |
+'''
+
+    def test_a_complete_table_passes(self):
+        self.assertEqual(survey_problems(self.series, self.doc, 'doc'), [])
+
+    def test_a_status_that_disagrees_with_the_series_fails(self):
+        series = self.series.replace('chromium-b.patch mac', 'chromium-b.patch mac,win')
+        self.assertEqual(survey_problems(series, self.doc, 'doc'),
+                         ['doc:4: `chromium-b.patch` says `left out (`mac`)` where its series line makes it '
+                          '`applies (`mac,win`)`'])
+
+    def test_a_shared_line_without_a_row_fails(self):
+        self.assertEqual(survey_problems(self.series + 'chromium chromium-d.patch\n', self.doc, 'doc'),
+                         ['doc: `chromium-d.patch` has no row in the table of shared lines on Windows'])
+
+
+class SeriesSelectors(unittest.TestCase):
+    def test_platform_sets_pass(self):
+        self.assertEqual(selector_problems('chromium a.patch\nchromium b.patch mac,win\nchromium c.patch linux,win\n'
+                                           'chromium d.patch mac,linux\nlayer engine/x linux,win\n'), [])
+
+    def test_unknown_or_repeated_platforms_fail(self):
+        for selector in ('windows', 'mac,', 'all,win', 'linux,linux', 'Mac'):
+            self.assertEqual(len(selector_problems(f'chromium a.patch {selector}\n')), 1, selector)
 
 if __name__ == '__main__':
     unittest.main()

@@ -555,6 +555,8 @@ impl AppCoordinator {
     }
 }
 
+pub const WORKS_FROM_OTHER_APPS: bool = cfg!(target_os = "macos");
+
 pub fn landed(keyed: bool, app_in_front: bool) -> bool {
     keyed && app_in_front
 }

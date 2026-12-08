@@ -9,6 +9,7 @@ import { useSyncEnabled } from "../../state/sync/hooks";
 import { useCanReopen, useHasTabs, useIncognito } from "../../state/tabs/hooks";
 import { useMaterialBarRegistration } from "../browsing/PersistentMaterialBar";
 import { ArdiaLogo, Backdrop, browseLayout, MaterialIconButton, useReduceMotion, useTheme, type SymbolName } from "../ui";
+import { IncognitoMark } from "../ui/IncognitoMark";
 import { MaterialBottomBar } from "../ui/MaterialBottomBar";
 import { useMaterialTheme } from "../ui/materialTheme";
 import { materialBottomBar, materialDuration, materialMotion, materialMove, materialSize, materialType } from "../ui/materialTokens";
@@ -78,7 +79,11 @@ export function MaterialStart() {
         style={[styles.center, { paddingLeft: side, paddingRight: side }, fade]}
       >
         <View pointerEvents="box-none" style={styles.logo}>
-          {hasTabs ? <ArdiaLogo width={browseLayout.logoWidth} /> : <StartMark incognito={incognito} />}
+          {hasTabs ? (
+            incognito ? <IncognitoMark size={browseLayout.logoWidth} color={ink} /> : <ArdiaLogo width={browseLayout.logoWidth} />
+          ) : (
+            <StartMark incognito={incognito} markColor={ink} />
+          )}
           {incognito ? <Text style={[materialType.titleMedium, { color: ink }]}>You’re browsing Incognito</Text> : null}
         </View>
       </Animated.View>

@@ -1,11 +1,12 @@
 use ardia_state::model::EffectiveLayout;
 use ardia_theme::layout::{PageFrame, lights, sidebar, tab_strip, toolbar};
 
+pub use ardia_theme::layout::DEFAULT_WINDOW_CORNER_RADIUS as WINDOW_CORNER_RADIUS;
+
 pub const ARC_FIELD_ROW: f32 = 34.0;
 pub const ARC_FIELD_GAP: f32 = 6.0;
 pub const PEEK_OVERRUN: f32 = 12.0;
 pub const RESIZE_HANDLE: f32 = 8.0;
-pub const WINDOW_CORNER_RADIUS: f32 = 17.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -48,6 +49,8 @@ pub struct LayoutInput {
     pub page_full_screen: bool,
     pub has_sidebar: bool,
     pub field_hidden: bool,
+    pub window_radius: f32,
+    pub window_edge_radius: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +58,8 @@ pub struct ChromeLayout {
     pub layout: EffectiveLayout,
     pub width: f32,
     pub height: f32,
+    pub window_radius: f32,
+    pub window_edge_radius: f32,
     pub frame: PageFrame,
     pub sidebar: Option<Rect>,
     pub sidebar_width: f32,
@@ -65,13 +70,20 @@ pub struct ChromeLayout {
     pub card: Rect,
     pub(crate) undocked_card_width: f32,
     pub toolbar: f32,
+    pub toolbar_row: f32,
+    pub custom_bar: bool,
+    pub page_full_screen: bool,
     pub strip: Option<Rect>,
     pub lights: Option<[f32; 2]>,
     pub controls: Option<[f32; 2]>,
+    pub caption_corner: Option<[f32; 2]>,
     pub peek: Option<Rect>,
     pub edge_band: f32,
     pub resize: Option<Rect>,
+    pub(crate) dock_left_room: f32,
 }
+
+pub const DOCK_ROOM_SHARE: f32 = 0.6;
 
 impl ChromeLayout {
     pub fn page(&self) -> Rect {
@@ -84,15 +96,109 @@ impl ChromeLayout {
     }
 
     pub(crate) fn reserve_side_panel_room(&mut self, room: f32) {
-        self.card.w = (self.card.w - room).max(0.0);
-        self.undocked_card_width = (self.undocked_card_width - room).max(0.0);
+        self.reserve_side_panel_room_beside(room, room);
+    }
+
+    fn reserve_side_panel_room_beside(&mut self, room: f32, undocked_room: f32) {
+        let narrowed = (self.card.w - room).max(0.0);
+        if let Some(corner) = self.caption_corner.as_mut() {
+            corner[0] = (corner[0] - (self.card.w - narrowed))
+                .max(crate::window::caption_buttons::corner_floor());
+        }
+        self.card.w = narrowed;
+        self.undocked_card_width = (self.undocked_card_width - undocked_room).max(0.0);
+    }
+
+    pub fn reserve_dock_room(&mut self, sizes: [f32; 4]) -> [Option<Rect>; 4] {
+        self.reserve_dock_room_with_side_room(sizes, 0.0)
+    }
+
+    fn reserve_dock_room_with_side_room(
+        &mut self,
+        sizes: [f32; 4],
+        side_room: f32,
+    ) -> [Option<Rect>; 4] {
+        let gap = self.frame.split_gap.max(0.0);
+        let room = |size: f32| {
+            if size.is_finite() && size > 0.0 {
+                size + gap
+            } else {
+                0.0
+            }
+        };
+        let fit = |rooms: [f32; 2], span: f32| {
+            let total = rooms[0] + rooms[1];
+            let most = (span * DOCK_ROOM_SHARE).max(0.0);
+            if total > most && total > 0.0 {
+                let scale = most / total;
+                [rooms[0] * scale, rooms[1] * scale]
+            } else {
+                rooms
+            }
+        };
+        let drop_empty = |extent: f32| if extent > gap { extent } else { 0.0 };
+        let card = self.card;
+        let horizontal_span = (card.w - side_room.max(0.0)).max(0.0);
+        let [left, right] = fit([room(sizes[0]), room(sizes[1])], horizontal_span);
+        let [left, right] = [drop_empty(left), drop_empty(right)];
+        let [top, bottom] = fit([room(sizes[2]), room(sizes[3])], card.h);
+        let [top, bottom] = [drop_empty(top), drop_empty(bottom)];
+        let undocked_span = (self.undocked_card_width - side_room.max(0.0)).max(0.0);
+        let [undocked_left, undocked_right] = fit([room(sizes[0]), room(sizes[1])], undocked_span);
+        let [undocked_left, undocked_right] =
+            [drop_empty(undocked_left), drop_empty(undocked_right)];
+        let inner_x = card.x + left;
+        let inner_w = (card.w - left - right).max(0.0);
+        let rail = |extent: f32| (extent - gap).max(0.0);
+        let rects = [
+            (left > 0.0).then(|| Rect::new(card.x, card.y, rail(left), card.h)),
+            (right > 0.0)
+                .then(|| Rect::new(card.right() - rail(right), card.y, rail(right), card.h)),
+            (top > 0.0).then(|| Rect::new(inner_x, card.y, inner_w, rail(top))),
+            (bottom > 0.0)
+                .then(|| Rect::new(inner_x, card.bottom() - rail(bottom), inner_w, rail(bottom))),
+        ];
+        self.card = Rect::new(
+            inner_x,
+            card.y + top,
+            inner_w,
+            (card.h - top - bottom).max(0.0),
+        );
+        self.undocked_card_width =
+            (self.undocked_card_width - undocked_left - undocked_right).max(0.0);
+        self.dock_left_room += undocked_left;
+        rects
+    }
+
+    pub fn reserve_docks_and_side_panels(
+        &mut self,
+        dock_sizes: [f32; 4],
+        side_room: f32,
+    ) -> ([Option<Rect>; 4], Option<Rect>) {
+        let side_room = if side_room.is_finite() {
+            side_room.max(0.0)
+        } else {
+            0.0
+        };
+        let rails = self.reserve_dock_room_with_side_room(dock_sizes, side_room);
+        let room = side_room.clamp(0.0, self.card.w);
+        let undocked_room = side_room.clamp(0.0, self.undocked_card_width);
+        self.reserve_side_panel_room_beside(room, undocked_room);
+        let side =
+            (room > 0.0).then(|| Rect::new(self.card.right(), self.card.y, room, self.card.h));
+        (rails, side)
     }
 
     pub(crate) fn native_page(&self, dock_sliding: bool) -> Rect {
         let page = self.page();
         let width = self.undocked_card_width;
         if dock_sliding && self.layout != EffectiveLayout::TopStrip && width > page.w {
-            Rect::new(self.frame.inset, page.y, width, page.h)
+            Rect::new(
+                self.frame.inset + self.dock_left_room,
+                page.y,
+                width,
+                page.h,
+            )
         } else {
             page
         }
@@ -159,6 +265,36 @@ fn resting_peek(
     Rect::new(x, gap.top, sidebar_width, height - gap.top - gap.bottom)
 }
 
+pub fn window_corner_in(measured: Option<crate::host::WindowCorner>) -> crate::host::WindowCorner {
+    let plausible = |radius: f32| radius.is_finite() && radius >= 0.0;
+    let corner = measured
+        .filter(|corner| plausible(corner.current) && plausible(corner.windowed))
+        .unwrap_or(crate::host::WindowCorner::same(WINDOW_CORNER_RADIUS));
+    let scale = crate::scale::current();
+    crate::host::WindowCorner {
+        current: corner.current / scale,
+        windowed: corner.windowed / scale,
+    }
+}
+
+fn wants_corner(spot: crate::window::caption_buttons::Spot, full_screen: bool) -> bool {
+    let platform = crate::window::caption_buttons::platform();
+    crate::window::caption_buttons::wants_corner(platform, spot, full_screen)
+}
+
+pub fn caption_row_height(arc: bool, full_screen: bool) -> f32 {
+    use crate::window::caption_buttons::{CAPTION_ROW_HEIGHT, Spot, caption_row, platform};
+    if arc && caption_row(platform(), Spot::ArcSidebar, full_screen) {
+        CAPTION_ROW_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+fn caption_corner(card: Rect, row: &toolbar::ToolbarRow, full_screen: bool) -> Option<[f32; 2]> {
+    (!full_screen).then(|| [card.right(), card.y + row.center])
+}
+
 fn ease(value: f32) -> f32 {
     value.clamp(0.0, 1.0)
 }
@@ -175,36 +311,44 @@ pub fn chrome_layout(input: LayoutInput) -> ChromeLayout {
     });
     out.card = Rect::new(0.0, 0.0, out.width, out.height);
     out.toolbar = 0.0;
+    out.toolbar_row = 0.0;
+    out.custom_bar = false;
+    out.page_full_screen = true;
     out.strip = None;
     out.sidebar = None;
     out.lights = None;
     out.controls = None;
+    out.caption_corner = None;
     out
 }
 
 fn docked_layout(input: LayoutInput) -> ChromeLayout {
     let width = input.width.max(1.0);
     let height = input.height.max(1.0);
-    let frame = PageFrame::concentric(input.inset, WINDOW_CORNER_RADIUS, WINDOW_CORNER_RADIUS);
+    let window_radius = input.window_radius.max(0.0);
+    let window_edge_radius = input.window_edge_radius.max(0.0);
+    let frame = PageFrame::concentric(input.inset, window_radius);
     let inset = frame.inset;
     let row = toolbar::row(input.compact);
     let sidebar_width = input.sidebar_width.max(0.0);
     let arc = input.layout == EffectiveLayout::ArcSidebar;
     let sidebar_field = arc && !input.field_hidden;
     let lights_y = lights::center(inset, input.compact)[1];
+    let caption_row = caption_row_height(arc, input.full_screen);
     let header = if arc {
-        sidebar::HEADER
+        sidebar::HEADER + caption_row
     } else {
         sidebar::header_of(false, lights_y)
     };
-    let first_row_top = if sidebar_field {
-        sidebar::first_row_top(true, lights_y) + ARC_FIELD_ROW + ARC_FIELD_GAP
-            - (sidebar::PINNED_TOP - sidebar::HEADER)
-    } else if arc {
-        sidebar::first_row_top(true, lights_y)
-    } else {
-        sidebar::first_row_top(false, lights_y)
-    };
+    let first_row_top = caption_row
+        + if sidebar_field {
+            sidebar::first_row_top(true, lights_y) + ARC_FIELD_ROW + ARC_FIELD_GAP
+                - (sidebar::PINNED_TOP - sidebar::HEADER)
+        } else if arc {
+            sidebar::first_row_top(true, lights_y)
+        } else {
+            sidebar::first_row_top(false, lights_y)
+        };
     if input.layout == EffectiveLayout::TopStrip || !input.has_sidebar {
         let top = if input.layout == EffectiveLayout::TopStrip && input.has_sidebar {
             tab_strip::CARD_TOP
@@ -218,6 +362,8 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             layout: input.layout,
             width,
             height,
+            window_radius,
+            window_edge_radius,
             frame,
             sidebar: None,
             sidebar_width,
@@ -228,14 +374,33 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             card,
             undocked_card_width: card.w,
             toolbar: row.height,
+            toolbar_row: row.height,
+            custom_bar: false,
+            page_full_screen: false,
             strip,
             lights: strip
                 .filter(|_| !input.full_screen)
                 .map(|_| lights::TOP_STRIP_CENTER),
             controls: strip.map(|_| lights::TOP_STRIP_CENTER),
+            caption_corner: wants_corner(
+                if strip.is_some() {
+                    crate::window::caption_buttons::Spot::Strip
+                } else if arc {
+                    crate::window::caption_buttons::Spot::Bare
+                } else {
+                    crate::window::caption_buttons::Spot::BareToolbar
+                },
+                input.full_screen,
+            )
+            .then(|| match strip {
+                Some(_) if !input.full_screen => Some([card.right(), lights::TOP_STRIP_CENTER[1]]),
+                _ => caption_corner(card, row, input.full_screen),
+            })
+            .flatten(),
             peek: None,
             edge_band: frame.edge_watch_band(),
             resize: None,
+            dock_left_room: 0.0,
         };
     }
     let dock = ease(input.dock);
@@ -298,10 +463,24 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
     let reachable_spot =
         light_spot.filter(|spot| spot[0] > -lights::REACH && spot[0] < width + lights::REACH);
     let visible_lights = reachable_spot.filter(|_| !input.full_screen);
+    let on_screen_spot = reachable_spot.filter(|spot| {
+        crate::window::caption_buttons::controls_on_screen(
+            *spot,
+            width,
+            if arc {
+                crate::window::caption_buttons::Spot::ArcSidebar
+            } else {
+                crate::window::caption_buttons::Spot::DiaSidebar
+            },
+            input.full_screen,
+        )
+    });
     ChromeLayout {
         layout: input.layout,
         width,
         height,
+        window_radius,
+        window_edge_radius,
         frame,
         sidebar: sidebar_rect,
         sidebar_width,
@@ -312,12 +491,27 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         card,
         undocked_card_width: (width - 2.0 * inset).max(0.0),
         toolbar: if arc { 0.0 } else { row.height },
+        toolbar_row: if arc { 0.0 } else { row.height },
+        custom_bar: false,
+        page_full_screen: false,
         strip: None,
         lights: visible_lights,
-        controls: reachable_spot,
+        controls: on_screen_spot,
+        caption_corner: wants_corner(
+            match on_screen_spot {
+                None if arc => crate::window::caption_buttons::Spot::Bare,
+                None => crate::window::caption_buttons::Spot::BareToolbar,
+                Some(_) if arc => crate::window::caption_buttons::Spot::ArcSidebar,
+                Some(_) => crate::window::caption_buttons::Spot::DiaSidebar,
+            },
+            input.full_screen,
+        )
+        .then(|| caption_corner(card, row, input.full_screen))
+        .flatten(),
         peek: peek_rect,
         edge_band: frame.edge_watch_band(),
         resize,
+        dock_left_room: 0.0,
     }
 }
 
@@ -465,12 +659,70 @@ pub(crate) fn floating_for_tests(trailing: bool, peek: f32) -> ChromeLayout {
         page_full_screen: false,
         has_sidebar: true,
         field_hidden: false,
+        window_radius: WINDOW_CORNER_RADIUS,
+        window_edge_radius: WINDOW_CORNER_RADIUS,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    #[test]
+    fn dock_rails_and_side_panels_take_distinct_rects_in_one_pass() {
+        for sizes in [
+            [0.0, 320.0, 0.0, 0.0],
+            [240.0, 320.0, 180.0, 220.0],
+            [0.0, 1600.0, 0.0, 1600.0],
+        ] {
+            let mut laid = floating_for_tests(false, 0.0);
+            let stock = laid.card;
+            let (rails, side) = laid.reserve_docks_and_side_panels(sizes, 380.0);
+            let side = side.expect("a side panel rect");
+            let right = rails[1].expect("a right rail");
+            assert!(!overlaps(side, right), "{side:?} {right:?}");
+            for rail in rails.iter().flatten() {
+                assert!(!overlaps(*rail, laid.card), "{rail:?} {:?}", laid.card);
+                assert!(!overlaps(*rail, side), "{rail:?} {side:?}");
+                assert!(rail.x >= stock.x && rail.right() <= stock.right() + 0.01);
+            }
+            assert!(!overlaps(side, laid.card));
+            assert!((side.x - laid.card.right()).abs() < 0.01);
+            assert!(side.right() <= right.x + 0.01, "{side:?} {right:?}");
+        }
+    }
+
+    #[test]
+    fn docks_yield_to_existing_side_panel_on_narrow_windows() {
+        let mut laid = floating_for_tests(false, 0.0);
+        laid.card.w = 600.0;
+        let stock = laid.card;
+        let (rails, side) = laid.reserve_docks_and_side_panels([0.0, 320.0, 0.0, 0.0], 380.0);
+        let side = side.expect("side panel keeps its full room");
+        let right = rails[1].expect("right dock fits into remaining room");
+        assert!((side.w - 380.0).abs() < 0.01, "{side:?}");
+        assert!(
+            laid.card.w > 0.0,
+            "page keeps usable width: {:?}",
+            laid.card
+        );
+        assert!(!overlaps(side, right), "{side:?} {right:?}");
+        assert!(!overlaps(side, laid.card));
+        assert!((side.x - laid.card.right()).abs() < 0.01);
+        assert!(side.right() <= right.x + 0.01, "{side:?} {right:?}");
+        assert!(right.right() <= stock.right() + 0.01);
+
+        let mut tighter = floating_for_tests(false, 0.0);
+        tighter.card.w = 360.0;
+        let (rails, side) = tighter.reserve_docks_and_side_panels([240.0, 320.0, 0.0, 0.0], 380.0);
+        assert!(rails[0].is_none() && rails[1].is_none(), "{rails:?}");
+        let side = side.expect("side panel takes the remaining card");
+        assert!((side.w - 360.0).abs() < 0.01, "{side:?}");
+    }
 
     fn input(layout: EffectiveLayout, inset: f32) -> LayoutInput {
         LayoutInput {
@@ -487,18 +739,94 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             field_hidden: false,
+            window_radius: WINDOW_CORNER_RADIUS,
+            window_edge_radius: WINDOW_CORNER_RADIUS,
         }
+    }
+
+    #[test]
+    fn the_page_corner_nests_in_the_measured_window_corner_in_every_layout() {
+        for layout in [
+            EffectiveLayout::Sidebar,
+            EffectiveLayout::ArcSidebar,
+            EffectiveLayout::TopStrip,
+        ] {
+            for (window_radius, inset, radius) in [
+                (16.0, 0.0, 0.0),
+                (16.0, 1.0, 15.0),
+                (16.0, 4.0, 12.0),
+                (16.0, 9.0, 7.0),
+                (16.0, 12.0, 4.0),
+                (26.0, 9.0, 17.0),
+                (26.0, 12.0, 14.0),
+            ] {
+                let laid = chrome_layout(LayoutInput {
+                    window_radius,
+                    ..input(layout, inset)
+                });
+                assert_eq!(laid.window_radius, window_radius);
+                assert_eq!(
+                    laid.frame.radius, radius,
+                    "{layout:?} window {window_radius} frame {inset}"
+                );
+                if inset > 0.0 {
+                    assert_eq!(laid.frame.radius + laid.card.y.min(inset), window_radius);
+                }
+                assert_eq!(laid.frame.peek.radius + laid.frame.peek.left, window_radius);
+            }
+            let page_full = chrome_layout(LayoutInput {
+                page_full_screen: true,
+                ..input(layout, 9.0)
+            });
+            assert_eq!(page_full.frame.radius, 0.0);
+            assert_eq!(page_full.card, Rect::new(0.0, 0.0, 1512.0, 949.0));
+            let framed_full_screen = chrome_layout(LayoutInput {
+                full_screen: true,
+                window_radius: 16.0,
+                window_edge_radius: 0.0,
+                ..input(layout, 9.0)
+            });
+            assert_eq!(framed_full_screen.frame.radius, 7.0);
+            assert_eq!(framed_full_screen.window_edge_radius, 0.0);
+        }
+    }
+
+    #[test]
+    fn the_window_corner_falls_back_to_16_points_and_follows_the_interface_scale() {
+        use crate::host::WindowCorner;
+        assert_eq!(window_corner_in(None), WindowCorner::same(16.0));
+        assert_eq!(
+            window_corner_in(Some(WindowCorner {
+                current: 0.0,
+                windowed: 26.0
+            })),
+            WindowCorner {
+                current: 0.0,
+                windowed: 26.0
+            }
+        );
+        assert_eq!(
+            window_corner_in(Some(WindowCorner {
+                current: f32::NAN,
+                windowed: 26.0
+            })),
+            WindowCorner::same(16.0)
+        );
+        crate::scale::set(1.25);
+        let scaled = window_corner_in(Some(WindowCorner::same(20.0)));
+        crate::scale::set(1.0);
+        assert_eq!(scaled, WindowCorner::same(16.0));
     }
 
     #[test]
     fn the_docked_card_matches_the_measured_frames() {
         for (inset, left, radius) in [
             (0.0, 190.0, 0.0),
-            (4.0, 190.0, 13.5),
-            (5.0, 190.0, 12.5),
-            (9.0, 190.0, 8.5),
-            (12.0, 193.0, 5.5),
-            (18.0, 199.0, 2.0),
+            (4.0, 190.0, 12.0),
+            (5.0, 190.0, 11.0),
+            (9.0, 190.0, 7.0),
+            (12.0, 193.0, 4.0),
+            (18.0, 199.0, 0.0),
         ] {
             let layout = chrome_layout(input(EffectiveLayout::Sidebar, inset));
             assert_eq!(layout.card.x, left, "{inset}");
@@ -614,6 +942,7 @@ mod tests {
 
     #[test]
     fn a_minimal_arc_sidebar_keeps_the_header_but_drops_the_field_row() {
+        crate::window::caption_buttons::draw_as(Some(ardia_state::shortcuts::Platform::Mac));
         let minimal = chrome_layout(LayoutInput {
             field_hidden: true,
             ..input(EffectiveLayout::ArcSidebar, 0.0)
@@ -629,6 +958,7 @@ mod tests {
             ..input(EffectiveLayout::Sidebar, 9.0)
         });
         assert!(!docked.sidebar_field);
+        crate::window::caption_buttons::draw_as(None);
     }
 
     #[test]
@@ -758,12 +1088,26 @@ mod tests {
 
     #[test]
     fn dock_viewport_keeps_trailing_panel_reservations_as_the_window_changes() {
+        let split = ardia_state::splits::SplitView::new(
+            ardia_state::SplitId::new("s"),
+            ardia_state::WindowId::new("w"),
+            ardia_state::model::Orientation::Horizontal,
+            ["a", "b", "c"]
+                .into_iter()
+                .zip([0.2, 0.3, 0.5])
+                .map(|(tab, size)| ardia_state::splits::SplitSlot::Pane {
+                    size,
+                    tab_id: ardia_state::TabId::new(tab),
+                })
+                .collect(),
+        );
         for trailing in [false, true] {
             for (width, extension_room, plugin_room) in [
                 (1512.0, 372.0, 0.0),
                 (1512.0, 0.0, 284.0),
                 (1240.0, 422.0, 324.0),
                 (600.0, 422.0, 324.0),
+                (550.0, 360.0, 0.0),
             ] {
                 let mut parameters = input(EffectiveLayout::Sidebar, 9.0);
                 parameters.width = width;
@@ -774,21 +1118,86 @@ mod tests {
                     layout
                 };
                 let undocked = frame(0.0).page();
-                for dock in [0.0, 0.25, 0.75, 1.0, 0.75, 0.25, 0.0] {
-                    let layout = frame(dock);
-                    let native = layout.native_page(true);
-                    assert_eq!(
-                        native.w, undocked.w,
+                for step in (0..=100).chain((0..100).rev()) {
+                    let dock = step as f32 / 100.0;
+                    let laid = frame(dock);
+                    let page = laid.page();
+                    assert!(
+                        page.w <= undocked.w,
                         "dock {dock}, right {trailing}, window {width}"
                     );
-                    if native.w > 0.0 {
-                        assert_eq!(native, undocked);
+                    let panes = crate::content::split_view::pane_rects(
+                        &split,
+                        page.w,
+                        page.h,
+                        laid.frame.split_gap,
+                    );
+                    assert_eq!(panes.len(), 3);
+                    for (tab, pane) in panes {
+                        assert!(
+                            pane.w.is_finite() && pane.w >= 0.0,
+                            "{tab:?} is {} wide at dock {dock}, right {trailing}, window {width}",
+                            pane.w
+                        );
                     }
-                    assert_eq!(layout.native_page(false), layout.page());
-                    assert!(layout.page().w <= undocked.w);
                 }
             }
         }
+    }
+
+    #[test]
+    fn held_dock_viewport_keeps_the_undocked_page_through_the_slide() {
+        for layout in [EffectiveLayout::Sidebar, EffectiveLayout::ArcSidebar] {
+            for trailing in [false, true] {
+                for (width, extension_room, plugin_room) in [
+                    (1512.0, 372.0, 0.0),
+                    (1512.0, 0.0, 284.0),
+                    (1240.0, 422.0, 324.0),
+                    (1240.0, 0.0, 0.0),
+                    (600.0, 422.0, 324.0),
+                ] {
+                    for rails in [[0.0, 0.0], [400.0, 300.0], [700.0, 0.0], [0.0, 520.0]] {
+                        let mut parameters = input(layout, 9.0);
+                        parameters.width = width;
+                        parameters.trailing = trailing;
+                        let frame = |dock| {
+                            let mut laid = chrome_layout(LayoutInput { dock, ..parameters });
+                            laid.reserve_docks_and_side_panels(
+                                [rails[0], rails[1], 0.0, 0.0],
+                                extension_room + plugin_room,
+                            );
+                            laid
+                        };
+                        let undocked = frame(0.0).page();
+                        let mut held_widths = Vec::new();
+                        for step in (0..=100).chain((0..100).rev()) {
+                            let dock = step as f32 / 100.0;
+                            let laid = frame(dock);
+                            let held = laid.native_page(true);
+                            let case = format!(
+                                "{layout:?} dock {dock}, right {trailing}, window {width}, rails {rails:?}"
+                            );
+                            assert!(held.w <= undocked.w + 1e-3, "{case}");
+                            if laid.page().w < undocked.w {
+                                assert_eq!(held, undocked, "{case}");
+                            }
+                            held_widths.push(held.w.max(laid.page().w));
+                            assert_eq!(laid.native_page(false), laid.page());
+                        }
+                        held_widths.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+                        assert_eq!(
+                            held_widths,
+                            vec![undocked.w],
+                            "{layout:?} right {trailing}, window {width}, rails {rails:?}: the held page changed width"
+                        );
+                    }
+                }
+            }
+        }
+        let mut top = input(EffectiveLayout::TopStrip, 9.0);
+        top.dock = 0.5;
+        let laid = chrome_layout(top);
+        assert_eq!(laid.native_page(true), laid.page());
     }
 
     #[test]

@@ -195,7 +195,7 @@ fn fold_button(c: &Chrome, collapsed: bool) -> AnyElement {
             ink.hover,
             "pinned-fold",
         ))
-        .child("Pinned")
+        .child(crate::i18n::t("Pinned"))
         .into_any_element()
 }
 
@@ -265,7 +265,7 @@ fn tidy_button(c: &Chrome) -> AnyElement {
                 .click(Msg::command(crate::sidebar::tidy_tabs::TIDY_COMMAND)),
         )
         .child(broom_glyph(ink.rest, ink.hover, id))
-        .child("Tidy")
+        .child(crate::i18n::t("Tidy"))
         .into_any_element()
 }
 

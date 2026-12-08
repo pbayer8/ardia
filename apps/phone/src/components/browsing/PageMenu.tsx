@@ -269,8 +269,8 @@ function DockedMainPageMenuBar({ tab, model, spread }: { tab: BrowserTab; model:
       </Animated.View>
       <View style={styles.dockedTitleSlot}>
         <Animated.View testID="dockedPageMenuTitleSlot" style={[StyleSheet.absoluteFill, expandedStyle]}>
-          <AddressButton testID="dockedPageMenuTitle" label={address.isPrivate ? `${feedback ?? title}, Incognito` : feedback ?? title} hint="Edits the search" ripple={ripple} onPress={Platform.OS === "android" ? editDockedPageQuery : editPageQuery} style={styles.dockedTitleButton} lineHeight={materialType.bodyMedium.lineHeight} lines={pageMenuCards.dockedAddressLines} leading={address.isPrivate ? <Symbol name="eyes" size={materialSize.icon} color={iconColor} /> : undefined}>
-            <Text numberOfLines={feedback ? 1 : undefined} style={[feedback ? materialType.bodyLarge : materialType.bodyMedium, styles.centered, { color: feedback && !address.isPrivate ? scheme.primary : labelColor }]}>{feedback ?? title}</Text>
+          <AddressButton testID="dockedPageMenuTitle" label={address.isPrivate ? `${feedback ?? title}, Incognito` : feedback ?? title} hint="Edits the search" ripple={ripple} onPress={Platform.OS === "android" ? editDockedPageQuery : editPageQuery} style={styles.dockedTitleButton} lineHeight={feedback ? materialType.bodyLarge.lineHeight : materialType.bodyMedium.lineHeight} lines={pageMenuCards.dockedAddressLines} leading={address.isPrivate ? <Symbol name="eyes" size={materialSize.icon} color={iconColor} /> : undefined}>
+            <Text numberOfLines={1} ellipsizeMode="tail" style={[feedback ? materialType.bodyLarge : materialType.bodyMedium, styles.centered, { color: feedback && !address.isPrivate ? scheme.primary : labelColor }]}>{feedback ?? title}</Text>
           </AddressButton>
         </Animated.View>
       </View>
@@ -380,13 +380,14 @@ function NavigationCapsule({ tabId }: { tabId: string }) {
   const below = copy().menuTitleBelowAtLargeText && fontScale > ACCESSIBILITY_TEXT;
   const shown = feedback ?? title;
   const titleButton = (
-    <AddressButton testID="pageMenuTitle" label={shown} hint="Edits the search" onPress={editPageQuery} pressKind="text" style={below ? styles.titleBelow : styles.title} lineHeight={font.subheadline.lineHeight} lines={below ? pageMenuCards.addressLinesBelow : pageMenuCards.addressLines}>
+    <AddressButton testID="pageMenuTitle" label={shown} hint="Edits the search" onPress={editPageQuery} pressKind="text" style={below ? styles.titleBelow : styles.title} lineHeight={feedback ? font.body.lineHeight : font.subheadline.lineHeight} lines={feedback ? pageMenuCards.feedbackLines : below ? pageMenuCards.addressLinesBelow : pageMenuCards.addressLines}>
       <Animated.Text
         key={shown}
         entering={TITLE_IN}
         exiting={TITLE_OUT}
         style={[feedback ? font.body : font.subheadline, styles.centered, feedback ? styles.feedback : null, { color: feedback ? theme.spaceAccentInk : theme.label }]}
-        numberOfLines={feedback ? pageMenuCards.feedbackLines : undefined}
+        numberOfLines={feedback ? pageMenuCards.feedbackLines : pageMenuCards.addressLines}
+        ellipsizeMode="tail"
       >
         {shown}
       </Animated.Text>

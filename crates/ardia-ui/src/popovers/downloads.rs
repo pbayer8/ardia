@@ -76,8 +76,8 @@ pub fn click_closed_panel(window: &WindowId) -> bool {
 fn closes_on_press_away(
     c: &Chrome,
     enabled: bool,
-    panel: gpui::Stateful<gpui::Div>,
-) -> gpui::Stateful<gpui::Div> {
+    panel: crate::primitives::controls::PagePanel,
+) -> crate::primitives::controls::PagePanel {
     if !enabled {
         return panel;
     }
@@ -295,6 +295,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
             crate::primitives::file_drag::drags_file(
                 this,
                 &download.path,
+                download.file,
                 c.host
                     .file_icon(&download.path, crate::primitives::file_drag::FILE_DRAG_ICON),
             )
@@ -370,6 +371,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .line_height(px(crate::primitives::tokens::line_height::caption()))
+                        .font_features(crate::primitives::fade_label::tabular_digits())
                         .text_color(if blocked {
                             p.destructive
                         } else {
@@ -865,7 +867,7 @@ fn arrow(glass: bool, p: &crate::look::Palette, up: bool, x: f32) -> impl IntoEl
         })
 }
 
-pub const SHRUNK: f32 = 0.94;
+pub const SHRUNK: f32 = crate::primitives::appear::SHRUNK;
 
 pub fn appear_scale(appear: f32) -> f32 {
     SHRUNK + (1.0 - SHRUNK) * appear.clamp(0.0, 1.0)
@@ -946,7 +948,7 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
-                        .child("RECENT DOWNLOADS"),
+                        .child(crate::i18n::t("RECENT DOWNLOADS")),
                 )
                 .when(clearable, |this| {
                     this.child(text_button(
@@ -972,7 +974,7 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
                     .items_center()
                     .text_size(px(crate::primitives::tokens::type_size::body()))
                     .text_color(p.text_secondary)
-                    .child("No downloads yet"),
+                    .child(crate::i18n::t("No downloads yet")),
             )
         })
         .when(!items.is_empty(), |this| {
@@ -1052,7 +1054,7 @@ fn view_all(c: &Chrome) -> AnyElement {
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .text_color(p.text_secondary)
                         .group_hover("downloads-view-all", move |style| style.text_color(p.text))
-                        .child("View all downloads"),
+                        .child(crate::i18n::t("View all downloads")),
                 )
                 .child(
                     div()
@@ -1347,6 +1349,8 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             field_hidden: false,
+            window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
+            window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
         })
     }
 
@@ -1427,12 +1431,12 @@ mod tests {
 
     #[test]
     fn the_popover_grows_from_its_arrow_tip() {
-        assert_eq!(appear_scale(0.0), 0.94);
+        assert_eq!(appear_scale(0.0), SHRUNK);
         assert_eq!(appear_scale(1.0), 1.0);
         assert_eq!(scale_about(1.0, (150.0, -9.0), (300.0, 200.0)), (0.0, 0.0));
-        let (dx, dy) = scale_about(0.94, (150.0, -9.0), (300.0, 200.0));
+        let (dx, dy) = scale_about(SHRUNK, (150.0, -9.0), (300.0, 200.0));
         assert!(dx.abs() < 1e-4);
-        assert!((dy - 0.06 * (-109.0)).abs() < 1e-4);
+        assert!((dy - (1.0 - SHRUNK) * (-109.0)).abs() < 1e-4);
     }
 
     #[test]

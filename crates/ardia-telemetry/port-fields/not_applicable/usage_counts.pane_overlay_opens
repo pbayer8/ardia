@@ -1,1 +1,0 @@
-Counted by the React overlay mount gate (overlayGate.ts) and SelectionPopover's mount; GPUI draws pane overlays every frame and never mounts them.

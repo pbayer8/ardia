@@ -182,7 +182,7 @@ if mode == "crash" and limit > 0:
     sys.exit(1)
 zips = []
 for name in os.listdir(folder):
-    found = re.fullmatch(r"Ardia-(.+)\\.zip", name)
+    found = re.fullmatch(r"Ardia-(.+?)(?:-x86_64)?\\.zip", name)
     if found:
         build = int(re.search(r"build=(\\d+)", open(os.path.join(folder, name), encoding="latin-1").read()).group(1))
         zips.append((build, found.group(1), name))
@@ -301,7 +301,7 @@ except Exception:
 print(value)
 `;
 
-function harness({ version, build, base, fixtures = {}, appKey = publicKey, newZip, newKind, binaryDelta = false }) {
+function harness({ version, build, base, fixtures = {}, appKey = publicKey, newZip, newKind, binaryDelta = false, arch = "" }) {
   const dir = scratch("sh");
   const bin = join(dir, "bin");
   const sparkle = join(dir, "sparkle");
@@ -322,7 +322,7 @@ function harness({ version, build, base, fixtures = {}, appKey = publicKey, newZ
   write(join(bin, "ed25519"), stubEd25519);
   write(join(bin, "curl"), stubCurl);
   for (const [name, text] of Object.entries(fixtures)) writeFileSync(join(served, name), text);
-  writeFileSync(join(dist, `Ardia-${version}.zip`), newZip ?? `build=${build}\n${"x".repeat(200)}`);
+  writeFileSync(join(dist, `Ardia-${version}${arch ? `-${arch}` : ""}.zip`), newZip ?? `build=${build}\n${"x".repeat(200)}`);
   mkdirSync(join(dist, "export/Ardia.app/Contents"), { recursive: true });
   writeFileSync(
     join(dist, "export/Ardia.app/Contents/Info.plist"),
@@ -352,6 +352,8 @@ function harness({ version, build, base, fixtures = {}, appKey = publicKey, newZ
           GITHUB_ACTIONS: "",
           GITHUB_STEP_SUMMARY: summary,
           APPCAST_DELTAS: "",
+          APPCAST_DELTA_FETCH_PAUSE_SECONDS: "0",
+          ARDIA_ARCH: arch,
           ...env,
         },
       });
@@ -519,17 +521,36 @@ test("appcast.sh: earlier zips share one time budget, and running out only warns
   assert.ok(!existsSync(join(h.log, "curl.log")));
 });
 
+test("appcast.sh: the fetch budgets are whole decimal seconds, a download needs at least one, and none starts with nothing left", () => {
+  const live = lengthsMatch(published);
+  const h = harness({ version: "0.3.1", build: 25, base: feed(live), fixtures: servedZips(live) });
+  for (const [name, value] of [["APPCAST_DELTA_FETCH_MIN_SECONDS", "0"], ["APPCAST_DELTA_FETCH_MIN_SECONDS", "00"], ["APPCAST_DELTA_FETCH_PAUSE_SECONDS", "1.5"], ["APPCAST_DELTA_FETCH_SECONDS", "-1"], ["APPCAST_DELTA_FETCH_PAUSE_SECONDS", "86401"], ["APPCAST_DELTA_FETCH_PAUSE_SECONDS", "9223372036854775807"], ["APPCAST_DELTA_FETCH_SECONDS", "99999999999999999999"]]) {
+    const refused = h.run({ [name]: value });
+    assert.notEqual(refused.status, 0, `${name}=${value}`);
+    assert.match(refused.out, new RegExp(`${name} is a whole number of seconds from \\d+ to 86400`));
+  }
+  assert.ok(!existsSync(join(h.log, "curl.log")));
+  const exhausted = h.run({ APPCAST_DELTA_FETCH_SECONDS: "0", APPCAST_DELTA_FETCH_MIN_SECONDS: "1" });
+  assert.equal(exhausted.status, 0, exhausted.out);
+  assert.match(exhausted.out, /warning: out of time for earlier zips \(APPCAST_DELTA_FETCH_SECONDS\): no delta from build 22/);
+  assert.ok(!existsSync(join(h.log, "curl.log")), "curl never runs with no budget left");
+  const octalLooking = h.run({ APPCAST_DELTA_FETCH_SECONDS: "08", APPCAST_DELTA_FETCH_MIN_SECONDS: "09", APPCAST_DELTA_FETCH_PAUSE_SECONDS: "08" });
+  assert.equal(octalLooking.status, 0, octalLooking.out);
+  assert.match(octalLooking.out, /warning: out of time for earlier zips/);
+  assert.ok(!existsSync(join(h.log, "curl.log")), "08 seconds left is under a 09 second minimum, read as decimal");
+});
+
 test("appcast.sh: a retry gets only what's left of the budget, so stalls can't overrun it", () => {
   const live = lengthsMatch(published);
   const h = harness({ version: "0.3.1", build: 25, base: feed(live), fixtures: servedZips(live) });
   const started = Date.now();
-  const { status, out } = h.run({ APPCAST_DELTA_FETCH_SECONDS: "40", STUB_CURL_STALL: "15" });
+  const { status, out } = h.run({ APPCAST_DELTA_FETCH_SECONDS: "16", APPCAST_DELTA_FETCH_MIN_SECONDS: "10", APPCAST_DELTA_FETCH_PAUSE_SECONDS: "2", STUB_CURL_STALL: "6" });
   const seconds = (Date.now() - started) / 1000;
   assert.equal(status, 0, out);
-  assert.ok(seconds < 40, `took ${seconds} s`);
+  assert.ok(seconds < 16, `took ${seconds} s`);
   const limits = readFileSync(join(h.log, "curl-max-time.log"), "utf8").trim().split("\n").map(Number);
-  assert.equal(limits.length, 2, `each attempt starts only with 30 s or more left: ${limits}`);
-  assert.ok(limits[0] <= 40 && limits[1] <= limits[0] - 5, `the second attempt gets what's left: ${limits}`);
+  assert.equal(limits.length, 2, `each attempt starts only with 10 s or more left: ${limits}`);
+  assert.ok(limits[0] <= 16 && limits[1] <= limits[0] - 2, `the second attempt gets what's left: ${limits}`);
   assert.match(out, /warning: out of time for earlier zips/);
 });
 
@@ -679,4 +700,36 @@ test("appcast.sh: APPCAST_CROSS_APP_DELTAS=skip holds when generate_appcast buil
   assert.match(out, /no delta: build 22 is the react-native app and this release the gpui app/);
   assert.match(readFileSync(join(h.log, "generate_appcast.args"), "utf8"), /--maximum-deltas\n1\n/);
   assert.deepEqual(zipsIn(h.dist), ["Ardia-0.3.1-nightly.3.zip", "Ardia25-24.delta", "appcast.xml"]);
+});
+
+test("appcast.sh: an Intel nightly writes appcast-x86_64.xml and names its deltas for x86_64, so they never collide with Apple Silicon's", () => {
+  const intel = lengthsMatch([
+    { version: "0.3.1-nightly.2", build: 24, channel: "nightly", url: `${releases}/v0.3.1-nightly.2/Ardia-0.3.1-nightly.2-x86_64.zip` },
+    { version: "0.3.1-nightly.1", build: 23, channel: "nightly", url: `${releases}/v0.3.1-nightly.1/Ardia-0.3.1-nightly.1-x86_64.zip` },
+  ]);
+  const h = harness({ version: "0.3.1-nightly.3", build: 25, base: feed(intel), fixtures: servedZips(intel), arch: "x86_64" });
+  const { status, out } = h.run();
+  assert.equal(status, 0, out);
+  assert.deepEqual(zipsIn(h.dist), ["Ardia-0.3.1-nightly.3-x86_64.zip", "Ardia25-23-x86_64.delta", "Ardia25-24-x86_64.delta", "appcast-x86_64.xml"]);
+  const xml = readFileSync(join(h.dist, "appcast-x86_64.xml"), "utf8");
+  assert.match(xml, new RegExp(`url="${releases}/v0\\.3\\.1-nightly\\.3/Ardia-0\\.3\\.1-nightly\\.3-x86_64\\.zip"`));
+  assert.match(xml, new RegExp(`url="${releases}/v0\\.3\\.1-nightly\\.3/Ardia25-24-x86_64\\.delta" sparkle:deltaFrom="24"`));
+  assert.doesNotMatch(xml, /Ardia25-24\.delta/);
+  assert.equal(xml.match(/<item>/g).length, 3);
+  const deltas = py("deltas", join(h.dist, "appcast-x86_64.xml"), "0.3.1-nightly.3").out.trim().split("\n");
+  for (const line of deltas) {
+    const [, url, length] = line.split(" ");
+    assert.equal(String(readFileSync(join(h.dist, url.split("/").pop())).length), length, line);
+  }
+});
+
+test("appcast.sh: the first Intel nightly starts appcast-x86_64.xml from nothing", () => {
+  const h = harness({ version: "0.3.1-nightly.3", build: 25, base: "", arch: "x86_64" });
+  const { status, out } = h.run();
+  assert.equal(status, 0, out);
+  assert.deepEqual(zipsIn(h.dist), ["Ardia-0.3.1-nightly.3-x86_64.zip", "appcast-x86_64.xml"]);
+  const xml = readFileSync(join(h.dist, "appcast-x86_64.xml"), "utf8");
+  assert.equal(xml.match(/<item>/g).length, 1);
+  assert.match(xml, /Ardia-0\.3\.1-nightly\.3-x86_64\.zip/);
+  assert.match(readFileSync(h.summary, "utf8"), /Sparkle deltas: none \(no earlier nightly release to build them from\)/);
 });

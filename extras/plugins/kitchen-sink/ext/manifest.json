@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Kitchen Sink Companion",
+  "version": "1.0.0",
+  "description": "Talks to the Kitchen Sink plugin over Ardia's private plugin bridge.",
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://example.com/*", "https://*.example.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

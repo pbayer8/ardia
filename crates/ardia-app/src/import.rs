@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use ardia_import_core::BookmarkNode;
 use ardia_state::ProfileId;
 use ardia_state::import::{BookmarkSource, import_bookmarks_file, import_chromium_profile};
+pub use ardia_state::shortcuts::Platform;
 use serde_json::{Value, json};
 
 use ardia_ui::host_data::{
@@ -76,26 +77,132 @@ impl BrowserDefinition {
     }
 
     fn data_dir(&self, home: &Path) -> Option<PathBuf> {
-        self.data_dir_at(home, configured_local_app_data().as_deref())
+        self.data_dir_in(&Places::current(home))
     }
 
-    fn data_dir_at(&self, home: &Path, local: Option<&Path>) -> Option<PathBuf> {
-        if cfg!(target_os = "macos") {
-            Some(
-                home.join("Library/Application Support")
+    pub fn data_dir_in(&self, places: &Places) -> Option<PathBuf> {
+        match places.platform {
+            Platform::Mac => Some(
+                places
+                    .home
+                    .join("Library/Application Support")
                     .join(self.data_path?),
-            )
-        } else if cfg!(windows) {
-            Some(
-                local
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| home.join("AppData/Local"))
-                    .join(windows_data_path(self.id)?),
-            )
-        } else {
-            Some(home.join(self.linux_path?))
+            ),
+            Platform::Windows => match self.family {
+                Family::Arc => {
+                    Some(windows_arc_folder(&places.local_app_data())?.join("User Data"))
+                }
+                Family::Firefox => Some(
+                    places
+                        .roaming_app_data()
+                        .join(windows_roaming_path(self.id)?),
+                ),
+                Family::Chromium | Family::Safari => {
+                    Some(places.local_app_data().join(windows_data_path(self.id)?))
+                }
+            },
+            Platform::Linux => Some(places.home.join(self.linux_path?)),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Places {
+    pub platform: Platform,
+    pub home: PathBuf,
+    pub local: Option<PathBuf>,
+    pub roaming: Option<PathBuf>,
+}
+
+impl Places {
+    pub fn on(platform: Platform, home: &Path) -> Self {
+        Places {
+            platform,
+            home: home.to_path_buf(),
+            local: None,
+            roaming: None,
+        }
+    }
+
+    pub fn current(home: &Path) -> Self {
+        Places {
+            local: configured_app_data("LOCALAPPDATA"),
+            roaming: configured_app_data("APPDATA"),
+            ..Places::on(Platform::current(), home)
+        }
+    }
+
+    fn local_app_data(&self) -> PathBuf {
+        self.local
+            .clone()
+            .unwrap_or_else(|| self.home.join("AppData/Local"))
+    }
+
+    fn roaming_app_data(&self) -> PathBuf {
+        self.roaming
+            .clone()
+            .unwrap_or_else(|| self.home.join("AppData/Roaming"))
+    }
+}
+
+pub const ARC_PACKAGE_PREFIX: &str = "thebrowsercompany.arc_";
+pub const ARC_PACKAGE_FOLDER: &str = "LocalCache/Local/Arc";
+
+fn windows_arc_folder(local: &Path) -> Option<PathBuf> {
+    let packages = local.join("Packages");
+    let real_packages = packages.canonicalize().ok()?;
+    let mut folders: Vec<(PathBuf, PathBuf)> = std::fs::read_dir(&packages)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with(ARC_PACKAGE_PREFIX)
+        })
+        .filter_map(|entry| {
+            let real_package = entry.path().canonicalize().ok()?;
+            let folder = entry.path().join(ARC_PACKAGE_FOLDER);
+            (real_package.parent() == Some(real_packages.as_path())
+                && resolves_inside(&folder, &real_package))
+            .then_some((folder, real_package))
+        })
+        .collect();
+    folders.sort();
+    folders
+        .into_iter()
+        .find(|(folder, package)| {
+            let user_data = folder.join("User Data");
+            user_data.is_dir() && resolves_inside(&user_data, package)
+        })
+        .map(|(folder, _)| folder)
+}
+
+fn resolves_inside(path: &Path, real_root: &Path) -> bool {
+    path.canonicalize()
+        .is_ok_and(|real| real.starts_with(real_root) && real != real_root)
+}
+
+pub fn arc_folder_of(user_data: &Path) -> Option<&Path> {
+    user_data.parent()
+}
+
+pub fn arc_folder(places: &Places) -> Option<PathBuf> {
+    let user_data = definition("arc")?.data_dir_in(places)?;
+    arc_folder_of(&user_data).map(Path::to_path_buf)
+}
+
+pub fn user_data_of_profile<'a>(path: &'a Path, id: &str) -> Option<&'a Path> {
+    let id = Path::new(id);
+    let depth = id
+        .components()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)))
+        .count();
+    (depth == 0 || path.ends_with(id))
+        .then(|| path.ancestors().nth(depth))
+        .flatten()
 }
 
 const fn chromium(
@@ -373,8 +480,16 @@ pub fn windows_data_path(id: &str) -> Option<&'static str> {
     })
 }
 
-fn configured_local_app_data() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
+pub fn windows_roaming_path(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "firefox" => "Mozilla/Firefox",
+        "zen" => "zen",
+        _ => return None,
+    })
+}
+
+fn configured_app_data(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
 }
@@ -784,11 +899,12 @@ pub fn browser_profiles(user_data: &Path) -> Vec<ImportBrowserProfile> {
     chromium_profiles(&definition, user_data)
 }
 
-#[cfg(target_os = "macos")]
-fn attach_arc_spaces(home: &Path, profiles: &mut [ImportBrowserProfile]) {
+fn attach_arc_spaces(home: &Path, user_data: &Path, profiles: &mut [ImportBrowserProfile]) {
     use crate::import_readers::arc_sidebar;
-    let folder = home.join("Library/Application Support/Arc");
-    let sidebar = arc_sidebar::load(&folder);
+    let Some(folder) = arc_folder_of(user_data) else {
+        return;
+    };
+    let sidebar = arc_sidebar::load(folder);
     let names: std::collections::HashMap<String, String> = sidebar
         .as_ref()
         .map(|s| {
@@ -802,7 +918,7 @@ fn attach_arc_spaces(home: &Path, profiles: &mut [ImportBrowserProfile]) {
     let mut extras = Vec::new();
     if let Some(routing) = arc_sidebar::bounded_read(
         &folder.join(crate::import_readers::arc_extras::ROUTING_FILE),
-        &folder,
+        folder,
         crate::import_readers::arc_extras::ROUTING_BYTES,
     )
     .and_then(|data| crate::import_readers::arc_extras::routing(&data, &names).ok())
@@ -850,9 +966,6 @@ fn attach_arc_spaces(home: &Path, profiles: &mut [ImportBrowserProfile]) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn attach_arc_spaces(_home: &Path, _profiles: &mut [ImportBrowserProfile]) {}
-
 pub fn is_access_denied(dir: &Path) -> bool {
     if std::fs::symlink_metadata(dir).is_err() {
         return false;
@@ -884,7 +997,6 @@ fn space_summary(
     }
 }
 
-#[cfg(target_os = "macos")]
 pub fn firefox_profiles(definition: &BrowserDefinition, root: &Path) -> Vec<ImportBrowserProfile> {
     use crate::import_readers::{firefox, zen};
     let Ok(ini) = crate::import_readers::read_regular(
@@ -947,16 +1059,8 @@ pub fn firefox_profiles(definition: &BrowserDefinition, root: &Path) -> Vec<Impo
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn firefox_profiles(
-    _definition: &BrowserDefinition,
-    _root: &Path,
-) -> Vec<ImportBrowserProfile> {
-    Vec::new()
-}
-
-pub fn detect_browsers(home: &Path, local: Option<&Path>) -> Vec<ImportBrowser> {
-    detect_browsers_at(home, local, &|bundles: &[&str]| {
+pub fn detect_browsers(places: &Places) -> Vec<ImportBrowser> {
+    detect_browsers_at(places, &|bundles: &[&str]| {
         bundles
             .iter()
             .any(|bundle| crate::app_icons::app_path_for_bundle(bundle).is_some())
@@ -967,32 +1071,27 @@ pub fn detect_browsers_with(
     home: &Path,
     installed: &dyn Fn(&[&str]) -> bool,
 ) -> Vec<ImportBrowser> {
-    detect_browsers_at(home, None, installed)
+    detect_browsers_at(&Places::on(Platform::current(), home), installed)
 }
 
-fn detect_browsers_at(
-    home: &Path,
-    local: Option<&Path>,
-    installed: &dyn Fn(&[&str]) -> bool,
-) -> Vec<ImportBrowser> {
+fn detect_browsers_at(places: &Places, installed: &dyn Fn(&[&str]) -> bool) -> Vec<ImportBrowser> {
+    let home = places.home.as_path();
     BROWSERS
         .iter()
         .filter_map(|definition| {
             let mut profiles = match definition.family {
                 Family::Safari => {
-                    if !(cfg!(target_os = "macos") && home.join("Library/Safari").is_dir()) {
+                    if !(places.platform == Platform::Mac && home.join("Library/Safari").is_dir()) {
                         return None;
                     }
                     Vec::new()
                 }
-                Family::Firefox => {
-                    firefox_profiles(definition, &definition.data_dir_at(home, local)?)
-                }
+                Family::Firefox => firefox_profiles(definition, &definition.data_dir_in(places)?),
                 Family::Chromium | Family::Arc => {
-                    let root = definition.data_dir_at(home, local)?;
+                    let root = definition.data_dir_in(places)?;
                     let mut found = chromium_profiles(definition, &root);
                     if definition.family == Family::Arc {
-                        attach_arc_spaces(home, &mut found);
+                        attach_arc_spaces(home, &root, &mut found);
                     }
                     found
                 }
@@ -1020,7 +1119,7 @@ fn detect_browsers_at(
             }
             let needs_full_disk_access = definition.family != Family::Safari
                 && profiles.is_empty()
-                && definition.data_dir_at(home, local).is_some_and(|root| {
+                && definition.data_dir_in(places).is_some_and(|root| {
                     is_access_denied(&root)
                         && ["Local State", "Default", "profiles.ini"]
                             .iter()
@@ -1068,7 +1167,7 @@ pub fn refresh_browsers(coordinator: &AppCoordinator) {
             let _counting = carried.enter();
             let found = home
                 .as_deref()
-                .map(|home| detect_browsers(home, configured_local_app_data().as_deref()))
+                .map(|home| detect_browsers(&Places::current(home)))
                 .unwrap_or_default();
             if let Some(coordinator) = me.upgrade() {
                 coordinator.post(move |coordinator| {
@@ -1332,7 +1431,7 @@ mod tests {
                 assert_eq!(label, "Google Chrome");
                 assert!(path.ends_with("Default"));
             }
-            other => panic!("{other:?}"),
+            other @ ImportSource::BookmarksFile { .. } => panic!("{other:?}"),
         }
         assert_eq!(
             resolve_source("html:/tmp/b.html", None).unwrap(),
@@ -1660,7 +1759,7 @@ mod tests {
         ];
         let mut ids = Vec::new();
         for app in apps {
-            let tiles = source_tiles_on(true, |path| path == app);
+            let tiles = source_tiles_on(true, |path| path == app, &[]);
             let tile = tiles
                 .iter()
                 .find(|t| t.found)
@@ -1687,11 +1786,172 @@ mod tests {
                 "helium"
             ]
         );
-        let names: Vec<String> = source_tiles_on(true, |_| false)
+        let names: Vec<String> = source_tiles_on(true, |_| false, &[])
             .into_iter()
             .map(|t| t.name)
             .collect();
         assert!(names.contains(&"Brave or Edge".to_owned()));
         assert!(!names.iter().any(|n| n == "Helium" || n == "Chromium"));
+    }
+
+    fn mac_support(path: &str) -> PathBuf {
+        crate::import_readers::fixture(&format!("home/Library/Application Support/{path}"))
+    }
+
+    use crate::import_readers::{WINDOWS_ARC_FOLDER, copy_tree};
+
+    fn windows_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join("AppData/Local");
+        let roaming = home.path().join("AppData/Roaming");
+        std::fs::create_dir_all(local.join("Packages/Microsoft.WindowsCalculator_8wekyb3d8bbwe"))
+            .unwrap();
+        copy_tree(&mac_support("Arc"), &home.path().join(WINDOWS_ARC_FOLDER));
+        copy_tree(
+            &mac_support("Google/Chrome"),
+            &local.join("Google/Chrome/User Data"),
+        );
+        copy_tree(
+            &mac_support("BraveSoftware/Brave-Browser"),
+            &local.join("BraveSoftware/Brave-Browser/User Data"),
+        );
+        let edge = local.join("Microsoft/Edge/User Data/Default");
+        std::fs::create_dir_all(&edge).unwrap();
+        std::fs::write(edge.join("Bookmarks"), "{}").unwrap();
+        copy_tree(&mac_support("Firefox"), &roaming.join("Mozilla/Firefox"));
+        copy_tree(&mac_support("zen"), &roaming.join("zen"));
+        home
+    }
+
+    #[test]
+    fn windows_discovery_finds_arc_in_its_store_package_and_every_common_browser() {
+        let home = windows_home();
+        let found = detect_browsers_at(&Places::on(Platform::Windows, home.path()), &|_| false);
+        let ids: Vec<&str> = found.iter().map(|b| b.id.as_str()).collect();
+        for id in ["chrome", "arc", "brave", "edge", "firefox", "zen"] {
+            assert!(ids.contains(&id), "{id} in {ids:?}");
+        }
+        let arc = found.iter().find(|b| b.id == "arc").unwrap();
+        let personal = arc.profiles.iter().find(|p| p.id == "Default").unwrap();
+        assert!(
+            Path::new(&personal.path).starts_with(home.path().join(WINDOWS_ARC_FOLDER)),
+            "{}",
+            personal.path
+        );
+        assert!(!personal.spaces.is_empty());
+        for kind in ["history", "spaces", "pinnedTabs", "linkRules", "archive"] {
+            assert!(
+                personal.kinds.iter().any(|k| k == kind),
+                "{kind} in {:?}",
+                personal.kinds
+            );
+        }
+        let firefox = found.iter().find(|b| b.id == "firefox").unwrap();
+        assert!(
+            firefox
+                .profiles
+                .iter()
+                .any(|p| p.kinds.iter().any(|k| k == "bookmarks"))
+        );
+    }
+
+    #[test]
+    fn windows_discovery_follows_redirected_app_data_folders() {
+        let home = windows_home();
+        let moved = tempfile::tempdir().unwrap();
+        std::fs::rename(
+            home.path().join("AppData/Local"),
+            moved.path().join("Local"),
+        )
+        .unwrap();
+        std::fs::rename(
+            home.path().join("AppData/Roaming"),
+            moved.path().join("Roaming"),
+        )
+        .unwrap();
+        let places = Places {
+            local: Some(moved.path().join("Local")),
+            roaming: Some(moved.path().join("Roaming")),
+            ..Places::on(Platform::Windows, home.path())
+        };
+        let ids: Vec<String> = detect_browsers_at(&places, &|_| false)
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        for id in ["arc", "chrome", "firefox"] {
+            assert!(ids.iter().any(|found| found == id), "{id} in {ids:?}");
+        }
+        assert_eq!(
+            definition("arc").unwrap().data_dir_in(&places),
+            Some(
+                moved
+                    .path()
+                    .join("Local/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4")
+                    .join(ARC_PACKAGE_FOLDER)
+                    .join("User Data")
+            )
+        );
+    }
+
+    #[test]
+    fn windows_arc_never_follows_a_link_out_of_its_package() {
+        use crate::import_readers::link_dir;
+        let outside = tempfile::tempdir().unwrap();
+        let outside_arc = outside.path().join(ARC_PACKAGE_FOLDER);
+        std::fs::create_dir_all(outside_arc.join("User Data/Default")).unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let packages = local.path().join("Packages");
+        std::fs::create_dir_all(&packages).unwrap();
+        if !link_dir(
+            outside.path(),
+            &packages.join("TheBrowserCompany.Arc_ttt1ap7aakyb4"),
+        ) {
+            return;
+        }
+        assert_eq!(windows_arc_folder(local.path()), None);
+        let linked_cache = packages.join("TheBrowserCompany.Arc_aaaaaaaaaaaaa");
+        std::fs::create_dir_all(&linked_cache).unwrap();
+        if !link_dir(
+            &outside.path().join("LocalCache"),
+            &linked_cache.join("LocalCache"),
+        ) {
+            return;
+        }
+        assert_eq!(windows_arc_folder(local.path()), None);
+        let linked_profiles = packages
+            .join("TheBrowserCompany.Arc_bbbbbbbbbbbbb")
+            .join(ARC_PACKAGE_FOLDER);
+        std::fs::create_dir_all(&linked_profiles).unwrap();
+        if !link_dir(
+            &outside_arc.join("User Data"),
+            &linked_profiles.join("User Data"),
+        ) {
+            return;
+        }
+        assert_eq!(windows_arc_folder(local.path()), None);
+        let real = packages
+            .join("TheBrowserCompany.Arc_ccccccccccccc")
+            .join(ARC_PACKAGE_FOLDER);
+        std::fs::create_dir_all(real.join("User Data")).unwrap();
+        assert_eq!(windows_arc_folder(local.path()), Some(real));
+    }
+
+    #[test]
+    fn windows_arc_prefers_the_package_that_holds_a_profile() {
+        let local = tempfile::tempdir().unwrap();
+        let packages = local.path().join("Packages");
+        std::fs::create_dir_all(packages.join("TheBrowserCompany.Arc_aaaaaaaaaaaaa/LocalCache"))
+            .unwrap();
+        let used = packages
+            .join("thebrowsercompany.arc_ttt1ap7aakyb4")
+            .join(ARC_PACKAGE_FOLDER);
+        std::fs::create_dir_all(used.join("User Data")).unwrap();
+        std::fs::create_dir_all(packages.join("TheBrowserCompany.ArcSearch_x")).unwrap();
+        assert_eq!(windows_arc_folder(local.path()), Some(used));
+        assert_eq!(windows_arc_folder(&local.path().join("missing")), None);
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(empty.path().join("Packages/Microsoft.Paint_8wekyb3d8bbwe"))
+            .unwrap();
+        assert_eq!(windows_arc_folder(empty.path()), None);
     }
 }

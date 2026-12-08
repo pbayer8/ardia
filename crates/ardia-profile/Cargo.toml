@@ -14,5 +14,12 @@ serde_json.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+mach2 = "0.6"
+
+[dev-dependencies]
+proptest = "1"
+
 [lints]
 workspace = true

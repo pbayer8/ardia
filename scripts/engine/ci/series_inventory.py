@@ -31,7 +31,7 @@ def load(platform, cpu):
     return series
 
 
-def inventory(platform, cpu=None):
+def inventory(platform, cpu=None, src=None):
     series = load(platform, cpu)
     steps = series.read_series()
     paths = series.touched(steps)
@@ -43,6 +43,7 @@ def inventory(platform, cpu=None):
         "dirs": sorted(p for p, is_dir in paths if is_dir),
         "created": sorted(created),
         "patches": [step.name for step in steps if step.kind == "chromium"],
+        "layer_files": sorted(series.layer_outputs(steps, src)) if src else [],
         "last": steps[-1].name if steps else "",
     }
 

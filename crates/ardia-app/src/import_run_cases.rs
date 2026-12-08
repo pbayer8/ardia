@@ -62,9 +62,18 @@ fn begin(app: &AppCoordinator, plan: &ImportPlan) -> u64 {
 
 fn apply(app: &AppCoordinator, plan: ImportPlan, read: Vec<ReadProfile>) {
     let _serial = crate::telemetry::test_client::serial();
+    apply_counted(app, plan, read, None);
+}
+
+fn apply_counted(
+    app: &AppCoordinator,
+    plan: ImportPlan,
+    read: Vec<ReadProfile>,
+    consent: Option<ardia_telemetry::Consent>,
+) {
     let run = begin(app, &plan);
     let cancel = Arc::new(AtomicBool::new(false));
-    app.apply_import(run, &cancel, plan, Ok(read), None);
+    app.apply_import(run, &cancel, plan, Ok(read), consent);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !app.import_progress().is_some_and(|p| p.finished) {
         assert!(std::time::Instant::now() < deadline, "the import finishes");
@@ -771,6 +780,9 @@ fn reimporting_arcs_archive_with_fractional_times_adds_nothing_new() {
 #[cfg(target_os = "macos")]
 #[test]
 fn cookies_count_what_the_engine_imported() {
+    let _client = crate::telemetry::test_client::start(true);
+    let on = ardia_telemetry::consent_now();
+    ardia_telemetry::counts::take(on.as_ref());
     let app = coordinator(|engine| {
         engine.set_service_handler("ac_cookies_import", |_, args| {
             let sent = args["cookies"].as_array().map_or(0, Vec::len);
@@ -797,8 +809,10 @@ fn cookies_count_what_the_engine_imported() {
         cookies: Some(Ok(vec![cookie("a"), cookie("b"), cookie("c")])),
         ..ReadProfile::default()
     }];
-    apply(&app, chrome(&["cookies"]), read);
+    apply_counted(&app, chrome(&["cookies"]), read, on.clone());
     assert_eq!(stage(&app, "cookies").done, 2);
+    let taken = ardia_telemetry::counts::take(on.as_ref());
+    assert_eq!(taken.get("import_cookies_rejected"), Some(&json!(1)));
 }
 
 #[cfg(target_os = "macos")]

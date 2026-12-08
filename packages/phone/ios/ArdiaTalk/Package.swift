@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "ArdiaTalk",
-  platforms: [.iOS("27.0"), .macOS("27.0")],
+  platforms: [.iOS("26.0"), .macOS("27.0")],
   products: [
     .library(name: "ArdiaTalk", targets: ["ArdiaTalk"]),
   ],

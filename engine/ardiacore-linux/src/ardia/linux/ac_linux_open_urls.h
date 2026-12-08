@@ -26,7 +26,9 @@ struct Launch {
 
 bool SwitchKeepsChromiumOpening(std::string_view name);
 bool SchemeGoesToShell(std::string_view url);
+bool ShellTakesUrl(std::string_view url);
 bool ShellTakesLaunch(const Launch& launch);
+bool ShellOpensWindowFor(const Launch& launch);
 
 class Inbox {
  public:

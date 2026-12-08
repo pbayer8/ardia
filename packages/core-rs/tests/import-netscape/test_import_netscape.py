@@ -16,7 +16,7 @@ CORE = HERE.parents[1]
 VECTORS = CORE / 'tests/import-netscape-vectors.json'
 HOSTILE = REPO / 'scripts/security/hostile-inputs.mjs'
 SWIFT_CORE = REPO / 'packages/import/ios/Core'
-SWIFT_SOURCES = ['NetscapeBookmarks', 'Model', 'SecretBytes', 'ArcExtras', 'ArcSidebar', 'ChromiumFavicons', 'SQLiteSnapshot']
+SWIFT_SOURCES = ['NetscapeBookmarks', 'Model']
 LINUX_SOURCE = REPO / 'engine/ardiacore-linux/src'
 LINUX_SHIM = REPO / 'engine/ardiacore-linux/tests/fixtures/import_base.h'
 REQUIRED = set(filter(None, os.environ.get('ARDIA_REQUIRE_IMPORT_CROSSCHECK', '').split(',')))
@@ -211,7 +211,7 @@ def hostile_tree(value):
 
     text = trimmed(received(value))
     added = seconds(escaped(value))
-    children = [link(text or 'https://kept.example/', 'https://kept.example/', added)]
+    children = [link(text, 'https://kept.example/', added)]
     if text and not text.lower().startswith('place:'):
         children.append(link('url', text))
     children.append(link('after', 'https://after.example/'))

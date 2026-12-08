@@ -240,4 +240,53 @@ import Testing
     #expect(SyncService.waitingForDownloads(1) == "Waiting for 1 file to download")
     #expect(SyncService.waitingForDownloads(3) == "Waiting for 3 files to download")
   }
+
+  @Test func localChangeAfterResignActiveFlushesWithoutWaitingForDebounce() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.remove() }
+    let entropy = RecoveryPhrase.generateEntropy()
+    let mac = try await seededMac(sandbox, entropy: entropy)
+    let source = FakeSource()
+    source.tabs = [LocalTabRecord(url: "https://before.example/", title: "Before", lastActive: .now, profileSyncId: nil)]
+    let svc = service(sandbox, source: source)
+    #expect(await svc.connect(phrase: RecoveryPhrase.words(for: entropy).joined(separator: " "), folder: sandbox.root) == .connected)
+    await svc.syncNow()
+    let me = try #require(svc.snapshot.devices.first { $0.isCurrent }).id
+    svc.appWillResignActive()
+
+    source.tabs.append(LocalTabRecord(url: "https://resign.example/", title: "Resign", lastActive: .now, profileSyncId: nil))
+    svc.localDidChange()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while mac.logs(Self.scope, device: me).allSatisfy({ !$0.json.contains("resign.example") }) && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(mac.logs(Self.scope, device: me).contains { $0.json.contains("resign.example") })
+    await svc.stopSyncing()
+  }
+
+  @Test func connectAfterResignActiveKeepsBackgroundedLifecycleState() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.remove() }
+    let entropy = RecoveryPhrase.generateEntropy()
+    let mac = try await seededMac(sandbox, entropy: entropy)
+    let source = FakeSource()
+    source.tabs = [LocalTabRecord(url: "https://before.example/", title: "Before", lastActive: .now, profileSyncId: nil)]
+    let svc = service(sandbox, source: source)
+    svc.appWillResignActive()
+    #expect(await svc.connect(phrase: RecoveryPhrase.words(for: entropy).joined(separator: " "), folder: sandbox.root) == .connected)
+    #expect(!svc.hasForegroundLoop)
+    await svc.syncNow()
+    let me = try #require(svc.snapshot.devices.first { $0.isCurrent }).id
+
+    source.tabs.append(LocalTabRecord(url: "https://post-connect-resign.example/", title: "PostConnectResign", lastActive: .now, profileSyncId: nil))
+    svc.localDidChange()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while mac.logs(Self.scope, device: me).allSatisfy({ !$0.json.contains("post-connect-resign.example") }) && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(mac.logs(Self.scope, device: me).contains { $0.json.contains("post-connect-resign.example") })
+    svc.appBecameActive()
+    #expect(svc.hasForegroundLoop)
+    await svc.stopSyncing()
+  }
 }

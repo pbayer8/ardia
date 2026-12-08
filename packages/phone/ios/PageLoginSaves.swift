@@ -37,7 +37,7 @@ final class PageLoginSaves {
     let owner: String
     let session: PhoneLoginSession
     let sampledWindow: Int?
-    var alert: UIAlertController?
+    var banner: PageLoginSaveBanner?
     var watcher: Task<Void, Never>?
 
     init(tabID: UUID, pageID: String, document: Int, pending: Pending) {
@@ -246,28 +246,20 @@ final class PageLoginSaves {
   }
 
   private func present(_ offer: Offer, decision: SaveOffer.Decision, seal: SyncService.LoginSeal) {
-    guard let root = PageView.host(of: offer.pageID)?.window?.rootViewController, root.presentedViewController == nil else { return finish(offer) }
+    guard let host = PageView.host(of: offer.pageID), host.window?.rootViewController?.presentedViewController == nil else { return finish(offer) }
     let updating = decision == .update
-    let alert = UIAlertController(
-      title: updating ? String(localized: "Update Password?") : String(localized: "Save Password?"),
-      message: "\(offer.origin)\n\(offer.username.isEmpty ? String(localized: "No username") : offer.username)",
-      preferredStyle: .alert
-    )
-    let accept = UIAlertAction(title: updating ? String(localized: "Update") : String(localized: "Save"), style: .default) { _ in
-      MainActor.assumeIsolated { PageLoginSaves.shared.answered(offer) { await PageLoginSaves.shared.save(offer, seal: seal, updating: updating) } }
+    let banner = PageLoginSaveBanner(origin: offer.origin, username: offer.username, updating: updating) { action in
+      switch action {
+      case .accept:
+        PageLoginSaves.shared.answered(offer) { await PageLoginSaves.shared.save(offer, seal: seal, updating: updating) }
+      case .never:
+        PageLoginSaves.shared.answered(offer) { await PageLoginSaves.shared.never(offer) }
+      case .dismiss:
+        PageLoginSaves.shared.answered(offer, nil)
+      }
     }
-    alert.addAction(accept)
-    if !updating {
-      alert.addAction(UIAlertAction(title: String(localized: "Never for This Site"), style: .default) { _ in
-        MainActor.assumeIsolated { PageLoginSaves.shared.answered(offer) { await PageLoginSaves.shared.never(offer) } }
-      })
-    }
-    alert.addAction(UIAlertAction(title: String(localized: "Not Now"), style: .cancel) { _ in
-      MainActor.assumeIsolated { PageLoginSaves.shared.answered(offer, nil) }
-    })
-    alert.preferredAction = accept
-    offer.alert = alert
-    root.present(alert, animated: true)
+    offer.banner = banner
+    banner.present(in: host)
     PendingCounts.add(PendingCounts.passwordsSaveOffered, sampledWindow: offer.sampledWindow)
     offer.watcher = Task { [weak offer] in
       while !Task.isCancelled {
@@ -281,7 +273,7 @@ final class PageLoginSaves {
   private func answered(_ offer: Offer, _ then: (@MainActor () async -> Void)?) {
     guard offering === offer else { return }
     let current = presentable(offer)
-    offer.alert = nil
+    offer.banner = nil
     finish(offer)
     guard current, let then else { return }
     Task { await then() }
@@ -322,9 +314,9 @@ final class PageLoginSaves {
     offering = nil
     offer.watcher?.cancel()
     offer.watcher = nil
-    let shown = offer.alert
-    offer.alert = nil
-    if let shown, shown.presentingViewController != nil { shown.dismiss(animated: false) }
+    let shown = offer.banner
+    offer.banner = nil
+    shown?.dismiss(animated: false)
   }
 
   private func dropOffer() {

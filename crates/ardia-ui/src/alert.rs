@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     ParentElement, Pixels, Render, SharedString, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, size,
+    WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*, size,
 };
 
 use crate::look::{Look, Palette};
@@ -358,7 +358,7 @@ pub fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         }),
         focus: true,
         show: true,
-        kind: WindowKind::Normal,
+        kind: crate::window::floating_kind(),
         is_resizable: false,
         is_minimizable: false,
         ..WindowOptions::default()
@@ -368,6 +368,16 @@ pub fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 pub fn open_alert(
     cx: &mut App,
     spec: AlertSpec,
+    on_choice: impl FnMut(usize, &mut App) -> AfterChoice + 'static,
+    on_closed: impl FnOnce(&mut App) + 'static,
+) -> anyhow::Result<WindowHandle<AlertView>> {
+    open_alert_with(cx, spec, default_palette, on_choice, on_closed)
+}
+
+pub fn open_alert_with(
+    cx: &mut App,
+    spec: AlertSpec,
+    palette: impl FnOnce(gpui::WindowAppearance) -> Palette + 'static,
     on_choice: impl FnMut(usize, &mut App) -> AfterChoice + 'static,
     on_closed: impl FnOnce(&mut App) + 'static,
 ) -> anyhow::Result<WindowHandle<AlertView>> {
@@ -381,7 +391,7 @@ pub fn open_alert(
     let (bounds, most) = placement(cx);
     let on_choice: ChoiceHandler = Box::new(on_choice);
     let handle = cx.open_window(window_options(bounds), move |window, cx| {
-        let p = default_palette(window.appearance());
+        let p = palette(window.appearance());
         let view = cx.new(|cx| {
             let view = AlertView::new(spec, p, on_choice, window, cx).most_height(most);
             cx.on_release(move |_, cx| cx.defer(on_closed)).detach();
@@ -560,6 +570,21 @@ mod tests {
             .expect("open");
         cx.run_until_parked();
         assert_eq!(*picks.borrow(), vec![0]);
+    }
+
+    #[gpui::test]
+    fn an_alert_paints_with_the_palette_it_is_given(cx: &mut TestAppContext) {
+        let dark = default_palette(gpui::WindowAppearance::Dark);
+        let light = default_palette(gpui::WindowAppearance::Light);
+        assert_ne!(dark.panel, light.panel);
+        let handle = cx
+            .update(|cx| {
+                open_alert_with(cx, spec(), move |_| dark, |_, _| AfterChoice::Close, |_| {})
+            })
+            .expect("opened");
+        cx.run_until_parked();
+        let painted = handle.read_with(cx, |view, _| view.p.panel).expect("open");
+        assert_eq!(painted, dark.panel);
     }
 
     #[test]

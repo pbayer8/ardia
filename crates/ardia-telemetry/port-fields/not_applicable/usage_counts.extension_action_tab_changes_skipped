@@ -1,1 +1,0 @@
-Counted when extensions/actionWatch.ts skipped a refresh on a tab change; GPUI has no tab-change watch and reads action states lazily, cached per tab.

@@ -18,6 +18,7 @@
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
 #include "chrome/browser/apps/platform_apps/shortcut_manager.h"
+#include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/ardia/ac_tab_restore.h"
 #include "chrome/browser/browser_process.h"
@@ -164,6 +165,7 @@ namespace ardiacore {
 void OnEngineStarted() {
   StartApplyingProfilePrefs();
   ardia::StartTabHistoryCleaner();
+  ardia::InstallCliTabInterceptors();
   InstallPermissionPrompts();
   StartMediaCaptureObserver();
   InstallExternalAppPrompts();

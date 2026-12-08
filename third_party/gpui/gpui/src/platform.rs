@@ -1490,6 +1490,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_traffic_light_origin(&self, _origin: Point<Pixels>) {}
     fn set_native_view_corner_radius(&self, _id: crate::NativeViewId, _radii: Corners<Pixels>) {}
     #[allow(missing_docs)]
+    fn native_view_placements_shown(&self) -> bool {
+        true
+    }
+    #[allow(missing_docs)]
+    fn shades_foreign_windows(&self) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn set_foreign_window_shades(&self, _shades: &[crate::ForeignWindowShade]) {}
+    #[allow(missing_docs)]
     fn wake_native_view_behind(
         &self,
         _id: crate::NativeViewId,
@@ -1505,6 +1515,26 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// when it wasn't, the first frame request draws it as usual.
     fn draw_first_frame(&self, _scene: &Scene) -> bool {
         false
+    }
+    fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
+        crate::fast::composition::draw_uncomposed(self, scene)
+    }
+    fn enable_window_composition(&self) -> Result<()> {
+        crate::fast::composition::unsupported("window composition")
+    }
+    fn create_native_surface(
+        &self,
+    ) -> Result<Rc<dyn crate::fast::composition::PlatformSurfaceAttachment>> {
+        crate::fast::composition::unsupported("native surface portals")
+    }
+    fn set_composition_order(
+        &self,
+        _fast_surfaces: &[crate::fast::composition::PlatformCompositionSurface],
+    ) -> Result<()> {
+        crate::fast::composition::unsupported("surface ordering")
+    }
+    fn popup_host(&self) -> Option<&dyn crate::fast::beyond_window::PlatformPopupHost> {
+        None
     }
     fn schedule_frame(&self) {}
     #[allow(missing_docs)]
@@ -1583,10 +1613,23 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+    #[allow(missing_docs)]
+    fn take_native_view_waits_gave_up(&self) -> u32 {
+        0
+    }
+    #[allow(missing_docs)]
+    fn routes_native_view_input(&self) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn set_native_view_input(&self, _steps: &[crate::NativeViewInputStep]) {}
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
     fn set_app_id(&mut self, _app_id: &str) {}
+    fn set_icon(&mut self, _icon: Option<Arc<image::RgbaImage>>) -> bool {
+        false
+    }
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -3339,6 +3382,17 @@ impl PromptButton {
     }
 }
 
+#[allow(missing_docs)]
+pub fn default_prompt_answer(level: PromptLevel, answers: &[PromptButton]) -> usize {
+    match level {
+        PromptLevel::Critical => answers
+            .iter()
+            .position(PromptButton::is_cancel)
+            .unwrap_or(0),
+        PromptLevel::Info | PromptLevel::Warning => 0,
+    }
+}
+
 impl From<&str> for PromptButton {
     fn from(value: &str) -> Self {
         match value.to_lowercase().as_str() {
@@ -4470,5 +4524,24 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+}
+
+#[cfg(test)]
+mod prompt_answer_tests {
+    use super::*;
+
+    #[test]
+    fn enter_picks_cancel_on_a_critical_prompt_and_the_first_answer_otherwise() {
+        let destructive = [PromptButton::ok("Remove"), PromptButton::cancel("Cancel")];
+        assert_eq!(
+            default_prompt_answer(PromptLevel::Critical, &destructive),
+            1
+        );
+        assert_eq!(default_prompt_answer(PromptLevel::Warning, &destructive), 0);
+        assert_eq!(default_prompt_answer(PromptLevel::Info, &destructive), 0);
+        let no_cancel = [PromptButton::ok("Delete"), PromptButton::new("Keep")];
+        assert_eq!(default_prompt_answer(PromptLevel::Critical, &no_cancel), 0);
+        assert_eq!(default_prompt_answer(PromptLevel::Critical, &[]), 0);
     }
 }

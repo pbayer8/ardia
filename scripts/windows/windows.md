@@ -25,9 +25,50 @@ its packaging, installer, `windows-alpha` feed and `windows.yml`; the last tree 
 Windows engine still builds (x64 on CI's engine workflows, ARM64 on `mini`, `spec/engine/build-windows.md`) from
 `scripts/windows/engine/`, and its native layer, the WebUI host included, stays until the GPUI port decides what it
 keeps. `scripts/windows/engine/inputs` contains the icon and `EngineApi.h` used by the Windows build and engine key.
-`ardia-sync-vectors` keeps the legacy Windows wordlist as a test fixture. `scripts/windows/sign-update.mjs` and
-`scripts/windows/windows-update.pem` stay for the update core's tests (`rust.yml`). The Release workflow has no Windows
-job until then.
+`ardia-sync-vectors` keeps the legacy Windows wordlist as a test fixture.
+
+## Data from the 0.2.47 app (GPUI)
+
+The GPUI app opens the folder the 0.2.47 app used, `%LOCALAPPDATA%\Ardia` (`cli.rs` `default_data_dir`), with the engine
+profile in `User Data`, so profiles, tabs and `sync.json` carry over in place. The sync key does not move by itself:
+0.2.47 sealed it with DPAPI as `Sync\sync-key-<device>.dpapi` (a name of 1 to 64 letters, digits, `-` or `_`), and the
+GPUI key store (`sync_engine/keys.rs` `SealedKeyStore`) names the same sealed key `Sync\sync-key-x<hex of device>.dpapi`
+(`os_secrets/sealed_folder.rs`). Both seal with the entropy `ardia-sync-key/v1/<device>` (plus `/test-instance` for a
+scratch folder). When the new name is missing, the key store opens the 0.2.47 name, copies the key to the new name and
+reads it back, and leaves the 0.2.47 file where it is. When the copy or the read-back fails, sync still gets the 0.2.47
+key and the move is not counted as done. A new name that exists but can't be opened is never replaced from the
+old one, and a scratch folder never opens a real instance's file. Turning sync off removes both names. A device name
+shaped like a new name (`x` or `h` followed only by hex digits) is not looked up under the old name, so it can't be
+mistaken for another device's file.
+
+## Updates (GPUI)
+
+An installed GPUI build (`unins000.exe` beside `Ardia.exe`, and an `Ardia.build.json` naming this CPU's `gpui` shell)
+updates itself (`crates/ardia-app/src/windows_updates.rs`, wired into `updater.rs` as the Windows platform); a folder
+build or a scratch data folder shows "Updates aren't set up for this build". It checks on the GPUI app's own cadence
+(`update_cadence.rs`) and on Check Now, Update or a channel switch: it reads one signed envelope,
+`windows-update-stable.feed` or `windows-update-nightly.feed`, from `releases/latest/download/`, following redirects only
+over HTTPS to GitHub's release hosts (none for an `ARDIA_UPDATE_FEED` test feed). `ardia-update-core` verifies it against
+the pinned key (`WINDOWS_UPDATE_PUBLIC_KEY`, the same key as `windows-update.pem`), and an offer needs both a newer
+build and a newer version. A newer build for this CPU is downloaded (with automatic updates on, or when asked) into
+`<data dir>\Updates\Ardia-Setup-<build>.exe` through a uniquely named staging file, capped at the signed size and kept
+only when its size and SHA-256 match. Update reopens it as a single-link plain file, never through a link, read-only
+with only read sharing, holds its `Updates` folder too (no delete sharing, the file its direct child by final path),
+hashes it again through that handle and asks Ardia to quit; the handles stay held, so nothing can change the file or
+move the folder, until that quit is committed on the channel the file was verified for, when Ardia starts it as
+`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+/relaunch=1`, before the profile writers drain. A quit that ends without quitting (the engine's `quitCancelled` too, which `main.cc` sends when a page
+or download keeps Chromium from closing), any other quit or a channel switch drops it. Every packaged build ships the
+engine `prebuilt.json` pins, which sends `quitCancelled`, so the installer never starts before Chromium has agreed to
+quit. An installer Windows refuses to start leaves a note in the update settings, and the next launch says so in a
+toast. It never starts while
+Windows is ending the session (`SM_SHUTTINGDOWN`). `Ardia.iss` waits up to 30 s for Ardia to exit, stops without changing
+anything when it is still running, and otherwise installs and starts it again. The automatic toggle, the channel and
+the check times live in `<data dir>\update-settings.json`, written in order by a writer thread through a uniquely named
+staging file and flushed when Ardia stops. Builds before this one have no updater, so they need one manual install. The installers carry no
+Authenticode signature yet (#7402, #2109): they are trusted through the pinned Ed25519 key and SHA-256 only. The Release
+workflow's `windows-sign` job signs the feed and `publish.sh` uploads it (the release skill, step 5e). Watch
+`windows_update_checks`, `_check_failures`, `_downloads`, `_download_failures`, `_installs` and `_install_failures`.
 
 ## The engine in the app
 
@@ -107,10 +148,11 @@ The bullets below that name the React Native app describe what it did, for an up
   quitting, only the unload step runs. The closed tab gives up its key when `tab.close` answers: nothing it does
   during its deadlines reaches the app, and the app may open a new tab under the same key at once.
 - The `ac_*` calls of `engine/chromium` build on Windows from the same sources: `series_win.py` makes the Windows
-  build file from the Mac one, applies `ardia-layer-win.patch` (paths from UTF-8, a Mac-only string, and Windows absolute paths, a drive letter
-  or UNC, accepted where the Mac asks for a leading `/`: extension installs, bookmark and password exports) and swaps in
-  Windows stand-ins for the two POSIX-only files (the `ardia` command's control file and the user scripts policy, both
-  off). `engineCall` loads the profile the app names and calls the export by name. `engine/` is not touched.
+  build file from the Mac one and swaps in Windows stand-ins for the POSIX-only files (the `ardia` command's control
+  calls and control file, and the user scripts policy, all off). The shared sources build as they are: paths go through
+  `ardia::PathFromUTF8` (UTF-8 on Windows, the native bytes elsewhere) and `IsAbsolute`, so a drive letter or UNC path is accepted where the Mac asks for a
+  leading `/` (extension installs, bookmark and password exports), and the card prompt string and the password
+  store's partial reads differ behind `#if BUILDFLAG(IS_WIN)`. `engineCall` loads the profile the app names and calls the export by name. `engine/` is not touched.
 - In the app (`packages/expo-windows/src/engine`): `ArdiaWebView` is a view in TypeScript. It opens its tab on mount,
   measures itself and shows the page there, turns the engine's events into page events and parks or closes the tab on
   unmount as `ArdiaTabs` asks. The domain modules (`domains/`) answer `call` as the Mac's Swift tables do, on top of
@@ -429,16 +471,6 @@ The bullets below that name the React Native app describe what it did, for an up
 - A tab opened with no address shows a committed `about:blank` until its first load, which replaces that entry, so
   the first real page reports `canGoBack: false` and Back never leads to a blank page (the Mac's "ahead blank" rule).
   `downloadNavigation`'s `committedUrl` is the tab's last committed page, empty while it has only that opening page.
-- `//ardia/win:probe` is a library that stands in for the app: a plain window that opens tabs, switches, navigates
-  and asks the engine for history, bookmarks and the downloads folder, logging every reply and event. It also loads
-  a page into a tab opened blank and goes Back, exports bookmarks to a Windows path, installs extensions from
-  drive-letter and UNC paths that don't exist (the error must not be "an absolute path required"), asks for
-  extension load health and a search suggestion, and with
-  `ARDIA_PROBE_DOWNLOAD_URL` loads a download into a blank tab and a tab with a page. With `ARDIA_PROBE_COOKIE_URL`
-  (a page that sets a cookie on `?set` and shows its cookies in its title) it sets a cookie in a normal and a private
-  tab, opens a second private tab while the first is open, releases both and reads the cookie from a new private tab
-  and a normal one; with `ARDIA_PROBE_SLOW_DOWNLOAD_URL` it ends a private session while a download in it is running.
-  It proves an engine build with no app.
 - Private windows work as on the Mac. Each private window has its own name (`incognito:<window>@<profile>`); every
   private window of a profile that is open at the same time shares that profile's one off-the-record profile, so
   they share cookies and sign-ins. `profiles.release` (the host verb `profile.release`, sent when a private window
@@ -491,7 +523,9 @@ A test instance needs all of:
 
 Windows builds are not signed yet, and the alpha publishes the exact installer CI built and tested, so no build flag
 can tell a published build from a tested one. The marker does instead: CI's tour step writes it into a copy of the
-assembled build before `tour-webui.ps1` runs it, `assemble-webui.ps1` writes it only with `-TestBuild` and refuses it
+assembled build before `tour-webui.ps1` runs it, `smoke-gpui.ps1` runs its packaged feature checks on a marked
+hard-link copy (`New-GpuiTestCopy`) so the engine opens `ARDIA_REMOTE_DEBUGGING_PORT` while the shippable folder
+stays unmarked, `assemble-webui.ps1` writes it only with `-TestBuild` and refuses it
 with `-Shippable`, `make-installer.ps1` refuses a folder that holds it and `installer-check.ps1` fails when an install
 carries it. So a build installed from the alpha, or updated to by the
 app, ignores test keys. A VM script that tests an installed build with test keys writes the marker into the install
@@ -567,9 +601,9 @@ The Mac's numbers are the targets for Windows, measured from the first engine bu
 
 ## The Linux patches Windows takes (#4107)
 
-`series.py` still refuses a platform set (`linux,win`), and teaching it one moves every key, the Mac's included, so
-`series-win` names each patch with a `take` line instead: Windows applies that `linux` line at its own place in the
-shared series, as a `linux,win` line will. A `take` line changes nothing for the Mac or Linux. The Linux engine key
+Each of these patches' lines in `engine/patches/series` is `linux,win`: Windows applies it at its own place in the
+shared series (`series-win` named them with `take` lines until `series.py` read platform sets, 2026-12-07). A
+`linux,win` line changes nothing for the Mac. The Linux engine key
 does move, for the launch-config split, the widened and gated patches and the changed Linux layer sources
 (`c6e339147f82` on main, `eb14e4729781` here), so Linux needs a new engine; the macOS key is byte for byte
 `origin/main`'s. On the Windows tree (MSI, 2026-11-24) all 24 apply with `git apply`, no

@@ -1,44 +1,38 @@
 use std::collections::BTreeSet;
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{fs, io, thread};
 
-use ardia_state::actions::Action;
-use ardia_state::model::TabPin;
-use ardia_state::sync::SyncDoc;
+use ardia_state::sync::{ProfileLink, SyncDoc};
 use ardia_state::{BrowserState, BrowserStore, ProfileId};
+use ardia_ui::sync_api::{PhraseProblem, SyncState};
 use serde_json::Value;
+use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use super::SyncEngine;
-use super::adapters::DeviceDetails;
 use super::adapters::pinned::PIN_TAB;
 use super::keys::{FileKeyStore, KeyStore};
-use super::rebase_tests::{default_profile, fresh_state, store_of, without};
+use super::outside::EngineOutside;
+use super::rebase_tests::{
+    create_profile, cycles, default_profile, del_profile, fresh_state, insert_ghost_pin, key_path,
+    owe_app_rebase, pin_urls, pinned_set, retired_has, store_of, without,
+};
 use super::store::harness::recording::{Image, Op, Recorder, RecordingFs, Variant};
-use super::store::{self, Durable, RealFs, Txn, invariants};
+use super::store::{self, Durable, Effect, Outside, RealFs, Txn, invariants};
+use super::tests::{
+    Mac, engine_fs, engine_on, fresh_store, mac_with_fs, open_engine, open_win, pstr, tmp,
+};
+use super::ui_bridge::{SyncChoice, write_choices_on};
 use super::vault::PlainFolders;
-use super::{APP_SCOPE, profile_scope};
+use super::{APP_SCOPE, SyncEngine, profile_scope};
 
+#[derive(Default)]
 pub struct FaultFs {
-    real: RealFs,
     pub failing: AtomicBool,
     pub failing_dirs: AtomicBool,
     pub failing_current_flush: AtomicBool,
-    renamed: parking_lot::Mutex<Option<std::path::PathBuf>>,
-}
-
-impl Default for FaultFs {
-    fn default() -> Self {
-        FaultFs {
-            real: RealFs,
-            failing: AtomicBool::new(false),
-            failing_dirs: AtomicBool::new(false),
-            failing_current_flush: AtomicBool::new(false),
-            renamed: parking_lot::Mutex::new(None),
-        }
-    }
+    renamed: parking_lot::Mutex<Option<PathBuf>>,
 }
 
 impl FaultFs {
@@ -56,70 +50,70 @@ impl FaultFs {
 
 impl Durable for FaultFs {
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.real.read(path)
+        RealFs.read(path)
     }
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
-        self.real.list(dir)
+        RealFs.list(dir)
     }
     fn exists(&self, path: &Path) -> bool {
-        self.real.exists(path)
+        RealFs.exists(path)
     }
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         self.writing()?;
-        self.real.create_dir(path)
+        RealFs.create_dir(path)
     }
     fn write_tmp(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.writing()?;
-        self.real.write_tmp(path, bytes)
+        RealFs.write_tmp(path, bytes)
     }
     fn fsync(&self, path: &Path) -> io::Result<()> {
         self.writing()?;
-        self.real.fsync(path)
+        RealFs.fsync(path)
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.writing()?;
         *self.renamed.lock() = Some(to.to_path_buf());
-        self.real.rename(from, to)
+        RealFs.rename(from, to)
     }
     fn fsync_dir(&self, dir: &Path) -> io::Result<()> {
         self.writing()?;
-        let after_current = self
+        let cur = self
             .renamed
             .lock()
             .as_deref()
-            .is_some_and(|to| to.file_name().is_some_and(|n| n == "CURRENT"));
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == "CURRENT"));
         if self.failing_dirs.load(Ordering::Acquire)
-            || (after_current && self.failing_current_flush.load(Ordering::Acquire))
+            || (cur && self.failing_current_flush.load(Ordering::Acquire))
         {
             return Err(io::Error::other("the disk didn't flush this folder"));
         }
-        self.real.fsync_dir(dir)
+        RealFs.fsync_dir(dir)
     }
     fn remove(&self, path: &Path) -> io::Result<()> {
         self.writing()?;
-        self.real.remove(path)
+        RealFs.remove(path)
     }
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         self.writing()?;
-        self.real.remove_dir_all(path)
+        RealFs.remove_dir_all(path)
     }
     fn lock(&self, path: &Path) -> io::Result<Box<dyn Send + Sync>> {
-        self.real.lock(path)
+        RealFs.lock(path)
     }
     fn ubiquitous(&self, dir: &Path) -> bool {
-        self.real.ubiquitous(dir)
+        RealFs.ubiquitous(dir)
     }
 }
 
 pub fn stored_doc(dir: &Path) -> Value {
-    let doc = store::read_head_doc(&RealFs, dir)
-        .expect("the store reads")
-        .expect("the store exists");
-    doc.to_value()
+    store::read_head_doc(&RealFs, dir)
+        .unwrap()
+        .unwrap()
+        .to_value()
 }
 
 pub fn edit_stored_doc(dir: &Path, edit: impl FnOnce(&mut SyncDoc)) {
-    let handle = store::shared(dir, Arc::new(RealFs)).expect("the store opens");
+    let handle = store::shared(dir, Arc::new(RealFs)).unwrap();
     let mut sync = handle.lock();
     let mut doc = (*sync.head().doc).clone();
     edit(&mut doc);
@@ -131,125 +125,62 @@ pub fn edit_stored_doc(dir: &Path, edit: impl FnOnce(&mut SyncDoc)) {
             ..Txn::default()
         },
     )
-    .expect("the edit lands");
+    .unwrap();
 }
 
-struct WatchedKeys {
+struct TestKeys {
     keys: FileKeyStore,
-    recorder: Recorder,
+    watch: Option<Recorder>,
 }
 
-impl KeyStore for WatchedKeys {
+impl KeyStore for TestKeys {
     fn load(&self, account: &str) -> Option<Zeroizing<Vec<u8>>> {
         self.keys.load(account)
     }
-
     fn save(&self, secret: &[u8], account: &str) -> bool {
-        self.recorder
-            .step(Op::Outside(format!("key:save:{account}")))
-            .is_ok()
-            && self.keys.save(secret, account)
+        let ok = self
+            .watch
+            .as_ref()
+            .is_none_or(|r| r.step(Op::Outside(format!("key:save:{account}"))).is_ok());
+        ok && self.keys.save(secret, account)
     }
-
     fn delete(&self, account: &str) {
-        if self
-            .recorder
-            .step(Op::Outside(format!("key:delete:{account}")))
-            .is_ok()
+        if let Some(r) = &self.watch
+            && r.step(Op::Outside(format!("key:delete:{account}"))).is_ok()
         {
             self.keys.delete(account);
         }
     }
 }
 
-fn engine_on(
-    dir: &Path,
-    store: Arc<BrowserStore>,
-    fs: Arc<dyn Durable>,
-    keys: Box<dyn KeyStore>,
-    name: &str,
-) -> Arc<SyncEngine> {
-    let engine = SyncEngine::with_fs(
-        dir,
-        true,
-        store,
-        None,
-        keys,
-        Arc::new(PlainFolders),
-        name.to_owned(),
-        DeviceDetails::default(),
-        fs,
-    );
-    engine.prepare();
-    engine
-}
-
-fn watched(dir: &Path, recorder: &Recorder) -> Box<dyn KeyStore> {
-    Box::new(WatchedKeys {
+fn watched(dir: &Path, r: &Recorder) -> Box<dyn KeyStore> {
+    Box::new(TestKeys {
         keys: FileKeyStore::new(dir),
-        recorder: recorder.clone(),
+        watch: Some(r.clone()),
     })
 }
 
-fn cycles(engine: &SyncEngine, n: usize) {
-    for _ in 0..n {
-        engine.run_cycle_now(false, false);
-    }
-}
+type Recorded = (
+    Arc<SyncEngine>,
+    Arc<BrowserStore>,
+    Arc<RecordingFs>,
+    Recorder,
+);
 
-fn create_profile(store: &BrowserStore, name: &str) -> ProfileId {
-    store
-        .dispatch(Action::CreateProfile {
-            name: name.to_owned(),
-            color: None,
-            icon: None,
-        })
-        .unwrap()
-        .profile
-        .unwrap()
-}
-
-fn pin(store: &BrowserStore, engine: &SyncEngine, profile: &ProfileId, urls: &[&str]) {
-    for url in urls {
-        let before = store.snapshot();
-        let window = store
-            .dispatch(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: Some(profile.clone()),
-                url: Some((*url).to_owned()),
-                frame: None,
-            })
-            .unwrap()
-            .window
-            .unwrap();
-        let tab = store.snapshot().windows[&window]
-            .tab_ids
-            .iter()
-            .find(|id| store.snapshot().tabs[*id].url == *url)
-            .cloned()
-            .unwrap();
-        store
-            .dispatch(Action::SetPin {
-                tab,
-                pin: Some(TabPin::Row),
-            })
-            .unwrap();
-        engine.note_pin_choices(&before, &store.snapshot());
-    }
-}
-
-fn pinned(store: &BrowserStore, profile: &ProfileId) -> BTreeSet<String> {
-    let state = store.snapshot();
-    let mut urls: BTreeSet<String> = state
-        .tabs
-        .values()
-        .filter(|t| &t.profile_id == profile && t.pin.is_some())
-        .map(|t| t.pinned_url.clone().unwrap_or_else(|| t.url.clone()))
-        .collect();
-    if let Some(parked) = state.persisted.parked_pins.get(profile) {
-        urls.extend(parked.tabs.iter().map(|t| t.snapshot.url.clone()));
-    }
-    urls
+fn open_recorded(
+    dir: &Path,
+    session: BrowserState,
+    launch: &str,
+    image: Option<&Image>,
+) -> Recorded {
+    let r = Recorder::default();
+    let fs = Arc::new(match image {
+        Some(img) => RecordingFs::from_image(dir, img, r.clone()),
+        None => RecordingFs::new(dir, r.clone()),
+    });
+    let st = store_of(session, launch);
+    let e = engine_on(dir, st.clone(), fs.clone(), watched(dir, &r), "Mac A");
+    (e, st, fs, r)
 }
 
 fn sync_id(engine: &SyncEngine, profile: &ProfileId) -> String {
@@ -257,50 +188,89 @@ fn sync_id(engine: &SyncEngine, profile: &ProfileId) -> String {
 }
 
 fn head_of(engine: &SyncEngine) -> store::Head {
-    engine
-        .inner
-        .lock()
-        .writer
-        .head()
-        .expect("the store is open")
+    engine.inner.lock().writer.head().expect("store open")
 }
 
 fn copy_tree(from: &Path, to: &Path) {
     if to.exists() {
-        std::fs::remove_dir_all(to).unwrap();
+        fs::remove_dir_all(to).unwrap();
     }
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap().flatten() {
-        let path = entry.path();
-        let target = to.join(entry.file_name());
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let (path, target) = (entry.path(), to.join(entry.file_name()));
         if path.is_dir() {
             copy_tree(&path, &target);
         } else {
-            std::fs::copy(&path, &target).unwrap();
+            fs::copy(&path, &target).unwrap();
         }
     }
 }
 
-fn same_image(image: &Image) -> Image {
-    Image {
-        files: image.files.clone(),
-        dirs: image.dirs.clone(),
-    }
+fn has_carried(engine: &SyncEngine, matches: impl Fn(&str) -> bool) -> bool {
+    let head = head_of(engine);
+    head.scopes
+        .values()
+        .flat_map(|s| s.records.values())
+        .any(|r| matches(&r.o.0))
 }
 
-struct Saved {
-    folder: tempfile::TempDir,
-    folder_copy: tempfile::TempDir,
-    a_dir: tempfile::TempDir,
-    a_copy: tempfile::TempDir,
-    a_image: Image,
-    a_session: BrowserState,
-    b_dir: tempfile::TempDir,
-    b_copy: tempfile::TempDir,
-    b_session: BrowserState,
-    work: Option<(ProfileId, String)>,
-    device: String,
-    b_pins: BTreeSet<String>,
+struct Rig {
+    folder: TempDir,
+    disk: Arc<FaultFs>,
+    m: Mac,
+}
+
+impl Rig {
+    fn new(launch: &str) -> Self {
+        let disk = Arc::new(FaultFs::default());
+        Self {
+            folder: tmp(),
+            disk: disk.clone(),
+            m: mac_with_fs(launch, disk),
+        }
+    }
+    fn started(launch: &str) -> Self {
+        let rig = Self::new(launch);
+        rig.start();
+        rig
+    }
+    fn dir(&self) -> &Path {
+        self.m.data.path()
+    }
+    fn start(&self) {
+        self.m.turn_on_dir(self.folder.path());
+    }
+    fn reopen(&self, store: Arc<BrowserStore>) -> Arc<SyncEngine> {
+        engine_fs(self.dir(), store, self.disk.clone(), "Mac A")
+    }
+    fn key(&self) -> PathBuf {
+        key_path(self.dir(), &self.m.engine)
+    }
+    fn chain_in(&self, folder: &Path) -> PathBuf {
+        let keys = self.m.engine.keys.keys().unwrap();
+        super::vault::Vault::new(folder, keys, Arc::new(PlainFolders)).chain_path()
+    }
+    fn write_choices(&self, fs: Arc<dyn Durable>, choices: &[SyncChoice], quit: bool) {
+        let keys = Arc::new(FileKeyStore::new(self.dir()));
+        write_choices_on(&self.m.store, keys, fs, self.dir(), choices, quit);
+    }
+    fn queue_active_delete_chain(&self) -> PathBuf {
+        let (device, chain) = (self.m.dev_id(), self.chain_in(self.folder.path()));
+        self.m.engine.shutdown();
+        let handle = store::shared(self.dir(), Arc::new(RealFs)).unwrap();
+        let mut sync = handle.lock();
+        let (base, setup) = (sync.head().id, sync.head().setup.clone());
+        let folder = pstr(self.folder.path());
+        let eff = Effect::DeleteChain { folder, device };
+        let txn = Txn {
+            setup,
+            effects: vec![eff],
+            ..Txn::default()
+        };
+        sync.commit(base, txn).unwrap();
+        sync.close();
+        chain
+    }
 }
 
 struct Live {
@@ -313,209 +283,134 @@ struct Live {
 }
 
 impl Live {
+    fn open(dirs: &[TempDir; 3], s: [BrowserState; 2], tag: &str, img: Option<&Image>) -> Self {
+        let [s0, s1] = s;
+        let (a, a_store, a_fs, recorder) =
+            open_recorded(dirs[1].path(), s0, &format!("{tag}-a"), img);
+        let b_store = store_of(s1, &format!("{tag}-b"));
+        let b = open_engine(dirs[2].path(), b_store.clone(), "Mac B");
+        Self {
+            a,
+            a_store,
+            a_fs,
+            recorder,
+            b,
+            b_store,
+        }
+    }
     fn finish(self) {
         self.a.shutdown();
         self.b.shutdown();
     }
 }
 
-struct Building {
-    folder: tempfile::TempDir,
-    path: String,
-    a_dir: tempfile::TempDir,
-    a_fs: Arc<RecordingFs>,
-    recorder: Recorder,
-    a_store: Arc<BrowserStore>,
-    a: Arc<SyncEngine>,
-    b_dir: tempfile::TempDir,
-    b_store: Arc<BrowserStore>,
-    b: Arc<SyncEngine>,
+struct Saved {
+    dirs: [TempDir; 3],
+    copies: [TempDir; 3],
+    a_image: Image,
+    sessions: [BrowserState; 2],
+    work: Option<(ProfileId, String)>,
+    device: String,
+    b_pins: BTreeSet<String>,
 }
 
-fn building(work: bool) -> (Building, Option<ProfileId>) {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a_dir = tempfile::tempdir().unwrap();
-    let recorder = Recorder::default();
-    let a_fs = Arc::new(RecordingFs::new(a_dir.path(), recorder.clone()));
-    let a_store = store_of(fresh_state(), "crash-a");
-    let made = work.then(|| create_profile(&a_store, "Work"));
-    let a = engine_on(
-        a_dir.path(),
-        a_store.clone(),
-        a_fs.clone(),
-        watched(a_dir.path(), &recorder),
-        "Mac A",
-    );
-    if let Some(work) = &made {
-        pin(
-            &a_store,
-            &a,
-            work,
+fn building(work: bool) -> ([TempDir; 3], Live, Option<ProfileId>) {
+    let dirs = [tmp(), tmp(), tmp()];
+    let path = pstr(dirs[0].path());
+    let live = Live::open(&dirs, [fresh_state(), fresh_state()], "crash", None);
+    let (a, st) = (&live.a, &live.a_store);
+    let made = work.then(|| create_profile(st, "Work"));
+    if let Some(w) = &made {
+        pin_urls(
+            st,
+            a,
+            w,
             &["https://work-one.example/", "https://work-two.example/"],
         );
     }
-    pin(
-        &a_store,
-        &a,
-        &default_profile(),
-        &["https://a-one.example/"],
-    );
+    pin_urls(st, a, &default_profile(), &["https://a-one.example/"]);
     a.turn_on(&path).unwrap();
-    cycles(&a, 2);
-    let b_dir = tempfile::tempdir().unwrap();
-    let b_store = store_of(fresh_state(), "crash-b");
-    let b = engine_on(
-        b_dir.path(),
-        b_store.clone(),
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(b_dir.path())),
-        "Mac B",
-    );
-    b.enter_phrase(&path, &a.recovery_words().unwrap().join(" "))
-        .unwrap();
-    cycles(&b, 2);
-    cycles(&a, 1);
-    cycles(&b, 1);
-    (
-        Building {
-            folder,
-            path,
-            a_dir,
-            a_fs,
-            recorder,
-            a_store,
-            a,
-            b_dir,
-            b_store,
-            b,
-        },
-        made,
-    )
+    cycles(a, 2);
+    let words = a.recovery_words().unwrap().join(" ");
+    live.b.enter_phrase(&path, &words).unwrap();
+    cycles(&live.b, 2);
+    cycles(a, 1);
+    cycles(&live.b, 1);
+    (dirs, live, made)
 }
 
-impl Building {
-    fn save(self, work: Option<(ProfileId, String)>) -> Saved {
-        let device = self.a.doc.lock().device_id.clone().unwrap_or_default();
-        let b_pins = pinned(&self.b_store, &default_profile());
-        self.a.shutdown();
-        self.b.shutdown();
-        let folder_copy = tempfile::tempdir().unwrap();
-        copy_tree(self.folder.path(), folder_copy.path());
-        let a_copy = tempfile::tempdir().unwrap();
-        copy_tree(self.a_dir.path(), a_copy.path());
-        let b_copy = tempfile::tempdir().unwrap();
-        copy_tree(self.b_dir.path(), b_copy.path());
-        let _ = &self.path;
-        let _ = &self.recorder;
-        Saved {
-            a_image: self.a_fs.image(Variant::Durable),
-            a_session: (*self.a_store.snapshot()).clone(),
-            b_session: (*self.b_store.snapshot()).clone(),
-            folder: self.folder,
-            folder_copy,
-            a_dir: self.a_dir,
-            a_copy,
-            b_dir: self.b_dir,
-            b_copy,
+impl Saved {
+    fn capture(dirs: [TempDir; 3], live: Live, work: Option<(ProfileId, String)>) -> Self {
+        let device = live.a.doc.lock().device_id.clone().unwrap_or_default();
+        let b_pins = pinned_set(&live.b_store, &default_profile());
+        let sessions = [
+            (*live.a_store.snapshot()).clone(),
+            (*live.b_store.snapshot()).clone(),
+        ];
+        let a_fs = live.a_fs.clone();
+        live.finish();
+        let copies = std::array::from_fn(|i| {
+            let dst = tmp();
+            copy_tree(dirs[i].path(), dst.path());
+            dst
+        });
+        let a_image = a_fs.image(Variant::Durable);
+        Self {
+            dirs,
+            copies,
+            a_image,
+            sessions,
             work,
             device,
             b_pins,
         }
     }
-}
 
-impl Saved {
     fn start(&self, crash_at: Option<usize>, fail_at: Option<usize>) -> Live {
-        copy_tree(self.folder_copy.path(), self.folder.path());
-        copy_tree(self.a_copy.path(), self.a_dir.path());
-        copy_tree(self.b_copy.path(), self.b_dir.path());
-        let recorder = Recorder::default();
-        let a_fs = Arc::new(RecordingFs::from_image(
-            self.a_dir.path(),
-            &same_image(&self.a_image),
-            recorder.clone(),
-        ));
-        let a_store = store_of(self.a_session.clone(), "crash-a-run");
-        let a = engine_on(
-            self.a_dir.path(),
-            a_store.clone(),
-            a_fs.clone(),
-            watched(self.a_dir.path(), &recorder),
-            "Mac A",
-        );
+        for i in 0..3 {
+            copy_tree(self.copies[i].path(), self.dirs[i].path());
+        }
+        let img = Image {
+            files: self.a_image.files.clone(),
+            dirs: self.a_image.dirs.clone(),
+        };
+        let live = Live::open(&self.dirs, self.sessions.clone(), "run", Some(&img));
         if let Some(k) = crash_at {
-            recorder.crash_at(recorder.boundaries() + k);
+            live.recorder.crash_at(live.recorder.boundaries() + k);
         }
         if let Some(k) = fail_at {
-            recorder.fail_at(recorder.boundaries() + k);
+            live.recorder.fail_at(live.recorder.boundaries() + k);
         }
-        let b_store = store_of(self.b_session.clone(), "crash-b-run");
-        let b = engine_on(
-            self.b_dir.path(),
-            b_store.clone(),
-            Arc::new(RealFs),
-            Box::new(FileKeyStore::new(self.b_dir.path())),
-            "Mac B",
-        );
-        Live {
-            a,
-            a_store,
-            a_fs,
-            recorder,
-            b,
-            b_store,
-        }
+        live
     }
-
-    fn relaunch(&self, live: &Live, variant: Variant, session: BrowserState) -> Relaunched {
-        live.a.shutdown();
-        let image = live.a_fs.image(variant);
-        let recorder = Recorder::default();
-        let fs = Arc::new(RecordingFs::from_image(
-            self.a_dir.path(),
-            &image,
-            recorder.clone(),
-        ));
-        let store = store_of(session, "crash-a-again");
-        let a = engine_on(
-            self.a_dir.path(),
-            store.clone(),
-            fs,
-            watched(self.a_dir.path(), &recorder),
-            "Mac A",
-        );
-        Relaunched { a, store }
-    }
-
-    fn key_kept(&self) -> bool {
-        self.a_dir
-            .path()
-            .join(format!("sync-key-{}", self.device))
-            .exists()
-    }
-}
-
-struct Relaunched {
-    a: Arc<SyncEngine>,
-    store: Arc<BrowserStore>,
 }
 
 type Step<'a> = &'a dyn Fn(&Live);
-type Check<'a> = &'a dyn Fn(&str, &Saved, &Live, &Relaunched);
+type Check<'a> = &'a dyn Fn(&str, &Saved, &Live, &SyncEngine, &BrowserStore);
 
-fn every_crash(saved: &Saved, step: Step, sessions: &[&str], check: Check) -> usize {
+fn probe_points(saved: &Saved, step: Step, check: impl FnOnce(&Live, &str)) -> usize {
     let probe = saved.start(None, None);
     let before = probe.recorder.boundaries();
+    let old = probe.a_store.snapshot().sync_mark().to_owned();
     step(&probe);
     let points = probe.recorder.boundaries() - before;
+    check(&probe, &old);
     probe.finish();
-    let mut runs = 0;
+    points
+}
+
+fn check_inv(e: &SyncEngine, at: &str) {
+    if let Some(head) = e.inner.lock().writer.head() {
+        invariants::after_commit(&head).unwrap_or_else(|b| panic!("{at}: {b:?}"));
+    }
+}
+
+fn every_crash(saved: &Saved, step: Step, sessions: &[&str], check: Check) -> usize {
+    let (points, mut runs) = (probe_points(saved, step, |_, _| {}), 0);
     for k in 0..points {
         let first = saved.start(Some(k), None);
         step(&first);
-        let dead = first.recorder.is_dead();
-        let variants = first.a_fs.variants();
+        let (dead, variants) = (first.recorder.is_dead(), first.a_fs.variants());
         first.finish();
         if !dead {
             continue;
@@ -524,22 +419,22 @@ fn every_crash(saved: &Saved, step: Step, sessions: &[&str], check: Check) -> us
             for which in sessions {
                 let live = saved.start(Some(k), None);
                 step(&live);
-                let session = match *which {
-                    "before" => saved.a_session.clone(),
-                    _ => (*live.a_store.snapshot()).clone(),
+                let sess = if *which == "before" {
+                    saved.sessions[0].clone()
+                } else {
+                    (*live.a_store.snapshot()).clone()
                 };
-                let again = saved.relaunch(&live, variant, session);
-                let at = format!("crash at step op {k} of {points}, {variant:?}, session {which}");
-                if let Some(head) = again.a.inner.lock().writer.head() {
-                    invariants::after_commit(&head).unwrap_or_else(|b| panic!("{at}: {b:?}"));
-                }
-                cycles(&again.a, 1);
+                live.a.shutdown();
+                let img = live.a_fs.image(variant);
+                let (again, store, _, _) =
+                    open_recorded(saved.dirs[1].path(), sess, "crash-a-again", Some(&img));
+                let at = format!("crash op {k}/{points}, {variant:?}, {which}");
+                check_inv(&again, &at);
+                cycles(&again, 1);
                 cycles(&live.b, 1);
-                check(&at, saved, &live, &again);
-                if let Some(head) = again.a.inner.lock().writer.head() {
-                    invariants::after_commit(&head).unwrap_or_else(|b| panic!("{at}: {b:?}"));
-                }
-                again.a.shutdown();
+                check(&at, saved, &live, &again, &store);
+                check_inv(&again, &at);
+                again.shutdown();
                 live.finish();
                 runs += 1;
             }
@@ -549,1216 +444,533 @@ fn every_crash(saved: &Saved, step: Step, sessions: &[&str], check: Check) -> us
 }
 
 fn every_failure(saved: &Saved, step: Step, check: Check) -> usize {
-    let probe = saved.start(None, None);
-    let before = probe.recorder.boundaries();
-    step(&probe);
-    let points = probe.recorder.boundaries() - before;
-    probe.finish();
+    let points = probe_points(saved, step, |_, _| {});
     for k in 0..points {
         let live = saved.start(None, Some(k));
         step(&live);
         cycles(&live.a, 1);
         live.a.save();
-        let at = format!("failed write at step op {k} of {points}");
+        let at = format!("failed write op {k}/{points}");
         {
             let inner = live.a.inner.lock();
             let head = inner.writer.head().unwrap();
             invariants::after_commit(&head).unwrap_or_else(|b| panic!("{at}: {b:?}"));
-            for (name, working) in inner.scopes.iter() {
-                let durable = head
+            for (name, w) in &inner.scopes {
+                let d = head
                     .scopes
                     .get(name)
-                    .unwrap_or_else(|| panic!("{at}: {name} never reached the disk"));
-                assert_eq!(
-                    durable.records, working.records,
-                    "{at}: {name} records in memory and on disk differ"
-                );
-                assert_eq!(
-                    durable.base, working.base,
-                    "{at}: {name} base in memory and on disk differs"
-                );
+                    .unwrap_or_else(|| panic!("{at}: {name}"));
+                assert_eq!((&d.records, &d.base), (&w.records, &w.base), "{at}: {name}");
             }
         }
-        let again = Relaunched {
-            a: live.a.clone(),
-            store: live.a_store.clone(),
-        };
-        check(&at, saved, &live, &again);
+        check(&at, saved, &live, &live.a, &live.a_store);
         live.finish();
     }
     points
 }
 
-fn pins_survive(at: &str, saved: &Saved, live: &Live, again: &Relaunched) {
-    let b_now = pinned(&live.b_store, &default_profile());
-    assert!(
-        saved.b_pins.is_subset(&b_now),
-        "{at}: Mac B lost pins {:?}",
-        saved.b_pins.difference(&b_now).collect::<Vec<_>>()
-    );
-    let a_now = pinned(&again.store, &default_profile());
-    assert!(
-        saved.b_pins.is_subset(&a_now),
-        "{at}: Mac A never got Mac B's pins {:?}",
-        saved.b_pins.difference(&a_now).collect::<Vec<_>>()
-    );
-}
-
-fn b_pins_new() -> Saved {
-    let (built, _) = building(false);
-    pin(
-        &built.b_store,
-        &built.b,
-        &default_profile(),
-        &["https://b-one.example/", "https://b-two.example/"],
-    );
-    cycles(&built.b, 2);
-    built.save(None)
-}
-
-#[test]
-#[cfg(unix)]
-fn a_crash_anywhere_in_a_cycle_that_applies_pins_publishes_no_deletion_after_relaunch() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let saved = b_pins_new();
-    let step = |live: &Live| cycles(&live.a, 1);
-    let runs = every_crash(&saved, &step, &["before", "after"], &pins_survive);
-    assert!(runs > 0, "the cycle wrote nothing to crash in");
-}
-
-#[test]
-#[cfg(unix)]
-fn a_failed_write_anywhere_in_a_cycle_keeps_every_key_owed_until_it_lands() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let saved = b_pins_new();
-    let step = |live: &Live| cycles(&live.a, 1);
-    let points = every_failure(&saved, &step, &pins_survive);
-    assert!(points > 0);
-}
-
-fn dormant_work() -> Saved {
-    let (built, work) = building(true);
-    let work = work.unwrap();
-    let work_sync = sync_id(&built.a, &work);
-    let session = without(&built.a_store.snapshot(), &work);
-    built.a.shutdown();
-    let a_store = store_of(session, "crash-a-dormant");
-    let a = engine_on(
-        built.a_dir.path(),
-        a_store.clone(),
-        built.a_fs.clone(),
-        watched(built.a_dir.path(), &built.recorder),
-        "Mac A",
-    );
-    {
-        let mut inner = a.inner.lock();
-        let stale = inner.scopes.entry(profile_scope(&work_sync)).or_default();
-        stale.records.insert(
-            format!("{PIN_TAB}ghost"),
-            ardia_state::sync_engine::scope::SyncRecord {
-                h: "0000000000001-0000-ghost".into(),
-                v: serde_json::json!({"u": "https://ghost.example/"}),
-                o: ("ghost".into(), 1),
-            },
-        );
-        stale.base.insert(
-            format!("{PIN_TAB}ghost"),
-            "{\"u\":\"https://ghost.example/\"}".into(),
-        );
-    }
-    a.save();
-    let built = Building {
-        a,
-        a_store,
-        ..built
-    };
-    built.save(Some((work, work_sync)))
-}
-
-fn readd_kept_no_old_base(at: &str, saved: &Saved, _live: &Live, again: &Relaunched) {
-    let (work, work_sync) = saved.work.clone().unwrap();
-    let ghost = format!("{PIN_TAB}ghost");
-    let head = head_of(&again.a);
-    let scope = head.scopes.get(&profile_scope(&work_sync));
-    if again.store.snapshot().profiles.contains_key(&work) {
-        let scope = scope.unwrap_or_else(|| panic!("{at}: Work exists but has no scope"));
-        assert!(
-            !scope.records.contains_key(&ghost) && !scope.base.contains_key(&ghost),
-            "{at}: Work came back on its old scope"
-        );
-        let tombstones = scope
-            .records
-            .iter()
-            .filter(|(k, r)| k.starts_with(PIN_TAB) && r.v.is_null())
-            .count();
-        assert_eq!(tombstones, 0, "{at}: Work published pin deletions");
-    }
-    let links = head
-        .doc
-        .profiles
-        .values()
-        .filter(|link| link.sync_id == work_sync)
-        .count();
-    assert!(links <= 1, "{at}: {links} links point at Work's scope");
-}
-
-#[test]
-#[cfg(unix)]
-fn a_crash_anywhere_in_adding_a_profile_back_never_pairs_it_with_its_old_scope() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let saved = dormant_work();
-    let work_sync = saved.work.clone().unwrap().1;
-    let step = move |live: &Live| {
-        live.a.add_remote_profile(&work_sync);
-        cycles(&live.a, 1);
-    };
-    let runs = every_crash(&saved, &step, &["after"], &readd_kept_no_old_base);
-    assert!(runs > 0);
-}
-
-#[test]
-#[cfg(unix)]
-fn a_failed_write_anywhere_in_adding_a_profile_back_creates_no_profile_on_the_old_scope() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let saved = dormant_work();
-    let work_sync = saved.work.clone().unwrap().1;
-    let step = move |live: &Live| {
-        live.a.add_remote_profile(&work_sync);
-    };
-    let points = every_failure(&saved, &step, &readd_kept_no_old_base);
-    assert!(points > 0);
-}
-
-fn stop_kept_key_with_setup(at: &str, saved: &Saved, _live: &Live, again: &Relaunched) {
-    let head = head_of(&again.a);
-    if head.enabled() {
-        assert!(
-            saved.key_kept(),
-            "{at}: sync is still on but its key is gone"
-        );
-        assert_ne!(
-            again.a.status().state,
-            ardia_ui::sync_api::SyncState::Locked,
-            "{at}: sync came back locked"
-        );
-    } else {
-        assert!(
-            !saved.key_kept(),
-            "{at}: sync is off but the key is still kept"
-        );
-        assert!(head.scopes.is_empty(), "{at}: a stopped head kept scopes");
-    }
-}
-
-#[test]
-#[cfg(unix)]
-fn a_crash_anywhere_in_stop_keeps_the_key_exactly_while_sync_is_on() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let (built, _) = building(false);
-    let saved = built.save(None);
-    let step = |live: &Live| live.a.stop(false);
-    let runs = every_crash(&saved, &step, &["after"], &stop_kept_key_with_setup);
-    assert!(runs > 0);
-}
-
-#[test]
-#[cfg(unix)]
-fn a_failed_write_anywhere_in_stop_keeps_the_key_exactly_while_sync_is_on() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let (built, _) = building(false);
-    let saved = built.save(None);
-    let step = |live: &Live| live.a.stop(false);
-    let check = |at: &str, saved: &Saved, _live: &Live, again: &Relaunched| {
-        let head = head_of(&again.a);
-        if head.enabled() {
-            assert!(
-                saved.key_kept(),
-                "{at}: sync is still on but its key is gone"
-            );
-        } else {
-            assert!(head.scopes.is_empty(), "{at}: a stopped head kept scopes");
-        }
-    };
-    assert!(every_failure(&saved, &step, &check) > 0);
-}
-
-fn shared_work() -> (Building, ProfileId, String) {
-    let (built, work) = building(true);
-    let work = work.unwrap();
-    let work_sync = sync_id(&built.a, &work);
-    let on_b = built
-        .b
-        .add_remote_profile(&work_sync)
-        .expect("Mac B adds Work");
-    built
-        .b_store
-        .dispatch(Action::OpenWindow {
-            kind: ardia_state::windows::WindowKind::Main,
-            profile: Some(on_b.clone()),
-            url: None,
-            frame: None,
-        })
-        .unwrap();
-    cycles(&built.b, 2);
-    assert_eq!(
-        pinned(&built.b_store, &on_b).len(),
-        2,
-        "Work's pins reached Mac B"
-    );
-    (built, on_b, work_sync)
-}
-
-#[test]
-#[cfg(unix)]
-fn a_profile_deleted_after_the_cycle_took_its_snapshot_publishes_no_pin_deletions() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let (built, work_on_b, _) = shared_work();
-    let work = built
-        .a_store
-        .snapshot()
-        .profiles
-        .keys()
-        .find(|id| id.as_str() != "default")
-        .cloned()
-        .unwrap();
-    let store = built.a_store.clone();
-    let doomed = work.clone();
-    built.a.hooks.lock().snapshot_taken = Some(Box::new(move || {
-        let _ = store.dispatch(Action::DeleteProfile {
-            profile: doomed.clone(),
-        });
-    }));
-    cycles(&built.a, 1);
-    built.a.hooks.lock().snapshot_taken = None;
-    cycles(&built.a, 1);
-    cycles(&built.b, 2);
-    assert!(!built.a_store.snapshot().profiles.contains_key(&work));
-    assert_eq!(
-        pinned(&built.b_store, &work_on_b).len(),
-        2,
-        "deleting Work on Mac A mid-cycle never deletes its pins on Mac B"
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn a_profile_deleted_while_its_pins_apply_publishes_no_pin_deletions() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let (built, work_on_b, _) = shared_work();
-    let work = built
-        .a_store
-        .snapshot()
-        .profiles
-        .keys()
-        .find(|id| id.as_str() != "default")
-        .cloned()
-        .unwrap();
-    pin(
-        &built.b_store,
-        &built.b,
-        &work_on_b,
-        &["https://work-three.example/"],
-    );
-    cycles(&built.b, 2);
-    let doomed = work.clone();
-    let store = built.a_store.clone();
-    let once = AtomicBool::new(false);
-    built.a.inner.lock().writer.wrote_ahead = Some(Box::new(move || {
-        if !once.swap(true, Ordering::SeqCst) {
-            let _ = store.dispatch(Action::DeleteProfile {
-                profile: doomed.clone(),
-            });
-        }
-    }));
-    cycles(&built.a, 1);
-    built.a.inner.lock().writer.wrote_ahead = None;
-    cycles(&built.a, 1);
-    cycles(&built.b, 2);
-    assert!(!built.a_store.snapshot().profiles.contains_key(&work));
-    assert_eq!(
-        pinned(&built.b_store, &work_on_b).len(),
-        3,
-        "Work deleted on Mac A while its pins applied deletes none of them on Mac B"
-    );
-}
-
-#[test]
-fn a_deletion_is_acknowledged_only_once_a_saved_step_drops_its_link() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let dir = tempfile::tempdir().unwrap();
-    let disk = Arc::new(FaultFs::default());
-    let store = store_of(fresh_state(), "acks");
-    let work = create_profile(&store, "Work");
-    let a = engine_on(
-        dir.path(),
-        store.clone(),
-        disk.clone(),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    a.turn_on(&path).unwrap();
-    cycles(&a, 2);
-    store
-        .dispatch(Action::DeleteProfile {
-            profile: work.clone(),
-        })
-        .unwrap();
-    assert!(
-        store
-            .snapshot()
-            .sync_retired()
-            .contains(&work.as_str().to_owned())
-    );
-    disk.fail(true);
-    cycles(&a, 3);
-    assert!(
-        store
-            .snapshot()
-            .sync_retired()
-            .contains(&work.as_str().to_owned()),
-        "the deletion stays listed while no saved step has dropped the link"
-    );
-    disk.fail(false);
-    cycles(&a, 3);
-    assert!(
-        !store
-            .snapshot()
-            .sync_retired()
-            .contains(&work.as_str().to_owned()),
-        "a saved step without the link acknowledges it"
-    );
-    assert!(
-        !stored_doc(dir.path())["profiles"]
-            .as_object()
-            .is_some_and(|links| links.contains_key(work.as_str()))
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn a_session_mark_moves_only_after_the_step_that_holds_it_is_saved() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let saved = b_pins_new();
-    let probe = saved.start(None, None);
-    let before = probe.recorder.boundaries();
-    let old = probe.a_store.snapshot().sync_mark().to_owned();
-    cycles(&probe.a, 1);
-    let points = probe.recorder.boundaries() - before;
-    let moved = probe.a_store.snapshot().sync_mark() != old;
-    probe.finish();
-    assert!(moved, "applying Mac B's pins moves the session mark");
+fn for_each_crash_doc(
+    saved: &Saved,
+    step: Step,
+    probe_check: impl FnOnce(&Live, &str),
+    crash_check: impl Fn(usize, usize, &Live, &str, Option<SyncDoc>),
+) {
+    let points = probe_points(saved, step, probe_check);
+    let dir = saved.dirs[1].path();
     for k in 0..points {
         let live = saved.start(Some(k), None);
         let old = live.a_store.snapshot().sync_mark().to_owned();
-        cycles(&live.a, 1);
-        let image = live.a_fs.image(Variant::Durable);
-        let disk = RecordingFs::from_image(saved.a_dir.path(), &image, Recorder::default());
-        let held = store::read_head_doc(&disk, saved.a_dir.path())
-            .ok()
-            .flatten()
-            .and_then(|doc| doc.extra.get("sessionMark").cloned())
-            .and_then(|mark| mark.as_str().map(str::to_owned));
-        let now = live.a_store.snapshot().sync_mark().to_owned();
-        assert!(
-            now == old || Some(&now) == held.as_ref(),
-            "crash at op {k} of {points}: the session took mark {now} that nothing on disk holds"
-        );
+        step(&live);
+        let img = live.a_fs.image(Variant::Durable);
+        let disk = RecordingFs::from_image(dir, &img, Recorder::default());
+        let doc = store::read_head_doc(&disk, dir).ok().flatten();
+        crash_check(k, points, &live, &old, doc);
         live.finish();
     }
 }
 
 #[test]
-fn a_new_setup_never_starts_from_the_previous_setups_records() {
+#[cfg(unix)]
+fn cycle_pin_apply_and_session_mark_survive_every_crash_and_write_failure() {
     let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let store = store_of(fresh_state(), "setup-a");
-    let a = engine_on(
-        dir.path(),
-        store.clone(),
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
+    let (dirs, live, _) = building(false);
+    let b_urls = ["https://b-one.example/", "https://b-two.example/"];
+    pin_urls(&live.b_store, &live.b, &default_profile(), &b_urls);
+    cycles(&live.b, 2);
+    let saved = Saved::capture(dirs, live, None);
+    let step = |live: &Live| cycles(&live.a, 1);
+    let pins_survive =
+        |at: &str, saved: &Saved, live: &Live, _: &SyncEngine, store: &BrowserStore| {
+            for (who, s) in [("Mac B", live.b_store.as_ref()), ("Mac A", store)] {
+                assert!(
+                    saved.b_pins.is_subset(&pinned_set(s, &default_profile())),
+                    "{at}: {who}"
+                );
+            }
+        };
+    assert!(every_crash(&saved, &step, &["before", "after"], &pins_survive) > 0);
+    assert!(every_failure(&saved, &step, &pins_survive) > 0);
+    for_each_crash_doc(
+        &saved,
+        &step,
+        |probe, old| assert_ne!(probe.a_store.snapshot().sync_mark(), old),
+        |k, points, live, old, doc| {
+            let held = doc.and_then(|d| d.extra.get("sessionMark")?.as_str().map(str::to_owned));
+            let now = live.a_store.snapshot().sync_mark().to_owned();
+            assert!(
+                now == old || Some(&now) == held.as_ref(),
+                "op {k}/{points}: {now}"
+            );
+        },
     );
-    pin(&store, &a, &default_profile(), &["https://old.example/"]);
-    a.turn_on(&first.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let old_device = a.doc.lock().device_id.clone().unwrap();
-    a.stop(false);
-    a.turn_on(&second.path().to_string_lossy()).unwrap();
-    let fresh = head_of(&a);
-    assert!(fresh.scopes.is_empty(), "a new setup starts with no scopes");
-    drop(fresh);
-    cycles(&a, 2);
-    let head = head_of(&a);
-    let carried: Vec<String> = head
-        .scopes
-        .values()
-        .flat_map(|scope| scope.records.iter())
-        .filter(|(_, r)| r.o.0 == old_device)
-        .map(|(k, _)| k.clone())
-        .collect();
-    assert!(
-        carried.is_empty(),
-        "records from the old setup: {carried:?}"
-    );
-    assert!(head.scopes.contains_key(APP_SCOPE));
 }
 
 #[test]
-fn a_phrase_for_a_vanished_sync_folder_is_unavailable_not_empty() {
+#[cfg(unix)]
+fn readding_dormant_profile_survives_every_crash_and_write_failure() {
     let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a_dir = tempfile::tempdir().unwrap();
+    let (dirs, mut live, work) = building(true);
+    let work = work.unwrap();
+    let work_sync = sync_id(&live.a, &work);
+    let session = without(&live.a_store.snapshot(), &work);
+    live.a.shutdown();
+    let a_store = store_of(session, "crash-a-dormant");
+    let keys = watched(dirs[1].path(), &live.recorder);
     let a = engine_on(
-        a_dir.path(),
-        store_of(fresh_state(), "vanished-a"),
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(a_dir.path())),
+        dirs[1].path(),
+        a_store.clone(),
+        live.a_fs.clone(),
+        keys,
         "Mac A",
     );
-    a.turn_on(&path).unwrap();
-    let words = a.recovery_words().unwrap().join(" ");
-    let b_dir = tempfile::tempdir().unwrap();
-    let b = engine_on(
-        b_dir.path(),
-        store_of(fresh_state(), "vanished-b"),
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(b_dir.path())),
-        "Mac B",
-    );
-    let gone = folder
-        .path()
-        .join("unplugged-drive")
-        .to_string_lossy()
-        .into_owned();
-    assert!(matches!(
-        b.enter_phrase(&gone, &words),
-        Err(ardia_ui::sync_api::PhraseProblem::Unavailable)
-    ));
-    let empty = tempfile::tempdir().unwrap();
-    assert!(matches!(
-        b.enter_phrase(&empty.path().to_string_lossy(), &words),
-        Err(ardia_ui::sync_api::PhraseProblem::NoData)
-    ));
-    assert!(!b.enabled());
+    insert_ghost_pin(&a, &profile_scope(&work_sync), true);
+    a.save();
+    live.a = a;
+    live.a_store = a_store;
+    let saved = Saved::capture(dirs, live, Some((work, work_sync.clone())));
+
+    let check = |at: &str, saved: &Saved, _: &Live, again: &SyncEngine, store: &BrowserStore| {
+        let (work, ws) = saved.work.as_ref().unwrap();
+        let (ghost, head) = (format!("{PIN_TAB}ghost"), head_of(again));
+        if store.snapshot().profiles.contains_key(work) {
+            let sc = head.scopes.get(&profile_scope(ws)).expect(at);
+            assert!(
+                !sc.records.contains_key(&ghost) && !sc.base.contains_key(&ghost),
+                "{at}"
+            );
+            let tombs = sc
+                .records
+                .iter()
+                .filter(|(k, r)| k.starts_with(PIN_TAB) && r.v.is_null());
+            assert_eq!(tombs.count(), 0, "{at}");
+        }
+        assert!(
+            head.doc
+                .profiles
+                .values()
+                .filter(|l| l.sync_id == *ws)
+                .count()
+                <= 1,
+            "{at}"
+        );
+    };
+    let ws1 = work_sync.clone();
+    let crash_step = move |live: &Live| {
+        live.a.add_remote_profile(&ws1);
+        cycles(&live.a, 1);
+    };
+    let fail_step = move |live: &Live| {
+        live.a.add_remote_profile(&work_sync);
+    };
+    assert!(every_crash(&saved, &crash_step, &["after"], &check) > 0);
+    assert!(every_failure(&saved, &fail_step, &check) > 0);
 }
 
 #[test]
-fn a_join_that_cant_save_its_setup_keeps_the_previous_state_and_forgets_the_key() {
+#[cfg(unix)]
+fn stopping_sync_and_profile_deletion_survive_every_crash_and_write_failure() {
     let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a_dir = tempfile::tempdir().unwrap();
-    let a_store = store_of(fresh_state(), "join-a");
-    let a = engine_on(
-        a_dir.path(),
-        a_store,
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(a_dir.path())),
-        "Mac A",
+    let (dirs, live, _) = building(false);
+    let saved = Saved::capture(dirs, live, None);
+    let stop_step = |live: &Live| live.a.stop(false);
+    let check_stop = |strict: bool| {
+        move |at: &str, saved: &Saved, _: &Live, again: &SyncEngine, _: &BrowserStore| {
+            let head = head_of(again);
+            let key = saved.dirs[1]
+                .path()
+                .join(format!("sync-key-{}", saved.device))
+                .exists();
+            if head.enabled() {
+                let unlocked = !strict || again.status().state != SyncState::Locked;
+                assert!(key && unlocked, "{at}");
+            } else {
+                let cleared = !strict || !key;
+                assert!(cleared && head.scopes.is_empty(), "{at}");
+            }
+        }
+    };
+    assert!(every_crash(&saved, &stop_step, &["after"], &check_stop(true)) > 0);
+    assert!(every_failure(&saved, &stop_step, &check_stop(false)) > 0);
+
+    let (dirs, live, work) = building(true);
+    let work = work.unwrap();
+    let saved = Saved::capture(dirs, live, None);
+    let doomed = work.clone();
+    let del_step = move |live: &Live| {
+        del_profile(&live.a_store, &doomed);
+        cycles(&live.a, 2);
+    };
+    for_each_crash_doc(
+        &saved,
+        &del_step,
+        |probe, _| assert!(!retired_has(&probe.a_store, &work)),
+        |k, points, live, _, doc| {
+            let linked = doc.is_some_and(|d| d.profiles.contains_key(work.as_str()));
+            assert!(
+                retired_has(&live.a_store, &work) || !linked,
+                "op {k}/{points}"
+            );
+        },
     );
-    a.turn_on(&path).unwrap();
-    cycles(&a, 2);
-    let dir = tempfile::tempdir().unwrap();
-    let disk = Arc::new(FaultFs::default());
-    let b = engine_on(
-        dir.path(),
-        store_of(fresh_state(), "join-b"),
-        disk.clone(),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac B",
+}
+
+#[test]
+#[cfg(unix)]
+fn deleting_a_profile_mid_cycle_publishes_no_pin_deletions() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    for during_apply in [false, true] {
+        let (_dirs, live, work) = building(true);
+        let work = work.unwrap();
+        let (a, b, a_st, b_st) = (&live.a, &live.b, &live.a_store, &live.b_store);
+        let on_b = b.add_remote_profile(&sync_id(a, &work)).unwrap();
+        open_win(b_st, &on_b, None);
+        cycles(b, 2);
+        assert_eq!(pinned_set(b_st, &on_b).len(), 2);
+        if during_apply {
+            pin_urls(b_st, b, &on_b, &["https://work-three.example/"]);
+            cycles(b, 2);
+        }
+        let (store, doomed, once) = (a_st.clone(), work.clone(), AtomicBool::new(false));
+        let delete = Box::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                del_profile(&store, &doomed);
+            }
+        });
+        if during_apply {
+            a.inner.lock().writer.wrote_ahead = Some(delete);
+        } else {
+            a.hooks.lock().snapshot_taken = Some(delete);
+        }
+        cycles(a, 1);
+        a.inner.lock().writer.wrote_ahead = None;
+        a.hooks.lock().snapshot_taken = None;
+        cycles(a, 1);
+        cycles(b, 2);
+        assert!(!a_st.snapshot().profiles.contains_key(&work));
+        assert_eq!(
+            pinned_set(b_st, &on_b).len(),
+            if during_apply { 3 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn setup_isolation_marks_and_outlived_cycle_leave_no_old_records() {
+    let rig = Rig::new("first-mark");
+    rig.m.engine.turn_on(&pstr(rig.folder.path())).unwrap();
+    let sm = stored_doc(rig.dir())["sessionMark"]
+        .as_str()
+        .map(str::to_owned);
+    assert_eq!(sm.as_deref(), Some(rig.m.store.snapshot().sync_mark()));
+
+    let (rig, second) = (Rig::new("setup-a"), tmp());
+    let (e, st) = (&rig.m.engine, &rig.m.store);
+    pin_urls(st, e, &default_profile(), &["https://old.example/"]);
+    rig.start();
+    let old_dev = rig.m.dev_id();
+    e.stop(false);
+    e.turn_on(&pstr(second.path())).unwrap();
+    assert!(head_of(e).scopes.is_empty());
+    rig.m.cycles(2);
+    assert!(!has_carried(e, |o| o == old_dev) && head_of(e).scopes.contains_key(APP_SCOPE));
+
+    let (rig, second) = (Rig::started("outlived"), tmp());
+    let (e, weak, p2) = (
+        &rig.m.engine,
+        Arc::downgrade(&rig.m.engine),
+        pstr(second.path()),
     );
-    let before = head_of(&b).id;
+    e.hooks.lock().vault_taken = Some(Box::new(move || {
+        let Some(eng) = weak.upgrade() else { return };
+        let path = p2.clone();
+        let h = thread::spawn(move || eng.turn_on(&path).unwrap());
+        h.join().unwrap();
+    }));
+    rig.m.cycles(1);
+    e.hooks.lock().vault_taken = None;
+    let new_dev = rig.m.dev_id();
+    assert!(!has_carried(e, |o| o != new_dev));
+}
+
+#[test]
+fn join_errors_for_vanished_folder_and_failed_save() {
+    use PhraseProblem::*;
+    let rig = Rig::started("join-a");
+    let words = rig.m.words();
+    let (b_dir, disk) = (tmp(), Arc::new(FaultFs::default()));
+    let b = engine_fs(b_dir.path(), fresh_store("join-b"), disk.clone(), "Mac B");
+    let gone = pstr(&rig.folder.path().join("unplugged-drive"));
+    assert_eq!(b.enter_phrase(&gone, &words), Err(FolderMissing));
+    assert_eq!(b.enter_phrase(&pstr(tmp().path()), &words), Err(NoData));
+    let (before, path) = (head_of(&b).id, pstr(rig.folder.path()));
     disk.fail(true);
-    let words = a.recovery_words().unwrap().join(" ");
-    assert!(b.enter_phrase(&path, &words).is_err());
-    assert_eq!(
-        head_of(&b).id,
-        before,
-        "nothing of the old state was cleared"
-    );
-    assert!(!b.enabled());
-    let keys: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("sync-key-"))
-        .collect();
-    assert!(keys.is_empty(), "the key of the failed join is forgotten");
+    assert!(b.enter_phrase(&path, &words).is_err() && head_of(&b).id == before && !b.enabled());
+    let mut entries = fs::read_dir(b_dir.path()).unwrap().flatten();
+    assert!(!entries.any(|e| e.file_name().to_string_lossy().starts_with("sync-key-")));
     disk.fail(false);
     b.enter_phrase(&path, &words).unwrap();
     assert!(b.enabled());
 }
 
 #[test]
-fn a_save_racing_stop_never_brings_sync_back_on() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let store = store_of(fresh_state(), "race-stop");
-    let a = engine_on(
-        dir.path(),
-        store,
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let device = a.doc.lock().device_id.clone().unwrap();
-    let weak = Arc::downgrade(&a);
-    a.hooks.lock().retired = Some(Box::new(move || {
+fn stop_races_unconfirmed_flushes_and_stubborn_keys() {
+    let rig = Rig::started("race-stop");
+    let (e, key, weak) = (&rig.m.engine, rig.key(), Arc::downgrade(&rig.m.engine));
+    e.hooks.lock().retired = Some(Box::new(move || {
         let Some(racer) = weak.upgrade() else { return };
-        let saving = std::thread::spawn(move || {
+        thread::spawn(move || {
             for _ in 0..20 {
                 racer.doc.lock().types.insert("history".into(), false);
                 racer.save();
             }
-        });
-        saving.join().unwrap();
+        })
+        .join()
+        .unwrap();
     }));
-    a.stop(false);
+    e.stop(false);
     for _ in 0..5 {
-        a.save();
+        e.save();
     }
-    assert!(!a.enabled());
-    assert_eq!(stored_doc(dir.path())["enabled"], Value::Bool(false));
-    assert_eq!(
-        stored_doc(dir.path())["types"]["history"],
-        Value::Bool(false)
-    );
-    assert!(head_of(&a).setup.is_none());
-    assert!(!dir.path().join(format!("sync-key-{device}")).exists());
+    let doc = stored_doc(rig.dir());
+    assert!(!e.enabled() && doc["enabled"] == Value::Bool(false) && !key.exists());
+    assert!(doc["types"]["history"] == Value::Bool(false) && head_of(e).setup.is_none());
+
+    let rig = Rig::started("cold-stop");
+    let (key, stop) = (rig.key(), [SyncChoice::Stop]);
+    rig.m.engine.shutdown();
+    rig.disk.fail(true);
+    rig.write_choices(rig.disk.clone(), &stop, false);
+    assert!(key.exists() && stored_doc(rig.dir())["enabled"] == Value::Bool(true));
+    rig.disk.fail(false);
+    rig.write_choices(rig.disk.clone(), &stop, true);
+    assert!(!key.exists() && stored_doc(rig.dir())["enabled"] == Value::Bool(false));
+
+    let rig = Rig::started("unsynced-stop");
+    let (e, key) = (&rig.m.engine, rig.key());
+    rig.disk.failing_dirs.store(true, Ordering::Release);
+    assert!(e.stop_checked(false).is_err() && key.exists());
+    rig.disk.failing_dirs.store(false, Ordering::Release);
+    if head_of(e).enabled() {
+        assert!(e.enabled());
+        e.stop_checked(false).unwrap();
+    } else {
+        e.save();
+    }
+    e.shutdown();
+    assert!(!rig.reopen(fresh_store("unsynced-stop-2")).enabled() && !key.exists());
+
+    let (folder, dir) = (tmp(), tmp());
+    let ks = Box::new(TestKeys {
+        keys: FileKeyStore::new(dir.path()),
+        watch: None,
+    });
+    let st = fresh_store("stubborn");
+    let a = engine_on(dir.path(), st, Arc::new(RealFs), ks, "Mac A");
+    a.turn_on(&pstr(folder.path())).unwrap();
+    cycles(&a, 2);
+    let key = key_path(dir.path(), &a);
+    a.stop(false);
+    assert!(key.exists());
+    a.shutdown();
+    let st2 = fresh_store("stubborn-2");
+    assert!(!open_engine(dir.path(), st2, "Mac A").enabled() && !key.exists());
+
+    let rig = Rig::started("stop-twice");
+    let (e, cf) = (&rig.m.engine, &rig.disk.failing_current_flush);
+    cf.store(true, Ordering::Release);
+    assert!(e.stop_checked(false).is_err() && !e.enabled() && e.stop_checked(false).is_err());
+    cf.store(false, Ordering::Release);
+    if e.enabled() {
+        e.stop_checked(false).unwrap();
+    }
+    assert!(e.stop_checked(false).is_ok());
+
+    let rig = Rig::started("overlap-stop");
+    let (e, second) = (&rig.m.engine, Arc::new(parking_lot::Mutex::new(None)));
+    let (weak, slot, disk) = (Arc::downgrade(e), second.clone(), rig.disk.clone());
+    e.hooks.lock().retired = Some(Box::new(move || {
+        let Some(eng) = weak.upgrade() else { return };
+        disk.fail(true);
+        *slot.lock() = Some(thread::spawn(move || eng.stop_checked(false)));
+        thread::sleep(std::time::Duration::from_millis(100));
+    }));
+    let first = e.stop_checked(false);
+    let second = second.lock().take().unwrap().join().unwrap();
+    rig.disk.fail(false);
+    assert!(first.is_err() && e.enabled() && second.is_err());
 }
 
 #[test]
-fn a_stop_chosen_before_sync_starts_keeps_the_key_until_the_stop_is_saved() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let store = store_of(fresh_state(), "cold-stop");
-    let a = engine_on(
-        dir.path(),
-        store.clone(),
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let device = a.doc.lock().device_id.clone().unwrap();
-    a.shutdown();
-    drop(a);
-    let key = dir.path().join(format!("sync-key-{device}"));
-    let disk = Arc::new(FaultFs::default());
-    disk.fail(true);
-    let stop = [super::ui_bridge::SyncChoice::Stop];
-    let keys = || -> Arc<dyn KeyStore> { Arc::new(FileKeyStore::new(dir.path())) };
-    super::ui_bridge::write_choices_on(&store, keys(), disk.clone(), dir.path(), &stop, false);
-    assert!(key.exists(), "the key stays while the stop isn't saved");
-    assert_eq!(stored_doc(dir.path())["enabled"], Value::Bool(true));
-    disk.fail(false);
-    super::ui_bridge::write_choices_on(&store, keys(), disk, dir.path(), &stop, true);
-    assert_eq!(stored_doc(dir.path())["enabled"], Value::Bool(false));
-    assert!(!key.exists(), "the saved stop forgets the key");
+fn waiting_chain_cleanups_protect_active_data_and_clean_old_setups() {
+    let move_away_stop_return = |rig: &Rig| {
+        let folder = rig.folder.path().join("Ardia Sync");
+        let away = rig.folder.path().join("moved away");
+        let path = rig.m.turn_on_dir(&folder);
+        let (words, old_chain) = (rig.m.words(), rig.chain_in(&folder));
+        fs::rename(&folder, &away).unwrap();
+        rig.m.engine.stop(true);
+        assert!(!rig.m.engine.enabled());
+        fs::rename(&away, &folder).unwrap();
+        (folder, path, words, old_chain)
+    };
+
+    let rig = Rig::new("rejoin-a");
+    let (folder, path, words, _) = move_away_stop_return(&rig);
+    rig.m.engine.enter_phrase(&path, &words).unwrap();
+    rig.m.cycles(2);
+    assert!(super::vault::has_sync_data(&folder) && rig.m.engine.enabled());
+    assert!(rig.m.engine.keys.keys().is_some());
+    rig.m.engine.shutdown();
+    let again = open_engine(rig.dir(), fresh_store("rejoin-a2"), "Mac A");
+    cycles(&again, 1);
+    assert!(super::vault::has_sync_data(&folder) && again.status().state != SyncState::Locked);
+
+    let rig = Rig::new("two-chains");
+    let (folder, _, _, old_chain) = move_away_stop_return(&rig);
+    rig.m.turn_on_dir(&folder);
+    let new_chain = rig.chain_in(&folder);
+    assert!(old_chain != new_chain && new_chain.exists() && !old_chain.exists());
+
+    let rig = Rig::started("launch-cleanup");
+    let chain = rig.queue_active_delete_chain();
+    let again = open_engine(rig.dir(), fresh_store("launch-cleanup-2"), "Mac A");
+    assert!(again.enabled() && chain.exists());
+
+    let rig = Rig::started("quit-cleanup");
+    let chain = rig.queue_active_delete_chain();
+    let ch = [SyncChoice::Type("history".into(), false)];
+    rig.write_choices(Arc::new(RealFs), &ch, true);
+    assert!(chain.exists() && stored_doc(rig.dir())["types"]["history"] == Value::Bool(false));
 }
 
 #[test]
 #[cfg(unix)]
-fn a_crash_anywhere_after_a_deletion_forgets_it_only_once_the_saved_doc_dropped_its_link() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let (built, work) = building(true);
-    let work = work.unwrap();
-    let saved = built.save(None);
-    let doomed = work.clone();
-    let step = move |live: &Live| {
-        let _ = live.a_store.dispatch(Action::DeleteProfile {
-            profile: doomed.clone(),
+fn replayed_choices_stale_reloads_and_profile_effects() {
+    let off = Value::Bool(false);
+    let disable_history = |d: &Path| {
+        edit_stored_doc(d, |doc| {
+            doc.types.insert("history".into(), false);
         });
-        cycles(&live.a, 2);
     };
-    let probe = saved.start(None, None);
-    let before = probe.recorder.boundaries();
-    step(&probe);
-    let points = probe.recorder.boundaries() - before;
-    let forgotten = !probe
-        .a_store
-        .snapshot()
-        .sync_retired()
-        .contains(&work.as_str().to_owned());
-    probe.finish();
-    assert!(forgotten, "two cycles take the deletion and forget it");
-    for k in 0..points {
-        let live = saved.start(Some(k), None);
-        step(&live);
-        let still_listed = live
-            .a_store
-            .snapshot()
-            .sync_retired()
-            .contains(&work.as_str().to_owned());
-        let image = live.a_fs.image(Variant::Durable);
-        let disk = RecordingFs::from_image(saved.a_dir.path(), &image, Recorder::default());
-        let linked = store::read_head_doc(&disk, saved.a_dir.path())
-            .ok()
-            .flatten()
-            .is_some_and(|doc| doc.profiles.contains_key(work.as_str()));
-        assert!(
-            still_listed || !linked,
-            "crash at op {k} of {points}: the session forgot the deletion while the saved doc still links it"
-        );
-        live.finish();
-    }
-}
+    let assert_both_off = |d: &Path| {
+        let s = stored_doc(d);
+        assert!(s["types"]["bookmarks"] == off && s["types"]["history"] == off);
+    };
 
-struct StubbornKeys {
-    keys: FileKeyStore,
-    refuse: AtomicBool,
-}
-
-impl KeyStore for StubbornKeys {
-    fn load(&self, account: &str) -> Option<Zeroizing<Vec<u8>>> {
-        self.keys.load(account)
-    }
-
-    fn save(&self, secret: &[u8], account: &str) -> bool {
-        self.keys.save(secret, account)
-    }
-
-    fn delete(&self, account: &str) {
-        if !self.refuse.load(Ordering::Acquire) {
-            self.keys.delete(account);
-        }
-    }
-}
-
-fn plain_engine(dir: &Path, store: Arc<BrowserStore>, name: &str) -> Arc<SyncEngine> {
-    engine_on(
-        dir,
-        store,
-        Arc::new(RealFs),
-        Box::new(FileKeyStore::new(dir)),
-        name,
-    )
-}
-
-#[test]
-fn rejoining_a_folder_whose_deletion_was_still_waiting_keeps_its_data_and_the_new_key() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let parent = tempfile::tempdir().unwrap();
-    let folder = parent.path().join("Ardia Sync");
-    let away = parent.path().join("moved away");
-    let path = folder.to_string_lossy().into_owned();
-    let dir = tempfile::tempdir().unwrap();
-    let a = plain_engine(dir.path(), store_of(fresh_state(), "rejoin-a"), "Mac A");
-    a.turn_on(&path).unwrap();
-    cycles(&a, 2);
-    let words = a.recovery_words().unwrap().join(" ");
-    std::fs::rename(&folder, &away).unwrap();
-    a.stop(true);
-    assert!(!a.enabled());
-    std::fs::rename(&away, &folder).unwrap();
-    a.enter_phrase(&path, &words).unwrap();
-    cycles(&a, 2);
+    let rig = Rig::new("acks");
+    let work = create_profile(&rig.m.store, "Work");
+    rig.start();
+    del_profile(&rig.m.store, &work);
+    assert!(retired_has(&rig.m.store, &work));
+    rig.disk.fail(true);
+    rig.m.cycles(3);
+    assert!(retired_has(&rig.m.store, &work));
+    rig.disk.fail(false);
+    rig.m.cycles(3);
+    assert!(!retired_has(&rig.m.store, &work));
     assert!(
-        super::vault::has_sync_data(&folder),
-        "the vault rejoined after a waiting deletion is kept"
+        stored_doc(rig.dir())["profiles"]
+            .get(work.as_str())
+            .is_none()
     );
-    assert!(a.enabled());
-    assert!(a.keys.keys().is_some(), "the new setup keeps its key");
-    a.shutdown();
-    let again = plain_engine(dir.path(), store_of(fresh_state(), "rejoin-a2"), "Mac A");
-    cycles(&again, 1);
-    assert!(super::vault::has_sync_data(&folder));
-    assert_ne!(again.status().state, ardia_ui::sync_api::SyncState::Locked);
-}
 
-#[test]
-fn a_choice_made_after_another_writer_moved_the_saved_state_is_replayed_not_lost() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = plain_engine(dir.path(), store_of(fresh_state(), "replay-a"), "Mac A");
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    edit_stored_doc(dir.path(), |doc| {
-        doc.types.insert("history".into(), false);
-    });
-    a.set_type_synced("bookmarks", false);
-    cycles(&a, 2);
-    let saved = stored_doc(dir.path());
-    assert_eq!(saved["types"]["bookmarks"], Value::Bool(false), "{saved}");
-    assert_eq!(saved["types"]["history"], Value::Bool(false), "{saved}");
-}
+    let rig = Rig::started("stale-rebase");
+    owe_app_rebase(&rig.m.engine);
+    disable_history(rig.dir());
+    rig.m.engine.save();
+    let inner = rig.m.engine.inner.lock();
+    assert!(inner.scopes[APP_SCOPE].rebase.is_some());
+    let doc_r = !super::session_marks::rebase_scopes(&inner.doc.lock()).is_empty();
+    let head = inner.writer.head().unwrap();
+    assert!(doc_r || head.scopes[APP_SCOPE].rebase.is_some());
+    drop(inner);
 
-#[test]
-fn a_profile_add_replayed_at_launch_finishes_the_steps_a_crash_cut_short() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let store = store_of(fresh_state(), "replay-add");
+    let rig = Rig::started("replay-a");
+    disable_history(rig.dir());
+    rig.m.engine.set_type_synced("bookmarks", false);
+    rig.m.cycles(2);
+    assert_both_off(rig.dir());
+
+    let rig = Rig::new("readd-keep");
+    let work = create_profile(&rig.m.store, "Work");
+    rig.start();
+    let (ws, sess) = (
+        sync_id(&rig.m.engine, &work),
+        without(&rig.m.store.snapshot(), &work),
+    );
+    rig.m.engine.shutdown();
+    let a = rig.reopen(store_of(sess, "readd-keep-2"));
+    cycles(&a, 1);
+    rig.disk.fail(true);
+    a.edit_doc(|doc, _| doc.types.insert("bookmarks".into(), false) != Some(false));
+    rig.disk.fail(false);
+    disable_history(rig.dir());
+    let _ = a.add_remote_profile(&ws);
+    a.save();
+    assert_both_off(rig.dir());
+
+    let (store, dir) = (fresh_store("replay-add"), tmp());
     let work = create_profile(&store, "Work");
     let side = create_profile(&store, "Side");
     let host = super::host::SyncHost::detached(store.clone());
-    let directory = tempfile::tempdir().unwrap();
-    let outside = super::outside::EngineOutside::new(
-        host,
-        Arc::new(FileKeyStore::new(directory.path())),
-        Arc::new(super::keys::KeyState::default()),
-        Arc::new(PlainFolders),
-        directory.path(),
-    );
-    let effect = store::Effect::CreateProfile {
-        profile: side.as_str().to_owned(),
+    let keys = Arc::new(FileKeyStore::new(dir.path()));
+    let ks = Arc::new(super::keys::KeyState::default());
+    let outside = EngineOutside::new(host, keys, ks, Arc::new(PlainFolders), dir.path());
+    let details = serde_json::json!({
+        "name": "Side", "color": "blue", "shareWith": work.as_str(), "topApps": false, "openTabs": true,
+    });
+    let profile = side.as_str().to_owned();
+    let eff = Effect::CreateProfile {
+        profile,
         sync_id: "S".into(),
-        details: serde_json::json!({
-            "name": "Side", "color": "blue", "shareWith": work.as_str(),
-            "topApps": false, "openTabs": true,
-        }),
+        details,
     };
-    use super::store::Outside;
-    assert_eq!(outside.run(&effect, true), store::EffectOutcome::Done);
+    assert_eq!(outside.run(&eff, true), store::EffectOutcome::Done);
     let state = store.snapshot();
-    assert!(
-        state.profiles[&side].data_id.is_some(),
-        "the share step ran"
-    );
-    assert!(state.profiles[&side].sync_tabs, "the open tabs step ran");
-}
+    assert!(state.profiles[&side].data_id.is_some() && state.profiles[&side].sync_tabs);
 
-#[test]
-fn a_stop_the_disk_hasnt_confirmed_keeps_the_key_until_it_does() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let disk = Arc::new(FaultFs::default());
-    let a = engine_on(
-        dir.path(),
-        store_of(fresh_state(), "unsynced-stop"),
-        disk.clone(),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let device = a.doc.lock().device_id.clone().unwrap();
-    let key = dir.path().join(format!("sync-key-{device}"));
-    disk.failing_dirs.store(true, Ordering::Release);
-    assert!(
-        a.stop_checked(false).is_err(),
-        "an unconfirmed stop isn't reported as done"
-    );
-    assert!(key.exists(), "the key stays until the stop is confirmed");
-    disk.failing_dirs.store(false, Ordering::Release);
-    if head_of(&a).enabled() {
-        assert!(a.enabled(), "a stop that didn't land leaves sync on");
-        a.stop_checked(false).unwrap();
-    } else {
-        a.save();
-    }
-    a.shutdown();
-    let again = engine_on(
-        dir.path(),
-        store_of(fresh_state(), "unsynced-stop-2"),
-        disk,
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    assert!(!again.enabled());
-    assert!(!key.exists(), "once confirmed, the stop forgets the key");
-}
-
-#[test]
-fn a_key_the_keychain_refused_to_delete_is_deleted_at_the_next_launch() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let keys = StubbornKeys {
-        keys: FileKeyStore::new(dir.path()),
-        refuse: AtomicBool::new(true),
-    };
-    let a = engine_on(
-        dir.path(),
-        store_of(fresh_state(), "stubborn"),
-        Arc::new(RealFs),
-        Box::new(keys),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let device = a.doc.lock().device_id.clone().unwrap();
-    let key = dir.path().join(format!("sync-key-{device}"));
-    a.stop(false);
-    assert!(key.exists(), "the refused deletion leaves the key");
-    a.shutdown();
-    let again = plain_engine(dir.path(), store_of(fresh_state(), "stubborn-2"), "Mac A");
-    assert!(!again.enabled());
-    assert!(!key.exists(), "the next launch deletes it");
-}
-
-#[test]
-fn turning_sync_on_gives_the_session_the_mark_the_saved_doc_holds() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let store = store_of(fresh_state(), "first-mark");
-    let a = plain_engine(dir.path(), store.clone(), "Mac A");
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    let saved = stored_doc(dir.path());
-    let mark = saved["sessionMark"].as_str().unwrap().to_owned();
-    assert_eq!(store.snapshot().sync_mark(), mark);
-}
-
-#[test]
-fn a_waiting_cleanup_of_another_setup_in_the_same_folder_still_runs() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let parent = tempfile::tempdir().unwrap();
-    let folder = parent.path().join("Ardia Sync");
-    let away = parent.path().join("moved away");
-    let path = folder.to_string_lossy().into_owned();
-    let dir = tempfile::tempdir().unwrap();
-    let a = plain_engine(dir.path(), store_of(fresh_state(), "two-chains"), "Mac A");
-    a.turn_on(&path).unwrap();
-    cycles(&a, 2);
-    let old_chain = {
-        let keys = a.keys.keys().unwrap();
-        super::vault::Vault::new(&folder, keys, Arc::new(PlainFolders)).chain_path()
-    };
-    std::fs::rename(&folder, &away).unwrap();
-    a.stop(true);
-    std::fs::rename(&away, &folder).unwrap();
-    a.turn_on(&path).unwrap();
-    cycles(&a, 2);
-    let new_chain = {
-        let keys = a.keys.keys().unwrap();
-        super::vault::Vault::new(&folder, keys, Arc::new(PlainFolders)).chain_path()
-    };
-    assert_ne!(old_chain, new_chain, "a new setup makes a new chain");
-    assert!(new_chain.exists(), "the new setup's data stays");
-    assert!(
-        !old_chain.exists(),
-        "the old setup's data the user asked to delete is gone once its folder is back"
-    );
-}
-
-#[test]
-fn stopping_again_before_the_first_stop_is_confirmed_reports_it_unconfirmed() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let disk = Arc::new(FaultFs::default());
-    let a = engine_on(
-        dir.path(),
-        store_of(fresh_state(), "stop-twice"),
-        disk.clone(),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    disk.failing_current_flush.store(true, Ordering::Release);
-    let first = a.stop_checked(false);
-    assert!(!a.enabled(), "the stop's generation landed");
-    assert!(first.is_err(), "but it isn't confirmed");
-    assert!(
-        a.stop_checked(false).is_err(),
-        "a second stop doesn't claim the unconfirmed first one is done"
-    );
-    disk.failing_current_flush.store(false, Ordering::Release);
-    if a.enabled() {
-        a.stop_checked(false).unwrap();
-    }
-    assert!(
-        a.stop_checked(false).is_ok(),
-        "once confirmed, stopping again is done"
-    );
-}
-
-#[test]
-fn a_cleanup_left_waiting_for_the_data_now_in_use_never_runs_at_launch() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = plain_engine(
-        dir.path(),
-        store_of(fresh_state(), "launch-cleanup"),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let device = a.doc.lock().device_id.clone().unwrap();
-    let chain = super::vault::Vault::new(
-        folder.path(),
-        a.keys.keys().unwrap(),
-        Arc::new(PlainFolders),
-    )
-    .chain_path();
-    a.shutdown();
-    drop(a);
-    {
-        let handle = store::shared(dir.path(), Arc::new(RealFs)).unwrap();
-        let mut sync = handle.lock();
-        let base = sync.head().id;
-        let setup = sync.head().setup.clone();
-        sync.commit(
-            base,
-            Txn {
-                setup,
-                effects: vec![store::Effect::DeleteChain {
-                    folder: folder.path().to_string_lossy().into_owned(),
-                    device,
-                }],
-                ..Txn::default()
-            },
-        )
-        .unwrap();
-        sync.close();
-    }
-    let again = plain_engine(
-        dir.path(),
-        store_of(fresh_state(), "launch-cleanup-2"),
-        "Mac A",
-    );
-    assert!(again.enabled());
-    assert!(chain.exists(), "the data this setup uses stays");
-}
-
-#[test]
-fn a_stale_reload_keeps_the_rebase_that_protects_the_pins() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = plain_engine(dir.path(), store_of(fresh_state(), "stale-rebase"), "Mac A");
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    {
-        let mut inner = a.inner.lock();
-        let names = vec![APP_SCOPE.to_owned()];
-        let super::Inner { doc, scopes, .. } = &mut *inner;
-        super::session_marks::owe_rebase(&mut doc.lock(), scopes, &names);
-    }
-    edit_stored_doc(dir.path(), |doc| {
-        doc.types.insert("history".into(), false);
-    });
-    a.save();
-    let inner = a.inner.lock();
-    assert!(
-        inner.scopes[APP_SCOPE].rebase.is_some(),
-        "the scope still rebases after the reload"
-    );
-    assert!(
-        !super::session_marks::rebase_scopes(&inner.doc.lock()).is_empty() || {
-            let head = inner.writer.head().unwrap();
-            head.scopes[APP_SCOPE].rebase.is_some()
-        }
-    );
-}
-
-#[test]
-fn a_choice_saved_at_quit_never_runs_a_cleanup_for_the_data_in_use() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let store = store_of(fresh_state(), "quit-cleanup");
-    let a = plain_engine(dir.path(), store.clone(), "Mac A");
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let device = a.doc.lock().device_id.clone().unwrap();
-    let chain = super::vault::Vault::new(
-        folder.path(),
-        a.keys.keys().unwrap(),
-        Arc::new(PlainFolders),
-    )
-    .chain_path();
-    a.shutdown();
-    drop(a);
-    {
-        let handle = store::shared(dir.path(), Arc::new(RealFs)).unwrap();
-        let mut sync = handle.lock();
-        let base = sync.head().id;
-        let setup = sync.head().setup.clone();
-        sync.commit(
-            base,
-            Txn {
-                setup,
-                effects: vec![store::Effect::DeleteChain {
-                    folder: folder.path().to_string_lossy().into_owned(),
-                    device,
-                }],
-                ..Txn::default()
-            },
-        )
-        .unwrap();
-        sync.close();
-    }
-    let choice = [super::ui_bridge::SyncChoice::Type("history".into(), false)];
-    super::ui_bridge::write_choices_on(
-        &store,
-        Arc::new(FileKeyStore::new(dir.path())),
-        Arc::new(RealFs),
-        dir.path(),
-        &choice,
-        true,
-    );
-    assert!(
-        chain.exists(),
-        "saving a choice at quit leaves the data in use alone"
-    );
-    assert_eq!(
-        stored_doc(dir.path())["types"]["history"],
-        Value::Bool(false)
-    );
-}
-
-#[test]
-fn a_cycle_that_outlived_its_setup_writes_nothing_into_the_new_one() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = plain_engine(dir.path(), store_of(fresh_state(), "outlived"), "Mac A");
-    a.turn_on(&first.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let old_device = a.doc.lock().device_id.clone().unwrap();
-    let weak = Arc::downgrade(&a);
-    let second_path = second.path().to_string_lossy().into_owned();
-    a.hooks.lock().vault_taken = Some(Box::new(move || {
-        let Some(engine) = weak.upgrade() else { return };
-        let path = second_path.clone();
-        std::thread::spawn(move || engine.turn_on(&path).unwrap())
-            .join()
-            .unwrap();
-    }));
-    cycles(&a, 1);
-    a.hooks.lock().vault_taken = None;
-    let new_device = a.doc.lock().device_id.clone().unwrap();
-    let head = head_of(&a);
-    let carried: Vec<String> = head
-        .scopes
-        .values()
-        .flat_map(|scope| scope.records.iter())
-        .filter(|(_, r)| r.o.0 != new_device)
-        .map(|(k, _)| k.clone())
-        .collect();
-    assert!(
-        carried.is_empty(),
-        "records from an earlier setup ({old_device}) reached the new one: {carried:?}"
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn a_rejected_re_add_keeps_the_choices_still_waiting_to_be_saved() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let disk = Arc::new(FaultFs::default());
-    let store = store_of(fresh_state(), "readd-keep");
-    let work = create_profile(&store, "Work");
-    let a = engine_on(
-        dir.path(),
-        store.clone(),
-        disk.clone(),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let work_sync = sync_id(&a, &work);
-    let session = without(&store.snapshot(), &work);
-    a.shutdown();
-    drop(a);
-    let store = store_of(session, "readd-keep-2");
-    let a = engine_on(
-        dir.path(),
-        store,
-        disk.clone(),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    cycles(&a, 1);
-    disk.fail(true);
-    a.edit_doc(|doc, _| doc.types.insert("bookmarks".into(), false) != Some(false));
-    disk.fail(false);
-    edit_stored_doc(dir.path(), |doc| {
-        doc.types.insert("history".into(), false);
-    });
-    let _ = a.add_remote_profile(&work_sync);
-    a.save();
-    let saved = stored_doc(dir.path());
-    assert_eq!(saved["types"]["bookmarks"], Value::Bool(false), "{saved}");
-    assert_eq!(saved["types"]["history"], Value::Bool(false), "{saved}");
-}
-
-#[test]
-fn replaying_a_link_choice_keeps_the_other_choice_saved_on_that_link() {
-    let link = |enabled: bool, retire: bool| {
+    let doc = |enabled: bool, retire: bool| {
         let mut extra = serde_json::Map::new();
         if retire {
             extra.insert("tabsRetire".into(), Value::Bool(true));
         }
-        ardia_state::sync::ProfileLink {
+        let mut d = SyncDoc::default();
+        let link = ProfileLink {
             sync_id: "S".into(),
             enabled,
             extra,
-        }
+        };
+        d.profiles.insert("p".into(), link);
+        d
     };
-    let doc = |enabled: bool, retire: bool| {
-        let mut doc = SyncDoc::default();
-        doc.profiles.insert("p".into(), link(enabled, retire));
-        doc
-    };
-    let out = super::commits::replay_edits(&doc(true, false), &doc(false, false), &doc(true, true));
-    let merged = &out.profiles["p"];
-    assert!(!merged.enabled, "my choice is replayed");
-    assert_eq!(
-        merged.extra.get("tabsRetire"),
-        Some(&Value::Bool(true)),
-        "the newer saved choice on the same link stays"
-    );
-    let gone =
-        super::commits::replay_edits(&doc(true, false), &doc(false, false), &SyncDoc::default());
+    let replay = super::commits::replay_edits;
+    let out = replay(&doc(true, false), &doc(false, false), &doc(true, true));
+    let m = &out.profiles["p"];
+    assert!(!m.enabled && m.extra.get("tabsRetire") == Some(&Value::Bool(true)));
+    let empty = SyncDoc::default();
     assert!(
-        gone.profiles.is_empty(),
-        "a link the newer state removed stays removed"
-    );
-}
-
-#[test]
-fn a_stop_overlapping_one_that_fails_reports_the_failure() {
-    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let folder = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let disk = Arc::new(FaultFs::default());
-    let a = engine_on(
-        dir.path(),
-        store_of(fresh_state(), "overlap-stop"),
-        disk.clone(),
-        Box::new(FileKeyStore::new(dir.path())),
-        "Mac A",
-    );
-    a.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycles(&a, 2);
-    let second = Arc::new(parking_lot::Mutex::new(None));
-    {
-        let weak = Arc::downgrade(&a);
-        let second = second.clone();
-        let disk = disk.clone();
-        a.hooks.lock().retired = Some(Box::new(move || {
-            let Some(engine) = weak.upgrade() else { return };
-            disk.fail(true);
-            *second.lock() = Some(std::thread::spawn(move || engine.stop_checked(false)));
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }));
-    }
-    let first = a.stop_checked(false);
-    let second = second.lock().take().unwrap().join().unwrap();
-    disk.fail(false);
-    assert!(first.is_err());
-    assert!(a.enabled(), "the failed stop leaves sync on");
-    assert!(
-        second.is_err(),
-        "the overlapping stop doesn't claim success"
+        replay(&doc(true, false), &doc(false, false), &empty)
+            .profiles
+            .is_empty()
     );
 }

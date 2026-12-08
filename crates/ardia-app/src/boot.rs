@@ -19,6 +19,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     crate::telemetry_events::mark_main();
     crate::launch_journey::watch_appkit();
     crate::logging::init();
+    #[cfg(target_os = "macos")]
     crate::update_prewarm::configure(cli::prewarm_env_at_launch());
     let config = match cli::parse(args, &|name| std::env::var(name).ok()) {
         CliOutcome::Run(config) => *config,
@@ -63,8 +64,7 @@ fn prepare_environment(config: &LaunchConfig) {
 }
 
 pub struct OwnerWrites {
-    identity_dir: std::path::PathBuf,
-    io_dir: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
     mark_onboarding: bool,
     has_saved_session: bool,
 }
@@ -72,12 +72,12 @@ pub struct OwnerWrites {
 impl OwnerWrites {
     fn launch_documents(&self, version: &str) -> ardia_state::ntp_extras::InspectedReleaseNotes {
         let inspected = crate::ntp_extras::inspect_release_notes_for_launch(
-            &self.io_dir,
+            &self.data_dir,
             version,
             self.has_saved_session,
         );
         if self.mark_onboarding {
-            crate::onboarding_doc::mark_completed_for_existing_session(&self.io_dir);
+            crate::onboarding_doc::mark_completed_for_existing_session(&self.data_dir);
         }
         inspected
     }
@@ -90,36 +90,26 @@ impl OwnerWrites {
             .clone()
             .unwrap_or_else(crate::cli::current_app_version);
         let carried = crate::counted::carried();
-        coordinator.begin_release_notes_io();
-        if std::thread::Builder::new()
+        if let Err(problem) = std::thread::Builder::new()
             .name("ardia-ntp-extras".into())
             .spawn(move || {
                 let _counting = carried.enter();
                 let inspected = self.launch_documents(&version);
                 let doc = inspected.doc.clone();
                 if let Some(coordinator) = weak.upgrade() {
-                    coordinator.post(move |me| {
-                        me.receive_release_notes_launch(inspected);
-                        me.end_release_notes_io();
-                    });
+                    coordinator.post(move |me| me.receive_release_notes_launch(inspected));
                 }
-                crate::ntp_extras::preload_from_release_notes(
-                    &self.identity_dir,
-                    &self.io_dir,
-                    &doc,
-                );
+                crate::ntp_extras::preload_from_release_notes(&self.data_dir, &doc);
             })
-            .is_err()
         {
-            coordinator.end_release_notes_io();
+            log::warn!("couldn't read the launch documents: {problem}");
         }
     }
 }
 
 pub fn open_store(config: &LaunchConfig) -> anyhow::Result<(Arc<BrowserStore>, bool, OwnerWrites)> {
-    let store_dir = config.store_dir.as_deref().unwrap_or(&config.data_dir);
-    std::fs::create_dir_all(store_dir)?;
-    let dir = DataDir::new(store_dir);
+    crate::private_folder::ensure(&config.data_dir)?;
+    let dir = DataDir::new(&config.data_dir);
     let saved = documents::load_onboarding(&dir);
     let mut onboarding = config.onboarding && saved.as_ref().is_none_or(|doc| !doc.completed());
     let (store, report) = {
@@ -165,8 +155,7 @@ pub fn open_store(config: &LaunchConfig) -> anyhow::Result<(Arc<BrowserStore>, b
         Arc::new(store),
         onboarding,
         OwnerWrites {
-            identity_dir: config.data_dir.clone(),
-            io_dir: store_dir.to_path_buf(),
+            data_dir: config.data_dir.clone(),
             mark_onboarding,
             has_saved_session,
         },
@@ -221,6 +210,7 @@ pub fn drain_profile_writers_within(
 }
 
 pub fn shut_down_or_exit(coordinator: &Arc<AppCoordinator>, budget: DrainBudget) {
+    crate::gpu_access::relaunch_if_chosen(coordinator);
     let deadline = arm_shutdown_watchdog(budget);
     crate::webkit::page::close_main_pump();
     let _ = drain_profile_writers_by(coordinator, budget, deadline);
@@ -257,11 +247,12 @@ pub fn drain_profile_writers_by(
     let (done, finished) = std::sync::mpsc::sync_channel(1);
     let writer = coordinator.clone();
     let carried = crate::counted::carried();
+    let scope = crate::control_scope::ControlScope::current();
     let spawned = std::thread::Builder::new()
         .name("ardia-drain".into())
         .spawn(move || {
             let _counting = carried.enter();
-            persist_and_stop_by(&writer, budget, deadline, &done);
+            scope.run(|| persist_and_stop_by(&writer, budget, deadline, &done));
         });
     let drained = spawned.is_ok()
         && finished
@@ -282,7 +273,7 @@ fn stop_after_updates(
     if runs().running() == 0 {
         return None;
     }
-    let data_dir = coordinator.plugin_service()?.folders().data_dir.clone();
+    let data_dir = coordinator.config.data_dir.clone()?;
     let consent = crate::counted::token()
         .map(|c| c.epoch().to_owned())
         .unwrap_or_default();
@@ -324,84 +315,6 @@ fn start_telemetry_end(
         .map(|_| ended)
 }
 
-pub(crate) fn start_release_notes_rollback(
-    coordinator: &Arc<AppCoordinator>,
-) -> Option<std::sync::mpsc::Receiver<bool>> {
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    let writer = Arc::clone(coordinator);
-    let carried = crate::counted::carried();
-    std::thread::Builder::new()
-        .name("ardia-drain-release-notes".into())
-        .spawn(move || {
-            let _counting = carried.enter();
-            let _ = done_tx.send(writer.rollback_pending_release_notes());
-        })
-        .ok()
-        .map(|_| done_rx)
-}
-
-const STANDALONE_RELEASE_NOTES_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
-
-pub(crate) enum StandaloneReleaseNotesRollback {
-    Skipped,
-    Running {
-        coordinator: Arc<AppCoordinator>,
-        receiver: Option<std::sync::mpsc::Receiver<bool>>,
-    },
-}
-
-pub(crate) fn start_standalone_release_notes_rollback(
-    coordinator: &Arc<AppCoordinator>,
-) -> StandaloneReleaseNotesRollback {
-    if !coordinator.claim_standalone_release_notes_rollback() {
-        return StandaloneReleaseNotesRollback::Skipped;
-    }
-    let receiver = start_release_notes_rollback(coordinator);
-    if receiver.is_none() {
-        coordinator.release_standalone_release_notes_rollback();
-    }
-    StandaloneReleaseNotesRollback::Running {
-        coordinator: Arc::clone(coordinator),
-        receiver,
-    }
-}
-
-pub(crate) fn settle_release_notes_rollback(
-    rollback: Option<&std::sync::mpsc::Receiver<bool>>,
-    deadline: std::time::Instant,
-) -> ardia_state::settled::Settled {
-    use ardia_state::settled::Settled;
-    match rollback {
-        Some(rx) => {
-            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-                Ok(succeeded) => Settled::of(true, succeeded),
-                Err(_) => Settled::RUNNING,
-            }
-        }
-        None => Settled::RUNNING,
-    }
-}
-
-pub(crate) fn finish_standalone_release_notes_rollback(rollback: StandaloneReleaseNotesRollback) {
-    let StandaloneReleaseNotesRollback::Running {
-        coordinator,
-        receiver,
-    } = rollback
-    else {
-        return;
-    };
-    let settled = settle_release_notes_rollback(
-        receiver.as_ref(),
-        std::time::Instant::now() + STANDALONE_RELEASE_NOTES_DRAIN,
-    );
-    if !settled.finished {
-        log::warn!("release-notes rollback was still running at the shutdown deadline");
-    } else if !settled.succeeded {
-        coordinator.release_standalone_release_notes_rollback();
-        log::warn!("release-notes rollback failed before quitting");
-    }
-}
-
 fn persist_and_stop_by(
     coordinator: &Arc<AppCoordinator>,
     budget: DrainBudget,
@@ -419,31 +332,30 @@ fn persist_and_stop_by(
             let _ = stored_tx.send(store.save_and_close_by(deadline));
         })
         .is_ok();
-    let release_notes = start_release_notes_rollback(coordinator);
     crate::sync_engine::ui_bridge::note_cold_start_at_quit(coordinator);
     let telemetry = start_telemetry_end(budget, deadline);
     use ardia_state::settled::Settled;
     let services = coordinator.stop_sync_by(deadline);
     let history = crate::webkit::page::history_saved_by(deadline);
+    let app_icon = crate::app_icon_choice::saved_by(deadline);
     let stored = if store_saving {
         stored_rx.recv_timeout(left()).unwrap_or(Settled::RUNNING)
     } else {
         Settled::RUNNING
     };
-    let release_notes = settle_release_notes_rollback(release_notes.as_ref(), deadline);
     let fenced = coordinator.store().close_files_by(deadline);
     let required = services
         .and(history)
+        .and(app_icon)
         .and(stored)
-        .and(Settled::of(fenced, true))
-        .and(release_notes);
+        .and(Settled::of(fenced, true));
     if !required.finished {
         log::warn!(
-            "a profile write was still running at the deadline (sync and shared folders {services:?}, WebKit history {history:?}, session {stored:?}, folder closed {fenced}, release notes {release_notes:?})"
+            "a profile write was still running at the deadline (sync and shared folders {services:?}, WebKit history {history:?}, app icon {app_icon:?}, session {stored:?}, folder closed {fenced})"
         );
     } else if !required.succeeded {
         log::warn!(
-            "a profile write finished but failed (sync and shared folders {services:?}, WebKit history {history:?}, session {stored:?}, release notes {release_notes:?})"
+            "a profile write finished but failed (sync and shared folders {services:?}, WebKit history {history:?}, app icon {app_icon:?}, session {stored:?})"
         );
         ardia_telemetry::counts::add(budget.failed_counter, 1);
     }
@@ -508,7 +420,29 @@ static RESTORED_BACKUP_DAYS: std::sync::atomic::AtomicI64 = std::sync::atomic::A
 static WINDOWS_REALIGNED_TO_AUTO_HIDE_TABS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+static LINUX_WAYLAND_LAUNCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const WAYLAND_NATIVE: u8 = 1;
+const WAYLAND_FELL_BACK_TO_X11: u8 = 2;
+
+pub fn note_linux_wayland_launch(native: bool, fell_back_to_x11: bool) {
+    let mut bits = 0;
+    if native {
+        bits |= WAYLAND_NATIVE;
+    }
+    if fell_back_to_x11 {
+        bits |= WAYLAND_FELL_BACK_TO_X11;
+    }
+    LINUX_WAYLAND_LAUNCH.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn note_launch_session_counts() {
+    let wayland = LINUX_WAYLAND_LAUNCH.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if wayland & WAYLAND_NATIVE != 0 {
+        ardia_telemetry::counts::count("linux_wayland_native_started");
+    }
+    if wayland & WAYLAND_FELL_BACK_TO_X11 != 0 {
+        ardia_telemetry::counts::count("linux_wayland_fallback_x11");
+    }
     let days = RESTORED_BACKUP_DAYS.swap(-1, std::sync::atomic::Ordering::Relaxed);
     if days >= 0 {
         ardia_telemetry::counts::count("session_restored_from_backup");
@@ -707,7 +641,6 @@ pub fn hosted_coordinator(
     reserved: Vec<ardia_engine::KeyChord>,
 ) -> anyhow::Result<HostedBoot> {
     let (store, onboarding, owner_writes) = open_store(config)?;
-    crate::ntp_extras::bind_documents(&config.data_dir, &owner_writes.io_dir);
     let coordinator = AppCoordinator::new(
         store,
         engine.clone(),
@@ -717,12 +650,13 @@ pub fn hosted_coordinator(
             onboarding,
             data_dir: Some(config.data_dir.clone()),
             scratch: config.scratch,
+            data_dir_from_env: config.data_dir_from_env,
             force_low_power: config.force_low_power,
             favicon_dir: Some(config.data_dir.join("Favicons")),
-            documents_dir: Some(owner_writes.io_dir.clone()),
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
+            safe_mode: config.safe_mode,
             ..CoordinatorConfig::default()
         },
     );
@@ -736,7 +670,6 @@ pub fn hosted_coordinator(
             let store = coordinator.store().clone();
             crate::telemetry::start(
                 &config.data_dir,
-                &owner_writes.io_dir,
                 config.scratch,
                 owner_writes.has_saved_session,
             );
@@ -746,9 +679,11 @@ pub fn hosted_coordinator(
             ];
             note_session_counts(&store);
             crate::telemetry::started(&coordinator);
+            #[cfg(target_os = "macos")]
+            crate::gpu_access::start(&coordinator, &config);
             kept.push(Box::new(crate::auto_clean_up::start(&store)));
             owner_writes.run(&coordinator);
-            coordinator.start_plugins_async(&config.data_dir, config.scratch);
+            coordinator.start_plugins(&config.data_dir, config.scratch);
             coordinator.start_user_scripts(&config.data_dir);
             start_ipc(&config, &coordinator);
             kept
@@ -779,10 +714,8 @@ fn run_standalone(
     }
     crate::telemetry_events::mark_engine_started();
     let (store, onboarding, owner_writes) = open_store(&config)?;
-    crate::ntp_extras::bind_documents(&config.data_dir, &owner_writes.io_dir);
     crate::telemetry::start(
         &config.data_dir,
-        &owner_writes.io_dir,
         config.scratch,
         owner_writes.has_saved_session,
     );
@@ -798,12 +731,13 @@ fn run_standalone(
             onboarding,
             data_dir: Some(config.data_dir.clone()),
             scratch: config.scratch,
+            data_dir_from_env: config.data_dir_from_env,
             force_low_power: config.force_low_power,
             favicon_dir: Some(config.data_dir.join("Favicons")),
-            documents_dir: Some(owner_writes.io_dir.clone()),
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
+            safe_mode: config.safe_mode,
             ..CoordinatorConfig::default()
         },
     );
@@ -813,7 +747,7 @@ fn run_standalone(
     let _clean_up = crate::auto_clean_up::start(coordinator.store());
     ardia_telemetry::counts::add("launch_command_line_links", config.open_urls.len() as u64);
     coordinator.queue_urls(config.open_urls.clone());
-    coordinator.start_plugins_async(&config.data_dir, config.scratch);
+    coordinator.start_plugins(&config.data_dir, config.scratch);
     coordinator.start_user_scripts(&config.data_dir);
     start_ipc(&config, &coordinator);
     let (sender, wakes) = unbounded();
@@ -836,11 +770,9 @@ fn run_standalone(
     let shell_coordinator = coordinator.clone();
     app.run(move |cx| shell::install(cx, shell_coordinator, wakes, ShellMode::Standalone));
     coordinator.begin_shutdown();
-    let rollback = start_standalone_release_notes_rollback(&coordinator);
     crate::telemetry::quit();
     crate::profiling::stop();
     coordinator.flush();
-    finish_standalone_release_notes_rollback(rollback);
     coordinator.stop_control_socket();
     Ok(0)
 }
@@ -1238,83 +1170,33 @@ mod launch_session_counts {
             ipc: false,
             force_release_notes: false,
             kept_engine_dir: None,
-            store_dir: None,
+            tab_freezing: true,
+            safe_mode: false,
         }
     }
 
     #[test]
-    fn the_store_opens_from_store_dir_when_one_is_given() {
-        let _serial = crate::telemetry::test_client::serial();
-        let data = tempfile::tempdir().expect("data");
-        let pinned = tempfile::tempdir().expect("pinned");
-        std::fs::write(
-            pinned.path().join("session.json"),
-            include_str!("../../ardia-state/tests/fixtures/session-v11.json"),
-        )
-        .expect("session");
-        let mut config = launch_config(data.path());
-        let (_, _, by_path) = super::open_store(&config).expect("store by path");
-        assert!(!by_path.has_saved_session);
-        config.store_dir = Some(pinned.path().to_path_buf());
-        let (_, _, pinned_writes) = super::open_store(&config).expect("store by pinned folder");
-        assert!(pinned_writes.has_saved_session);
-        assert_eq!(pinned_writes.identity_dir, data.path());
-        assert_eq!(pinned_writes.io_dir, pinned.path());
-        assert!(!data.path().join("session.json").exists());
-    }
-
-    #[test]
-    fn owner_writes_read_and_write_through_the_pinned_folder_not_the_profile_path() {
-        let _serial = crate::telemetry::test_client::serial();
-        let data = tempfile::tempdir().expect("data");
-        let pinned = tempfile::tempdir().expect("pinned");
-        std::fs::write(
-            pinned.path().join("session.json"),
-            include_str!("../../ardia-state/tests/fixtures/session-v11.json"),
-        )
-        .expect("session");
-        let mut config = launch_config(data.path());
-        config.store_dir = Some(pinned.path().to_path_buf());
-        let (_store, _, writes) = super::open_store(&config).expect("store");
-        assert!(writes.mark_onboarding);
-        writes.launch_documents("0.2.50-nightly.6");
-        assert!(
-            pinned
-                .path()
-                .join(ardia_state::persistence::documents::ONBOARDING)
-                .is_file()
-        );
-        assert!(
-            !data
-                .path()
-                .join(ardia_state::persistence::documents::ONBOARDING)
-                .exists()
-        );
-    }
-
-    #[test]
-    fn owner_writes_keep_the_profiles_identity_so_turning_sharing_off_reaches_the_live_client() {
-        let started = crate::telemetry::test_client::start(true);
-        let pinned = tempfile::tempdir().expect("pinned");
-        let mut config = launch_config(started.client.data_dir());
-        config.store_dir = Some(pinned.path().to_path_buf());
-        let (store, _, writes) = super::open_store(&config).expect("store");
-        assert_eq!(writes.identity_dir, started.client.data_dir());
-        assert_eq!(writes.io_dir, pinned.path());
-        assert!(crate::telemetry::set_sharing(
-            &writes.identity_dir,
-            false,
-            ardia_telemetry::SharingSource::Settings,
-            None,
-        ));
-        assert!(!started.client.shown().sharing);
-        assert!(!crate::telemetry::set_sharing(
-            pinned.path(),
-            true,
-            ardia_telemetry::SharingSource::Settings,
-            None,
-        ));
-        drop(store);
+    fn a_native_wayland_start_and_an_x11_fallback_are_counted_once_after_launch() {
+        let _client = crate::telemetry::test_client::start(true);
+        let on = ardia_telemetry::consent_now();
+        let field = |counts: &serde_json::Map<String, Value>, name: &str| {
+            counts.get(name).and_then(Value::as_u64)
+        };
+        super::note_linux_wayland_launch(true, false);
+        super::note_launch_session_counts();
+        let counts = ardia_telemetry::counts::take(on.as_ref());
+        assert_eq!(field(&counts, "linux_wayland_native_started"), Some(1));
+        assert_eq!(field(&counts, "linux_wayland_fallback_x11"), None);
+        super::note_linux_wayland_launch(false, true);
+        super::note_launch_session_counts();
+        let counts = ardia_telemetry::counts::take(on.as_ref());
+        assert_eq!(field(&counts, "linux_wayland_native_started"), None);
+        assert_eq!(field(&counts, "linux_wayland_fallback_x11"), Some(1));
+        super::note_linux_wayland_launch(false, false);
+        super::note_launch_session_counts();
+        let counts = ardia_telemetry::counts::take(on.as_ref());
+        assert_eq!(field(&counts, "linux_wayland_native_started"), None);
+        assert_eq!(field(&counts, "linux_wayland_fallback_x11"), None);
     }
 
     #[test]

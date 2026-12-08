@@ -72,7 +72,7 @@ impl Render for RecordingPillView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child("Recording")
+                            .child(crate::i18n::t("Recording"))
                             .child(
                                 div()
                                     .text_color(hsla(0., 0., 1., 0.7))
@@ -94,7 +94,11 @@ impl Render for RecordingPillView {
                                 host.report_command(ReportCommand::StopRecording)
                             })
                             .child(div().size(px(DOT)).rounded(px(1.5)).bg(white))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Stop")),
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(crate::i18n::t("Stop")),
+                            ),
                     ),
             )
             .p(px(PAD))

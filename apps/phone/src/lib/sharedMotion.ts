@@ -1,4 +1,4 @@
-export const CARD_MOVE_RESPONSE = 0.15;
+export const CARD_MOVE_RESPONSE = 0.28;
 
 export const SETTLE_RESPONSE = 0.26;
 

@@ -1,1 +1,0 @@
-Tab switches whose new page the window drew in the same run-loop turn, instead of waiting for its next display frame

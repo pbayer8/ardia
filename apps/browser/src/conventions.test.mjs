@@ -42,7 +42,11 @@ const HANDS_PLATFORM_TO_SCRIPTS = new Set(["components/dev/devHarness.ts"]);
 
 const RULES = ["layout", "imports", "native-calls", "tokens", "scale", "get-state", "set-state", "store-reads", "store-shape", "native-loops", "size", "env", "naming", "comments", "file-names", "bare-sleep", "expiring-skip"];
 const SIZE_CAP = { js: 400, native: 600 };
-const GENERATED = new Set(["packages/core/src/bangList.ts", "packages/demo/src/shims/web/symbols/data.ts", "apps/browser/src/lib/emojiData.ts", "packages/phone/ios/ArdiaKit/Sources/ArdiaShared/Scripts/ardia-core.js", "packages/phone/ios/ArdiaKit/Sources/ArdiaShared/Scripts/ardia-sync.js"]);
+const GENERATED = new Set([
+  "packages/core/src/bangList.ts",
+  "packages/phone/ios/ArdiaKit/Sources/ArdiaShared/Scripts/ardia-core.js",
+  "packages/phone/ios/ArdiaKit/Sources/ArdiaShared/Scripts/ardia-sync.js",
+]);
 const ONE_INJECTED_SCRIPT = new Set(["packages/ardiacore/ios/page_script.js"]);
 const FROZEN_SPECS = new Set(["packages/core/src/suggest.reference.ts"]);
 const LAUNCH_CONFIG = [/^packages\/ardiacore\/ios\/ArdiaLaunchConfig\.\w+$/, /^apps\/browser\/src\/platform\/launchConfig\.ts$/];
@@ -75,11 +79,7 @@ const flagValue = (flag) => {
 const REPO = flagValue("--repo") ? posix.join(flagValue("--repo"), "/") : ROOT;
 const FROM_COMMIT = flagValue("--commit");
 const METADATA_REV = FROM_COMMIT ?? (ARGS.includes("--from-head") ? "HEAD" : null);
-const MANIFEST_PATH = "packages/ardiacore/src/engine/generated/manifest.json";
 const repoFile = (path) => (METADATA_REV ? git(["show", `${METADATA_REV}:${path}`]).toString() : readFileSync(REPO + path, "utf8"));
-for (const entry of Object.values(JSON.parse(repoFile(MANIFEST_PATH)).modules ?? {})) {
-  for (const path of [entry.types, entry.swift]) if (typeof path === "string") GENERATED.add(path);
-}
 
 const SOURCE_FILE = /\.(?:tsx?|mjs|js|swift|h|m|mm|cc|mojom)$/;
 const SCOPE_FILE = /^(?:apps\/browser\/src\/|packages\/[^/]+\/(?:src|ios)\/|engine\/(?:ardiacore|chromium)\/src\/)/;
@@ -672,7 +672,6 @@ const CHECKER_FILES = new Set([CONVENTIONS_TEST, "apps/browser/scripts/conventio
 const NOT_OURS = [
   /(?:^|\/)node_modules\//,
   /(?:^|\/)(?:pnpm-lock\.yaml|[\w-]+\.lock|gradlew(?:\.bat)?)$/,
-  /^packages\/ardiacore\/src\/engine\/generated\//,
   /(?:^|\/)fixtures\//,
 ];
 
@@ -1272,9 +1271,7 @@ if (ARGS.includes("--expired")) {
       writeFileSync(posix.join(root, path), text);
     };
     put(tool, BASELINE_PATH, "{}\n");
-    put(tool, MANIFEST_PATH, '{"modules":{}}\n');
     put(repo, BASELINE_PATH, `${JSON.stringify({ comments: { "apps/browser/src/state/hello/hello.ts": 1 } })}\n`);
-    put(repo, MANIFEST_PATH, '{"modules":{}}\n');
     put(repo, "apps/browser/src/state/hello/hello.ts", "export const a = 1;\n// a known note\n");
     const gitIn = (dir, ...args) => {
       const result = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", ...args], { encoding: "utf8" });

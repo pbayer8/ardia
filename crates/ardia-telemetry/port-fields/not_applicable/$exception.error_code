@@ -1,1 +1,0 @@
-The old app copied a JS error's own code property and left the field out when there was none. GPUI's exceptions are Rust errors and panics, which carry no such code, so it is always absent, as it was for code-less JS errors.

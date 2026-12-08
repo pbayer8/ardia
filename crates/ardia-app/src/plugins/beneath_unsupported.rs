@@ -98,4 +98,27 @@ impl Folder {
         let _ = (name, bytes);
         match *self {}
     }
+
+    pub fn path(&self) -> Result<std::path::PathBuf> {
+        match *self {}
+    }
+
+    pub fn stamp(&self) -> Result<super::os_fs::EntryStamp> {
+        match *self {}
+    }
+
+    pub fn entry_stamp(&self, name: &str) -> Result<Option<super::os_fs::EntryStamp>> {
+        let _ = name;
+        match *self {}
+    }
+}
+
+pub fn file_path(file: &File) -> Result<std::path::PathBuf> {
+    let _ = file;
+    Err(unsupported())
+}
+
+pub fn file_stamp(file: &File) -> Result<super::os_fs::EntryStamp> {
+    let _ = file;
+    Err(unsupported())
 }

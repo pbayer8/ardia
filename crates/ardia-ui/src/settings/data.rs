@@ -2,6 +2,8 @@ use ardia_state::ProfileId;
 use ardia_state::extension_rules::{ExtensionInstallSource, is_extension_id, web_store_detail_url};
 use serde_json::Value;
 
+use crate::platform_copy::Platform;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsQuery {
     Passwords(ProfileId),
@@ -102,10 +104,9 @@ pub enum SettingsCall {
         profile: ProfileId,
         origin: String,
     },
-    SetZoom {
+    ResetZoom {
         profile: ProfileId,
         host: String,
-        level: f64,
     },
     SetExtensionEnabled {
         profile: ProfileId,
@@ -140,7 +141,16 @@ pub enum SettingsCall {
         profile: ProfileId,
         filters: Vec<String>,
     },
+    ReadUserFilters(ProfileId),
+    SaveUserFilters {
+        profile: ProfileId,
+        expected: String,
+        text: String,
+    },
 }
+
+pub const USER_FILTERS_CHANGED: &str = "user filters changed since they were read";
+pub const USER_FILTERS_LIMIT: usize = 1 << 18;
 
 impl SettingsCall {
     pub fn profile(&self) -> Option<&ProfileId> {
@@ -150,7 +160,8 @@ impl SettingsCall {
             | SettingsCall::ExportPasswords(p)
             | SettingsCall::ExportBookmarks(p)
             | SettingsCall::AddExtensionFromLink(p)
-            | SettingsCall::ChooseUnpackedExtension(p) => p,
+            | SettingsCall::ChooseUnpackedExtension(p)
+            | SettingsCall::ReadUserFilters(p) => p,
             SettingsCall::RevealPassword { profile, .. }
             | SettingsCall::UpdatePassword { profile, .. }
             | SettingsCall::RemovePassword { profile, .. }
@@ -162,13 +173,14 @@ impl SettingsCall {
             | SettingsCall::SetSiteSetting { profile, .. }
             | SettingsCall::ResetSite { profile, .. }
             | SettingsCall::ClearSiteData { profile, .. }
-            | SettingsCall::SetZoom { profile, .. }
+            | SettingsCall::ResetZoom { profile, .. }
             | SettingsCall::SetExtensionEnabled { profile, .. }
             | SettingsCall::ConfigureExtension { profile, .. }
             | SettingsCall::ReloadExtension { profile, .. }
             | SettingsCall::UninstallExtension { profile, .. }
             | SettingsCall::InstallUnpackedExtension { profile, .. }
-            | SettingsCall::RestoreHiddenElements { profile, .. } => profile,
+            | SettingsCall::RestoreHiddenElements { profile, .. }
+            | SettingsCall::SaveUserFilters { profile, .. } => profile,
             SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -208,13 +220,15 @@ impl SettingsCall {
                     SettingsQuery::SiteOrigins(p),
                 ]
             }
-            SettingsCall::SetZoom { .. } => vec![SettingsQuery::Zooms(p)],
+            SettingsCall::ResetZoom { .. } => vec![SettingsQuery::Zooms(p)],
             SettingsCall::SetExtensionEnabled { .. }
             | SettingsCall::ConfigureExtension { .. }
             | SettingsCall::ReloadExtension { .. }
             | SettingsCall::UninstallExtension { .. }
             | SettingsCall::InstallUnpackedExtension { .. } => vec![SettingsQuery::Extensions(p)],
-            SettingsCall::RestoreHiddenElements { .. } => vec![SettingsQuery::HiddenElements(p)],
+            SettingsCall::RestoreHiddenElements { .. } | SettingsCall::SaveUserFilters { .. } => {
+                vec![SettingsQuery::HiddenElements(p)]
+            }
             SettingsCall::RevealPassword { .. }
             | SettingsCall::ExportPasswords(_)
             | SettingsCall::CardNumber { .. }
@@ -222,6 +236,7 @@ impl SettingsCall {
             | SettingsCall::ExportBookmarks(_)
             | SettingsCall::AddExtensionFromLink(_)
             | SettingsCall::ChooseUnpackedExtension(_)
+            | SettingsCall::ReadUserFilters(_)
             | SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -533,7 +548,7 @@ pub fn card_input(id: Option<&str>, name: &str, month: Option<u32>, year: Option
     input
 }
 
-pub const SITE_SETTINGS: [(&str, &str); 17] = [
+pub const SITE_SETTINGS: [(&str, &str); 18] = [
     ("popups", "Pop-ups and redirects"),
     ("camera", "Camera"),
     ("microphone", "Microphone"),
@@ -541,6 +556,7 @@ pub const SITE_SETTINGS: [(&str, &str); 17] = [
     ("notifications", "Notifications"),
     ("sound", "Sound"),
     ("autoplay", "Autoplay"),
+    ("autoPictureInPicture", "Automatic Picture in Picture"),
     ("javascript", "JavaScript"),
     ("images", "Images"),
     ("clipboard", "Clipboard"),
@@ -828,19 +844,71 @@ fn sent_copy() -> &'static SentCopy {
 }
 
 pub const SHARING_TOGGLE: &str = "Share anonymous crash reports and usage stats";
-pub const KEPT_ON_THIS_MAC: &str = "Kept on this Mac";
-pub const DAILY_COUNT_SHORT: &str = "Either way, Ardia sends one anonymous “opened today” count a day, with its version and macOS version and no persistent ID.";
-pub const SHARING_FOOTNOTE: &str = "Sent to ardia.dev with a random ID made on this Mac, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync.";
+pub const KEPT_ON_THIS_MAC: &str =
+    crate::platform_copy::kept_on_this_computer(crate::platform_copy::PLATFORM);
+pub const DAILY_COUNT_SHORT: &str = daily_count_short(crate::platform_copy::PLATFORM);
+pub const SHARING_FOOTNOTE: &str = sharing_footnote(crate::platform_copy::PLATFORM);
 pub const LOCAL_SUMMARY: &str = "Ardia keeps the last 7 days of what it records here (at most 8 MB), whether sharing is on or off, so a problem report can include what led up to it.";
 pub const VIEW_DATA: &str = "View My Data";
-pub const VIEW_DATA_DETAIL: &str =
-    "Saves the local copy to your Downloads folder and shows it in Finder.";
+pub const VIEW_DATA_DETAIL: &str = view_data_detail(crate::platform_copy::PLATFORM);
 pub const EXPORT_FAILED: &str = "Couldn't save your data";
 pub const NO_ID: &str = "No anonymous ID yet";
 pub const NO_ID_DETAIL: &str = "One is made the first time you share or send a problem report.";
 pub const RESET_ID: &str = "Reset My Anonymous ID";
 pub const RESET_TITLE: &str = "Reset your anonymous ID?";
-pub const RESET_BODY: &str = "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this Mac is deleted.";
+pub const RESET_BODY: &str = reset_body(crate::platform_copy::PLATFORM);
+
+pub const fn daily_count_short(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => {
+            "Either way, Ardia sends one anonymous “opened today” count a day, with its version and macOS version and no persistent ID."
+        }
+        Platform::Windows => {
+            "Either way, Ardia sends one anonymous “opened today” count a day, with its version, that it runs on Windows, and no OS version or persistent ID."
+        }
+        Platform::Linux => {
+            "Either way, Ardia sends one anonymous “opened today” count a day, with its version, that it runs on Linux, and no OS version or persistent ID."
+        }
+    }
+}
+
+pub const fn sharing_footnote(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => {
+            "Sent to ardia.dev with a random ID made on this Mac, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync."
+        }
+        Platform::Windows => {
+            "Sent to ardia.dev with a random ID made on this PC, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync."
+        }
+        Platform::Linux => {
+            "Sent to ardia.dev with a random ID made on this computer, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync."
+        }
+    }
+}
+
+pub const fn view_data_detail(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => "Saves the local copy to your Downloads folder and shows it in Finder.",
+        Platform::Windows => {
+            "Saves the local copy to your Downloads folder and shows it in File Explorer."
+        }
+        Platform::Linux => "Saves the local copy to your Downloads folder and shows it in Files.",
+    }
+}
+
+pub const fn reset_body(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => {
+            "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this Mac is deleted."
+        }
+        Platform::Windows => {
+            "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this PC is deleted."
+        }
+        Platform::Linux => {
+            "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this computer is deleted."
+        }
+    }
+}
 
 pub const WATCH_ROW_TITLE: &str = "Sharing to confirm a fix";
 pub const WATCH_STOP: &str = "Stop Now";
@@ -1032,6 +1100,34 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn windows_and_linux_data_copy_has_no_mac_only_words() {
+        for platform in [Platform::Windows, Platform::Linux] {
+            for text in [
+                crate::platform_copy::kept_on_this_computer(platform),
+                daily_count_short(platform),
+                sharing_footnote(platform),
+                view_data_detail(platform),
+                reset_body(platform),
+            ] {
+                assert_eq!(
+                    crate::platform_copy::mac_only_words_in(text),
+                    Vec::<&str>::new(),
+                    "{platform:?}: {text}"
+                );
+            }
+        }
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(daily_count_short(platform).contains("no OS version"));
+        }
+        assert!(daily_count_short(Platform::Mac).contains("macOS version"));
+        assert_eq!(
+            sharing_footnote(Platform::Mac).matches("this Mac").count(),
+            1
+        );
+        assert!(view_data_detail(Platform::Mac).ends_with("Finder."));
+    }
+
+    #[test]
     fn passwords_and_never_saved_read_the_engine_reply() {
         let list = passwords_of(&json!({"passwords": [
             {"origin": "https://a.com", "username": "me"},
@@ -1099,11 +1195,16 @@ mod tests {
         let shown = site_settings_of(&json!({
             "camera": {"value": "allow", "isDefault": false},
             "popups": {"value": "block", "isDefault": true},
-            "sensors": {"value": "allow", "isDefault": true}
+            "sensors": {"value": "allow", "isDefault": true},
+            "autoPictureInPicture": {"value": "block", "isDefault": false}
         }));
         assert_eq!(
             shown.iter().map(|s| s.label).collect::<Vec<_>>(),
-            vec!["Pop-ups and redirects", "Camera"]
+            vec![
+                "Pop-ups and redirects",
+                "Camera",
+                "Automatic Picture in Picture"
+            ]
         );
         assert_eq!(site_label("https://a.com"), "a.com");
         assert_eq!(effective_site_value("autoplay", "allow", true), "block");

@@ -61,8 +61,6 @@ pub struct CardState {
     pub aim_generation: u64,
     pub aiming: bool,
     pub aim_row: Option<TabId>,
-    pub drag_bar: Option<gpui::EntityId>,
-    pub left_during_drag: bool,
 }
 
 pub type LeaveHook = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
@@ -129,8 +127,8 @@ fn with_state<R>(window: &str, f: impl FnOnce(&mut CardState) -> R) -> R {
     CARDS.with(|cards| f(cards.borrow_mut().entry(window.to_owned()).or_default()))
 }
 
-pub fn pointer_on_card(window: &str) -> bool {
-    with_state(window, |s| s.shown.is_some() && s.card_hovered)
+pub fn pointer_on_card(window: &str, pointer: Point<Pixels>) -> bool {
+    with_state(window, |s| s.shown.is_some() && pointer_in_card(s, pointer))
 }
 
 pub fn shown_tab(window: &str) -> Option<TabId> {
@@ -197,8 +195,6 @@ pub fn dismiss(window_key: &str, window: &mut Window, cx: &mut App) {
     let leaving = with_state(window_key, |s| {
         s.pending = None;
         s.card_hovered = false;
-        s.drag_bar = None;
-        s.left_during_drag = false;
         s.generation += 1;
         s.aim_generation += 1;
         s.aiming = false;
@@ -254,8 +250,6 @@ pub fn clear_tab(window_key: &str, key: &TabId, window: &mut Window, cx: &mut Ap
             s.card_hovered = false;
             s.card = None;
             s.exit = None;
-            s.drag_bar = None;
-            s.left_during_drag = false;
             s.aim_generation += 1;
             s.aiming = false;
             s.aim_row = None;
@@ -304,7 +298,6 @@ fn row_hovered(
     if hovered {
         if crate::window::hover_hold::hover_held(window_key)
             || crate::window::hover_hold::sidebar_sliding(window_key)
-            || with_state(window_key, |s| card_dragging(s, window))
         {
             return;
         }
@@ -398,17 +391,7 @@ fn row_hovered(
     });
     let crossing = calendar_crossing(&shown, mouse, side);
     if !crossing && left_away_from_card(shown.anchor, card, mouse, side) {
-        let held = with_state(window_key, |s| {
-            if card_dragging(s, window) {
-                s.left_during_drag = true;
-                true
-            } else {
-                false
-            }
-        });
-        if !held {
-            dismiss(window_key, window, cx);
-        }
+        dismiss(window_key, window, cx);
         return;
     }
     let key = window_key.to_owned();
@@ -423,14 +406,9 @@ fn row_hovered(
             cx.background_executor().timer(wait).await;
             let _ = cx.update(|window, cx| {
                 let stale = with_state(&key, |s| {
-                    if s.shown.as_ref().is_none_or(|x| x.generation != generation) {
-                        return false;
-                    }
-                    if card_dragging(s, window) {
-                        s.left_during_drag = true;
-                        return false;
-                    }
-                    !pointer_in_card(s, window.mouse_position()) && !s.aiming
+                    !pointer_in_card(s, window.mouse_position())
+                        && !s.aiming
+                        && s.shown.as_ref().is_some_and(|x| x.generation == generation)
                 });
                 if stale {
                     dismiss(&key, window, cx);
@@ -515,46 +493,6 @@ fn pointer_in_card(state: &CardState, pointer: Point<Pixels>) -> bool {
     state.card_hovered || state.card.is_some_and(|card| card.contains(&pointer))
 }
 
-fn card_dragging(state: &mut CardState, window: &Window) -> bool {
-    if state.shown.is_none() {
-        state.drag_bar = None;
-        state.left_during_drag = false;
-        return false;
-    }
-    if let Some(bar) = state.drag_bar {
-        if crate::primitives::scroll_bar::is_dragging_bar(window, bar) {
-            return true;
-        }
-        state.drag_bar = None;
-    }
-    if let Some((bar, origin)) = crate::primitives::scroll_bar::active_drag(window)
-        && state.card.is_some_and(|card| card.contains(&origin))
-    {
-        state.drag_bar = Some(bar);
-        return true;
-    }
-    false
-}
-
-fn finish_card_drag(key: &str, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let should_dismiss = with_state(key, |s| {
-        if s.shown.is_none() {
-            s.drag_bar = None;
-            s.left_during_drag = false;
-            return false;
-        }
-        let was_holding = s.left_during_drag || s.drag_bar.is_some();
-        if !was_holding || card_dragging(s, window) {
-            return false;
-        }
-        s.left_during_drag = false;
-        !pointer_in_card(s, position)
-    });
-    if should_dismiss {
-        dismiss(key, window, cx);
-    }
-}
-
 fn hold_for_aim(
     window_key: &str,
     tab: &TabId,
@@ -584,13 +522,7 @@ fn hold_for_aim(
                     if current {
                         s.aiming = false;
                     }
-                    let held = if card_dragging(s, window) {
-                        s.left_during_drag = true;
-                        true
-                    } else {
-                        pointer_in_card(s, window.mouse_position())
-                    };
-                    (current, held)
+                    (current, pointer_in_card(s, window.mouse_position()))
                 });
                 if !current || on_card {
                     return;
@@ -617,18 +549,7 @@ fn card_hover(key: String, generation: u64) -> impl Fn(&bool, &mut Window, &mut 
                 return false;
             }
             let was_hovered = std::mem::replace(&mut s.card_hovered, *hovered);
-            if *hovered {
-                s.left_during_drag = false;
-                return false;
-            }
-            if !was_hovered {
-                return false;
-            }
-            if card_dragging(s, window) {
-                s.left_during_drag = true;
-                return false;
-            }
-            true
+            was_hovered && !*hovered
         });
         if left {
             dismiss(&key, window, cx);
@@ -637,31 +558,10 @@ fn card_hover(key: String, generation: u64) -> impl Fn(&bool, &mut Window, &mut 
 }
 
 pub fn card_probe(window_key: &str) -> AnyElement {
-    let prepaint_key = window_key.to_owned();
-    let paint_key = window_key.to_owned();
+    let key = window_key.to_owned();
     canvas(
-        move |bounds, window, _| {
-            with_state(&prepaint_key, |s| {
-                s.card = Some(bounds);
-                card_dragging(s, window);
-            })
-        },
-        move |_, _, window, _| {
-            let up_key = paint_key.clone();
-            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
-                if phase == gpui::DispatchPhase::Bubble && event.button == MouseButton::Left {
-                    finish_card_drag(&up_key, event.position, window, cx);
-                }
-            });
-            let move_key = paint_key;
-            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
-                if phase == gpui::DispatchPhase::Bubble
-                    && event.pressed_button != Some(MouseButton::Left)
-                {
-                    finish_card_drag(&move_key, event.position, window, cx);
-                }
-            });
-        },
+        move |bounds, _, _| with_state(&key, |s| s.card = Some(bounds)),
+        |_, _, _, _| {},
     )
     .absolute()
     .inset_0()
@@ -751,9 +651,6 @@ pub fn attach(
         key.clone(),
         id.as_str().to_owned(),
         move |hovered, window, cx| {
-            if *hovered && with_state(&key, |s| card_dragging(s, window)) {
-                return;
-            }
             if *hovered {
                 note_skipped_hover_player(&key, host.as_ref(), &id);
             }
@@ -891,9 +788,6 @@ pub fn attach_panel(
         window_key.clone(),
         key.as_str().to_owned(),
         move |hovered, window, cx| {
-            if *hovered && with_state(&window_key, |s| card_dragging(s, window)) {
-                return;
-            }
             also(hovered, window, cx);
             row_hovered(&window_key, &id, *hovered, side, false, window, cx)
         },
@@ -1272,7 +1166,7 @@ pub fn tab_card(c: &Chrome, tab: &Tab) -> AnyElement {
                         div()
                             .text_size(px(crate::primitives::tokens::type_size::caption()))
                             .text_color(p.text_tertiary)
-                            .child("This tab needs to reload"),
+                            .child(crate::i18n::t("This tab needs to reload")),
                     ),
             )
         })
@@ -1334,6 +1228,7 @@ pub(crate) fn tab_card_body(
         .children(notes)
         .child(
             div()
+                .w_full()
                 .mt(px(row_look::SPACE_M))
                 .flex()
                 .gap(px(ACTION_GAP))
@@ -1355,50 +1250,32 @@ mod tests {
         Bounds::new(point_of(x, y), size(gpui::px(209.), gpui::px(34.)))
     }
 
+    fn frame(side: SidebarSide, sidebar_edge: f32) -> Frame {
+        Frame {
+            side,
+            window_width: 1200.,
+            sidebar_edge,
+        }
+    }
+
     #[test]
-    fn tile_captions_use_the_tiny_type_on_its_thirteen_point_line() {
+    fn hover_card_layout_metrics_and_addresses() {
         use crate::primitives::tokens::{line_height, type_size};
-        assert_eq!(type_size::tiny(), 10.0);
-        assert_eq!(line_height::tiny(), 13.0);
-        let column = 16.0 + ACTION_GAP + line_height::tiny();
-        assert_eq!((ACTION_HEIGHT - column) / 2.0, 5.5);
-    }
-
-    #[test]
-    fn the_card_sits_eight_points_past_the_sidebar_edge_level_with_the_row_title() {
-        let frame = Frame {
-            side: SidebarSide::Left,
-            window_width: 1200.,
-            sidebar_edge: 221.,
-        };
-        let (x, y) = card_origin(row(6., 200.), frame, 1.);
-        assert_eq!(x, 229.);
-        assert_eq!(y, 200. + 17. - 19.);
-    }
-
-    #[test]
-    fn a_right_sidebar_puts_the_card_on_its_left() {
-        let frame = Frame {
-            side: SidebarSide::Right,
-            window_width: 1200.,
-            sidebar_edge: 979.,
-        };
-        let (x, _) = card_origin(row(985., 100.), frame, 1.);
-        assert_eq!(x, 979. - 8. - WIDTH);
-    }
-
-    #[test]
-    fn the_card_never_rises_above_the_window_margin() {
-        let frame = Frame {
-            side: SidebarSide::Left,
-            window_width: 1200.,
-            sidebar_edge: 221.,
-        };
-        assert_eq!(card_origin(row(6., -30.), frame, 1.).1, WINDOW_MARGIN);
-    }
-
-    #[test]
-    fn addresses_show_the_host_unless_the_full_url_is_asked_for() {
+        assert_eq!((type_size::tiny(), line_height::tiny()), (10.0, 13.0));
+        assert_eq!(
+            (ACTION_HEIGHT - (16.0 + ACTION_GAP + line_height::tiny())) / 2.0,
+            5.5
+        );
+        let left = frame(SidebarSide::Left, 221.);
+        assert_eq!(
+            card_origin(row(6., 200.), left, 1.),
+            (229., 200. + 17. - 19.)
+        );
+        assert_eq!(card_origin(row(6., -30.), left, 1.).1, WINDOW_MARGIN);
+        assert_eq!(
+            card_origin(row(985., 100.), frame(SidebarSide::Right, 979.), 1.).0,
+            979. - 8. - WIDTH
+        );
         assert_eq!(card_address("", false), "");
         assert!(!card_address("https://github.com/a/b", false).contains('/'));
         assert!(card_address("https://github.com/a/b", true).contains("/a/b"));

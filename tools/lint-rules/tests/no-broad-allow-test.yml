@@ -1,0 +1,12 @@
+id: no-broad-allow
+valid:
+  - "#[allow(clippy::too_many_arguments)]\nfn draw() {}"
+  - "#[allow(dead_code)]\nfn helper() {}"
+invalid:
+  - "#[allow(warnings)]\nfn sloppy() {}"
+  - "#![allow(warnings)]\nfn sloppy() {}"
+  - "#[allow(clippy::all)]\nfn sloppy() {}"
+  - "#[allow(dead_code, clippy::all)]\nfn sloppy() {}"
+  - "#![allow(dead_code, warnings)]\nfn sloppy() {}"
+  - "#[allow(clippy::cognitive_complexity)]\nfn huge() {}"
+  - "#[allow(clippy::struct_excessive_bools)]\nstruct Flags { a: bool, b: bool, c: bool, d: bool }"

@@ -223,7 +223,6 @@ fn tours_are_counted_when_started_finished_and_skipped(cx: &mut TestAppContext) 
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
-        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some(), "sharing is on for this test");

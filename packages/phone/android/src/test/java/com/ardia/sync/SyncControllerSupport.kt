@@ -61,6 +61,7 @@ class FakeDevice(var enabledOnStart: Boolean = true) : SyncDevice {
     val calls = ArrayList<String>()
     val threads = ArrayList<String>()
     var duringSync: () -> Unit = {}
+    var duringConnect: () -> Unit = {}
     var connectResult: ConnectResult = ConnectResult.Connected
     var nextPhase: SyncPhase = SyncPhase.Updated
     var pendingReceived = listOf<ReceivedTab>()
@@ -148,6 +149,7 @@ class FakeDevice(var enabledOnStart: Boolean = true) : SyncDevice {
 
     override fun connect(phrase: String, pick: SyncFolderPick): ConnectResult {
         record("connect")
+        duringConnect()
         if (connectResult == ConnectResult.Connected) turnOn()
         return connectResult
     }

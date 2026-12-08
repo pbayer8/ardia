@@ -17,10 +17,10 @@ process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::PNG_IMA
 process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::GAINED a cache keyed by its inputs
 process-wide-view-state crates/ardia-ui/src/primitives/site_icons.rs::IMAGES a cache keyed by its inputs
 process-wide-view-state crates/ardia-ui/src/primitives/glass_glow.rs::CACHE a cache keyed by its inputs
-process-wide-view-state crates/ardia-ui/src/plugins/surface.rs::NEXT_INSTANCE an id generator
 process-wide-view-state crates/ardia-ui/src/popovers/toast.rs::NEXT_TOAST an id generator
 process-wide-view-state crates/ardia-ui/src/settings/automations/rules.rs::COUNTER an id generator
 process-wide-view-state crates/ardia-ui/src/settings/subpages.rs::ENGINE_COUNTER an id generator
+process-wide-view-state crates/ardia-ui/src/settings/subpages.rs::SITE_SEARCH_COUNTER an id generator
 process-wide-view-state crates/ardia-ui/src/settings/subpages.rs::SITE_SHEETS an id generator
 process-wide-view-state crates/ardia-ui/src/settings/section_telemetry.rs::OPEN_ASKED the app's one request to open Settings, claimed by the window that opens
 process-wide-view-state crates/ardia-ui/src/sidebar/overflow_menu.rs::LAST_CLEAR_CLOSED_DUPLICATES the app's single undo of Clear

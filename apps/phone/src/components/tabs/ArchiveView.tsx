@@ -3,6 +3,7 @@ import { ARCHIVE_SEARCH_DELAY_MS, archiveDayTitle } from "../../lib/archiveDay";
 import { haptics } from "../../state/app/haptics";
 import { ArchiveTile } from "./ArchiveTile";
 import { BackHandler, Platform, Pressable, SectionList, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native";
+import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { closeArchive } from "../../state/browse/store";
 import { canShareTab, copyTabLink, deleteArchivedTab, menuOpenedHaptic, openArchivedTab, shareTab } from "../../state/browse/tabMenus";
@@ -16,6 +17,8 @@ import { MaterialEmptyIcon, MaterialIconAction, MaterialSearchField, MaterialTop
 import { actionWords, destinationWords, dismissWords } from "../../lib/sharedWords";
 import { ConfirmSheet, Favicon, FieldAccessory, FloatingMenu, iconRoles, font, NoResultsState, Tappable, ink, LookBackdrop, radius, smoothCorners, space, SwipeToDelete, Symbol, tabsLayout, tabsMotion, useDesign, useSheetFrame, useTheme, type Confirmation, type MenuItem, slopToReach, capsule } from "../ui";
 import type { Point } from "../../lib/menuPlace";
+
+const AnimatedSectionList = Animated.createAnimatedComponent(SectionList) as unknown as typeof SectionList;
 
 export function ArchiveView() {
   const theme = useTheme();
@@ -155,7 +158,7 @@ export function ArchiveView() {
             <NoResultsState testID="archiveNoResults" query={searched} />
           </View>
         ) : (
-          <SectionList bounces={false} overScrollMode="never"
+          <AnimatedSectionList bounces={false} overScrollMode="never"
             sections={sections}
             keyExtractor={(tab) => tab.id}
             keyboardShouldPersistTaps="handled"

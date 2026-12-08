@@ -10,6 +10,99 @@ use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
 
+#[derive(Default)]
+pub(crate) struct ActionRefresh {
+    state: ActionRefreshState,
+    generation: u64,
+}
+
+#[derive(Default)]
+enum ActionRefreshState {
+    #[default]
+    Never,
+    Idle {
+        last_at: std::time::Instant,
+    },
+    Scheduled {
+        last_at: std::time::Instant,
+        generation: u64,
+    },
+}
+
+pub(crate) enum ActionRefreshPlan {
+    Immediate,
+    Coalesced,
+    Schedule {
+        wait: std::time::Duration,
+        generation: u64,
+    },
+}
+
+impl ActionRefresh {
+    pub(crate) fn mark_refreshed(&mut self, now: std::time::Instant) {
+        self.generation = self.generation.wrapping_add(1);
+        self.state = ActionRefreshState::Idle { last_at: now };
+    }
+
+    pub(crate) fn request(
+        &mut self,
+        now: std::time::Instant,
+        coalesce: std::time::Duration,
+    ) -> ActionRefreshPlan {
+        match self.state {
+            ActionRefreshState::Scheduled { last_at, .. }
+                if now.saturating_duration_since(last_at) < coalesce =>
+            {
+                ActionRefreshPlan::Coalesced
+            }
+            ActionRefreshState::Idle { last_at }
+                if now.saturating_duration_since(last_at) < coalesce =>
+            {
+                let elapsed = now.saturating_duration_since(last_at);
+                self.generation = self.generation.wrapping_add(1);
+                let generation = self.generation;
+                self.state = ActionRefreshState::Scheduled {
+                    last_at,
+                    generation,
+                };
+                ActionRefreshPlan::Schedule {
+                    wait: coalesce.saturating_sub(elapsed),
+                    generation,
+                }
+            }
+            ActionRefreshState::Never
+            | ActionRefreshState::Idle { .. }
+            | ActionRefreshState::Scheduled { .. } => {
+                self.mark_refreshed(now);
+                ActionRefreshPlan::Immediate
+            }
+        }
+    }
+
+    pub(crate) fn take_scheduled(&mut self, generation: u64, now: std::time::Instant) -> bool {
+        if matches!(
+            self.state,
+            ActionRefreshState::Scheduled {
+                generation: pending,
+                ..
+            } if pending == generation
+        ) {
+            self.state = ActionRefreshState::Idle { last_at: now };
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scheduled_generation(&self) -> Option<u64> {
+        match self.state {
+            ActionRefreshState::Scheduled { generation, .. } => Some(generation),
+            ActionRefreshState::Never | ActionRefreshState::Idle { .. } => None,
+        }
+    }
+}
+
 pub(crate) type ExtensionInstallNotices = std::collections::HashMap<
     String,
     std::collections::VecDeque<crate::counted::Counted<ExtensionInstallNotice>>,
@@ -1047,9 +1140,9 @@ impl AppCoordinator {
         let profiles = {
             let mut bridge = self.bridge.lock();
             bridge.action_states.clear();
-            bridge.action_refresh_pending = false;
-            bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-            bridge.action_refresh_at = Some(std::time::Instant::now());
+            bridge
+                .action_refresh
+                .mark_refreshed(std::time::Instant::now());
             let profiles: std::collections::HashSet<_> = bridge
                 .extension_loads
                 .keys()
@@ -1271,57 +1364,42 @@ impl AppCoordinator {
 
     fn extension_actions_changed_at(&self, now: std::time::Instant) {
         let coalesce = std::time::Duration::from_millis(150);
-        let schedule = {
+        let plan = {
             let mut bridge = self.bridge.lock();
             bridge.action_states.clear();
             if bridge.toolbar_snapshots.is_empty() {
                 return;
             }
-            if let Some(last) = bridge.action_refresh_at {
-                let elapsed = now.saturating_duration_since(last);
-                if elapsed < coalesce {
-                    if bridge.action_refresh_pending {
-                        return;
-                    }
-                    bridge.action_refresh_pending = true;
-                    bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-                    Some((coalesce.saturating_sub(elapsed), bridge.action_refresh_gen))
-                } else {
-                    bridge.action_refresh_at = Some(now);
-                    bridge.action_refresh_pending = false;
-                    bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-                    None
-                }
-            } else {
-                bridge.action_refresh_at = Some(now);
-                bridge.action_refresh_pending = false;
-                bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-                None
-            }
+            bridge.action_refresh.request(now, coalesce)
         };
-        if let Some((wait, generation)) = schedule {
-            if !self.later_under(
-                "ardia-extension-actions",
-                crate::counted::token(),
-                wait,
-                move |me| me.flush_extension_actions_changed(generation),
-            ) {
-                self.flush_extension_actions_changed(generation);
+        match plan {
+            ActionRefreshPlan::Coalesced => {}
+            ActionRefreshPlan::Schedule { wait, generation } => {
+                if !self.later_under(
+                    "ardia-extension-actions",
+                    crate::counted::token(),
+                    wait,
+                    move |me| me.flush_extension_actions_changed(generation),
+                ) {
+                    self.flush_extension_actions_changed(generation);
+                }
             }
-            return;
+            ActionRefreshPlan::Immediate => {
+                ardia_telemetry::counts::count("extension_action_refreshes");
+                self.refresh_snapshots();
+            }
         }
-        ardia_telemetry::counts::count("extension_action_refreshes");
-        self.refresh_snapshots();
     }
 
     fn flush_extension_actions_changed(&self, generation: u64) {
         let should_refresh = {
             let mut bridge = self.bridge.lock();
-            if !bridge.action_refresh_pending || bridge.action_refresh_gen != generation {
+            if !bridge
+                .action_refresh
+                .take_scheduled(generation, std::time::Instant::now())
+            {
                 return;
             }
-            bridge.action_refresh_pending = false;
-            bridge.action_refresh_at = Some(std::time::Instant::now());
             bridge.action_states.clear();
             !bridge.toolbar_snapshots.is_empty()
         };
@@ -1398,6 +1476,9 @@ impl AppCoordinator {
         match engine.execute_extension_action(engine_tab, extension_id) {
             Ok(result) if result == "popup" => {
                 self.open_extension_popup(&window, tab, extension_id)
+            }
+            Ok(result) if result == "sidePanel" => {
+                self.flip_side_panel_on(&window, Some(tab.clone()), extension_id)
             }
             Ok(result) if result == "none" => {}
             Ok(result) => log::debug!("{extension_id} answered its click with {result}"),
@@ -1635,16 +1716,40 @@ impl AppCoordinator {
     }
 
     pub(crate) fn flip_side_panel(&self, window: &WindowId, extension_id: &str) {
+        self.flip_side_panel_on(window, self.panel_page(window), extension_id);
+    }
+
+    fn flip_side_panel_on(&self, window: &WindowId, page: Option<TabId>, extension_id: &str) {
+        let stale = self
+            .bridge
+            .lock()
+            .side_panels
+            .get(window)
+            .is_some_and(|panel| panel.extension_id == extension_id && panel.synced_for != page);
+        if stale {
+            self.sync_side_panel_on(window, page.clone());
+        }
         let showing = self
             .bridge
             .lock()
             .side_panels
             .get(window)
             .is_some_and(|panel| panel.extension_id == extension_id && !panel.hidden);
+        let shown_page = self
+            .panel_page(window)
+            .filter(|shown| page.as_ref() != Some(shown));
         if showing {
-            self.close_side_panel_on_tab(window);
+            self.close_side_panel_on(window, page);
+            if shown_page.is_some() {
+                self.close_side_panel_on(window, shown_page);
+            }
         } else {
-            self.open_side_panel(window, extension_id);
+            self.open_side_panel(window, page, extension_id);
+            if let Some(shown) = shown_page
+                && let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
+            {
+                entry.closed_tabs.remove(&shown);
+            }
         }
     }
 
@@ -1660,7 +1765,7 @@ impl AppCoordinator {
             return;
         }
         if flag(panel, "open") {
-            self.open_side_panel(&window, &extension_id);
+            self.open_side_panel(&window, self.panel_page(&window), &extension_id);
         } else if self
             .bridge
             .lock()
@@ -1680,7 +1785,7 @@ impl AppCoordinator {
             .or_else(|| state.active_tab(window.as_str()).map(|tab| tab.id.clone()))
     }
 
-    fn open_side_panel(&self, window: &WindowId, extension_id: &str) {
+    fn open_side_panel(&self, window: &WindowId, page: Option<TabId>, extension_id: &str) {
         let reopening = self
             .bridge
             .lock()
@@ -1698,16 +1803,19 @@ impl AppCoordinator {
                 },
             );
         }
-        if let Some(tab) = self.panel_page(window)
+        if let Some(tab) = &page
             && let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
         {
-            entry.closed_tabs.remove(&tab);
+            entry.closed_tabs.remove(tab);
         }
-        self.sync_side_panel(window);
+        self.sync_side_panel_on(window, page);
     }
 
     pub(crate) fn close_side_panel_on_tab(&self, window: &WindowId) {
-        let tab = self.panel_page(window);
+        self.close_side_panel_on(window, self.panel_page(window));
+    }
+
+    fn close_side_panel_on(&self, window: &WindowId, tab: Option<TabId>) {
         let others = {
             let state = self.store.snapshot();
             let mut bridge = self.bridge.lock();
@@ -1747,14 +1855,17 @@ impl AppCoordinator {
     }
 
     fn sync_side_panel(&self, window: &WindowId) {
+        self.sync_side_panel_on(window, self.panel_page(window));
+    }
+
+    fn sync_side_panel_on(&self, window: &WindowId, page: Option<TabId>) {
         let Some((extension_id, closed)) = ({
-            let tab = self.panel_page(window);
             let mut bridge = self.bridge.lock();
             bridge.side_panels.get_mut(window).map(|entry| {
-                entry.synced_for = tab.clone();
+                entry.synced_for = page.clone();
                 (
                     entry.extension_id.clone(),
-                    tab.as_ref().is_some_and(|t| entry.closed_tabs.contains(t)),
+                    page.as_ref().is_some_and(|t| entry.closed_tabs.contains(t)),
                 )
             })
         }) else {
@@ -1764,7 +1875,7 @@ impl AppCoordinator {
             self.hide_side_panel(window);
             return;
         }
-        let Some(tab) = self.panel_page(window) else {
+        let Some(tab) = page else {
             return;
         };
         let (Some(engine_tab), Some(engine), Some(engine_window), Some(profile)) = (
@@ -3627,10 +3738,16 @@ mod tests {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
         assert_eq!(immediate, 1);
-        let current_gen = app.bridge.lock().action_refresh_gen;
+        let current_gen = app
+            .bridge
+            .lock()
+            .action_refresh
+            .scheduled_generation()
+            .expect("coalesced burst should schedule a trailing refresh");
         app.flush_extension_actions_changed(current_gen.wrapping_sub(1));
-        assert!(
-            app.bridge.lock().action_refresh_pending,
+        assert_eq!(
+            app.bridge.lock().action_refresh.scheduled_generation(),
+            Some(current_gen),
             "a stale timer callback must not consume a newer burst"
         );
         app.flush_extension_actions_changed(current_gen);

@@ -50,8 +50,8 @@ public final class TalkSpeaker {
     self.format = format
     engine.attach(node)
     engine.attach(timePitch)
-    try engine.connectNode(node, to: timePitch, format: format)
-    try engine.connectNode(timePitch, to: engine.mainMixerNode, format: format)
+    try engine.link(node, to: timePitch, format: format)
+    try engine.link(timePitch, to: engine.mainMixerNode, format: format)
     configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
       MainActor.assumeIsolated { self?.engineChanged() }
     }
@@ -129,7 +129,7 @@ public final class TalkSpeaker {
     }
     do {
       if !engine.isRunning { try engine.start() }
-      try node.playAudio()
+      try node.startPlaying()
     } catch {
       play(blocks, from: currentBlock)
     }
@@ -192,7 +192,7 @@ public final class TalkSpeaker {
       engine.prepare()
       try engine.start()
     }
-    if !node.isPlaying, !isPaused { try node.playAudio() }
+    if !node.isPlaying, !isPaused { try node.startPlaying() }
   }
 
   private func schedule(_ samples: [Float], block: Int, generation current: Int) {
@@ -237,5 +237,25 @@ public final class TalkSpeaker {
     isPaused = false
     onProgress?(1)
     onFinished?()
+  }
+}
+
+extension AVAudioEngine {
+  func link(_ source: AVAudioNode, to destination: AVAudioNode, format: AVAudioFormat) throws {
+    if #available(iOS 27, macOS 27, *) {
+      try connectNode(source, to: destination, format: format)
+    } else {
+      connect(source, to: destination, format: format)
+    }
+  }
+}
+
+extension AVAudioPlayerNode {
+  func startPlaying() throws {
+    if #available(iOS 27, macOS 27, *) {
+      try playAudio()
+    } else {
+      play()
+    }
   }
 }

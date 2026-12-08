@@ -20,7 +20,7 @@
 using ardia::Reply;
 
 AC_PROFILE_CALL(ac_extensions_install_crx) {
-  const base::FilePath path = base::FilePath::FromUTF8Unsafe(call.String("path"));
+  const base::FilePath path = ardia::PathFromUTF8(call.String("path"));
   if (!path.IsAbsolute()) {
     return call.TakeReply().Error("an absolute path required");
   }

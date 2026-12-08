@@ -62,8 +62,6 @@ class LoginsModule : Module() {
             state(app)
         }
 
-        AsyncFunction("openProviderSettings") { -> Unit }
-
         AsyncFunction("setOffersToSave") { on: Boolean ->
             val app = context
             val saved = LoginSaveSettings.serially { LoginSaveSettings.shared(app).setOffers(on) }

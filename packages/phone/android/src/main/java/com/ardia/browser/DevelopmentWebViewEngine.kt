@@ -14,7 +14,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewDatabase
 import androidx.webkit.ProfileStore
@@ -416,7 +415,7 @@ class DevelopmentWebViewEngine(
                 CookieManager.getInstance().removeAllCookies { continuation.resume(Unit) }
             }
             CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
+            SiteStorage.delete(withCache = WebsiteDataKind.Cache in kinds)
             GeolocationPermissions.getInstance().clearAll()
             @Suppress("DEPRECATION")
             WebViewDatabase.getInstance(appContext).clearHttpAuthUsernamePassword()

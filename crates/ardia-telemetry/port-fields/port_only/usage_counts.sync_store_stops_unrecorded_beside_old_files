@@ -1,1 +1,0 @@
-Stop Sync runs that turned sync off but couldn't record it beside the old sync files (no marker and no stub), so an older Ardia might read them again

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::BrowserState;
 use crate::air_traffic::{LinkCondition, LinkSource, OpenAs, RoutedBy, SourceApp, Target};
-use crate::group_names::{Member, group_label};
+use crate::group_names::{Member, group_label_or_fallback};
 use crate::ids::ProfileId;
 
 pub const USED_LAST: &str = "Profile you used last";
@@ -182,6 +182,7 @@ pub fn pickable_apps(recent: &[SourceApp], extras: &[Option<SourceApp>]) -> Pick
 pub struct RouteGroup {
     pub key: String,
     pub name: String,
+    pub is_fallback: bool,
 }
 
 pub fn routable_profiles(state: &BrowserState) -> Vec<(ProfileId, String)> {
@@ -220,9 +221,14 @@ pub fn route_groups(state: &BrowserState, profile: &ProfileId) -> Vec<RouteGroup
                 title: &tab.title,
             })
             .collect();
+        let (name, is_fallback) = match group_label_or_fallback(&group.name, &members) {
+            Some(label) => (label, false),
+            None => ("New Group".to_owned(), true),
+        };
         groups.push(RouteGroup {
             key,
-            name: group_label(&group.name, &members),
+            name,
+            is_fallback,
         });
     }
     if let Some(parked) = state.persisted.parked_pins.get(profile) {
@@ -230,13 +236,15 @@ pub fn route_groups(state: &BrowserState, profile: &ProfileId) -> Vec<RouteGroup
             if !seen.insert(group.id.clone()) {
                 continue;
             }
+            let is_fallback = group.name.is_empty();
             groups.push(RouteGroup {
                 key: group.id.clone(),
-                name: if group.name.is_empty() {
+                name: if is_fallback {
                     PARKED_GROUP_NAME.into()
                 } else {
                     group.name.clone()
                 },
+                is_fallback,
             });
         }
     }

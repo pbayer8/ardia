@@ -233,3 +233,26 @@ fn titles_and_urls_reach_the_tree_verbatim_after_entities() {
         ])
     );
 }
+
+#[test]
+fn a_chrome_export_keeps_untitled_links_untitled() {
+    let node = parse(concat!(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n",
+        "<DT><H3 ADD_DATE=\"1\" LAST_MODIFIED=\"0\" PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar</H3>\n<DL><p>\n",
+        "<DT><A HREF=\"https://solo.example/\" ADD_DATE=\"2\"></A>\n",
+        "<DT><A HREF=\"https://blank.example/\" ADD_DATE=\"2\"> \t </A>\n",
+        "<DT><A HREF=\"https://named.example/\" ADD_DATE=\"2\">Named</A>\n",
+        "<DT><H3 ADD_DATE=\"3\" LAST_MODIFIED=\"0\"></H3>\n<DL><p>\n",
+        "<DT><A HREF=\"https://inside.example/\" ADD_DATE=\"4\">Inside</A>\n",
+        "</DL><p>\n</DL><p>\n</DL><p>\n"
+    ))
+    .unwrap();
+    let bar = &tree(&node)["children"][0]["children"];
+    assert_eq!(bar[0]["title"], "");
+    assert_eq!(bar[0]["url"], "https://solo.example/");
+    assert_eq!(bar[1]["title"], "");
+    assert_eq!(bar[2]["title"], "Named");
+    assert_eq!(bar[3]["type"], "folder");
+    assert_eq!(bar[3]["title"], "");
+    assert_eq!(bar[3]["children"][0]["title"], "Inside");
+}

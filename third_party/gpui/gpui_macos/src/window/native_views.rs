@@ -14,6 +14,7 @@ use super::{
     composited_groups::{CompositedLayout, PreparedGroup},
     convert_mouse_position, current_capslock, current_modifiers,
     gesture_forwarding::GestureMonitor,
+    layout_writes::{self, Writer},
     liquid_glass::{GlassLayout, new_layer, set_layer_color, with_disabled_actions},
     traffic_lights::TrafficLightRequest,
     underlay::Underlay,
@@ -1344,12 +1345,14 @@ fn place_view(view: &NSView, container: &NSView, placement: &Placement) -> bool 
     }
     let container_frame = to_rect(placement.container);
     if container.frame() != container_frame {
+        layout_writes::record_in_view(Writer::PageView, container);
         container.setFrame(container_frame);
     }
     placement.transform_container(container);
     let frame = to_rect(placement.view);
     if in_container {
         if view.frame() != frame {
+            layout_writes::record_in_view(Writer::PageView, view);
             view.setFrame(frame);
         }
         fit_render_widget_layers(view);
@@ -1357,6 +1360,7 @@ fn place_view(view: &NSView, container: &NSView, placement: &Placement) -> bool 
     }
     for placeholder in container.subviews().iter() {
         if placeholder.frame() != frame {
+            layout_writes::record_in_view(Writer::PageView, &placeholder);
             placeholder.setFrame(frame);
         }
     }
@@ -1516,6 +1520,12 @@ fn fit_render_widget_layers(root: &NSView) {
         for subview in view.subviews().iter() {
             queue.push(subview);
         }
+    }
+}
+
+impl MacWindowState {
+    pub(crate) fn native_view_tracks_button(&self, button: isize) -> bool {
+        self.native_views.buttons_pressed_in_view.contains(&button)
     }
 }
 
@@ -2439,6 +2449,21 @@ pub(super) unsafe fn route_send_event(
                     .and_then(|_| native_view_under_press(&window_state, this, position))
             };
             note_native_view_input(&window_state, target, event);
+        }
+        let mut call_super = Some(call_super);
+        let mut call_super = move || {
+            if let Some(call_super) = call_super.take() {
+                call_super();
+            }
+        };
+        if crate::fast::composition::send_event(
+            this,
+            event,
+            &mut call_super,
+            &window_state,
+            clicked,
+        ) {
+            return;
         }
         if clicked.is_none() {
             let is_release = matches!(

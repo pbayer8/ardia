@@ -74,7 +74,7 @@ while IFS=$'\t' read -r name voiceSha; do
 done < "$here/voices.tsv"
 for package in "$source"/*.mlpackage; do
   while IFS= read -r file; do check "$(basename "$package")/$file"; done < <(cd "$package" && find . -type f | sed 's|^\./||')
-  xcrun coremlcompiler compile "$package" "$models" --platform iOS --deployment-target 27.0 > "$out/coremlcompiler.log" 2>&1 || { cat "$out/coremlcompiler.log" >&2; die "coremlcompiler failed on $(basename "$package")"; }
+  xcrun coremlcompiler compile "$package" "$models" --platform iOS --deployment-target 26.0 > "$out/coremlcompiler.log" 2>&1 || { cat "$out/coremlcompiler.log" >&2; die "coremlcompiler failed on $(basename "$package")"; }
   [ -d "$models/$(basename "$package" .mlpackage).mlmodelc" ] || die "no compiled model for $(basename "$package")"
 done
 /usr/bin/python3 -I - "$source/bundle.json" "$models" <<'PY'

@@ -440,6 +440,7 @@ fn render(
                 rect.w - 2. * sidebar::INSET,
                 view.host.clone(),
             )
+            .flex_wrap()
             .flex_none()
             .pb(px(5.))
             .children(tiles),
@@ -887,6 +888,7 @@ fn tile(
         &style.look,
         style.tile_style,
         pinned_grid::TileState {
+            seat: None,
             active,
             selected: false,
             bare,

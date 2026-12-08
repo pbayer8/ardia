@@ -308,7 +308,7 @@ pub fn upsell(c: &Chrome) -> Option<AnyElement> {
                             ardia_telemetry::counts::count("clean_up_suggestion_never_again");
                             send_all(&never_emit, vec![never.clone()], window, cx)
                         })
-                        .child(SharedString::new_static("Don’t show again")),
+                        .child(crate::i18n::t("Don’t show again")),
                 ),
             )
             .into_any_element(),

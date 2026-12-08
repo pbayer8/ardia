@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use super::os_fs::{EntryKind, EntryStamp};
 use crate::posix::clear_errno;
 
 pub struct Folder {
@@ -389,6 +390,56 @@ impl Folder {
             self.remove(&staged);
         }
         written
+    }
+
+    pub fn path(&self) -> Result<std::path::PathBuf> {
+        file_path(&self.pinned()?)
+    }
+
+    pub fn stamp(&self) -> Result<EntryStamp> {
+        Ok(stamp_of(&kind_of(&self.fd)?))
+    }
+
+    pub fn entry_stamp(&self, name: &str) -> Result<Option<EntryStamp>> {
+        Ok(self.entry(name)?.as_ref().map(stamp_of))
+    }
+}
+
+pub fn file_path(file: &File) -> Result<std::path::PathBuf> {
+    crate::opened_file::opened_path(file)
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "no path for this handle"))
+}
+
+pub fn file_stamp(file: &File) -> Result<EntryStamp> {
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut info) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(stamp_of(&info))
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stamp_of(info: &libc::stat) -> EntryStamp {
+    let kind = match info.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => EntryKind::Folder,
+        libc::S_IFREG => EntryKind::File,
+        _ => EntryKind::Other,
+    };
+    EntryStamp {
+        kind,
+        writable: info.st_mode & 0o222 != 0,
+        executable: Some(info.st_mode & 0o111 != 0),
+        stamp: [
+            info.st_dev as u64,
+            info.st_ino as u64,
+            0,
+            info.st_size as u64,
+            info.st_mtime as u64,
+            info.st_mtime_nsec as u64,
+            info.st_ctime as u64,
+            info.st_ctime_nsec as u64,
+            u64::from(info.st_mode),
+        ],
     }
 }
 

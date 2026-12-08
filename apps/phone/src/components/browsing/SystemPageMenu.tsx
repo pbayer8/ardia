@@ -137,7 +137,7 @@ function PageMenuSheetWords({ tabId, scroll, onContentHeight }: { tabId: string;
         <VStack spacing={0} modifiers={[ignoreSafeArea({ edges: "bottom" })]}>
           <RNHostView>
             <View testID="systemPageMenuFill" style={[styles.fill, { backgroundColor: ink.solid }]} onLayout={contentLaidOut}>
-              <PageMenuWords tabId={tabId} model={model} onTranslate={askTranslation} systemSheet scrollRef={scroll} onContentHeight={onContentHeight} edges={SYSTEM_MENU_EDGES} />
+              <PageMenuWords tabId={tabId} model={model} onTranslate={askTranslation} scrollRef={scroll} onContentHeight={onContentHeight} edges={SYSTEM_MENU_EDGES} />
               <SiteCardOverMenu />
             </View>
           </RNHostView>

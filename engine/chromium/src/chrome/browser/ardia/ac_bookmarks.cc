@@ -497,7 +497,7 @@ AC_PROFILE_CALL(ac_bookmarks_export_html) {
     return call.TakeReply().Error("no bookmarks");
   }
   const std::string path = call.String("path");
-  if (path.empty() || path[0] != '/') {
+  if (!ardia::PathFromUTF8(path).IsAbsolute()) {
     return call.TakeReply().Error("an absolute path required");
   }
   ardia::WhenLoaded::Run(
@@ -518,6 +518,6 @@ AC_PROFILE_CALL(ac_bookmarks_export_html) {
                     },
                     std::move(reply)));
           },
-          call.profile()->GetWeakPtr(), base::FilePath(path),
+          call.profile()->GetWeakPtr(), ardia::PathFromUTF8(path),
           call.TakeReply()));
 }

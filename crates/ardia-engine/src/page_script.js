@@ -316,7 +316,9 @@
   let blockAutoplay = false;
   let usedHere = false;
   const noteUse = (e) => {
-    if (e.isTrusted && !(e.type === "keydown" && (e.key === "Escape" || e.metaKey))) usedHere = true;
+    if (!e.isTrusted || (e.type === "keydown" && (e.key === "Escape" || e.metaKey))) return;
+    usedHere = true;
+    for (const type of ["pointerdown", "keydown"]) window.removeEventListener(type, noteUse, true);
   };
   for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, noteUse, true);
   const INHERITED_ACTIVATION_WINDOW_MS = 1000;
@@ -641,14 +643,17 @@
     };
     const loginFieldKind = (el, shown) => {
       if (!el || el.localName !== "input" || el.disabled || el.readOnly || el.hidden || el.type === "hidden") return null;
-      if (el.getBoundingClientRect().width < 80) return null;
       const auto = el.getAttribute("autocomplete") || "";
-      if (el.type === "password" || el === shown) return "password";
-      if (ONE_TIME_CODE.test(auto)) return "code";
-      if (el.type === "email" || USERNAME_TOKEN.test(auto)) return "username";
-      if (el.type !== "text" && el.type !== "tel") return null;
-      const hints = [el.name, el.id, auto, el.getAttribute("placeholder") || ""].join(" ");
-      return USERNAME_HINT.test(hints) && nearPassword(el, shown) ? "username" : null;
+      let kind = null;
+      if (el.type === "password" || el === shown) kind = "password";
+      else if (ONE_TIME_CODE.test(auto)) kind = "code";
+      else if (el.type === "email" || USERNAME_TOKEN.test(auto)) kind = "username";
+      else if (el.type === "text" || el.type === "tel") {
+        const hints = [el.name, el.id, auto, el.getAttribute("placeholder") || ""].join(" ");
+        if (USERNAME_HINT.test(hints) && nearPassword(el, shown)) kind = "username";
+      }
+      if (!kind || el.getBoundingClientRect().width < 80) return null;
+      return kind;
     };
     const startsWithFolded = (text, prefix) => {
       if (text.length < prefix.length) return false;
@@ -1143,6 +1148,7 @@
   handlers.fieldProvider = fieldProviders.configure;
   handlers.fieldFocusQuery = (message) => fieldProviders.focusQuery(message && message.query);
   handlers.fieldProviderHint = fieldProviders.hint;
+  const { addEventListener: listen, removeEventListener: unlisten } = EventTarget.prototype;
   const typedByUser = new WeakSet();
   let revealedField = null;
   let eyeField = null;
@@ -1214,49 +1220,72 @@
   const updateEye = guard(() => {
     const el = document.activeElement;
     const show = el instanceof HTMLInputElement && isPassword(el) && el.value && typedByUser.has(el) && el.getBoundingClientRect().width >= 80;
-    if (!show) return hideEye();
+    if (!show) {
+      hideEye();
+      if (!(el instanceof HTMLInputElement && isPassword(el)) && !revealedField) setEyeListeners(false);
+      return;
+    }
     if (eyeField !== el && hasOwnToggle(el)) return hideEye();
+    setEyeListeners(true);
     ensureEye();
     eyeField = el;
     eyeHost.style.display = "block";
     placeEye();
   });
-  document.addEventListener(
-    "input",
-    guard((e) => {
-      const el = e.target;
-      if (!(el instanceof HTMLInputElement) || !isPassword(el)) return;
-      if (!el.value) typedByUser.delete(el);
-      else if (e.isTrusted) typedByUser.add(el);
+  let eyeListening = false;
+  const onEyeInput = guard((e) => {
+    const el = e.target;
+    if (!(el instanceof HTMLInputElement) || !isPassword(el)) return;
+    setEyeListeners(true);
+    if (!el.value) typedByUser.delete(el);
+    else if (e.isTrusted) typedByUser.add(el);
+    updateEye();
+  });
+  const onEyeFocusOut = guard((e) => {
+    if (!eyeField && !revealedField && !(e.target instanceof HTMLInputElement && isPassword(e.target))) {
+      setEyeListeners(false);
+      return;
+    }
+    setTimeout(() => {
+      if (document.activeElement === e.target) return;
+      if (revealedField === e.target) conceal();
       updateEye();
-    }),
-    true,
-  );
-  document.addEventListener("focusin", updateEye, true);
+    }, 0);
+  });
+  const onEyeKeyDown = (e) => revealedField && e.key === "Enter" && conceal();
+  const onEyeClick = (e) => {
+    if (!revealedField || !eyeHost) return;
+    const b = e.target.closest && e.target.closest('button, input[type="submit"], [role="button"]');
+    if (b && !eyeHost.contains(b)) conceal();
+  };
+  const onEyeScroll = () => eyeField && requestAnimationFrame(placeEye);
+  const onEyeResize = () => eyeField && requestAnimationFrame(placeEye);
+  const setEyeListeners = (on) => {
+    if (on === eyeListening) return;
+    eyeListening = on;
+    const method = on ? listen : unlisten;
+    apply(method, document, ["focusout", onEyeFocusOut, true]);
+    apply(method, document, ["keydown", onEyeKeyDown, true]);
+    apply(method, document, ["click", onEyeClick, true]);
+    apply(method, window, ["scroll", onEyeScroll, { passive: true, capture: true }]);
+    apply(method, window, ["resize", onEyeResize]);
+  };
+  document.addEventListener("input", onEyeInput, true);
+  addEventListener("submit", conceal, true);
+  addEventListener("pagehide", conceal, true);
   document.addEventListener(
-    "focusout",
+    "focusin",
     guard((e) => {
-      setTimeout(() => {
-        if (document.activeElement === e.target) return;
-        if (revealedField === e.target) conceal();
+      const el = e.target instanceof HTMLInputElement ? e.target : document.activeElement;
+      if (el instanceof HTMLInputElement && isPassword(el)) {
+        setEyeListeners(true);
         updateEye();
-      }, 0);
+      } else if (eyeListening) {
+        updateEye();
+      }
     }),
     true,
   );
-  document.addEventListener("submit", conceal, true);
-  document.addEventListener("keydown", (e) => e.key === "Enter" && conceal(), true);
-  document.addEventListener(
-    "click",
-    (e) => {
-      const b = e.target.closest && e.target.closest('button, input[type="submit"], [role="button"]');
-      if (b && eyeHost && !eyeHost.contains(b)) conceal();
-    },
-    true,
-  );
-  addEventListener("scroll", () => eyeField && requestAnimationFrame(placeEye), { passive: true, capture: true });
-  addEventListener("resize", () => eyeField && requestAnimationFrame(placeEye));
-  addEventListener("pagehide", conceal);
 
   let pageNotification = null;
   const installNotifications = () => {
@@ -1441,7 +1470,6 @@
   }
   const PO = window.PerformanceObserver;
   const disconnect = PO && PO.prototype.disconnect;
-  const { addEventListener: listen, removeEventListener: unlisten } = EventTarget.prototype;
   const raf = window.requestAnimationFrame;
   const dateNow = Date.now;
   const timeOrigin = performance.timeOrigin;
@@ -1903,6 +1931,7 @@
       let drmSent = false;
       let refused = "";
       let refusedStage = "";
+      let refusedAddress = "";
       const attempted = new Set();
       const grantedOnActivation = new WeakSet();
       const protectedKeys = new WeakMap();
@@ -1913,8 +1942,66 @@
         send("drm", { keySystem, stage });
       };
       const progressed = (m) => m.readyState >= 2 && m.currentTime > 0;
-      const anyProgressed = () => [...attempted, ...document.querySelectorAll("video, audio")].some(progressed);
+      const SHADOW_DEPTH = 8;
+      const shadowMediaIn = (root, depth, found) => {
+        if (depth > SHADOW_DEPTH) return found;
+        for (const el of root.querySelectorAll("*")) {
+          const inner = el.shadowRoot;
+          if (!inner) continue;
+          for (const m of inner.querySelectorAll("video, audio")) found.push(m);
+          shadowMediaIn(inner, depth + 1, found);
+        }
+        return found;
+      };
+      const shadowMedia = () => shadowMediaIn(document, 0, []);
+      const anyProgressed = () => [...attempted, ...document.querySelectorAll("video, audio"), ...shadowMedia()].some(progressed);
       const after = (ms, fn) => setTimeout(guard(fn), ms);
+      let pendingOffer = 0;
+      let pendingOfferAddress = "";
+      const cancelOffer = () => {
+        if (pendingOffer) clearTimeout(pendingOffer);
+        pendingOffer = 0;
+      };
+      const forgetRefusalElsewhere = () => {
+        if (refused && refusedAddress !== location.href) {
+          refused = "";
+          refusedStage = "";
+        }
+      };
+      const onAddressChange = () => {
+        forgetRefusalElsewhere();
+        if (pendingOffer && location.href !== pendingOfferAddress) cancelOffer();
+      };
+      const armOffer = (keySystem, stage) => {
+        onAddressChange();
+        if (pendingOffer) return;
+        watchShadowMediaPlaying();
+        pendingOfferAddress = location.href;
+        pendingOffer = after(GRACE_MS, () => {
+          pendingOffer = 0;
+          if (location.href === pendingOfferAddress && !anyProgressed()) needsProtectedPlayback(refused || keySystem, refusedStage || stage);
+        });
+      };
+      const watchedShadowMedia = new WeakSet();
+      const watchShadowPlaying = (m) => {
+        if (watchedShadowMedia.has(m)) return;
+        watchedShadowMedia.add(m);
+        m.addEventListener("playing", guard(cancelOffer));
+      };
+      const watchShadowMediaPlaying = guard(() => {
+        for (const m of shadowMedia()) watchShadowPlaying(m);
+      });
+      const shownVideo = (el) => {
+        const r = el.getBoundingClientRect();
+        if (!(r.width > 1 && r.height > 1)) return false;
+        const style = getComputedStyle(el);
+        return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse" && !(parseFloat(style.opacity) <= 0);
+      };
+      const isVideo = (m) => m.localName === "video";
+      const showsPlayer = guard(() => {
+        if (!(innerWidth > 1 && innerHeight > 1)) return false;
+        return [...document.querySelectorAll("video"), ...shadowMedia().filter(isVideo)].some(shownVideo);
+      });
       const stalled = (m) => !m.paused && !m.ended && !progressed(m);
       const judgeAttempt = (m) =>
         after(GRACE_MS, () => {
@@ -1942,25 +2029,29 @@
         const m = e.target;
         if (drmSent || !(m instanceof HTMLMediaElement)) return;
         if (e.type === "play") onAttempt(m);
+        else if (e.type === "playing") cancelOffer();
         else if (e.type === "encrypted" || e.type === "waitingforkey") onNeedsKey(m);
         else if (e.type === "error") onMediaError(m);
       };
-      const drmMediaEvents = ["play", "encrypted", "waitingforkey", "error"];
+      const drmMediaEvents = ["play", "playing", "encrypted", "waitingforkey", "error"];
       for (const type of drmMediaEvents) document.addEventListener(type, guard(onDrmMediaEvent), true);
       detachedMediaWatchers.push((m) => {
         for (const type of drmMediaEvents) m.addEventListener(type, guard(onDrmMediaEvent));
       });
+      addEventListener("pagehide", guard(cancelOffer));
+      addEventListener("popstate", guard(onAddressChange));
+      addEventListener("hashchange", guard(onAddressChange));
+      if (window.navigation && typeof window.navigation.addEventListener === "function") window.navigation.addEventListener("currententrychange", guard(onAddressChange));
       const onRefused = (keySystem, activated, stage) => {
         if (drmSent) return;
+        forgetRefusalElsewhere();
         if (!refused || (refusedStage === "access" && stage !== "access")) {
           refused = keySystem;
           refusedStage = stage;
+          refusedAddress = location.href;
         }
         for (const m of attempted) if (stalled(m)) judgeAttempt(m);
-        if (activated)
-          after(GRACE_MS, () => {
-            if (!anyProgressed()) needsProtectedPlayback(refused || keySystem, refusedStage || stage);
-          });
+        if (activated || (stage === "createMediaKeys" && isTop && showsPlayer())) armOffer(keySystem, stage);
       };
       const wrapped = asNative(requestAccess, (target, self, args) => {
         const result = apply(target, self, args);
@@ -2213,6 +2304,10 @@
   const NativeMutationObserver = window.MutationObserver;
   const after = (fn, ms) => apply(setTimer, window, [fn, ms]);
   const nextFrame = (fn) => apply(raf, window, [fn]);
+  const idleCallback = window.requestIdleCallback;
+  const THEME_IDLE_WAIT_MS = 1000;
+  const whenIdle = (fn) =>
+    typeof idleCallback === "function" ? apply(idleCallback, window, [fn, { timeout: THEME_IDLE_WAIT_MS }]) : fn();
   let metaMedia = [];
   let metaMediaKey = "";
   const watchMetaMedia = (queries, onChange) => {
@@ -2350,7 +2445,7 @@
     });
     for (const el of [document.documentElement, document.body])
       if (el) observer.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
-    for (const ms of [300, 1000, 3000]) after(scheduleTheme, ms);
+    for (const ms of [300, 1000, 3000]) after(() => whenIdle(scheduleTheme), ms);
   };
   onReady(startTheme);
   const resendTheme = () => {
@@ -2362,17 +2457,14 @@
   document.addEventListener("prerenderingchange", resendTheme);
   addEventListener("load", scheduleTheme);
   let scrollSampleQueued = false;
-  let scrollSampledAt = -Infinity;
   let scrolledPastTop = false;
   let scrollSettle = 0;
   let scrollSettled = false;
   const sampleScroll = guard((settled) => {
     if (!document.documentElement || (cachedMetaColor() && !lightMetaOnDarkPage)) return;
     const past = window.scrollY > 4;
-    const now = performance.now();
-    if (!settled && past === scrolledPastTop && now - scrollSampledAt < 150) return;
+    if (!settled && past === scrolledPastTop) return;
     scrolledPastTop = past;
-    scrollSampledAt = now;
     reportTheme();
   });
   const queueScrollSample = () => {
@@ -2387,14 +2479,16 @@
       }, 0),
     );
   };
-  const scrollTheme = () => {
+  const scrollTheme = (e) => {
     if (metaCache && !lightMetaOnDarkPage) return;
     apply(clearTimer, window, [scrollSettle]);
     scrollSettle = after(() => {
       scrollSettled = true;
       queueScrollSample();
     }, 150);
-    queueScrollSample();
+    const target = e && e.target;
+    const pageScrolled = target === document || target === document.documentElement || target === document.scrollingElement;
+    if (pageScrolled && window.scrollY > 4 !== scrolledPastTop) queueScrollSample();
   };
   addEventListener("scroll", scrollTheme, { passive: true, capture: true });
   addEventListener("resize", scheduleTheme);
@@ -2580,7 +2674,7 @@
       },
     };
   };
-  const direction = scrollDirection();
+  let direction = scrollDirection();
   let scroller = null;
   let scrollTarget = null;
   let inputAt = -1e9;
@@ -2592,16 +2686,7 @@
     direction.undirected();
     noteInput();
   };
-  addEventListener(
-    "wheel",
-    (e) => {
-      direction.wheeled(e.deltaX, e.deltaY, e.ctrlKey);
-      noteInput();
-    },
-    { passive: true, capture: true },
-  );
-  for (const type of ["keydown", "mousedown", "touchstart"]) addEventListener(type, noteUndirectedInput, { passive: true, capture: true });
-  addEventListener("mousemove", (e) => e.buttons && noteUndirectedInput(), { passive: true, capture: true });
+  const noteTrustedUndirectedInput = (e) => e.isTrusted && noteUndirectedInput();
   const measureScroll = guard(() => {
     const target = scrollTarget;
     scrollTarget = null;
@@ -2614,15 +2699,36 @@
     const state = direction.scrolled(el.scrollTop, el.scrollHeight - el.clientHeight, innerHeight, now, now - inputAt < 1000, style.scrollSnapType, /^(vertical|sideways)/.test(style.writingMode));
     if (state) send("scroll", { state });
   });
-  addEventListener(
-    "scroll",
-    (e) => {
-      if (!scrollTarget) requestAnimationFrame(measureScroll);
-      scrollTarget = e.target;
-    },
-    { passive: true, capture: true },
-  );
-  addEventListener("resize", () => direction.resized(innerHeight, performance.now()));
+  const quiet = { passive: true, capture: true };
+  const directionListeners = [
+    ["wheel", (e) => (direction.wheeled(e.deltaX, e.deltaY, e.ctrlKey), noteInput()), quiet],
+    ["keydown", noteTrustedUndirectedInput, quiet],
+    ["mousedown", noteTrustedUndirectedInput, quiet],
+    ["touchstart", noteTrustedUndirectedInput, quiet],
+    ["mousemove", (e) => e.isTrusted && e.buttons && noteUndirectedInput(), quiet],
+    [
+      "scroll",
+      (e) => {
+        if (!scrollTarget) requestAnimationFrame(measureScroll);
+        scrollTarget = e.target;
+      },
+      quiet,
+    ],
+    ["resize", () => direction.resized(innerHeight, performance.now()), false],
+  ];
+  let directionListening = false;
+  handlers.scrollDirection = (on) => {
+    if (!on === !directionListening) return;
+    directionListening = !!on;
+    direction = scrollDirection();
+    scroller = null;
+    scrollTarget = null;
+    for (const [type, listener, options] of directionListeners)
+      on ? addEventListener(type, listener, options) : removeEventListener(type, listener, options);
+  };
+  const askScrollDirection = () => send("scrollDirectionAsk", {});
+  addEventListener("pageshow", (e) => e.isTrusted && e.persisted && askScrollDirection());
+  document.addEventListener("prerenderingchange", (e) => e.isTrusted && askScrollDirection());
 
   return receive;
 })

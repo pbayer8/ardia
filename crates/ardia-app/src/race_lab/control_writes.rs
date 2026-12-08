@@ -12,7 +12,6 @@ use super::{
 };
 
 const LISTEN: &str = "Couldn't listen on 127.0.0.1.";
-const DEADLINE: &str = "The control server didn't start.";
 
 fn person(lab: &Lab, on: bool) {
     let _ = lab.app.dispatch_action(Action::UpdateSettings {
@@ -125,46 +124,6 @@ fn emit(lab: &Lab, state: &str, generation: u64, reason: Option<&str>) {
     }));
 }
 
-#[test]
-fn class6_a_restore_the_person_turns_off_before_the_first_pump_isnt_counted() {
-    let lab = Lab::new(LabOptions {
-        telemetry: true,
-        ..LabOptions::default()
-    });
-    let generation = Arc::new(AtomicU64::new(1));
-    let counter = generation.clone();
-    lab.engine.set_service_handler("ac_cli_control", move |_, args| {
-        Ok(if args.get("on").and_then(Value::as_bool) == Some(true) {
-            let next = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            json!({ "state": "on", "connections": 0, "generation": next })
-        } else {
-            json!({ "state": "off", "connections": 0, "generation": counter.load(Ordering::SeqCst) })
-        })
-    });
-    person(&lab, true);
-    lab.settle();
-    let started = generation.load(Ordering::SeqCst);
-    emit(&lab, "off", started, Some(DEADLINE));
-    lab.settle();
-    assert!(lab.app.control_stopped_itself());
-    let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
-    lab.app
-        .restore_control_at_launch(ardia_telemetry::consent_now());
-    person(&lab, false);
-    lab.settle();
-    let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
-    assert_eq!(
-        counts
-            .get("cli_control_restored")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        0,
-        "the person's Off replaced the restore before it was sent"
-    );
-    assert!(!lab.state().settings.cli_control);
-    assert!(lab.app.user_turned_control_off());
-}
-
 const DELIVERS: &str = "a worker delivers the store's held updates";
 
 fn hold_delivery(lab: &Lab) {
@@ -246,56 +205,6 @@ fn class6_a_stale_failure_released_before_the_held_delivery() {
 }
 
 #[test]
-fn class6_a_restore_the_person_turns_off_while_delivery_is_held_isnt_counted() {
-    let lab = Lab::new(LabOptions {
-        telemetry: true,
-        ..LabOptions::default()
-    });
-    let generation = Arc::new(AtomicU64::new(1));
-    let counter = generation.clone();
-    lab.engine.set_service_handler("ac_cli_control", move |_, args| {
-        Ok(if args.get("on").and_then(Value::as_bool) == Some(true) {
-            let next = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            json!({ "state": "on", "connections": 0, "generation": next })
-        } else {
-            json!({ "state": "off", "connections": 0, "generation": counter.load(Ordering::SeqCst) })
-        })
-    });
-    person(&lab, true);
-    lab.settle();
-    emit(
-        &lab,
-        "off",
-        generation.load(Ordering::SeqCst),
-        Some(DEADLINE),
-    );
-    lab.settle();
-    assert!(lab.app.control_stopped_itself());
-    lab.engine.gate().hold_services(&["ac_cli_control"]);
-    lab.app
-        .restore_control_at_launch(ardia_telemetry::consent_now());
-    lab.settle();
-    let restore = lab.held_replies();
-    assert_eq!(restore.len(), 1, "the restore's request is out");
-    let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
-    hold_delivery(&lab);
-    person(&lab, false);
-    lab.engine.gate().release(restore[0].id);
-    lab.app.poll_parked();
-    lab.drain();
-    let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
-    assert_eq!(
-        counts
-            .get("cli_control_restored")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        0,
-        "the person's committed Off replaced the restore"
-    );
-    assert!(!lab.state().settings.cli_control);
-}
-
-#[test]
 fn class6_a_settings_write_takes_the_consent_of_its_commit() {
     let lab = Lab::new(LabOptions {
         telemetry: true,
@@ -355,7 +264,13 @@ fn class6_a_failure_during_a_cancelled_quit_still_stops_control() {
         !lab.state().settings.cli_control,
         "once the quit is cancelled the failure turns control off"
     );
-    assert!(lab.app.control_stopped_itself());
+    assert!(
+        lab.state()
+            .settings_meta
+            .inferred
+            .iter()
+            .any(|key| key == "cliControl")
+    );
     let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
     assert_eq!(
         counts

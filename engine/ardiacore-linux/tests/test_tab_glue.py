@@ -59,6 +59,8 @@ class TabBinding {
   bool pane_visible = false;
   std::vector<std::pair<std::string, base::DictValue>> sent;
   bool wake_ready_pending = false;
+  int loading_reports = 0;
+  void ReportLoadingChange() { ++loading_reports; }
   void ReportPresentation(std::string name, base::DictValue data) { sent.emplace_back(std::move(name), std::move(data)); }
   bool PresentNow(std::string name, base::DictValue data) { ReportPresentation(std::move(name), std::move(data)); return true; }
   base::WeakPtr<TabBinding> GetWeakPtr() { return weak_.GetWeakPtr(); }
@@ -103,8 +105,13 @@ void Discards() {
   w.page.discarded = false;
   w.binding.DidStartNavigation(&reload);
   assert(w.binding.sent.size() == 2 && w.binding.sent[1].first == "ready" && !w.binding.discard_reported);
+  assert(w.binding.loading_reports == 1);
   w.binding.DidStartNavigation(&reload);
-  assert(w.binding.sent.size() == 2);
+  assert(w.binding.sent.size() == 2 && w.binding.loading_reports == 2);
+  content::NavigationHandle subframe;
+  subframe.primary = false;
+  w.binding.DidStartNavigation(&subframe);
+  assert(w.binding.sent.size() == 2 && w.binding.loading_reports == 2);
   assert(w.binding.Discard({true}) == "unsupported" && w.unit.discards == 1);
 }
 

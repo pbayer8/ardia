@@ -1,7 +1,7 @@
 diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -391,7 +391,13 @@
+@@ -389,7 +389,13 @@
  #include "content/public/browser/ax_inspect_factory.h"
  #include "ui/accessibility/accessibility_switches.h"
  #endif
@@ -15,7 +15,7 @@ diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/b
  namespace features {
  
  BASE_FEATURE(kDoNotEvictOnAXLocationChange, base::FEATURE_ENABLED_BY_DEFAULT);
-@@ -8508,6 +8514,9 @@
+@@ -8770,6 +8776,9 @@
  
  void RenderFrameHostImpl::DidAccessInitialMainDocument() {
    frame_tree_->DidAccessInitialMainDocument();
@@ -28,7 +28,7 @@ diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/b
 diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
 --- a/content/browser/web_contents/web_contents_impl.cc
 +++ b/content/browser/web_contents/web_contents_impl.cc
-@@ -286,6 +286,8 @@
+@@ -283,6 +283,8 @@
  #if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
  #include "content/browser/ios/nfc_host.h"
  #endif
@@ -37,7 +37,7 @@ diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser
  
  namespace content {
  
-@@ -9229,6 +9231,11 @@
+@@ -9389,6 +9391,11 @@
    return GetPrimaryFrameTree().has_accessed_initial_main_document();
  }
  

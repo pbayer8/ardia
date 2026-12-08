@@ -3,15 +3,45 @@
 # (pkill, killall, pgrep … | xargs kill, kill $(pgrep …), or a kill in the same command as a pgrep, ps | grep or lsof -t
 # search, such as a for loop over its output), which have hit other agents' and the owner's apps.
 # Kill the pids you started instead: kill <pid>, or pkill -P <your pid> for your own children.
-import json, os, re, sys
+import json, os, re, subprocess, sys
 
 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
     print("\n".join(line[2:] for line in open(__file__).read().splitlines()[1:5]))
     sys.exit(0)
 
 try:
-    command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
+    payload = json.load(sys.stdin)
+    command = payload.get("tool_input", {}).get("command", "")
 except Exception:
+    sys.exit(0)
+
+
+def agent_guards_enabled(directories):
+    if os.environ.get("ARDIA_AGENT_GUARDS") == "1":
+        return True
+    places = []
+    for directory in directories:
+        while isinstance(directory, str) and directory and not os.path.isdir(directory):
+            parent = os.path.dirname(directory)
+            directory = None if parent == directory else parent
+        if isinstance(directory, str) and directory and ["-C", directory] not in places:
+            places.append(["-C", directory])
+    launched_for = os.environ.get("ARDIA_GUARD_COMMON_DIR")
+    if launched_for:
+        places.append(["--git-dir", launched_for])
+    for place in places or [[]]:
+        try:
+            setting = subprocess.run(
+                ["git", *place, "config", "--bool", "--get", "ardia.agentGuards"], capture_output=True, text=True, timeout=10
+            )
+        except Exception:
+            continue
+        if setting.returncode == 0 and setting.stdout.strip() == "true":
+            return True
+    return False
+
+
+if not agent_guards_enabled([payload.get("cwd") if isinstance(payload, dict) else None, os.getcwd()]):
     sys.exit(0)
 
 SUBSTITUTION = "\0"

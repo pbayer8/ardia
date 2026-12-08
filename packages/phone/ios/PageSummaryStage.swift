@@ -266,6 +266,7 @@ final class PageSummaryStage: UIView, UIScrollViewDelegate {
     textFade.colors = [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
 
     titleLabel.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13, weight: .semibold), maximumPointSize: 20)
+    titleLabel.adjustsFontForContentSizeCategory = true
     titleLabel.textColor = .label
     titleLabel.textAlignment = .center
     titleLabel.lineBreakMode = .byTruncatingTail
@@ -291,6 +292,11 @@ final class PageSummaryStage: UIView, UIScrollViewDelegate {
     isUserInteractionEnabled = false
 
     addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinchedOut(_:))))
+    registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: PageSummaryStage, _) in
+      self.titleLabel.updateTraitsIfNeeded()
+      self.statusLabel.updateTraitsIfNeeded()
+      if self.phase == .loading || self.phase == .settled { self.place(self.phase) }
+    }
   }
 
   @available(*, unavailable)

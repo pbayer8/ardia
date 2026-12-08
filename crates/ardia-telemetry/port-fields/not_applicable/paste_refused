@@ -1,1 +1,0 @@
-Reports pastes the React Native shell refused to relay into JS text fields (packages/shell/ios/PasteRefusal.swift: epochs, queue, late acknowledgements). GPUI text fields read the pasteboard directly on the main thread, so nothing is relayed or refused.

@@ -733,3 +733,21 @@ fn replace_bookmarks_if_current_emits_only_bookmarks_topic_and_detects_stale_bas
     );
     assert!(store.snapshot().bookmarks.get("deleted-profile").is_none());
 }
+
+#[test]
+fn dropping_first_subscriber_preserves_registration_order() {
+    let store = memory_store();
+    let window = open_window(&store);
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let push = |label: &'static str| {
+        let order = Arc::clone(&order);
+        move |_: &Update| order.lock().push(label)
+    };
+    let sub_a = store.subscribe(Interest::Topics(Topics::ALL), push("A"));
+    let _sub_b = store.subscribe(Interest::Topics(Topics::ALL), push("B"));
+    let _sub_c = store.subscribe(Interest::Topics(Topics::ALL), push("C"));
+    let _sub_d = store.subscribe(Interest::Topics(Topics::ALL), push("D"));
+    drop(sub_a);
+    let _ = new_tab(&store, &window, "order.example");
+    assert_eq!(*order.lock(), vec!["B", "C", "D"]);
+}

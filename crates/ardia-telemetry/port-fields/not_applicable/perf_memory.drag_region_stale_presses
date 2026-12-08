@@ -1,1 +1,0 @@
-Main-thread work rebuilding React Native's native window drag region. GPUI hit-tests its window chrome itself and keeps no drag region.

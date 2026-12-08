@@ -2,6 +2,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <utility>
@@ -9,6 +10,7 @@
 
 #include "ardia/linux/ac_linux_app_launch_policy.h"
 #include "ardia/linux/ac_linux_cast_core.h"
+#include "ardia/linux/ac_linux_hand_off_launch.h"
 #include "ardia/linux/ac_linux_launch_config.h"
 #include "base/base_paths.h"
 #include "base/command_line.h"
@@ -57,6 +59,11 @@ LinuxAppLibraryState& AppLibraryStorage() {
 }
 
 std::vector<std::string>& OriginalLaunchArgs() {
+  static base::NoDestructor<std::vector<std::string>> args;
+  return *args;
+}
+
+std::vector<std::string>& AppLaunchArgs() {
   static base::NoDestructor<std::vector<std::string>> args;
   return *args;
 }
@@ -148,6 +155,7 @@ void ReadDesktopEnvironment(base::Environment& environment) {
     desktop.application_directories.push_back(Below(directory, "applications"));
   }
   desktop.search_path = AbsoluteDirectories(environment.GetVar("PATH").value_or(""));
+  desktop.current_desktop = environment.GetVar("XDG_CURRENT_DESKTOP").value_or("");
 }
 
 const base::CommandLine& CommandLine() {
@@ -277,6 +285,10 @@ bool LinuxAppLibraryMode() {
   return AppLibraryStorage().active;
 }
 
+const std::vector<std::string>& LinuxLaunchArgs() {
+  return AppLaunchArgs();
+}
+
 base::FilePath LinuxAppLibraryPath() {
   return AppLibraryStorage().path;
 }
@@ -290,6 +302,24 @@ void CaptureLinuxLaunchArgs() {
   }
 }
 
+void MergeLinuxFeatures(base::CommandLine* command_line,
+                        std::string_view list,
+                        std::string_view features) {
+  std::vector<std::string> merged =
+      base::SplitString(command_line->GetSwitchValueASCII(list), ",",
+                        base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+  for (std::string& feature : base::SplitString(
+           features, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+    if (std::find(merged.begin(), merged.end(), feature) == merged.end()) {
+      merged.push_back(std::move(feature));
+    }
+  }
+  command_line->RemoveSwitch(list);
+  if (!merged.empty()) {
+    command_line->AppendSwitchASCII(list, base::JoinString(merged, ","));
+  }
+}
+
 void InitializeLinuxLaunchConfig() {
   static bool initialized = false;
   if (std::exchange(initialized, true)) {
@@ -300,8 +330,12 @@ void InitializeLinuxLaunchConfig() {
     return;
   }
   auto* command = base::CommandLine::ForCurrentProcess();
+  AppLaunchArgs() =
+      linux_app::LaunchArgsFromProgram(original_args, command->argv().front());
+  const std::vector<std::string> launch_argv =
+      AppLaunchArgs().empty() ? command->argv() : AppLaunchArgs();
   const std::string cli_data_dir = linux_app::DataDirSwitchValue(
-      original_args.empty() ? command->argv() : original_args,
+      launch_argv,
       command->GetSwitchValueNative(
           std::string(linux_app::kDataDirSwitchName)));
   const auto environment = base::Environment::Create();
@@ -345,6 +379,7 @@ void InitializeLinuxLaunchConfig() {
               switches::kUserDataDir,
               linux_app::ChromiumUserDataDirFor(*data_dir));
         }
+        SetLinuxHandOffLaunch(*data_dir, launch_argv);
       }
       if (command->HasSwitch(kBackgroundSwitch)) {
         command->AppendSwitch("mute-audio");
@@ -368,12 +403,7 @@ void InitializeLinuxLaunchConfig() {
       command->AppendSwitchNative("ardia-hyprland-runtime-dir", *runtime);
     }
   }
-  std::string disabled = command->GetSwitchValueASCII(kDisableFeaturesSwitch);
-  if (!disabled.empty()) {
-    disabled += ",";
-  }
-  disabled += kApprovalDebuggingFeature;
-  command->AppendSwitchASCII(kDisableFeaturesSwitch, disabled);
+  MergeLinuxFeatures(command, kDisableFeaturesSwitch, kApprovalDebuggingFeature);
   const bool isolated = command->HasSwitch(switches::kUserDataDir);
   ReadPackage(*environment, isolated);
   ReadCliEnvironment(*environment, isolated);

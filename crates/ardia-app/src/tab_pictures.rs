@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use crate::coordinator::AppCoordinator;
 
 pub const KEEP: usize = 40;
-pub const DECODED_KEEP: usize = 12;
+pub const DECODED_KEEP: usize =
+    ardia_ui::sidebar::tab_switcher::MAX_ASKED_CARDS * ardia_state::splits::MAX_SPLIT_PANES;
 pub const PICTURE_SCALE: f64 = 0.25;
 pub const PICTURE_QUALITY: u8 = 70;
 pub const PICTURE_MAX_WIDTH: u32 = 480;
@@ -866,6 +867,32 @@ mod tests {
             pictures.wanted(&tabs[0]).1.is_some(),
             "a dropped decoded copy decodes again when asked"
         );
+    }
+
+    #[test]
+    fn every_pane_of_every_split_card_the_switcher_asks_for_stays_decoded() {
+        let mut pictures = TabPictures::default();
+        let panes: Vec<TabId> = (0..ardia_ui::sidebar::tab_switcher::MAX_ASKED_CARDS
+            * ardia_state::splits::MAX_SPLIT_PANES)
+            .map(|n| TabId::new(format!("pane{n}")))
+            .collect();
+        assert!(panes.len() <= DECODED_KEEP && DECODED_KEEP <= KEEP);
+        for tab in &panes {
+            pictures.keep_bytes(tab.clone(), jpeg());
+        }
+        for tab in &panes {
+            shown_now(&mut pictures, tab);
+        }
+        assert!(!pictures.has_retired(), "no pane pushes another out");
+        for frame in 0..3 {
+            for tab in &panes {
+                let (shown, job) = pictures.wanted(tab);
+                assert!(shown.is_some(), "frame {frame}: {tab} stays shown");
+                assert!(job.is_none(), "frame {frame}: {tab} is never decoded again");
+            }
+        }
+        assert_eq!(pictures.decoded_len(), panes.len());
+        assert!(!pictures.has_retired());
     }
 
     #[test]

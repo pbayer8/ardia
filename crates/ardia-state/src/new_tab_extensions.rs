@@ -109,6 +109,15 @@ fn starts_with_scheme(path: &str) -> bool {
     false
 }
 
+pub fn same_page_address(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a == b {
+        return !a.is_empty();
+    }
+    let canonical = |text: &str| url::Url::parse(text).ok().map(String::from);
+    matches!((canonical(a), canonical(b)), (Some(a), Some(b)) if a == b)
+}
+
 pub fn extension_new_tab_page(ext: &NewTabCandidate) -> Option<String> {
     let path = ext.new_tab_page.as_deref()?;
     if !ext.enabled || !is_extension_id(&ext.id) {
@@ -354,6 +363,29 @@ impl<K: PartialEq> OverridableTabs<K> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn same_page_address_compares_canonical_urls() {
+        let page = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/newtab.html";
+        for same in [
+            page,
+            "  chrome-extension://abcdefghijklmnopabcdefghijklmnop/newtab.html  ",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/./newtab.html",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/x/../newtab.html",
+            "CHROME-EXTENSION://abcdefghijklmnopabcdefghijklmnop/newtab.html",
+        ] {
+            assert!(super::same_page_address(same, page), "{same}");
+        }
+        for other in [
+            "",
+            "newtab.html",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/other.html",
+            "chrome-extension://bbcdefghijklmnopabcdefghijklmnop/newtab.html",
+        ] {
+            assert!(!super::same_page_address(other, page), "{other}");
+        }
+        assert!(!super::same_page_address("", ""));
+    }
+
     use super::*;
     use crate::settings::{SettingsMeta, SettingsPatch};
     use serde_json::json;

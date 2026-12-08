@@ -64,6 +64,7 @@ pub struct Report {
     pub fatal_at: Option<String>,
     pub posted_from: Option<String>,
     pub posted_frames: Vec<NativeFrame>,
+    pub layout_writes: LayoutWrites,
 }
 
 fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
@@ -83,7 +84,7 @@ macro_rules! pattern {
 
 pattern!(
     our_images,
-    r"^(Ardia|ArdiaCore|ArdiaShell|Chromium Framework|Expo|ExpoModulesCore|React|hermes|RCT|Sparkle|chrome$|chrome_crashpad_handler$|lib(?:EGL|GLESv2|vk_swiftshader|vulkan|qt5_shim|qt6_shim)\.so)"
+    r"^(Ardia|ArdiaCore|ArdiaShell|Chromium Framework|Expo|ExpoModulesCore|React|hermes|RCT|Sparkle|ardia$|chrome$|chrome_crashpad_handler$|lib(?:EGL|GLESv2|vk_swiftshader|vulkan|qt5_shim|qt6_shim)\.so)"
 );
 pattern!(
     system_path,
@@ -126,6 +127,8 @@ pattern!(
 
 const FATAL_PREFIX: &str = "ardia-fatal ";
 const TASK_TRACE_PREFIX: &str = "ardia-task-trace";
+const LAYOUT_WRITES_PREFIX: &str = "ardia-layout-writes ";
+const MAX_LAYOUT_WRITE_DIGITS: usize = 6;
 
 fn percent_decoded(encoded: &str) -> Option<String> {
     let bytes = encoded.as_bytes();
@@ -202,6 +205,56 @@ pub fn engine_fatal_note(body: &Value) -> EngineFatalNote {
     }
     note.posted_frames.truncate(MAX_POSTED_FRAMES);
     note
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutWrites {
+    pub traffic: Option<i64>,
+    pub glass: Option<i64>,
+    pub effect: Option<i64>,
+    pub page: Option<i64>,
+}
+
+fn layout_write_count(digits: &str) -> Option<i64> {
+    if digits.is_empty()
+        || digits.len() > MAX_LAYOUT_WRITE_DIGITS
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+pub fn layout_writes_note(body: &Value) -> LayoutWrites {
+    let mut writes = LayoutWrites::default();
+    let Some(asi) = body["asi"].as_object() else {
+        return writes;
+    };
+    let lines = asi
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .flat_map(|message| message.split(['\n', '\r']))
+        .filter_map(|line| line.strip_prefix(LAYOUT_WRITES_PREFIX));
+    for line in lines {
+        for pair in line.split_whitespace() {
+            let Some((key, digits)) = pair.split_once('=') else {
+                continue;
+            };
+            let Some(count) = layout_write_count(digits) else {
+                continue;
+            };
+            match key {
+                "traffic" => writes.traffic = Some(count),
+                "glass" => writes.glass = Some(count),
+                "effect" => writes.effect = Some(count),
+                "page" => writes.page = Some(count),
+                _ => {}
+            }
+        }
+    }
+    writes
 }
 
 fn frame_file(name: &str) -> String {
@@ -501,6 +554,22 @@ pub fn crash_details(report: &Report) -> Map<String, Value> {
         (
             "crash_posted_from".to_owned(),
             json!(source_place(report.posted_from.as_deref())),
+        ),
+        (
+            "crash_layout_writes_traffic".to_owned(),
+            json!(report.layout_writes.traffic),
+        ),
+        (
+            "crash_layout_writes_glass".to_owned(),
+            json!(report.layout_writes.glass),
+        ),
+        (
+            "crash_layout_writes_effect".to_owned(),
+            json!(report.layout_writes.effect),
+        ),
+        (
+            "crash_layout_writes_page".to_owned(),
+            json!(report.layout_writes.page),
         ),
     ])
 }
@@ -819,6 +888,11 @@ pub fn parse(contents: &[u8], owner: &Owner, modified_ms: f64) -> Option<Report>
     } else {
         EngineFatalNote::default()
     };
+    let layout_writes = if browser {
+        layout_writes_note(&body)
+    } else {
+        LayoutWrites::default()
+    };
     let launched = report_time(body.get("procLaunch"));
     let captured = report_time(body.get("captureTime"));
     Some(Report {
@@ -854,6 +928,7 @@ pub fn parse(contents: &[u8], owner: &Owner, modified_ms: f64) -> Option<Report>
         fatal_at: note.fatal_at,
         posted_from: note.posted_from,
         posted_frames: note.posted_frames,
+        layout_writes,
     })
 }
 
@@ -1269,6 +1344,124 @@ mod tests {
         assert!(exceptions(&Report::default()).entries.len() == 1);
     }
 
+    fn layout_note_of(lines: &[&str]) -> LayoutWrites {
+        layout_writes_note(&json!({ "asi": {"Ardia": [lines.join("\n")]} }))
+    }
+
+    fn browser_crash_with_note(note: &str) -> Report {
+        let header =
+            json!({"app_version": "0.3.0", "build_version": "42", "bundleID": "dev.ardia"});
+        let body = json!({
+            "procPath": "/Applications/Ardia.app/Contents/MacOS/Ardia",
+            "exception": {"type": "EXC_CRASH", "signal": "SIGABRT"},
+            "faultingThread": 0,
+            "threads": [{"queue": "com.apple.main-thread", "name": "CrBrowserMain", "frames": []}],
+            "asi": {"Ardia": [note], "CoreFoundation": ["*** Terminating app due to uncaught exception 'NSGenericException'"]}
+        });
+        parse(format!("{header}\n{body}").as_bytes(), &owner(), 1.0).expect("a report")
+    }
+
+    #[test]
+    fn a_browser_crash_sends_how_often_each_part_moved_views_in_the_crashing_pass() {
+        let report =
+            browser_crash_with_note("ardia-layout-writes traffic=3 glass=40 effect=0 page=1");
+        assert_eq!(
+            report.layout_writes,
+            LayoutWrites {
+                traffic: Some(3),
+                glass: Some(40),
+                effect: Some(0),
+                page: Some(1)
+            }
+        );
+        let (props, _) = properties(&report, 0);
+        let props = crate::sanitize::clean_properties(&props);
+        assert_eq!(props["crash_layout_writes_traffic"], 3);
+        assert_eq!(props["crash_layout_writes_glass"], 40);
+        assert_eq!(props["crash_layout_writes_effect"], 0);
+        assert_eq!(props["crash_layout_writes_page"], 1);
+    }
+
+    #[test]
+    fn a_crash_without_the_note_sends_no_layout_write_counts() {
+        let report = browser_crash_with_note("some other note");
+        assert_eq!(report.layout_writes, LayoutWrites::default());
+        let details = crash_details(&report);
+        for key in [
+            "crash_layout_writes_traffic",
+            "crash_layout_writes_glass",
+            "crash_layout_writes_effect",
+            "crash_layout_writes_page",
+        ] {
+            assert_eq!(details[key], Value::Null, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_layout_write_note_ignores_unknown_keys_and_anything_but_small_integers() {
+        let counts = |lines: &[&str]| {
+            let writes = layout_note_of(lines);
+            [writes.traffic, writes.glass, writes.effect, writes.page]
+        };
+        assert_eq!(
+            counts(&["ardia-layout-writes traffic=3 glass=40 effect=0 page=1 url=7 window=9"]),
+            [Some(3), Some(40), Some(0), Some(1)]
+        );
+        assert_eq!(
+            counts(&["ardia-layout-writes traffic=-3 glass=4.5 effect=1e3 page=0x10"]),
+            [None; 4]
+        );
+        assert_eq!(
+            counts(&["ardia-layout-writes traffic= glass=abc effect=999999 page=1000000"]),
+            [None, None, Some(999_999), None]
+        );
+        assert_eq!(
+            counts(&["ardia-layout-writes traffic=+5 glass=١٢ effect=1,2 page"]),
+            [None; 4]
+        );
+        assert_eq!(
+            counts(&["ardia-layout-writes https://example.com/?glass=1"]),
+            [None; 4]
+        );
+        assert_eq!(
+            counts(&[
+                "ardia-layout-writes-extra traffic=3",
+                " ardia-layout-writes traffic=3"
+            ]),
+            [None; 4]
+        );
+        assert_eq!(
+            counts(&[
+                "ardia-fatal a.cc:1",
+                "ardia-layout-writes traffic=2",
+                "ardia-layout-writes traffic=5 page=1"
+            ]),
+            [Some(5), None, None, Some(1)],
+            "the last note's value wins, and keys it leaves out keep the earlier ones"
+        );
+        assert_eq!(layout_writes_note(&json!({})), LayoutWrites::default());
+        assert_eq!(
+            layout_writes_note(&json!({"asi": {"Ardia": "ardia-layout-writes traffic=1"}})),
+            LayoutWrites::default()
+        );
+    }
+
+    #[test]
+    fn a_helper_process_crash_never_reads_the_layout_write_note() {
+        let header = json!({"app_version": "0.3.0", "bundleID": "dev.ardia.helper.renderer"});
+        let body = json!({
+            "procPath": "/Applications/Ardia.app/Contents/Frameworks/X.framework/Helpers/Ardia Helper (Renderer).app/Contents/MacOS/Ardia Helper (Renderer)",
+            "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV"},
+            "faultingThread": 0,
+            "threads": [{"queue": "com.apple.main-thread", "name": "CrRendererMain", "frames": []}],
+            "asi": {"Ardia": ["ardia-layout-writes traffic=3 glass=40 effect=0 page=1"]}
+        });
+        let report =
+            parse(format!("{header}\n{body}").as_bytes(), &owner(), 1.0).expect("a report");
+        assert_eq!(report.process, "renderer");
+        assert_eq!(report.layout_writes, LayoutWrites::default());
+    }
+
     #[test]
     fn a_crash_time_keeps_its_fraction_of_a_second() {
         let at = |text: &str| report_time_exact(Some(&json!(text)));
@@ -1393,6 +1586,19 @@ mod tests {
         assert_eq!(frames[2]["module"], "third party");
         assert_eq!(frames[1]["function"], "ardia_app::run");
         assert_eq!(frames[0]["module"], "third party");
+    }
+
+    #[test]
+    fn the_linux_browser_binary_is_ours_under_its_packaged_and_built_names() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let images = native_images(&[
+            ("ardia".into(), id.into()),
+            ("chrome".into(), id.into()),
+            ("ardia-helper".into(), id.into()),
+            ("libfoo.so".into(), id.into()),
+        ]);
+        let names: Vec<&str> = images.iter().filter_map(|i| i["name"].as_str()).collect();
+        assert_eq!(names, ["ardia", "chrome"]);
     }
 
     #[test]

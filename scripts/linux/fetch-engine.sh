@@ -72,14 +72,10 @@ load_remote() {
   remote_rows=$(curl -fsSL --retry 2 "$table_url" 2>/dev/null) \
     || { echo "warning: couldn't read the published engine table at $table_url" >&2; remote_rows=""; }
 }
-cached_key() {
+cached_serves() {
   local dir=$store/${1:0:12}
-  [ -f "$dir/.complete" ] && [ -f "$dir/manifest.json" ] || return 1
-  [ "$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("engine_key", ""))' "$dir/manifest.json" 2>/dev/null)" = "${2:-$1}" ]
-}
-cached_alias() {
-  [ -f "$store/${1:0:12}/.complete" ] || return 1
-  python3 -I "$here/runtime_files.py" serves --engine "$store/${1:0:12}" --key "$1" --table "$table"
+  [ -f "$dir/.complete" ] || return 1
+  python3 -I "$here/runtime_files.py" serves --engine "$dir" --key "${2:-$1}" --table "$table"
 }
 row=""
 resolve() {
@@ -87,7 +83,7 @@ resolve() {
   [ -n "$1" ] || return 1
   [ ! -f "$table" ] || row=$(row_in "$1" <"$table")
   [ -z "$row" ] || return 0
-  if cached_key "$1" || cached_alias "$1"; then row="$1"; return 0; fi
+  if cached_serves "$1"; then row="$1"; return 0; fi
   load_remote
   row=$(row_in "$1" <<<"$remote_rows")
   [ -n "$row" ]
@@ -122,7 +118,8 @@ exec 9>"$store/.lock"
 if command -v flock >/dev/null; then
   flock -w 300 9 || die "another fetch-engine.sh still holds $store/.lock after 300s"
 fi
-if [ -z "${tag:-}" ] && [ -z "${sha:-}" ] && [ -f "$dest/.complete" ]; then
+if [ -z "${tag:-}" ] && [ -z "${sha:-}" ]; then
+  cached_serves "$selected" || die "cached Linux engine $short is no longer valid"
   echo "using the cached Linux engine $short" >&2
   touch "$dest/.complete"
   echo "$dest"
@@ -131,7 +128,7 @@ fi
 [[ "${tag:-}" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad release tag in the engine table row: $found"
 [[ "$tag" != engine-* || "$tag" = "engine-${built:0:12}" ]] || die "bad release tag in the engine table row: $found"
 [[ "${sha:-}" =~ ^[0-9a-f]{64}$ ]] || die "bad SHA-256 in the engine table row: $found"
-if [ -f "$dest/.complete" ] && [ "$(head -n 1 "$dest/.complete")" = "$sha" ] && cached_key "$selected" "$built"; then
+if [ -f "$dest/.complete" ] && [ "$(head -n 1 "$dest/.complete")" = "$sha" ] && cached_serves "$selected" "$built"; then
   echo "using the cached Linux engine $short" >&2
   printf '%s\n%s\t%s\t%s\t%s\n' "$sha" "$selected" "$tag" "$sha" "$built" >"$dest/.complete"
   echo "$dest"

@@ -23,6 +23,7 @@
 #include "content/public/browser/document_user_data.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "content/public/browser/weak_document_ptr.h"
+#include "third_party/blink/public/common/tokens/tokens.h"
 #include "ui/gfx/geometry/point_f.h"
 
 namespace blink {
@@ -83,6 +84,7 @@ class LinuxPageChannel : public content::WebContentsObserver,
   LinuxLinkTabMatch MatchLinkTab(std::string_view first_url, std::string_view current_url, bool hidden, int tries,
                                  bool in_place);
   void Post(const std::string& kind, const std::string& json) override;
+  void NotePageScript(const blink::DocumentToken& document, int32_t script_id) override;
   base::CallbackListSubscription AddPageVideoListener(base::RepeatingClosure listener);
   void Bind(content::RenderFrameHost* frame,
             mojo::PendingAssociatedReceiver<ardia::linux_page::mojom::PageHost> receiver);

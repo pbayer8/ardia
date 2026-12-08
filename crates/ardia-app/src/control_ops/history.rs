@@ -188,6 +188,10 @@ async fn engine_web_pages(
     })
 }
 
+fn still_answering(c: &AppCoordinator, connection: u64) -> bool {
+    c.control_admits(connection, "history.search").is_ok()
+}
+
 fn search(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
     let s = now(c);
     let profile = match profile_arg(&s, p.get("profile")) {
@@ -224,7 +228,7 @@ fn search(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
         let Some(c) = weak.upgrade() else {
             return done(Err(failed(crate::ipc::LEFT_BEFORE_ANSWER)));
         };
-        if !c.program_control_on() || !c.control_connection_live(connection) {
+        if !still_answering(&c, connection) {
             return done(Err(failed(
                 "The connection closed or control went off before the search finished, so it was dropped.",
             )));
@@ -462,3 +466,37 @@ pub const METHODS: &[SocketMethod] = &[
         wait: None,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn coordinator() -> std::sync::Arc<AppCoordinator> {
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("historysearch"),
+        ));
+        let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =
+            std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
+        AppCoordinator::new(store, engine, crate::CoordinatorConfig::default())
+    }
+
+    #[test]
+    fn a_plugin_search_finishes_while_cli_control_is_off_and_a_socket_one_does_not() {
+        let c = coordinator();
+        assert!(!c.program_control_on(), "CLI control starts off");
+        assert!(
+            still_answering(&c, 0),
+            "an approved plugin's search answers without CLI control"
+        );
+        assert!(
+            !still_answering(&c, 7),
+            "a socket connection still needs control on"
+        );
+    }
+}

@@ -77,6 +77,7 @@ class PageLogins(
         internal val reply: JavaScriptReplyProxy,
         internal val page: Long,
         internal val view: Any,
+        val usernameOnly: Boolean = false,
     )
 
     private class Pending(val token: String, val field: String, val via: String, val at: Long)
@@ -141,17 +142,22 @@ class PageLogins(
         return true
     }
 
+    private fun offeredEntries(logins: LoginStore, origin: PageOrigin, usernameOnly: Boolean): List<LoginEntry> {
+        val entries = LoginFields.offered(origin, logins.offers(origin))
+        return if (usernameOnly) entries.filter { it.username.isNotEmpty() } else entries
+    }
+
     private fun offerFor(logins: LoginStore, report: LoginFieldReport, origin: PageOrigin, reply: JavaScriptReplyProxy, view: Any, retry: Boolean) {
         if (!logins.ready()) return notReady(logins)
-        val entries = LoginFields.offered(origin, logins.offers(origin))
-        lab("field focused (password ${report.password}): ${entries.size} login(s) for this exact origin")
+        val entries = offeredEntries(logins, origin, report.usernameOnly)
+        lab("field focused (password ${report.password}, usernameOnly ${report.usernameOnly}): ${entries.size} login(s) for this exact origin")
         val activation = entries.firstOrNull()?.activation
         if (activation == null) {
             if (mutableOffer.value?.origin == origin) mutableOffer.value = null
             if (retry && logins.count == 0) recover(logins, report, origin, reply, view)
             return
         }
-        mutableOffer.value = Offer(origin, entries.size, activation, report.token, report.field, reply, page, view)
+        mutableOffer.value = Offer(origin, entries.size, activation, report.token, report.field, reply, page, view, report.usernameOnly)
     }
 
     private fun recover(logins: LoginStore, report: LoginFieldReport, origin: PageOrigin, reply: JavaScriptReplyProxy, view: Any) {
@@ -187,7 +193,7 @@ class PageLogins(
 
     private fun accepts(report: LoginFieldReport): Boolean {
         val now = clock()
-        val key = report.token + report.field + report.password
+        val key = report.token + report.field + report.password + report.usernameOnly
         val last = lastReport
         if (last != null && last.first == key && now - last.second < SAME_REPORT_MILLIS) return false
         while (reports.isNotEmpty() && now - reports.first() > WINDOW_MILLIS) reports.removeFirst()
@@ -278,12 +284,19 @@ class PageLogins(
         if (filling != null || !current(offer, view)) return
         val logins = store()
         if (!logins.ready()) return notReady(logins)
-        val entries = LoginFields.offered(offer.origin, logins.offers(offer.origin))
+        val entries = offeredEntries(logins, offer.origin, offer.usernameOnly)
         val activation = entries.firstOrNull()?.activation ?: return clear()
         if (entries.any { it.activation != activation }) return clear()
         if (activation != offer.activation || entries.size != offer.count) {
-            mutableOffer.value = Offer(offer.origin, entries.size, activation, offer.token, offer.field, offer.reply, offer.page, offer.view)
+            mutableOffer.value = Offer(offer.origin, entries.size, activation, offer.token, offer.field, offer.reply, offer.page, offer.view, offer.usernameOnly)
             lab("the logins changed after this offer; offering the current list instead")
+            return
+        }
+        if (offer.usernameOnly) {
+            val cancellation = CancellationSignal()
+            filling = cancellation
+            fillingActivation = activation
+            choose(activity, offer, view, entries, cancellation)
             return
         }
         val cipher = try {
@@ -317,13 +330,30 @@ class PageLogins(
         val dismiss = chooser.show(activity, offer.origin.serialized, entries, onPick = { entry ->
             put(offer, view, entry, cancellation, PendingCounts.AUTOFILL_FILLS_LIST)
         }, onDismiss = {
-            if (filling === cancellation) ended(cancellation, PendingCounts.AUTOFILL_AUTH_CANCELLED)
+            if (filling === cancellation) ended(cancellation, if (offer.usernameOnly) null else PendingCounts.AUTOFILL_AUTH_CANCELLED)
         })
         if (dismiss == null) return ended(cancellation, null)
         cancellation.setOnCancelListener { dismiss() }
     }
 
     private fun put(offer: Offer, view: Any?, entry: LoginEntry, cancellation: CancellationSignal, via: String) {
+        if (offer.usernameOnly) {
+            val logins = store()
+            if (filling !== cancellation || cancellation.isCanceled || !current(offer, view) || !offer.origin.admits(entry.origin) || entry.activation != offer.activation || entry.username.isEmpty() || !logins.ready() || logins.activation != offer.activation) {
+                return ended(cancellation, null)
+            }
+            val sent = runCatching { offer.reply.postMessage(LoginFields.fillUsername(offer.token, offer.field, entry.username)) }.isSuccess
+            if (sent) {
+                pending = Pending(offer.token, offer.field, via, clock())
+                filling = null
+                fillingActivation = null
+                mutableOffer.value = null
+                lab("username fill handed to the page's isolated world (${if (via == PendingCounts.AUTOFILL_FILLS_LIST) "picked" else "one login"})")
+            } else {
+                ended(cancellation, null)
+            }
+            return
+        }
         val authorized = held
         if (authorized == null || filling !== cancellation || cancellation.isCanceled || !current(offer, view) || !offer.origin.admits(entry.origin) || entry.activation != offer.activation) {
             return ended(cancellation, null)

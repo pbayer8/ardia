@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ardia_engine::PasswordPrompt;
+use ardia_engine::{PasswordPrompt, PasswordPromptAction};
 use ardia_state::TabId;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -667,7 +667,7 @@ impl AppCoordinator {
     pub(crate) fn webkit_resolve_password(
         &self,
         tab: &TabId,
-        action: &str,
+        action: PasswordPromptAction,
         username: Option<&str>,
         password: Option<&str>,
     ) -> bool {
@@ -689,7 +689,7 @@ impl AppCoordinator {
             book.listings.remove(&format!("{tab}|{}", login.origin));
         });
         match action {
-            "save" => {
+            PasswordPromptAction::Save => {
                 let args = Zeroizing::new(
                     json!({ "origin": login.origin, "username": name, "password": secret.as_str() })
                         .to_string(),
@@ -700,7 +700,7 @@ impl AppCoordinator {
                     }
                 });
             }
-            "update" if login.update => {
+            PasswordPromptAction::Update if login.update => {
                 let args = Zeroizing::new(
                     json!({ "url": login.url, "username": name, "password": secret.as_str() })
                         .to_string(),
@@ -725,7 +725,7 @@ impl AppCoordinator {
                     });
                 });
             }
-            "never" => {
+            PasswordPromptAction::Never => {
                 self.webkit_service_count("autofillNever");
                 let origin = login.origin.clone();
                 self.webkit_call(
@@ -739,7 +739,9 @@ impl AppCoordinator {
                     },
                 );
             }
-            _ => {}
+            PasswordPromptAction::Update
+            | PasswordPromptAction::Nope
+            | PasswordPromptAction::Dismiss => {}
         }
         true
     }

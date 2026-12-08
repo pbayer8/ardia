@@ -1,11 +1,16 @@
 package com.ardia.phone
 
+import android.app.Activity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import java.lang.ref.WeakReference
 
-internal class HostVisibility(private val shown: () -> Unit, private val hidden: () -> Unit) : DefaultLifecycleObserver {
+internal class HostVisibility(
+    private val shown: () -> Unit,
+    private val hidden: (leaving: Boolean) -> Unit,
+    private val staying: (LifecycleOwner) -> Boolean = { HostTrips.awaitingResult || (it as? Activity)?.isChangingConfigurations == true },
+) : DefaultLifecycleObserver {
     private var watched: WeakReference<LifecycleOwner>? = null
 
     val hostIsOffScreen: Boolean
@@ -17,7 +22,7 @@ internal class HostVisibility(private val shown: () -> Unit, private val hidden:
         before?.lifecycle?.removeObserver(this)
         watched = owner?.let(::WeakReference)
         owner?.lifecycle?.addObserver(this)
-        if (hostIsOffScreen) hidden()
+        if (hostIsOffScreen) hidden(owner?.let { !staying(it) } ?: true)
     }
 
     override fun onStart(owner: LifecycleOwner) {
@@ -25,6 +30,6 @@ internal class HostVisibility(private val shown: () -> Unit, private val hidden:
     }
 
     override fun onStop(owner: LifecycleOwner) {
-        if (watched?.get() === owner) hidden()
+        if (watched?.get() === owner) hidden(!staying(owner))
     }
 }

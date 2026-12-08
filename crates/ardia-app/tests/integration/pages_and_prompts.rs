@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ardia_app::menu_bridge::{IDC_PRINT, IDC_SAVE_PAGE};
+use ardia_app::menu_bridge::{IDC_INSTALL_PWA, IDC_PRINT, IDC_SAVE_PAGE};
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::mock::MockCall;
 use ardia_engine::{
@@ -387,6 +387,7 @@ fn open_file_print_and_save_go_through_the_engine() {
     h.pump();
     h.app.run_command("print", None).unwrap();
     h.app.run_command("savePage", None).unwrap();
+    h.app.run_command("installPageAsApp", None).unwrap();
     let actions: Vec<TabAction> = h
         .engine
         .calls()
@@ -399,6 +400,9 @@ fn open_file_print_and_save_go_through_the_engine() {
     assert!(actions.contains(&TabAction::ExecuteChromeCommand { command: IDC_PRINT }));
     assert!(actions.contains(&TabAction::ExecuteChromeCommand {
         command: IDC_SAVE_PAGE
+    }));
+    assert!(actions.contains(&TabAction::ExecuteChromeCommand {
+        command: IDC_INSTALL_PWA
     }));
 
     h.app

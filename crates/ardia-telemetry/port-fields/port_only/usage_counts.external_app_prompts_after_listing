@@ -1,1 +1,0 @@
-Of external_app_prompts, the app-link asks that arrived before their tab was listed (a link opened in a new tab, before Ardia took that tab in) and were handed to that tab once it was; such an ask used to be dropped (#4885)

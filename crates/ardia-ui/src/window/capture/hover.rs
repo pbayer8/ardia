@@ -32,7 +32,11 @@ impl BrowserWindowView {
             return;
         };
         self.host
-            .capture_lookup(&self.window_id, ask.ask, ask.point);
+            .capture_command(crate::host::CaptureCommand::Lookup {
+                window: self.window_id.clone(),
+                ask: ask.ask,
+                point: ask.point,
+            });
         self.capture.lookup_timer = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(LOOKUP_TIMEOUT).await;
             let _ = view.update(cx, |view, cx| {

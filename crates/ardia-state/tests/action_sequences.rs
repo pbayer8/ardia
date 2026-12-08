@@ -59,6 +59,14 @@ enum Op {
     PinnedUrl(u8, bool),
     Download(u8, u8, u8),
     ClearDownloads(Option<u8>),
+    ForgetTabs(Vec<u8>),
+    TearOff(Vec<u8>),
+    MoveGroupToProfile(u8, u8, bool),
+    Tidy(u8),
+    DuplicateGroup(u8),
+    DeleteGroup(u8),
+    ClearRecentlyClosed(Option<u8>),
+    SplitLinkTab(u8, u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -111,6 +119,14 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (n, any::<bool>()).prop_map(|(t, typed)| Op::PinnedUrl(t, typed)),
         2 => (n, n, 0u8..4).prop_map(|(id, w, st)| Op::Download(id, w, st)),
         1 => proptest::option::of(n).prop_map(Op::ClearDownloads),
+        1 => proptest::collection::vec(n, 1..3).prop_map(Op::ForgetTabs),
+        1 => proptest::collection::vec(n, 1..3).prop_map(Op::TearOff),
+        1 => (n, n, any::<bool>()).prop_map(|(g, p, bg)| Op::MoveGroupToProfile(g, p, bg)),
+        1 => n.prop_map(Op::Tidy),
+        1 => n.prop_map(Op::DuplicateGroup),
+        1 => n.prop_map(Op::DeleteGroup),
+        1 => proptest::option::of(n).prop_map(Op::ClearRecentlyClosed),
+        1 => (n, n).prop_map(|(t, p)| Op::SplitLinkTab(t, p)),
     ]
 }
 
@@ -377,6 +393,36 @@ fn action(s: &BrowserState, op: &Op) -> Option<Action> {
         }
         Op::ClearDownloads(w) => Action::ClearDownloads {
             window: w.as_ref().and_then(window),
+        },
+        Op::ForgetTabs(ts) => Action::ForgetTabs {
+            tabs: ts.iter().filter_map(tab).collect(),
+        },
+        Op::TearOff(ts) => Action::TearOffTabs {
+            tabs: ts.iter().filter_map(tab).collect(),
+            frame: None,
+        },
+        Op::MoveGroupToProfile(g, pr, background) => Action::MoveGroupToProfile {
+            group: pick(&p.groups, *g)?,
+            profile: pick(&p.profiles, *pr)?,
+            background: *background,
+            place: None,
+        },
+        Op::Tidy(w) => Action::TidyTabs {
+            window: window(w)?,
+            profile: None,
+        },
+        Op::DuplicateGroup(g) => Action::DuplicateGroup {
+            group: pick(&p.groups, *g)?,
+        },
+        Op::DeleteGroup(g) => Action::DeleteGroup {
+            group: pick(&p.groups, *g)?,
+        },
+        Op::ClearRecentlyClosed(w) => Action::ClearRecentlyClosed {
+            window: w.as_ref().and_then(window),
+        },
+        Op::SplitLinkTab(t, page) => Action::SplitLinkTab {
+            tab: tab(t)?,
+            page: tab(page)?,
         },
     })
 }

@@ -251,7 +251,11 @@ impl std::fmt::Display for CommitError {
             CommitError::Stale => write!(f, "sync's saved state changed since this step began"),
             CommitError::WrongSetup => write!(f, "sync was set up again since this step began"),
             CommitError::Io(problem) => write!(f, "sync's state couldn't be saved: {problem}"),
-            CommitError::Locked => write!(f, "sync is locked on this Mac"),
+            CommitError::Locked => write!(
+                f,
+                "sync is locked on this {}",
+                ardia_ui::platform_copy::COMPUTER
+            ),
             CommitError::Closed => write!(f, "sync's state is closed for quitting"),
             CommitError::Invalid(problem) => write!(f, "sync refused an invalid change: {problem}"),
             CommitError::Unsynced(problem) => {

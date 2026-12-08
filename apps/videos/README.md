@@ -159,21 +159,20 @@ To recreate the mix, run `python3 scripts/music/shared-folders.py --check`. It w
 Every release's before-and-after film (`fixes-<id>`) is `src/lib/fixes-film/Film.tsx` fed with data: the composition's
 `index.tsx` names the release, the build before it and the channel, and `segments.json` holds the clips.
 `scripts/fixes` films and builds that data (`run.mjs`, `gen.py <id>`, `sessions-lib.mjs`); the release skill's
-step 6b has the steps. `pnpm test` checks that the two scored films' beat grids in `plan.ts` match their `cuts.json`.
+step 6b has the steps.
 
 ## Recreating the media (not in git)
 
-`public/footage`, `public/music`, `public/fonts`, `public/brand` and `.capture` are gitignored. To rebuild them:
+`public/footage`, `public/music`, `public/fonts`, `public/brand` and `.capture` are gitignored. To rebuild shared assets and audio:
 
 ```bash
 cd apps/videos
 scripts/prepare-assets.sh          # fonts, the logo (app icon, mark, its sun and hills), macOS pointers (AppKit)
-python3 scripts/capture/sites/fetch-images.py   # CC0 / public-domain photos for the stand-in sites
 scripts/music/fetch-samples.sh     # the CC0 samples (public/music/samples)
 python3 scripts/music/score.py     # public/music/launch.wav, teaser.wav (numpy + scipy)
-# footage: scripts/capture drove the React Native app's dev harness and is being ported to the GPUI app (#5188)
-scripts/capture/run-all.sh <app> <scratch dir> [scene…]
 ```
+
+For release before-and-after footage, use `scripts/fixes/run.mjs` and `scripts/fixes/gen.py` as described in `.agents/skills/release/SKILL.md` step 6b.
 
 ### How the footage is made
 

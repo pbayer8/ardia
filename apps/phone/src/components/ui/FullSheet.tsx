@@ -1,13 +1,16 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { StyleSheet, useWindowDimensions, View, type ViewInstance, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { StyleSheet, useWindowDimensions, View, type ViewInstance, type LayoutChangeEvent } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
+  cancelAnimation,
   runOnJS,
   useAnimatedReaction,
+  useAnimatedScrollHandler,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
   withTiming,
+  type ScrollHandlerProcessed,
   type SharedValue,
 } from "react-native-reanimated";
 import { useCoverFocus } from "./coverFocus";
@@ -34,12 +37,12 @@ const HIDE_FALLBACK_MS = 900;
 const DRAG_SLOP = 12;
 
 type ListProps = {
-  onScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  onScroll: ScrollHandlerProcessed<Record<string, unknown>>;
   onLayout: (event: LayoutChangeEvent) => void;
   scrollEventThrottle: number;
 };
 
-type SheetFrame = { top: number; fullScreen: boolean; list: (refreshesOnPull: boolean) => ListProps };
+type SheetFrame = { top: number; fullScreen: boolean; scrollTop: SharedValue<number>; list: (refreshesOnPull: boolean) => ListProps };
 
 const SheetFrameContext = createContext<SheetFrame | null>(null);
 
@@ -70,6 +73,8 @@ export function FullSheet<T extends string>({ sheet, progress, onDismiss, fullSc
   const height = useSharedValue(initialHeight);
   const offset = useSharedValue(sheet ? 0 : initialHeight);
   const dragFrom = useSharedValue(0);
+  const panActive = useSharedValue(false);
+  const closing = useSharedValue(sheet === null);
   const scrollTop = useSharedValue(0);
   const touch = useSharedValue({ x: 0, y: 0, inList: false });
   const listTop = useSharedValue(0);
@@ -88,6 +93,7 @@ export function FullSheet<T extends string>({ sheet, progress, onDismiss, fullSc
     presence.current = step.presence;
     if (step.motion === "none") return;
     if (step.motion === "in") {
+      closing.value = false;
       scrollTop.value = 0;
       const changesFrame = framedFullScreen.current !== fullScreen;
       framedFullScreen.current = fullScreen;
@@ -97,6 +103,7 @@ export function FullSheet<T extends string>({ sheet, progress, onDismiss, fullSc
       else offset.value = reduceMotion ? withTiming(0, { duration: SHEET_REDUCED_MS, easing: tabsCurve.easeOut }) : withSpring(0, tabsMotion.sheetRise);
       return;
     }
+    closing.value = true;
     const generation = step.presence.generation;
     const settle = (finished: boolean) => {
       const next = presenceSettled(presence.current, generation, finished);
@@ -154,35 +161,58 @@ export function FullSheet<T extends string>({ sheet, progress, onDismiss, fullSc
           }
         })
         .onStart(() => {
+          if (closing.value) return;
+          panActive.value = true;
+          cancelAnimation(offset);
           dragFrom.value = offset.value;
           if (probesFrames) runOnJS(beginInteraction)("sheet drag", INTERACTION_WINDOW_MS.sheetDrag);
         })
         .onUpdate((event) => {
+          if (closing.value || !panActive.value) return;
           offset.value = draggedOffset(dragFrom.value, event.translationY, height.value);
         })
-        .onEnd((event) => {
+        .onEnd((event, success) => {
+          if (!success || !panActive.value) return;
+          panActive.value = false;
+          if (closing.value) return;
           if (sheetDismisses(offset.value, height.value, event.velocityY)) runOnJS(onDismiss)();
-          else offset.value = material ? materialMove(0, "standard", materialDuration.short4) : withSpring(0, tabsMotion.sheetRise);
+          else {
+            const velocity = offset.value <= 0 && event.velocityY < 0 ? 0 : event.velocityY;
+            offset.value = material
+              ? materialMove(0, "standard", materialDuration.short4)
+              : withSpring(0, { ...tabsMotion.sheetRise, velocity, overshootClamping: true });
+          }
+        })
+        .onFinalize((_event, success) => {
+          if (success || !panActive.value) return;
+          panActive.value = false;
+          if (closing.value) return;
+          if (offset.value !== 0) {
+            offset.value = material ? materialMove(0, "standard", materialDuration.short4) : withSpring(0, tabsMotion.sheetRise);
+          }
         }),
     [onDismiss, top, material, fullScreen, dragEnabled, probesFrames],
   );
+
+  const onListScroll = useAnimatedScrollHandler((event) => {
+    scrollTop.value = event.contentOffset.y;
+  });
 
   const frame = useMemo<SheetFrame>(
     () => ({
       top,
       fullScreen,
+      scrollTop,
       list: (refreshesOnPull) => ({
         scrollEventThrottle: 16,
-        onScroll: (event) => {
-          scrollTop.value = event.nativeEvent.contentOffset.y;
-        },
+        onScroll: onListScroll,
         onLayout: (event) => {
           listTop.value = event.nativeEvent.layout.y;
           listPulls.value = refreshesOnPull;
         },
       }),
     }),
-    [top, fullScreen],
+    [top, fullScreen, onListScroll, scrollTop],
   );
 
   const scrim = useAnimatedStyle(() => ({ opacity: fullScreen ? 0 : progress.value }));

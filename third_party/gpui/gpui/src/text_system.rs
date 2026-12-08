@@ -230,19 +230,19 @@ impl Drop for MissingGlyphReceiver {
 
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
-    platform_text_system: Arc<dyn PlatformTextSystem>,
-    font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
+    pub(crate) platform_text_system: Arc<dyn PlatformTextSystem>,
+    pub(crate) font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
-    fallback_font_stack: SmallVec<[Font; 2]>,
+    pub(crate) fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
     missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
 }
 
 #[derive(Clone)]
-enum CachedFont {
+pub(crate) enum CachedFont {
     Direct(FontId),
     Fallback(FontId),
     Missing(Arc<anyhow::Error>),
@@ -300,6 +300,7 @@ impl TextSystem {
     /// Cached font resolution and line layouts are invalidated after installation.
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        crate::fast::text::fonts_changed();
         self.platform_text_system.add_fonts(fonts)?;
         self.font_ids_by_font.write().clear();
         self.missing_glyph_reporter.reset();
@@ -361,12 +362,7 @@ impl TextSystem {
             }
             None => font,
         };
-        if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
-            self.font_ids_by_font.read().get(font)
-        {
-            return *font_id;
-        }
-        self.resolve_font_uncached(font)
+        crate::fast::text::resolve_font(self, font)
     }
 
     /// Prewarm any system font caches needed to shape text.
@@ -444,14 +440,14 @@ impl TextSystem {
     ///
     /// Uses the width of the `m` character in the given font and size.
     pub fn em_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.typographic_bounds(font_id, font_size, 'm')?.size.width)
+        crate::fast::em_metrics::em_width(self, font_id, font_size)
     }
 
     /// Returns the advance width of an `em`.
     ///
     /// Uses the advance width of the `m` character in the given font and size.
     pub fn em_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.advance(font_id, font_size, 'm')?.width)
+        crate::fast::em_metrics::em_advance(self, font_id, font_size)
     }
 
     /// Returns the width of an `ch`.
@@ -578,7 +574,7 @@ impl TextSystem {
             .recommended_rendering_mode(font_id, font_size)
     }
 
-    fn resolve_font_uncached(&self, font: &Font) -> FontId {
+    pub(crate) fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
         let font_id = {
             let mut font_ids = self.font_ids_by_font.upgradable_read();
@@ -644,7 +640,7 @@ impl TextSystem {
 /// The GPUI text layout subsystem.
 #[derive(Deref)]
 pub struct WindowTextSystem {
-    line_layout_cache: LineLayoutCache,
+    pub(crate) line_layout_cache: LineLayoutCache,
     font_runs_buffer: Cell<Vec<FontRun>>,
     #[deref]
     text_system: Arc<TextSystem>,
@@ -678,11 +674,6 @@ impl WindowTextSystem {
 
     pub(crate) fn truncate_layouts(&self, index: LineLayoutIndex) {
         self.line_layout_cache.truncate_layouts(index)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_frame_wrapped_line_count(&self) -> usize {
-        self.line_layout_cache.last_frame_wrapped_line_count()
     }
 
     /// Shape the given line, at the given font_size, for painting to the screen.
@@ -753,7 +744,7 @@ impl WindowTextSystem {
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
 
-            let mut decoration_runs = <Vec<DecorationRun>>::new();
+            let mut decoration_runs = crate::fast::text::decoration_runs();
             let mut run_start = line_start;
             while run_start < line_end {
                 let Some(run) = runs.peek_mut() else {

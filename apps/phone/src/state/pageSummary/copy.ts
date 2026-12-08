@@ -7,9 +7,9 @@ export const PAGE_SUMMARY_COPY = {
   onDeviceDetail: "Gemini Nano, on phones that have it",
   chatGPT: "ChatGPT",
   chatGPTDetail: "Your ChatGPT Plus or Pro plan",
-  onDeviceFooter: "The page’s text stays on this phone.",
+  onDeviceFooter: "By default, the page’s text stays on this phone.",
   chatGPTFooter:
-    "Choosing ChatGPT sends the text Ardia extracts from each page you summarize, Incognito pages included, straight from this phone to OpenAI on your plan, never through a server of ours. Usage counts toward your ChatGPT limits.",
+    "Choosing ChatGPT sends the text Ardia extracts from each regular page you summarize straight from this phone to OpenAI on your plan, never through a server of ours. Incognito pages stay on this phone unless you tap Summarize with ChatGPT on the summary card. Usage counts toward your ChatGPT limits.",
   offFooter: "Off until you turn it on. Ardia reads a page only when you pinch in or choose Summarize Page.",
   iPhoneFooter: "Pinch to Summarize writes a short summary on this iPhone when you pinch in on a page or choose Summarize Page in the page menu.",
   reconnect: "ChatGPT isn’t connected, so summaries stay on this phone until you connect it again.",

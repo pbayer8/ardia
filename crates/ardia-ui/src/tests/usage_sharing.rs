@@ -23,7 +23,6 @@ pub(crate) fn sharing_on(tag: &str) -> Sharing {
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
-        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some(), "sharing is on for this test");
@@ -37,6 +36,10 @@ pub(crate) fn sharing_on(tag: &str) -> Sharing {
 impl Sharing {
     pub(crate) fn taken(&self) -> serde_json::Map<String, serde_json::Value> {
         ardia_telemetry::counts::take(self.on.as_ref())
+    }
+
+    pub(crate) fn timings_taken(&self) -> serde_json::Map<String, serde_json::Value> {
+        ardia_telemetry::perf::take(self.on.as_ref())
     }
 
     pub(crate) fn count_of(

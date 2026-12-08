@@ -46,6 +46,7 @@ pub fn aux_frame_key(kind: UtilityWindowKind) -> Option<&'static str> {
     match kind {
         UtilityWindowKind::Settings => Some("NSWindow Frame ArdiaSettings"),
         UtilityWindowKind::Import => Some("NSWindow Frame ArdiaImport"),
+        UtilityWindowKind::PluginInspector => Some("NSWindow Frame ArdiaPluginInspector"),
         UtilityWindowKind::Onboarding | UtilityWindowKind::Intro => None,
     }
 }
@@ -63,6 +64,10 @@ pub fn aux_sizes(kind: UtilityWindowKind) -> Option<([f32; 2], [f32; 2])> {
         UtilityWindowKind::Import => {
             Some((ardia_ui::import::IMPORT_SIZE, ardia_ui::import::IMPORT_SIZE))
         }
+        UtilityWindowKind::PluginInspector => Some((
+            ardia_ui::plugins::inspector::SIZE,
+            ardia_ui::plugins::inspector::MIN_SIZE,
+        )),
         UtilityWindowKind::Onboarding | UtilityWindowKind::Intro => None,
     }
 }

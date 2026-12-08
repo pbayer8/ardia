@@ -111,7 +111,6 @@ fn sharing_on(epoch: &str) -> Sharing {
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
-        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some(), "sharing is on for this test");
@@ -273,7 +272,10 @@ fn going_back_to_a_tab_whose_side_panel_kept_running_is_counted_once_per_return(
     let one = tab_at(&app, &window, "https://one.example/");
     let two = tab_at(&app, &window, "https://two.example/");
     switch_with_side_panel(&app, &window, &one);
-    app.toggle_side_panel(window.clone(), "a".into());
+    app.extension_command(ardia_ui::host::ExtensionCommand::ToggleSidePanel {
+        window: window.clone(),
+        extension_id: "a".into(),
+    });
     pump(&app);
     assert!(app.side_panel(&window).is_some(), "the side panel opens");
     let _ = ardia_telemetry::counts::take(on.as_ref());

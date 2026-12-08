@@ -297,10 +297,6 @@ final class PhoneLogins {
     neverSavedCount = neverSaved().count
   }
 
-  func takeExtensionCounts() {
-    PendingCounts.takeAutoFill()
-  }
-
   private func invalidate() {
     revision += 1
     NotificationCenter.default.post(name: Self.changed, object: self)

@@ -282,8 +282,39 @@ impl PathBuilder {
 
     /// Builds into a [`Path`].
     pub fn build(self) -> Result<Path, Error> {
-        let (curves, fill_rule) = self.outline()?;
-        Ok(Path::from_curves(curves, fill_rule))
+        crate::fast::path_cache::build(self)
+    }
+
+    /// The transformed path, its style and dash array, for
+    /// crate::fast::path_cache's key, and back.
+    pub(crate) fn fast_into_parts(self) -> (lyon_path::Path, PathStyle, Option<Vec<Pixels>>) {
+        let path = match self.transform {
+            Some(transform) => self.raw.build().transformed(&transform),
+            None => self.raw.build(),
+        };
+        (path, self.style, self.dash_array)
+    }
+
+    pub(crate) fn fast_from_parts(
+        path: &lyon_path::Path,
+        style: PathStyle,
+        dash_array: Option<Vec<Pixels>>,
+    ) -> Self {
+        let mut raw = lyon_path::Path::builder();
+        for event in path.iter() {
+            raw.path_event(event);
+        }
+        Self {
+            raw: raw.with_svg(),
+            transform: None,
+            style,
+            dash_array,
+        }
+    }
+
+    /// The curves a path shares with others of its shape (crate::fast::path_cache).
+    pub(crate) fn fast_curves(path: &Path) -> &Arc<[PathCurve]> {
+        &path.curves
     }
 
     /// The closed contours to fill, and the rule to fill them by.

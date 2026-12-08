@@ -54,6 +54,15 @@ holds the rest.
   runs. `scripts/ci/workflow-paths.test.mjs` keeps the trigger paths and the filters in step, follows the meadow
   check's site imports, and fails when a Linux fixture or a root test names a file its job doesn't start on. Each share restores the TSX it transpiled last time (`ardia-test-tsx-I-of-6-…`); only pushes to
   `main` save it, so pull requests add no caches. A newer push cancels the run before it, on `main` too.
+- `test:root` runs its files 12 at a time (`--test-concurrency=12` in `package.json`), so its wall time is the
+  slowest file's. A root test file stays under about 30 s on a 4-vCPU runner: shrink a script's budgets through an
+  environment variable it reads (`AC_LOCKED_SLICE` under `AC_LOCK_ROOT`, `APPCAST_DELTA_FETCH_PAUSE_SECONDS`) or an
+  options field a module takes (`stageTimeoutMs` in the Wayland smoke's `runSmoke` options, set by `waylandOptions`),
+  keeping one test on the production defaults, and split a file whose synchronous tests add up past that into
+  several `*.test.mjs` files sharing a `*-fixtures.mjs` module (`guard-git`, `ci-status`, `smoke-gpui`). Node runs
+  the tests in one file one after another, and a test that blocks on `spawnSync` never overlaps another even in a
+  concurrent `describe`. Node sorts the files it runs by path, so their order in `test:root` doesn't decide which
+  start first.
 - `conventions.yml` runs the conventions check (`.agents/guides/conventions.md` › The check) on every pull request and every
   push to `main`, with no paths filter and no install, so a file in a folder no other workflow watches is checked
   too. `expiring-skips.yml` runs its expiry part every Monday and lists skips past their date, as warnings, in the
@@ -158,7 +167,7 @@ with `launch(app, { instance, test, trace, switches })` in `scripts/lib/instance
   in the dev harness has the current scale, `pixelRatio` and `hairline`. For a real 1× backing scale (pixel checks),
   add `--arg=-AppleMagnifiedMode --arg=YES` (low resolution mode, `devicePixelRatio` 1). Dev clicks and `windows.dev`
   points are root points.
-- **`applePasswordsPanel`** (password manager plugins, `packages/plugin-broker/plugins.md` › passwordManager): background mode only logs
+- **`applePasswordsPanel`** (macOS system Passwords panel test hook): background mode only logs
   `[ardiacore] system passwords panel (background mode, not shown)` for the key and Edit › AutoFill › Passwords…; with
   this key it sends AppKit's `_handleInsertFromPasswordsCommand:` for real and logs the first responder, the target and
   whether AppKit took it (`log show --predicate 'eventMessage CONTAINS "system passwords panel"'`). Apple's panel
@@ -349,8 +358,9 @@ prints each row with its tests.
 
 ## GPUI CI
 
-Before pushing Rust changes, run `scripts/gpui-checks.sh --touched fmt lint clippy test`. The guard
-records the Rust inputs and directly changed crates that Clippy and tests checked. Pass
+CI runs these checks on every PR, so running them locally before pushing is optional. When you have the
+toolchain, `scripts/gpui-checks.sh --touched fmt lint clippy test` runs them for your Rust changes, and the
+opt-in push guard records the Rust inputs and directly changed crates that Clippy and tests checked. Pass
 `--crates all` for the complete local suite.
 
 GPUI PR tests include changed crates and their workspace reverse dependents. Shared inputs such as
@@ -359,7 +369,18 @@ the pattern lint and Clippy run on each GPUI PR. The app bundle runs for packagi
 Windows attached checks are skipped when every changed path is macOS-only. Pushes to main and
 release tags run the full GPUI matrix. Release preflight requires a passing full run for the commit being built.
 
-Ubuntu jobs use nextest. macOS jobs run the native tests and standalone harnesses. The GPUI crates
+Ubuntu and macOS jobs use nextest, one process per test. Windows lists each test binary and runs
+its tests in process, in small exact-name libtest chunks dealt round-robin to one worker per core,
+because a process per test costs about 60 ms there and cancels out the parallelism. Either way a
+sweep that runs for a minute holds one core while every other test finishes around it. Split such a sweep into one test
+per case or part, with a test that proves the parts still cover every case (`config_matrix`,
+`nested_fold` and `command_routes` show the pattern). Windows runs `race_lab::` chunks first and two at a time.
+macOS runs `webkit_native`, `webkit_tab_stores` and each `scale` part (`ARDIA_SCALE_PART`: owner with
+4x, auto-hiding sidebar, tabs on top) in a lane of its own beside nextest, runs the
+other standalone harnesses after it one at a time, and runs Clippy beside the test build into
+`$RUNNER_TEMP/clippy-target`, cached under its own `-clippy-` key so the shared `target` cache stays
+lean. Add a harness to a parallel lane only when it uses its own scratch dir and port and never
+takes key focus. The GPUI crates
 job checks the inventories against the passing reports. Tests already marked ignored are counted
 separately. Same-repository PRs can warm their own test caches, and the Agent check workflow reads
 the macOS cache for its Xcode version.

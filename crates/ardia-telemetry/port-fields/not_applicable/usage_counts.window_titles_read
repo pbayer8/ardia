@@ -1,1 +1,0 @@
-The accessibility title hook sits on Chromium's window class (ArdiaTrafficLights.mm NoteTitleRead); GPUI windows aren't Chromium windows.

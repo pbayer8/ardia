@@ -51,6 +51,42 @@ int main() {
             subprocess.run([str(binary)], check=True)
 
 
+    def test_javascript_urls_are_found_under_any_number_of_view_source_prefixes(self):
+        compiler = shutil.which('clang++') or shutil.which('c++')
+        if compiler is None:
+            self.skipTest('C++ compiler is unavailable')
+        code = r'''#include <cassert>
+#include "ardia/desktop/ac_desktop_policy.h"
+int main() {
+  using namespace ardia::desktop_policy;
+  assert(IsJavaScriptUrl("javascript:alert(1)"));
+  assert(IsJavaScriptUrl("JavaScript:alert(1)"));
+  assert(IsJavaScriptUrl("  javascript:alert(1)"));
+  assert(IsJavaScriptUrl("java\tscript:alert(1)"));
+  assert(IsJavaScriptUrl("view-source:javascript:alert(1)"));
+  assert(IsJavaScriptUrl("VIEW-SOURCE:JavaScript:alert(1)"));
+  assert(IsJavaScriptUrl("view-source:view-source:javascript:alert(1)"));
+  assert(IsJavaScriptUrl("view-source: javascript:alert(1)"));
+  assert(IsJavaScriptUrl("view-\nsource:java\rscript:alert(1)"));
+  assert(!IsJavaScriptUrl("view-source:https://example.com/javascript:"));
+  assert(!IsJavaScriptUrl("https://example.com/?q=javascript:alert(1)"));
+  assert(!IsJavaScriptUrl("view-source:"));
+  assert(!IsJavaScriptUrl("javascript"));
+  assert(!IsJavaScriptUrl(""));
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='ardia-javascript-url-test-') as scratch:
+            scratch = pathlib.Path(scratch)
+            cpp = scratch / 'javascript_url.cc'
+            cpp.write_text(code)
+            binary = scratch / 'javascript_url'
+            subprocess.run([compiler, '-std=c++20', '-Wall', '-Werror', '-I', str(SOURCE), '-I', str(DESKTOP_SOURCE), str(cpp), '-o', str(binary)], check=True, capture_output=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_the_host_url_guards_refuse_javascript_under_view_source(self):
+        host = (SOURCE / 'ardia' / 'linux' / 'ac_linux_host.cc').read_text()
+        self.assertEqual(host.count('url.SchemeIs("javascript") || desktop_policy::IsJavaScriptUrl(text)'), 2)
+
     def test_stored_document_reads_distinguish_missing_from_failed(self):
         compiler = shutil.which('clang++') or shutil.which('c++')
         if compiler is None:

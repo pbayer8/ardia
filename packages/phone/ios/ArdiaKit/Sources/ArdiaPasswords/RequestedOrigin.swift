@@ -1,20 +1,7 @@
 import Foundation
 
 public enum RequestedOrigin {
-  public static let mostIdentifiers = 16
   public static let longestIdentifier = 2048
-
-  public static func of(_ identifiers: [RequestIdentifier]) -> String? {
-    guard identifiers.count <= mostIdentifiers else { return nil }
-    let urls = identifiers.filter(\.isURL)
-    guard !urls.isEmpty else { return nil }
-    var origins = Set<String>()
-    for request in urls {
-      guard let origin = canonical(request.identifier) else { return nil }
-      origins.insert(origin)
-    }
-    return origins.count == 1 ? origins.first : nil
-  }
 
   public static func canonical(_ identifier: String) -> String? {
     guard identifier.utf8.count <= longestIdentifier, identifier.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7F }) else { return nil }

@@ -4,7 +4,7 @@ use ardia_state::windows::WindowKind;
 
 use super::{Lab, LabOptions};
 
-fn tab_book_sizes(lab: &Lab) -> [usize; 8] {
+fn tab_book_sizes(lab: &Lab) -> [usize; 9] {
     let bridge = lab.app.bridge.lock();
     [
         bridge.media_access.len(),
@@ -15,6 +15,7 @@ fn tab_book_sizes(lab: &Lab) -> [usize; 8] {
         bridge.action_states.len(),
         bridge.site.tab_count(),
         bridge.typed_redirects.len(),
+        bridge.new_tab_pages.override_tab_count(),
     ]
 }
 
@@ -55,6 +56,16 @@ fn closing_a_hundred_tabs_returns_every_tab_keyed_book_to_its_baseline() {
                 },
             );
             bridge.action_states.insert(tab.clone(), Default::default());
+            bridge.new_tab_pages.note_opened(
+                tab,
+                &ardia_state::new_tab_extensions::NewTabChoice {
+                    url: Some(
+                        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/newtab.html".into(),
+                    ),
+                    via: Some(ardia_state::new_tab_extensions::NewTabVia::Override),
+                    waits: false,
+                },
+            );
         }
     }
     for tab in &tabs {

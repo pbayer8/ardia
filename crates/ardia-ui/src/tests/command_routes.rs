@@ -41,10 +41,56 @@ fn settings(browser: &Browser, cx: &mut TestAppContext, patch: SettingsPatch) {
     );
 }
 
-#[gpui::test]
-fn every_command_runs_where_its_home_says(cx: &mut TestAppContext) {
+const COMMAND_SHARDS: usize = 8;
+
+fn commands_in_shard(shard: usize) -> impl Iterator<Item = Command> {
+    Command::ALL
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(move |(index, _)| index % COMMAND_SHARDS == shard)
+        .map(|(_, command)| command)
+}
+
+macro_rules! command_home_shards {
+    ($($test:ident => $shard:literal,)+) => {
+        const SHARDS_TESTED: &[usize] = &[$($shard),+];
+        $(
+            #[gpui::test]
+            fn $test(cx: &mut TestAppContext) {
+                assert_commands_run_where_their_home_says(cx, $shard);
+            }
+        )+
+    };
+}
+
+command_home_shards! {
+    every_command_in_shard_0_runs_where_its_home_says => 0,
+    every_command_in_shard_1_runs_where_its_home_says => 1,
+    every_command_in_shard_2_runs_where_its_home_says => 2,
+    every_command_in_shard_3_runs_where_its_home_says => 3,
+    every_command_in_shard_4_runs_where_its_home_says => 4,
+    every_command_in_shard_5_runs_where_its_home_says => 5,
+    every_command_in_shard_6_runs_where_its_home_says => 6,
+    every_command_in_shard_7_runs_where_its_home_says => 7,
+}
+
+#[test]
+fn the_command_home_shards_cover_every_command_once() {
+    assert_eq!(
+        SHARDS_TESTED,
+        (0..COMMAND_SHARDS).collect::<Vec<_>>().as_slice()
+    );
+    let swept: usize = SHARDS_TESTED
+        .iter()
+        .map(|&shard| commands_in_shard(shard).count())
+        .sum();
+    assert_eq!(swept, Command::ALL.len());
+}
+
+fn assert_commands_run_where_their_home_says(cx: &mut TestAppContext, shard: usize) {
     let mut wrong = Vec::new();
-    for command in Command::ALL.iter().copied() {
+    for command in commands_in_shard(shard) {
         if matches!(
             command,
             Command::CloseWindow

@@ -22,6 +22,7 @@ Options:
   --framework <path>             Load this Chromium Framework (or set ARDIACORE_FRAMEWORK)
   --no-onboarding                Skip onboarding even if it was never finished
   --no-ipc                       Don't open the control socket
+  --safe-mode                    Start with every plugin paused and stock chrome (or ARDIA_SAFE_MODE=1)
   --version                      Print the version
   -h, --help                     Print this help
 
@@ -53,7 +54,8 @@ pub struct LaunchConfig {
     pub ipc: bool,
     pub force_release_notes: bool,
     pub kept_engine_dir: Option<PathBuf>,
-    pub store_dir: Option<PathBuf>,
+    pub tab_freezing: bool,
+    pub safe_mode: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,10 +270,12 @@ pub fn prewarm_only(env: &dyn Fn(&str) -> Option<String>) -> bool {
     env(PREWARM_ENV).is_some_and(|value| !value.is_empty())
 }
 
+#[cfg(target_os = "macos")]
 pub fn prewarm_env_at_launch() -> crate::update_prewarm::PrewarmEnv {
     prewarm_env(&|name| std::env::var(name).ok(), std::env::vars_os())
 }
 
+#[cfg(target_os = "macos")]
 pub fn prewarm_env(
     env: &dyn Fn(&str) -> Option<String>,
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -285,67 +289,25 @@ pub fn prewarm_env(
     }
 }
 
-pub const MAX_LINKS_FOLLOWED: usize = 40;
-
 pub fn resolved_folder(path: &Path) -> PathBuf {
-    use std::collections::VecDeque;
-    use std::path::Component;
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|here| here.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    if let Ok(real) = std::fs::canonicalize(&absolute) {
+    if let Ok(real) = std::fs::canonicalize(path) {
         return real;
     }
-    let owned = |part: Component<'_>| part.as_os_str().to_os_string();
-    let mut resolved = PathBuf::new();
-    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
-    for part in absolute.components() {
-        match part {
-            Component::Prefix(_) | Component::RootDir => resolved.push(part.as_os_str()),
-            _ => pending.push_back(owned(part)),
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(parent) = absolute.parent() else {
+        return absolute;
+    };
+    let resolved = resolved_folder(parent);
+    match absolute.components().next_back() {
+        Some(std::path::Component::ParentDir) => {
+            resolved.parent().unwrap_or(&resolved).to_path_buf()
         }
+        Some(std::path::Component::Normal(name)) => {
+            let joined = resolved.join(name);
+            std::fs::canonicalize(&joined).unwrap_or(joined)
+        }
+        _ => resolved,
     }
-    let mut followed = 0;
-    while let Some(part) = pending.pop_front() {
-        if part == "." {
-            continue;
-        }
-        if part == ".." {
-            resolved.pop();
-            continue;
-        }
-        resolved.push(&part);
-        let Ok(meta) = std::fs::symlink_metadata(&resolved) else {
-            continue;
-        };
-        if !meta.file_type().is_symlink() || followed >= MAX_LINKS_FOLLOWED {
-            continue;
-        }
-        let Ok(target) = std::fs::read_link(&resolved) else {
-            continue;
-        };
-        followed += 1;
-        resolved.pop();
-        let mut inserted: Vec<std::ffi::OsString> = Vec::new();
-        for part in target.components() {
-            match part {
-                Component::Prefix(_) | Component::RootDir => {
-                    resolved = PathBuf::new();
-                    resolved.push(part.as_os_str());
-                    inserted.clear();
-                }
-                _ => inserted.push(owned(part)),
-            }
-        }
-        for part in inserted.into_iter().rev() {
-            pending.push_front(part);
-        }
-    }
-    resolved
 }
 
 pub fn same_folder(a: &Path, b: &Path) -> bool {
@@ -536,6 +498,7 @@ pub fn parse(
         .map(PathBuf::from);
     let mut onboarding = true;
     let mut ipc = true;
+    let mut safe_mode = flag_on(env(crate::plugins::v3::safe_mode::SAFE_MODE_ENV));
     let mut engine_only = false;
     let mut named_engine: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
@@ -567,6 +530,7 @@ pub fn parse(
             "--background" => background = true,
             "--no-onboarding" => onboarding = false,
             "--no-ipc" => ipc = false,
+            "--safe-mode" => safe_mode = true,
             "--remote-debugging-port" => match value("a port").map(|v| port(&v)) {
                 Ok(Some(parsed)) => remote_debugging_port = Some(parsed),
                 Ok(None) => {
@@ -611,8 +575,12 @@ pub fn parse(
             _ if is_cocoa_default(&arg) => {
                 args.next();
             }
+            _ if arg.is_empty() => {}
             _ => match open_url_arg(&arg) {
                 Some(url) => open_urls.push(url),
+                None if arg.contains(char::REPLACEMENT_CHARACTER) => {
+                    log::warn!("ardia skipped a launch argument that isn't valid UTF-8");
+                }
                 None => return exit(2, format!("ardia doesn't know {arg:?}\n\n{USAGE}")),
             },
         }
@@ -650,6 +618,9 @@ pub fn parse(
         ardia_engine::launch::instance_flag(instance.as_deref(), "allowOcclusion");
     let force_release_notes = flag_on(env(FORCE_RELEASE_NOTES_ENV))
         || ardia_engine::launch::instance_flag(instance.as_deref(), "releaseNotes");
+    let tab_freezing = ardia_engine::launch::tab_freezing_from(
+        env(ardia_engine::launch::TAB_FREEZING_ENV).as_deref(),
+    );
     CliOutcome::Run(Box::new(LaunchConfig {
         program,
         data_dir,
@@ -675,7 +646,8 @@ pub fn parse(
         ipc,
         force_release_notes,
         kept_engine_dir,
-        store_dir: None,
+        tab_freezing,
+        safe_mode,
     }))
 }
 
@@ -721,6 +693,7 @@ impl LaunchConfig {
         options.allow_occlusion = self.allow_occlusion;
         options.remote_debugging_port = self.remote_debugging_port;
         options.extra_switches = self.switches.clone();
+        options.tab_freezing = self.tab_freezing;
         options.page_full_screen_without_key_window = crate::adopt::TEST_BUILD
             && self.scratch
             && self.background
@@ -734,6 +707,7 @@ impl LaunchConfig {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn prewarm_env_is_read_once_from_the_launch_environment() {
         let captured = prewarm_env(
@@ -782,8 +756,41 @@ mod tests {
     fn config(args: &[&str], vars: &[(&str, &str)]) -> LaunchConfig {
         match run(args, vars) {
             CliOutcome::Run(config) => *config,
-            other => panic!("expected a launch, got {other:?}"),
+            other @ CliOutcome::Exit { .. } => panic!("expected a launch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_empty_argument_keeps_the_links_and_switches_around_it() {
+        let launched = config(
+            &["", "--enable-logging", "", "https://example.com/", ""],
+            &[],
+        );
+        assert_eq!(launched.open_urls, vec!["https://example.com/".to_owned()]);
+        assert_eq!(launched.switches, vec!["--enable-logging".to_owned()]);
+    }
+
+    #[test]
+    fn an_argument_that_was_not_utf8_keeps_the_links_around_it() {
+        let launched = config(&["bad\u{FFFD}name", "https://example.com/"], &[]);
+        assert_eq!(launched.open_urls, vec!["https://example.com/".to_owned()]);
+        assert!(matches!(
+            run(&["not-a-link-or-file"], &[]),
+            CliOutcome::Exit { code: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn ardia_tab_freezing_off_reaches_the_engine_launch() {
+        assert!(config(&[], &[]).launch_options_for(false).tab_freezing);
+        assert!(
+            config(&[], &[("ARDIA_TAB_FREEZING", "on")])
+                .launch_options_for(false)
+                .tab_freezing
+        );
+        let off = config(&[], &[("ARDIA_TAB_FREEZING", "off")]);
+        assert!(!off.tab_freezing);
+        assert!(!off.launch_options_for(false).tab_freezing);
     }
 
     #[test]

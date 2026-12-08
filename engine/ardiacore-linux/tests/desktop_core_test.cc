@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -62,7 +63,7 @@ desktop::Install Installed(const std::string& root) {
   install.autostart_directory = root + "/home/config/autostart";
   install.search_path = {root + "/empty", root + "/usr/bin"};
   install.launcher = root + "/usr/bin/ardia";
-  install.executable = root + "/usr/lib/ardia/chrome";
+  install.executable = root + "/usr/lib/ardia/ardia";
   Write(install.launcher, "#!/bin/sh\n", 0755);
   Write(install.executable, "#!/bin/sh\n", 0755);
   return install;
@@ -224,7 +225,8 @@ void DefaultBrowser(const std::string& root) {
   std::vector<std::vector<std::string>> calls;
   std::vector<desktop::ToolResult> replies;
   const desktop::ToolRunner scripted = [&](const std::vector<std::string>& arguments, int seconds) {
-    assert(seconds == (arguments[1] == "set" ? desktop::kSetSeconds : desktop::kCheckSeconds));
+    const bool setting = arguments.size() >= 4 && arguments[arguments.size() - 3] == "set";
+    assert(seconds == (setting ? desktop::kSetSeconds : desktop::kCheckSeconds));
     calls.push_back(arguments);
     assert(!replies.empty());
     desktop::ToolResult reply = replies.front();
@@ -301,6 +303,135 @@ void DefaultBrowser(const std::string& root) {
   Write(tool, "#!/bin/sh\nexit 4\n", 0755);
   assert(!desktop::SetAsDefaultBrowser(install, &Spawn).is_default);
   assert(!desktop::IsDefaultBrowser(install, &Spawn).is_default);
+
+  for (const char* known : {"GNOME", "GNOME-Classic:GNOME", "ubuntu:GNOME", "Budgie:GNOME", "KDE", "XFCE", "X-Cinnamon",
+                            "Cinnamon", "MATE", "LXDE", "LXQt", "ENLIGHTENMENT", "Deepin", "DEEPIN", "deepin", "X-Generic", ""}) {
+    assert(!desktop::XdgSettingsHasNoBackendFor(known));
+  }
+  for (const char* generic : {"Hyprland", "sway", "niri", "COSMIC", "wlroots:sway", "kde", "x-generic", "Hyprland:"}) {
+    assert(desktop::XdgSettingsHasNoBackendFor(generic));
+  }
+
+  const std::string env = root + "/usr/bin/env";
+  const std::string xdg_mime = root + "/usr/bin/xdg-mime";
+  const std::vector<std::string> generic_check = {env, "-u", "BROWSER", "-u", "XDG_CURRENT_DESKTOP", tool,
+                                                  "check", "default-web-browser", "ardia.desktop"};
+  const std::vector<std::string> generic_set = {env, "-u", "BROWSER", "-u", "XDG_CURRENT_DESKTOP", tool,
+                                                "set", "default-web-browser", "ardia.desktop"};
+  const std::vector<std::string> http = {xdg_mime, "query", "default", "x-scheme-handler/http"};
+  const std::vector<std::string> https = {xdg_mime, "query", "default", "x-scheme-handler/https"};
+  const std::string resolver = root + "/usr/bin/omarchy-cmd-default-browser";
+  calls.clear();
+  install.current_desktop = "Hyprland";
+  replies = {{true, 0, ""}, {true, 0, "yes\n"}};
+  assert(desktop::SetAsDefaultBrowser(install, scripted).is_default && (calls == Calls{set, check}));
+  assert(std::filesystem::exists("/usr/bin/env"));
+  std::filesystem::create_symlink("/usr/bin/env", env);
+  calls.clear();
+  replies = {{true, 0, "yes\n"}};
+  assert(desktop::IsDefaultBrowser(install, scripted).is_default && calls == Calls{check});
+  Write(xdg_mime, "#!/bin/sh\n", 0755);
+  calls.clear();
+  replies = {{true, 0, ""}, {true, 0, "yes\n"}, {true, 0, "ardia.desktop\n"}, {true, 0, "ardia.desktop\n"}};
+  answer = desktop::SetAsDefaultBrowser(install, scripted);
+  assert(answer.is_default && answer.problem.empty() && (calls == Calls{generic_set, generic_check, http, https}));
+  calls.clear();
+  replies = {{true, 0, "yes\n"}, {true, 0, "omarchy-browser.desktop\n"}, {true, 0, "ardia.desktop\n"}};
+  answer = desktop::IsDefaultBrowser(install, scripted);
+  assert(!answer.is_default && answer.problem == "The desktop's link router can't say which browser it opens");
+  assert((calls == Calls{generic_check, http, https}));
+  Write(resolver, "#!/bin/sh\n", 0755);
+  calls.clear();
+  replies = {{true, 0, ""}, {true, 0, "yes\n"}, {true, 0, "omarchy-browser.desktop\n"}, {true, 0, "ardia.desktop\n"},
+             {true, 0, "ardia.desktop\n"}};
+  answer = desktop::SetAsDefaultBrowser(install, scripted);
+  assert(answer.is_default && answer.problem.empty());
+  assert((calls == Calls{generic_set, generic_check, http, https, {resolver}}));
+  replies = {{true, 0, "yes\n"}, {true, 0, "omarchy-browser.desktop\n"}, {true, 0, "omarchy-browser.desktop\n"},
+             {true, 0, "firefox.desktop\n"}};
+  answer = desktop::IsDefaultBrowser(install, scripted);
+  assert(!answer.is_default && answer.problem == "The desktop sends web links to another browser");
+  replies = {{true, 0, "yes\n"}, {true, 0, "omarchy-browser.desktop\n"}, {true, 0, "ardia.desktop\n"}, {true, 1, ""}};
+  answer = desktop::IsDefaultBrowser(install, scripted);
+  assert(!answer.is_default && answer.problem == "The desktop's link router can't say which browser it opens");
+  calls.clear();
+  replies = {{true, 0, "no\n"}};
+  answer = desktop::IsDefaultBrowser(install, scripted);
+  assert(!answer.is_default && answer.problem.empty() && calls == Calls{generic_check});
+  calls.clear();
+  replies = {{true, 0, "yes\n"}, {true, 0, "ardia.desktop\n"}, {true, 0, "firefox.desktop\n"}};
+  answer = desktop::IsDefaultBrowser(install, scripted);
+  assert(!answer.is_default && answer.problem == "The desktop sends web links to another browser");
+  assert((calls == Calls{generic_check, http, https}));
+  replies = {{true, 0, ""}, {true, 0, "yes\n"}, {true, 0, "firefox.desktop\n"}};
+  answer = desktop::SetAsDefaultBrowser(install, scripted);
+  assert(!answer.is_default && answer.problem == "The desktop sends web links to another browser");
+  replies = {{true, 0, "yes\n"}, {true, 4, ""}};
+  answer = desktop::IsDefaultBrowser(install, scripted);
+  assert(!answer.is_default && answer.problem == "xdg-mime could not read the web link handler");
+  replies = {{true, 0, "yes\n"}, {true, 0, "omarchy-browser.desktop.bak\n"}};
+  assert(!desktop::IsDefaultBrowser(install, scripted).is_default);
+  calls.clear();
+  install.current_desktop = "ubuntu:GNOME";
+  replies = {{true, 0, "yes\n"}};
+  assert(desktop::IsDefaultBrowser(install, scripted).is_default && calls == Calls{check});
+  install.current_desktop = "X-Generic";
+  replies = {{true, 0, "yes\n"}};
+  assert(desktop::IsDefaultBrowser(install, scripted).is_default && (calls == Calls{check, check}));
+  assert(replies.empty());
+
+  const std::string desktop_list = root + "/desktop-specific";
+  const std::string read_back =
+      "read_back() { if [ -n \"${XDG_CURRENT_DESKTOP:-}\" ] && [ -s '" + desktop_list + "' ]; then cat '" + desktop_list +
+      "'; else cat '" + state + "'; fi; }\n";
+  Write(tool,
+        "#!/bin/sh\n[ -n \"${BROWSER:-}\" ] && [ \"$1\" = set ] && exit 3\n" + read_back +
+        "case \"$1 $2\" in\n"
+        "  'check default-web-browser') if [ \"$(read_back)\" = \"$3\" ]; then echo yes; else echo no; fi ;;\n"
+        "  'set default-web-browser') printf %s \"$3\" > '" + state + "'; [ \"$(read_back)\" = \"$3\" ] || exit 4 ;;\n"
+        "  *) exit 2 ;;\nesac\n",
+        0755);
+  Write(xdg_mime, "#!/bin/sh\n" + read_back + "[ \"$1 $2\" = 'query default' ] || exit 2\nread_back\necho\n", 0755);
+  const std::string listed_after_router = root + "/listed-after-router";
+  Write(resolver, "#!/bin/sh\nif [ -s '" + listed_after_router + "' ]; then cat '" + listed_after_router + "'; else cat '" +
+                      state + "'; fi\necho\n",
+        0755);
+  const auto saved = [](const char* name) {
+    const char* value = getenv(name);
+    return value ? std::optional<std::string>(value) : std::nullopt;
+  };
+  const auto restore = [](const char* name, const std::optional<std::string>& value) {
+    assert(value ? setenv(name, value->c_str(), 1) == 0 : unsetenv(name) == 0);
+  };
+  const std::optional<std::string> saved_desktop = saved("XDG_CURRENT_DESKTOP");
+  const std::optional<std::string> saved_browser = saved("BROWSER");
+  assert(setenv("XDG_CURRENT_DESKTOP", "Hyprland", 1) == 0 && setenv("BROWSER", "omarchy-launch-browser", 1) == 0);
+
+  Write(desktop_list, "omarchy-browser.desktop");
+  Write(state, "google-chrome.desktop");
+  install.current_desktop = "GNOME";
+  answer = desktop::SetAsDefaultBrowser(install, &Spawn);
+  assert(!answer.is_default && answer.problem == "xdg-settings could not set the default browser");
+  install.current_desktop = "Hyprland";
+  assert(!desktop::IsDefaultBrowser(install, &Spawn).is_default);
+  answer = desktop::SetAsDefaultBrowser(install, &Spawn);
+  assert(answer.is_default && answer.problem.empty());
+  assert(desktop::IsDefaultBrowser(install, &Spawn).is_default);
+  assert(Slurp(state) == "ardia.desktop");
+
+  Write(listed_after_router, "firefox.desktop");
+  answer = desktop::SetAsDefaultBrowser(install, &Spawn);
+  assert(!answer.is_default && answer.problem == "The desktop sends web links to another browser");
+  Write(listed_after_router, "");
+
+  Write(desktop_list, "firefox.desktop");
+  Write(state, "google-chrome.desktop");
+  answer = desktop::SetAsDefaultBrowser(install, &Spawn);
+  assert(!answer.is_default && answer.problem == "The desktop sends web links to another browser");
+  assert(!desktop::IsDefaultBrowser(install, &Spawn).is_default);
+
+  restore("XDG_CURRENT_DESKTOP", saved_desktop);
+  restore("BROWSER", saved_browser);
 }
 
 void Login(const std::string& root) {

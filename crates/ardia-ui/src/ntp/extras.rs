@@ -702,7 +702,7 @@ fn artwork(
                 .font_weight(FontWeight::LIGHT)
                 .italic()
                 .text_color(gpui::white())
-                .child("What's new"),
+                .child(crate::i18n::t("What's new")),
         )
         .into_any_element()
 }
@@ -805,7 +805,7 @@ fn postcard(
                                     .text_size(px(crate::primitives::tokens::type_size::small()))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(Hsla::from(rgba(0xFFFFFFD9)))
-                                    .child("Latest Release Notes"),
+                                    .child(crate::i18n::t("Latest Release Notes")),
                             )
                             .child(
                                 div()
@@ -870,7 +870,7 @@ fn postage_stamp() -> AnyElement {
                 .font_weight(FontWeight::BOLD)
                 .text_color(label)
                 .rotate(gpui::radians(STAMP_TILT.to_radians()))
-                .child("WHAT'S NEW"),
+                .child(crate::i18n::t("WHAT'S NEW")),
         )
         .into_any_element()
 }

@@ -215,8 +215,7 @@ impl TurnOnError {
     }
 }
 
-pub const SECRET_STORE: &str = "your Keychain";
-pub const COMPUTER: &str = "Mac";
+pub use ardia_ui::platform_copy::{COMPUTER, COMPUTER_TITLE, OS_NAME, SECRET_STORE};
 
 fn now_ms() -> i64 {
     ardia_state::store::now_ms()
@@ -239,12 +238,70 @@ pub fn device_name() -> String {
             }
         }
     }
-    format!("This {COMPUTER}")
+    format!("This {COMPUTER_TITLE}")
+}
+
+pub fn folder_answer_with(
+    chosen: Option<FolderInfo>,
+    cleanup_pending: bool,
+    drive_offered: bool,
+    icloud_available: bool,
+) -> Option<FolderInfo> {
+    chosen.or_else(|| {
+        (cleanup_pending && drive_offered).then(|| FolderInfo {
+            icloud_available,
+            drive_cleanup_pending: true,
+            ..FolderInfo::default()
+        })
+    })
+}
+
+pub fn answer_folder_path(
+    platform: ardia_ui::platform_copy::Platform,
+    path: Option<String>,
+    enabled_folder: Option<&str>,
+    has_sync_data: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    let saved = enabled_folder.filter(|saved| !saved.trim().is_empty());
+    match path.filter(|path| !path.trim().is_empty()) {
+        Some(path)
+            if saved.is_some_and(|saved| {
+                folder_key(platform, saved) == folder_key(platform, &path)
+            }) =>
+        {
+            Some(path)
+        }
+        path => ardia_ui::sync_api::chosen_folder(platform, path, has_sync_data),
+    }
+}
+
+fn folder_key(platform: ardia_ui::platform_copy::Platform, path: &str) -> String {
+    if !matches!(platform, ardia_ui::platform_copy::Platform::Windows) {
+        let kept = path.trim_end_matches('/').len().max(1).min(path.len());
+        return path[..kept].to_owned();
+    }
+    let key = path.replace('/', "\\").to_lowercase();
+    let trimmed = key.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return key;
+    }
+    if trimmed.len() < key.len() && is_drive(trimmed) {
+        return format!("{trimmed}\\");
+    }
+    trimmed.to_owned()
+}
+
+fn is_drive(path: &str) -> bool {
+    let mut chars = path.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(letter), Some(':'), None) if letter.is_ascii_alphabetic()
+    )
 }
 
 pub fn this_device_details() -> DeviceDetails {
     let version = Some(crate::cli::current_app_version());
-    let os = os_version().map(|v| format!("macOS {v}"));
+    let os = os_version().map(|v| format!("{OS_NAME} {v}"));
     DeviceDetails { version, os }
 }
 
@@ -441,25 +498,24 @@ impl SyncEngine {
         &self.data_dir
     }
 
-    pub fn default_folder(&self) -> PathBuf {
+    pub fn default_folder(&self) -> Option<PathBuf> {
         if !keys::uses_keychain(&self.data_dir, self.scratch) {
-            return self.data_dir.join(vault::FOLDER_NAME);
+            return Some(self.data_dir.join(vault::FOLDER_NAME));
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let drive = vault::icloud_drive(&home);
-        let folder = drive.join(vault::FOLDER_NAME);
-        let legacy = drive.join(vault::LEGACY_FOLDER_NAME);
-        if !folder.exists() && vault::has_sync_data(&legacy) {
-            return legacy;
-        }
-        folder
+        ordinary_default_folder()
+    }
+
+    pub fn default_folder_path(&self) -> Option<String> {
+        self.default_folder()
+            .map(|folder| folder.to_string_lossy().into_owned())
     }
 
     pub fn icloud_available(&self) -> bool {
         if !keys::uses_keychain(&self.data_dir, self.scratch) {
             return true;
+        }
+        if !cfg!(target_os = "macos") {
+            return false;
         }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -468,7 +524,7 @@ impl SyncEngine {
     }
 
     pub fn folder_info(&self, path: Option<&str>) -> FolderInfo {
-        let default = self.default_folder();
+        let default = self.default_folder().unwrap_or_default();
         if let Some((location, account)) =
             path.and_then(|path| google_drive_account(path).map(|account| (path, account)))
         {
@@ -486,6 +542,7 @@ impl SyncEngine {
             };
         }
         let chosen = path.map(PathBuf::from).unwrap_or_else(|| default.clone());
+        let icloud_drive_exists_here = cfg!(target_os = "macos");
         let exists = vault::is_dir(&chosen);
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -495,12 +552,35 @@ impl SyncEngine {
             path: chosen.to_string_lossy().into_owned(),
             default_path: default.to_string_lossy().into_owned(),
             icloud_available: self.icloud_available(),
-            in_icloud: !home.as_os_str().is_empty() && chosen.starts_with(&drive),
+            in_icloud: icloud_drive_exists_here
+                && !home.as_os_str().is_empty()
+                && chosen.starts_with(&drive),
             exists,
             writable: exists && writable(&chosen),
             has_sync_data: exists && vault::has_sync_data(&chosen),
-            drive_cleanup_pending: self.pending_drive_cleanup().is_some(),
+            drive_cleanup_pending: drive::configured() && self.pending_drive_cleanup().is_some(),
         }
+    }
+
+    pub fn folder_answer(&self, path: Option<String>) -> Option<FolderInfo> {
+        let enabled_folder = {
+            let doc = self.doc.lock();
+            doc.enabled.then(|| doc.folder.clone()).flatten()
+        };
+        let chosen = answer_folder_path(
+            ardia_ui::platform_copy::PLATFORM,
+            path,
+            enabled_folder.as_deref(),
+            |path| vault::has_sync_data(Path::new(path)),
+        )
+        .or_else(|| self.default_folder_path())
+        .map(|path| self.folder_info(Some(&path)));
+        folder_answer_with(
+            chosen,
+            self.pending_drive_cleanup().is_some(),
+            drive::configured(),
+            self.icloud_available(),
+        )
     }
 
     fn pending_drive_cleanup(&self) -> Option<String> {
@@ -553,7 +633,7 @@ impl SyncEngine {
             let pending = self.pending_drive_cleanup();
             if cleanup {
                 let Some(account) = pending else {
-                    return Ok(self.default_folder().to_string_lossy().into_owned());
+                    return Ok(self.default_folder_path().unwrap_or_default());
                 };
                 self.inner.lock().writer.run_launch_effects();
                 if self.pending_drive_cleanup().is_some()
@@ -568,11 +648,13 @@ impl SyncEngine {
                 return if self.pending_drive_cleanup().is_some() {
                     Err("Google Drive cleanup is still pending. Check your connection and try again.".into())
                 } else {
-                    Ok(self.default_folder().to_string_lossy().into_owned())
+                    Ok(self.default_folder_path().unwrap_or_default())
                 };
             }
             if enabled && expected.is_none() {
-                return Err("Turn off sync on this Mac before setting up Google Drive.".into());
+                return Err(format!(
+                    "Turn off sync on this {COMPUTER} before setting up Google Drive."
+                ));
             }
             let grant = drive::Credentials::authorize(
                 &self.data_dir,
@@ -1957,7 +2039,7 @@ impl SyncEngine {
         let keys = self
             .keys
             .keys()
-            .ok_or_else(|| "Sync isn't set up on this Mac.".to_owned())?;
+            .ok_or_else(|| format!("Sync isn't set up on this {COMPUTER}."))?;
         if self.inner.lock().writer.deferred() {
             return Err(
                 "Sync's saved state from before this version is still waiting for its recovery phrase."
@@ -2100,9 +2182,13 @@ impl SyncEngine {
         let matches = match probe.drive_chain_exists() {
             Some(Err(drive::Problem::MarkerNotVisible)) => false,
             Some(result) => result.map_err(|_| PhraseProblem::Unavailable)?,
-            None => probe
-                .local_chain_state()
-                .map_err(|_| PhraseProblem::Unavailable)?,
+            None => probe.local_chain_state().map_err(|_| {
+                if vault::is_dir(Path::new(&folder)) {
+                    PhraseProblem::Unavailable
+                } else {
+                    PhraseProblem::FolderMissing
+                }
+            })?,
         };
         if !matches {
             let found = if let Some(account) = google_drive_account(&folder) {
@@ -2863,6 +2949,13 @@ fn merge_back(doc: &mut SyncDoc, mut meta: SyncDoc) {
     *doc = meta;
 }
 
+pub fn ordinary_default_folder() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    vault::icloud_default_folder(&home)
+}
+
 fn writable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
 }
@@ -2957,165 +3050,93 @@ mod cycle_timer_tests {
         drop(CycleTimer::start(None));
         let taken = ardia_telemetry::counts::take(consent.as_ref());
         assert_eq!(taken[SYNC_CYCLES], serde_json::json!(2));
-        assert!(taken[SYNC_CYCLE_MS].as_u64().unwrap_or(0) >= 40);
-        assert!(taken[SYNC_CYCLE_LONGEST_MS].as_u64().unwrap_or(0) >= 40);
+        for key in [SYNC_CYCLE_MS, SYNC_CYCLE_LONGEST_MS] {
+            assert!(taken[key].as_u64().unwrap_or(0) >= 40, "{key}");
+        }
     }
 }
 
 #[cfg(test)]
 mod stalled_migration_tests {
+    use std::fs;
     use std::path::Path;
-    use std::sync::Arc;
 
-    use ardia_state::ids::IdGen;
-    use ardia_state::persistence::session::{LoadOptions, SessionData};
-    use ardia_state::{BrowserState, BrowserStore};
     use ardia_ui::sync_api::SyncState;
 
-    use super::adapters::DeviceDetails;
     use super::keys::{FileKeyStore, KeyStore};
     use super::store::migrate;
-    use super::vault::PlainFolders;
-    use super::{Durable, RealFs, SyncEngine};
+    use super::tests::{fresh_store, open_engine, pstr, tmp};
+    use super::{Durable, RealFs};
 
     const FIXTURES: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/sync_engine/store/fixtures"
+        "/src/sync_engine/store/fixtures/with-device"
     );
 
-    fn engine(data: &Path) -> Arc<SyncEngine> {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("stalled"),
-        ));
-        let engine = SyncEngine::with_parts(
-            data,
-            true,
-            store,
-            None,
-            Box::new(FileKeyStore::new(data)),
-            Arc::new(PlainFolders),
-            "Stalled Mac".to_owned(),
-            DeviceDetails::default(),
-        );
-        engine.prepare();
-        engine
-    }
-
-    fn identity(path: &Path) -> (u64, std::time::SystemTime) {
-        let meta = std::fs::metadata(path).unwrap();
-        (meta.len(), meta.modified().unwrap())
-    }
-
     #[test]
-    fn stopping_a_stalled_migration_keeps_the_key_for_files_never_folded() {
+    fn stalled_migration_stop_and_away_folder_keep_key_and_handle_unchecked_sync_json() {
         let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-        let data = tempfile::tempdir().unwrap();
-        let from = Path::new(FIXTURES).join("with-device");
-        for entry in std::fs::read_dir(&from).unwrap() {
-            let entry = entry.unwrap();
-            std::fs::copy(entry.path(), data.path().join(entry.file_name())).unwrap();
-        }
-        assert!(FileKeyStore::new(data.path()).save(&[9u8; 32], "DEV"));
-        let state = data.path().join(migrate::LEGACY_STATE);
-        crate::sparse_files::grow(&std::fs::File::create(&state).unwrap(), 1 << 40).unwrap();
-        let before = identity(&state);
-        let stalled = engine(data.path());
-        assert_eq!(stalled.published().status.state, SyncState::Stalled);
-        assert!(stalled.enabled());
-        let stopped = stalled.stop_checked(false);
-        assert_eq!(stopped, Ok(()));
-        assert!(!stalled.enabled());
-        assert_ne!(stalled.published().status.state, SyncState::Stalled);
-        assert!(
-            FileKeyStore::new(data.path()).load("DEV").is_some(),
-            "the old files still in place need the stopped setup's key"
-        );
-        drop(stalled);
-        assert_eq!(identity(&state), before, "the old state is left as it was");
-        assert!(!migrate::deferred(&RealFs, data.path()));
-        let relaunched = engine(data.path());
-        assert_eq!(relaunched.published().status.state, SyncState::Off);
-        assert!(!relaunched.enabled());
-        assert!(RealFs.exists(&state));
-        assert_eq!(identity(&state), before);
-        assert!(FileKeyStore::new(data.path()).load("DEV").is_some());
-        drop(relaunched);
-        std::fs::copy(from.join(migrate::LEGACY_STATE), &state).unwrap();
-        let moved = engine(data.path());
-        assert!(!moved.enabled());
-        assert!(
-            !RealFs.exists(&state),
-            "a launch that can read it moves it aside"
-        );
-        assert!(
-            FileKeyStore::new(data.path()).load("DEV").is_some(),
-            "the moved files were never folded, so their key stays until they're discarded"
-        );
-    }
+        let fixture = || {
+            let dir = tmp();
+            for e in fs::read_dir(FIXTURES).unwrap().map(Result::unwrap) {
+                fs::copy(e.path(), dir.path().join(e.file_name())).unwrap();
+            }
+            dir
+        };
+        let launch = |d: &Path| open_engine(d, fresh_store("stalled"), "Stalled Mac");
+        let has_key = |d: &Path| FileKeyStore::new(d).load("DEV").is_some();
+        let id = |p: &Path| {
+            let m = fs::metadata(p).unwrap();
+            (m.len(), m.modified().unwrap())
+        };
+        let stall_and_stop = |d: &Path, delete_data: bool| {
+            assert!(FileKeyStore::new(d).save(&[9u8; 32], "DEV"));
+            let state = d.join(migrate::LEGACY_STATE);
+            crate::sparse_files::grow(&fs::File::create(&state).unwrap(), 1 << 40).unwrap();
+            let before = id(&state);
+            let e = launch(d);
+            assert_eq!(e.published().status.state, SyncState::Stalled);
+            assert!(e.enabled() && e.stop_checked(delete_data).is_ok() && !e.enabled());
+            assert!(e.published().status.state != SyncState::Stalled && has_key(d));
+            (state, before)
+        };
+        let restore_and_move = |d: &Path, state: &Path| {
+            fs::copy(Path::new(FIXTURES).join(migrate::LEGACY_STATE), state).unwrap();
+            assert!(!launch(d).enabled() && !RealFs.exists(state) && has_key(d));
+        };
 
-    #[test]
-    fn a_sync_json_that_cant_be_checked_at_launch_stops_writes_instead_of_using_an_older_head() {
-        let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-        let data = tempfile::tempdir().unwrap();
-        let from = Path::new(FIXTURES).join("with-device");
-        for entry in std::fs::read_dir(&from).unwrap() {
-            let entry = entry.unwrap();
-            std::fs::copy(entry.path(), data.path().join(entry.file_name())).unwrap();
-        }
-        std::fs::create_dir_all(super::store::store_root(data.path()).join(migrate::MARKER))
-            .unwrap();
-        let launched = engine(data.path());
-        let writer = &launched.inner.lock().writer;
-        assert!(!writer.deferred());
+        let data = fixture();
+        let (state, before) = stall_and_stop(data.path(), false);
+        assert!(id(&state) == before && !migrate::deferred(&RealFs, data.path()));
+        let rel = launch(data.path());
+        assert_eq!(rel.published().status.state, SyncState::Off);
         assert!(
-            writer
-                .problem()
-                .is_some_and(|problem| problem.contains("couldn't be checked")),
-            "{:?}",
-            writer.problem()
+            !rel.enabled() && RealFs.exists(&state) && id(&state) == before && has_key(data.path())
         );
-    }
+        drop(rel);
+        restore_and_move(data.path(), &state);
 
-    #[test]
-    fn deleting_sync_data_while_its_folder_is_away_keeps_the_key_for_the_retry() {
-        let _quiet = crate::telemetry::test_client::quiet_unless_counting();
-        let data = tempfile::tempdir().unwrap();
-        let from = Path::new(FIXTURES).join("with-device");
-        for entry in std::fs::read_dir(&from).unwrap() {
-            let entry = entry.unwrap();
-            std::fs::copy(entry.path(), data.path().join(entry.file_name())).unwrap();
-        }
-        let away = data.path().join("away-folder");
-        let doc = data.path().join(migrate::LEGACY_DOC);
+        let unchecked = fixture();
+        let marker = super::store::store_root(unchecked.path()).join(migrate::MARKER);
+        fs::create_dir_all(marker).unwrap();
+        let launched = launch(unchecked.path());
+        let w = &launched.inner.lock().writer;
+        assert!(
+            !w.deferred()
+                && w.problem()
+                    .is_some_and(|p| p.contains("couldn't be checked"))
+        );
+
+        let away_dir = fixture();
+        let d = away_dir.path();
+        let (away, doc) = (d.join("away-folder"), d.join(migrate::LEGACY_DOC));
         let mut legacy: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&doc).unwrap()).unwrap();
-        legacy["folder"] = serde_json::Value::String(away.to_string_lossy().into_owned());
-        std::fs::write(&doc, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        assert!(FileKeyStore::new(data.path()).save(&[9u8; 32], "DEV"));
-        let state = data.path().join(migrate::LEGACY_STATE);
-        crate::sparse_files::grow(&std::fs::File::create(&state).unwrap(), 1 << 40).unwrap();
-        let stalled = engine(data.path());
-        assert_eq!(stalled.published().status.state, SyncState::Stalled);
-        assert_eq!(stalled.stop_checked(true), Ok(()));
-        drop(stalled);
-        std::fs::copy(from.join(migrate::LEGACY_STATE), &state).unwrap();
-        let moved = engine(data.path());
-        assert!(!RealFs.exists(&state));
-        assert!(
-            FileKeyStore::new(data.path()).load("DEV").is_some(),
-            "the sync data still waiting to be deleted needs its key"
-        );
-        drop(moved);
-        std::fs::create_dir(&away).unwrap();
-        let back = engine(data.path());
-        assert!(!back.enabled());
-        assert!(
-            FileKeyStore::new(data.path()).load("DEV").is_some(),
-            "its sync data is deleted, but the moved files were never folded, so their key stays"
-        );
+            serde_json::from_slice(&fs::read(&doc).unwrap()).unwrap();
+        legacy["folder"] = serde_json::Value::String(pstr(&away));
+        fs::write(&doc, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let (away_state, _) = stall_and_stop(d, true);
+        restore_and_move(d, &away_state);
+        fs::create_dir(&away).unwrap();
+        assert!(!launch(d).enabled() && has_key(d));
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const HELP = `Frees GitHub Actions cache space, which is capped at 10 GB a repository.
@@ -133,8 +133,7 @@ function main() {
   if (outcome.failed.length) throw new Error(`${outcome.failed.length} of ${doomed.length} caches could not be deleted`);
 }
 
-const invokedAs = process.argv[1] ? realpathSync(process.argv[1]) : "";
-if (invokedAs === realpathSync(fileURLToPath(import.meta.url))) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   try {
     main();
   } catch (error) {

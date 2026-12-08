@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { copy, selectCopy } from "./platformCopy.ts";
 import { shownSharingFootnote, shownWhatsSent } from "./shownWhatsSent.ts";
+import { PHONE_WHATS_SENT } from "./telemetryCopy.ts";
 
 const texts = (os: string, offersSync: boolean) => shownWhatsSent(os, offersSync).flatMap((section) => section.items.map((item) => item.text));
 
@@ -22,7 +23,7 @@ test("where sync is offered, What's Sent keeps its Mac lines, and only iPhone li
   assert.ok(texts("ios", true).some((text) => /first backdrop/.test(text)));
   assert.ok(!texts("android", true).some((text) => /first backdrop/.test(text)));
   assert.ok(texts("ios", false).some((text) => /Browse for Me/.test(text)));
-  assert.ok(!texts("android", true).some((text) => /Browse for Me/.test(text)));
+  assert.ok(texts("android", true).some((text) => /Browse for Me/.test(text)));
   const fields = shownWhatsSent("android", false).flatMap((section) => section.items.flatMap((item) => item.fields));
   assert.ok(fields.includes("interface_style"));
   assert.ok(fields.includes("pins_to_mac"));
@@ -31,6 +32,7 @@ test("where sync is offered, What's Sent keeps its Mac lines, and only iPhone li
   const listed = (os: string, field: string) => shownWhatsSent(os, true).some((section) => section.items.some((item) => item.fields.includes(field)));
   assert.ok(listed("ios", "full_page_pdf_provided") && !listed("android", "full_page_pdf_provided"));
   assert.ok(listed("android", "scroll_capture_failed") && !listed("ios", "scroll_capture_failed"));
+  assert.ok(listed("ios", "pages_added_to_home_screen") && listed("android", "pages_added_to_home_screen"));
 });
 
 test("where sync isn't offered, Clear Browsing Data, About and the licences drop the Mac and the sync folder", () => {
@@ -54,6 +56,15 @@ test("only Android lists why Gemini Nano wasn't used", () => {
   const listed = (os: string) => shownWhatsSent(os, false).some((section) => section.items.some((item) => item.fields.includes("gemini_nano_not_offered")));
   assert.ok(listed("android"));
   assert.ok(!listed("ios"));
+});
+
+test("each platform's disclosure excludes explicitly tagged rows for the other platform", () => {
+  for (const os of ["ios", "android"] as const) {
+    const items = shownWhatsSent(os, true).flatMap((section) => section.items);
+    assert.ok(items.every((item) => item.os === undefined || item.os === os));
+  }
+  assert.ok(PHONE_WHATS_SENT.flatMap((section) => section.items).some((item) => item.os === "android"));
+  assert.ok(PHONE_WHATS_SENT.flatMap((section) => section.items).some((item) => item.os === "ios"));
 });
 
 test("both phones' What's Sent list the download notification counts", () => {

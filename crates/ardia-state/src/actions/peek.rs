@@ -101,6 +101,7 @@ impl Tx<'_> {
             .map_or_else(|| w.profile_id.clone(), |t| t.profile_id.clone());
         let id = self.ids.tab();
         let mut tab = Tab::new(id.clone(), window.clone(), profile, url, self.now);
+        tab.zoom = self.s.settings.page_zoom();
         tab.live.peek = true;
         tab.opener_id = source.clone();
         Arc::make_mut(&mut self.s.tabs).insert(id.clone(), Arc::new(tab));
@@ -154,6 +155,7 @@ impl Tx<'_> {
             .and_then(|id| self.shown_top_app(id));
         if let Some(t) = self.tab_mut(&peek.tab_id) {
             t.live.peek = false;
+            t.link_opener_id = t.opener_id.clone();
             t.unseen = behind;
             t.close_return_to = shown_top_app;
         }

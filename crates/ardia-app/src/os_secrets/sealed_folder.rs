@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 pub const MAX_SEALED_BYTES: u64 = 256 * 1024;
 pub const MAX_ACCOUNT_BYTES: usize = 1024;
 const MAX_HEX_NAME_BYTES: usize = 96;
+const MAX_EARLIER_ACCOUNT_BYTES: usize = 64;
 
 pub trait Sealer: Send + Sync {
     fn seal(&self, plain: &[u8], entropy: &str) -> Result<Vec<u8>, String>;
@@ -18,22 +19,36 @@ pub struct Layout {
     pub folder: &'static str,
     pub stem: &'static str,
     pub purpose: &'static str,
+    pub earlier_names: bool,
 }
 
 pub const SYNC_KEYS: Layout = Layout {
     folder: "Sync",
     stem: "sync-key-",
     purpose: "ardia-sync-key/v1",
+    earlier_names: true,
 };
 
 pub const CONNECTED_ACCOUNTS: Layout = Layout {
     folder: "Secrets",
     stem: "account-",
     purpose: "ardia-connected-account/v1",
+    earlier_names: false,
 };
 
 fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn shaped_like_hex_name(account: &str) -> bool {
+    account
+        .as_bytes()
+        .split_first()
+        .is_some_and(|(first, rest)| {
+            matches!(first.to_ascii_lowercase(), b'x' | b'h')
+                && !rest.is_empty()
+                && rest.iter().all(u8::is_ascii_hexdigit)
+        })
 }
 
 pub struct SealedFolder {
@@ -95,9 +110,34 @@ impl SealedFolder {
             .ok_or_else(|| "That secret's name isn't one Ardia can keep.".to_owned())
     }
 
+    pub fn earlier_file_name(&self, account: &str) -> Option<String> {
+        let plain = !account.is_empty()
+            && account.len() <= MAX_EARLIER_ACCOUNT_BYTES
+            && account
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        (self.layout.earlier_names && plain && !shaped_like_hex_name(account))
+            .then(|| format!("{}{account}.dpapi", self.layout.stem))
+    }
+
     pub fn load(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         let path = self.path(account)?;
-        let file = match std::fs::File::open(&path) {
+        self.read_sealed(&path, account)
+    }
+
+    pub fn load_earlier(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        match self.earlier_file_name(account) {
+            Some(name) => self.read_sealed(&self.dir.join(name), account),
+            None => Ok(None),
+        }
+    }
+
+    fn read_sealed(
+        &self,
+        path: &Path,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("The saved secret can't be read: {error}")),
@@ -137,12 +177,22 @@ impl SealedFolder {
     }
 
     pub fn delete(&self, account: &str) -> Result<(), String> {
-        let path = self.path(account)?;
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("The saved secret couldn't be removed: {error}")),
+        remove_sealed(&self.path(account)?)
+    }
+
+    pub fn delete_earlier(&self, account: &str) -> Result<(), String> {
+        match self.earlier_file_name(account) {
+            Some(name) => remove_sealed(&self.dir.join(name)),
+            None => Ok(()),
         }
+    }
+}
+
+fn remove_sealed(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("The saved secret couldn't be removed: {error}")),
     }
 }
 
@@ -215,6 +265,36 @@ mod tests {
         assert!(name.starts_with("account-h") && name.len() < 100);
         assert_eq!(real.file_name(""), None);
         assert_eq!(real.file_name(&"x".repeat(MAX_ACCOUNT_BYTES + 1)), None);
+    }
+
+    #[test]
+    fn earlier_windows_key_names_are_plain_and_never_a_new_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync = SealedFolder::new(dir.path(), SYNC_KEYS, false, Box::new(MixingSealer));
+        let name = |account: &str| sync.earlier_file_name(account);
+        assert_eq!(name("D1").as_deref(), Some("sync-key-D1.dpapi"));
+        assert_eq!(name("a_b-9").as_deref(), Some("sync-key-a_b-9.dpapi"));
+        assert_eq!(
+            name("xylophone").as_deref(),
+            Some("sync-key-xylophone.dpapi")
+        );
+        assert_eq!(name(&"p".repeat(64)).map(|n| n.len()), Some(9 + 64 + 6));
+        assert_eq!(name(&"p".repeat(65)), None);
+        assert_eq!(name(""), None);
+        assert_eq!(name("../D1"), None);
+        assert_eq!(name("D1.dpapi"), None);
+        assert_eq!(name("x4431"), None);
+        assert_eq!(name("X4431"), None);
+        assert_eq!(name(&format!("h{}", "ab".repeat(16))), None);
+        let accounts = SealedFolder::new(
+            dir.path(),
+            CONNECTED_ACCOUNTS,
+            false,
+            Box::new(MixingSealer),
+        );
+        assert_eq!(accounts.earlier_file_name("D1"), None);
+        assert!(accounts.load_earlier("D1").unwrap().is_none());
+        accounts.delete_earlier("D1").unwrap();
     }
 
     #[test]

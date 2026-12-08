@@ -235,9 +235,10 @@ fn sources_for(
             wrong.join(", ")
         )));
     }
+    let connected: Vec<LiveSourceId> = l.connected_sources(kind);
     let off: Vec<&str> = sources
         .iter()
-        .filter(|s| !l.accounts.contains_key(*s))
+        .filter(|s| !connected.contains(s))
         .map(|s| s.key())
         .collect();
     if !off.is_empty() {

@@ -311,7 +311,9 @@ fn tooltip_above(c: &Chrome, name: SharedString, cell: f32, key: String) -> AnyE
         .bottom(px(sidebar::SWITCHER_BAND_HEIGHT / 2.0 + DOT_TOOLTIP_LIFT))
         .flex()
         .justify_center()
-        .child(crate::primitives::controls::tooltip_above_plate(name, &p))
+        .child(crate::primitives::controls::tooltip_above_plate_raw(
+            name, &p,
+        ))
         .with_animation(
             ElementId::Name(SharedString::from(key)),
             Animation::new(Duration::from_secs_f32(total)),

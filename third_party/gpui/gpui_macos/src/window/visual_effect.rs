@@ -1,6 +1,7 @@
 use super::{
     backdrop::{LayerContent, LayerStack, may_need_backing},
     composited_groups::{CompositedLayout, Container, PreparedGroup},
+    layout_writes::{self, Writer},
     liquid_glass::{
         Pool, PoolOps, appearance, holes_within, new_layer, pieces_around, pieces_path,
         set_layer_color, transparent_class,
@@ -644,6 +645,7 @@ impl PoolOps<EffectView, EffectPlacement> for EffectOps<'_> {
         if previous.is_none_or(|previous| previous.frame != placement.frame) {
             let target = rect(placement.frame);
             if view.frame() != target {
+                layout_writes::record_in_view(Writer::VisualEffect, view);
                 view.setFrame(target);
             }
         }
@@ -744,6 +746,7 @@ fn apply_layers(
     });
     let previous = previous.filter(|_| !created);
     if previous.is_none_or(|previous| previous.size() != placement.size()) {
+        layout_writes::record_in_view(Writer::VisualEffect, &effect_view.view);
         stack.view.setFrame(NSRect::new(NSPoint::new(0., 0.), size));
         stack.set_size(size);
     }

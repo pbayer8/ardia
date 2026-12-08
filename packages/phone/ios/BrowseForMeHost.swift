@@ -79,6 +79,7 @@ final class BrowseForMeHost {
   }
 
   static func outcome(of session: ResearchSession) -> String {
+    if session.stoppedEarly { return "stopped" }
     switch session.phase {
     case .needsChatGPT: return "needs_chatgpt"
     case .failed: return "failed"

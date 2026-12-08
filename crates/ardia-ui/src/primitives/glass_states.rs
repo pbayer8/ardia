@@ -133,11 +133,85 @@ fn paint_gradient_rim(
     }
 }
 
-fn glass_id(global_id: Option<&GlobalElementId>) -> Option<u64> {
+pub(crate) fn glass_id(global_id: Option<&GlobalElementId>) -> Option<u64> {
     let global_id = global_id?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     global_id.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+pub(crate) fn paint_surface_glass(
+    bounds: Bounds<Pixels>,
+    radius: Pixels,
+    color: Rgba,
+    dark: bool,
+    window: &mut Window,
+) {
+    let corner_radii = Corners::all(radius).clamp_radii_for_quad_size(bounds.size);
+    let fill = Hsla::from(color);
+    window.paint_quad(quad(
+        bounds,
+        corner_radii,
+        fill,
+        Edges::default(),
+        fill.opacity(0.),
+        BorderStyle::Solid,
+    ));
+    if dark {
+        let lift = Hsla::from(Rgba {
+            r: DARK_GLASS_LIFT_TINT[0],
+            g: DARK_GLASS_LIFT_TINT[1],
+            b: DARK_GLASS_LIFT_TINT[2],
+            a: DARK_GLASS_LIFT,
+        });
+        window.paint_quad(quad(
+            bounds,
+            corner_radii,
+            lift,
+            Edges::default(),
+            lift.opacity(0.),
+            BorderStyle::Solid,
+        ));
+        window.paint_inset_shadows(bounds, corner_radii, &surface_edge_glow());
+    }
+    let (rim, sheen) = if dark {
+        (SURFACE_GLASS_RIM_DARK, SURFACE_GLASS_SHEEN_DARK)
+    } else {
+        (SURFACE_GLASS_RIM_LIGHT, SURFACE_GLASS_SHEEN_LIGHT)
+    };
+    let sheen_top = gpui::white().opacity(sheen);
+    window.paint_quad(quad(
+        bounds,
+        corner_radii,
+        linear_gradient(
+            180.,
+            linear_color_stop(sheen_top, 0.),
+            linear_color_stop(gpui::white().opacity(0.), SURFACE_GLASS_SHEEN_END),
+        ),
+        Edges::default(),
+        sheen_top.opacity(0.),
+        BorderStyle::Solid,
+    ));
+    let stroke = gpui::px(SURFACE_GLASS_RIM);
+    let mut paint_rim = |from: (f32, f32), to: (f32, f32)| {
+        paint_gradient_rim(
+            bounds,
+            radius,
+            stroke,
+            linear_gradient(
+                180.,
+                linear_color_stop(gpui::white().opacity(from.0), from.1),
+                linear_color_stop(gpui::white().opacity(to.0), to.1),
+            ),
+            window,
+        );
+    };
+    if dark {
+        paint_rim((rim[0], 0.), (0., 0.5));
+        paint_rim((0., 0.5), (rim[1], 1.));
+    } else {
+        paint_rim((rim[0], 0.), (rim[1], 1.));
+    }
 }
 
 fn paint_glass(
@@ -157,82 +231,32 @@ fn paint_glass(
                 corner_radii,
                 &glass_shadow(GlassShadowSize::Control),
             );
-            window.paint_liquid_glass(PaintLiquidGlass {
-                id: glass_id(global_id),
-                bounds,
-                corner_radius: corner_radii.top_left,
-                tint: Some(color),
-                style: LiquidGlassStyle::Clear,
-                group_id: None,
-                alpha: CONTROL_GLASS_STRENGTH,
-                triangle: None,
-            });
-        }
-        GlassBacking::Surface => {
-            let fill = Hsla::from(color);
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                fill,
-                Edges::default(),
-                fill.opacity(0.),
-                BorderStyle::Solid,
-            ));
-            if dark {
-                let lift = Hsla::from(Rgba {
-                    r: DARK_GLASS_LIFT_TINT[0],
-                    g: DARK_GLASS_LIFT_TINT[1],
-                    b: DARK_GLASS_LIFT_TINT[2],
-                    a: DARK_GLASS_LIFT,
-                });
-                window.paint_quad(quad(
+            if window.composites_liquid_glass() {
+                window.paint_liquid_glass(PaintLiquidGlass {
+                    id: glass_id(global_id),
                     bounds,
-                    corner_radii,
-                    lift,
-                    Edges::default(),
-                    lift.opacity(0.),
-                    BorderStyle::Solid,
-                ));
-                window.paint_inset_shadows(bounds, corner_radii, &surface_edge_glow());
-            }
-            let (rim, sheen) = if dark {
-                (SURFACE_GLASS_RIM_DARK, SURFACE_GLASS_SHEEN_DARK)
+                    corner_radius: corner_radii.top_left,
+                    tint: Some(color),
+                    style: LiquidGlassStyle::Clear,
+                    group_id: None,
+                    alpha: CONTROL_GLASS_STRENGTH,
+                    triangle: None,
+                });
             } else {
-                (SURFACE_GLASS_RIM_LIGHT, SURFACE_GLASS_SHEEN_LIGHT)
-            };
-            let sheen_top = gpui::white().opacity(sheen);
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                linear_gradient(
-                    180.,
-                    linear_color_stop(sheen_top, 0.),
-                    linear_color_stop(gpui::white().opacity(0.), SURFACE_GLASS_SHEEN_END),
-                ),
-                Edges::default(),
-                sheen_top.opacity(0.),
-                BorderStyle::Solid,
-            ));
-            let stroke = gpui::px(SURFACE_GLASS_RIM);
-            let mut paint_rim = |from: (f32, f32), to: (f32, f32)| {
-                paint_gradient_rim(
+                paint_surface_glass(
                     bounds,
                     radius,
-                    stroke,
-                    linear_gradient(
-                        180.,
-                        linear_color_stop(gpui::white().opacity(from.0), from.1),
-                        linear_color_stop(gpui::white().opacity(to.0), to.1),
-                    ),
+                    Rgba {
+                        a: color.a * CONTROL_GLASS_STRENGTH,
+                        ..color
+                    },
+                    dark,
                     window,
                 );
-            };
-            if dark {
-                paint_rim((rim[0], 0.), (0., 0.5));
-                paint_rim((0., 0.5), (rim[1], 1.));
-            } else {
-                paint_rim((rim[0], 0.), (rim[1], 1.));
             }
+        }
+        GlassBacking::Surface => {
+            paint_surface_glass(bounds, radius, color, dark, window);
         }
     }
 }
@@ -561,5 +585,74 @@ mod tests {
         visual.simulate_mouse_move(outside, None, gpui::Modifiers::none());
         visual.run_until_parked();
         assert_eq!(counts(&mut visual), (0, 0, 0));
+    }
+
+    #[gpui::test]
+    fn stateful_glass_paints_calibrated_surface_twin_when_window_cannot_composite_glass(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::primitives::glass::{GlassLook, control_glass_tint, painted_control_glass_fill};
+        let to_hsla = |c: ardia_theme::RgbaColor| {
+            gpui::Hsla::from(gpui::Rgba {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: c.a,
+            })
+        };
+        let look = test_look();
+        let tint = GlassLook::of_look(&look).tint;
+        let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let handle = cx.add_window(|_, _| StatefulGlassFixture {
+            look: look.clone(),
+            states: GlassStates::TILE,
+            backing: GlassBacking::Native,
+            clicks,
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let assert_state_fill = |visual: &mut gpui::VisualTestContext, state: GlassState| {
+            let calibrated = to_hsla(painted_control_glass_fill(&look.theme, state, tint));
+            let unscaled = to_hsla(control_glass_tint(&look.theme, state, tint));
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scene = window.rendered_scene();
+                assert!(scene.liquid_glass_regions.is_empty());
+                assert_eq!(scene.paths.len(), 2);
+                let outside_only = scene
+                    .shadows
+                    .iter()
+                    .filter(|shadow| shadow.knocked_out_box().is_some())
+                    .count();
+                assert_eq!(outside_only, 2);
+                let has_solid = |target: gpui::Hsla| {
+                    scene.quads.iter().any(|quad| {
+                        quad.background.as_solid().is_some_and(|color| {
+                            close(color.h, target.h)
+                                && close(color.s, target.s)
+                                && close(color.l, target.l)
+                                && close(color.a, target.a)
+                        })
+                    })
+                };
+                assert!(has_solid(calibrated), "missing calibrated {state:?} fill");
+                assert!(
+                    !has_solid(unscaled),
+                    "unexpected unscaled {state:?} fill without CONTROL_GLASS_STRENGTH"
+                );
+            });
+        };
+
+        assert_state_fill(&mut visual, GlassState::Rest);
+
+        let inside = point(gpui::px(60.), gpui::px(58.));
+        visual.simulate_mouse_move(inside, None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_state_fill(&mut visual, GlassState::Lit);
+
+        visual.simulate_mouse_down(inside, gpui::MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_state_fill(&mut visual, GlassState::Pressed);
     }
 }

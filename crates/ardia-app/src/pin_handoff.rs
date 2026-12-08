@@ -160,6 +160,13 @@ impl AppCoordinator {
         });
     }
 
+    pub fn frozen_picture_of_tab(&self, tab: &TabId) -> Option<Arc<Image>> {
+        let state = self.store.snapshot();
+        let mut bridge = self.bridge.lock();
+        bridge.pin_handoffs.forget_stale(&state);
+        bridge.pin_handoffs.picture_of(&state, tab)
+    }
+
     pub fn frozen_picture_in(&self, window: &WindowId) -> Option<Arc<Image>> {
         let state = self.store.snapshot();
         let mut bridge = self.bridge.lock();

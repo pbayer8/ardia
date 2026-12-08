@@ -36,6 +36,8 @@ internal interface PageSummaryLocal {
 }
 
 internal class PageSummaryWriting(private val cloud: PageSummaryCloud, private val local: PageSummaryLocal) {
+    val isCloudConnected: Boolean get() = cloud.isConnected
+
     sealed class Writer(val outcome: String) {
         data class ChatGPT(val model: String) : Writer("chatgpt")
         data object OnDevice : Writer("on_device")

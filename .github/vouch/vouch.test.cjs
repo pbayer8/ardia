@@ -21,7 +21,6 @@ const FILES = {
   overLimitNote: "@{author}, more than {limit} open, see {owner}/{repo} on {default_branch}.",
   takenNote: "@{holder} is already working on this.",
   takenPullNote: "@{holder} is already working on this in #{pull}.",
-  takeNotABugNote: "@{author}, bug fixes only, see {owner}/{repo} on {default_branch}.",
   takeOverLimitNote: "@{author}, you hold {limit} issues already.",
 };
 
@@ -879,6 +878,9 @@ function facts(overrides = {}) {
 }
 
 const { NOT_A_BUG_FIX, OVER_LIMIT, NEEDS_REBASE, READY, INCOMPLETE } = vouch;
+const OK_DESCRIPTION = "Bug fixes and features are both welcome from anyone";
+const RULES_URL = "https://github.com/acme/ardia/blob/main/CONTRIBUTING.md#pull-requests";
+const OK_STATUS = { state: "SUCCESS", description: OK_DESCRIPTION, targetUrl: RULES_URL };
 
 test("rule decision: a complete bug fix from anyone outside the team is ready", () => {
   assert.deepEqual(vouch.ruleLabels(facts()), [READY]);
@@ -900,18 +902,23 @@ test("rule decision: before the cutover or once closed nothing is decided", () =
   assert.equal(vouch.ruleLabels(facts({ state: "closed" })), null);
 });
 
-test("rule decision: outsiders need a linked bug; trusted contributors may send features", () => {
+test("rule decision: anyone may send features as well as bug fixes, and not-a-bug-fix is never given", () => {
   for (const linkedIssues of [[], [{ labels: [] }], [{ labels: ["enhancement"] }], undefined]) {
-    assert.deepEqual(vouch.ruleLabels(facts({ linkedIssues })), [NOT_A_BUG_FIX, INCOMPLETE]);
-    assert.deepEqual(vouch.ruleLabels(facts({ linkedIssues, tier: "trusted" })), [READY]);
+    for (const tier of ["outsider", "trusted"]) {
+      assert.deepEqual(vouch.ruleLabels(facts({ linkedIssues, tier })), [READY], tier);
+      assert.deepEqual(vouch.ruleLabels(facts({ linkedIssues, tier, labels: [NOT_A_BUG_FIX, INCOMPLETE] })), [READY], tier);
+    }
   }
+  assert.ok(!vouch.RULE_LABELS.includes(NOT_A_BUG_FIX));
+  assert.deepEqual(vouch.RETIRED_RULE_LABELS, [NOT_A_BUG_FIX]);
+  assert.ok(!vouch.LABEL_SPECS.some((spec) => spec.name === NOT_A_BUG_FIX));
 });
 
 test("rule decision: an outsider's fourth open pull request is over the limit; trusted ones never are", () => {
   assert.equal(vouch.OPEN_PR_LIMIT, 3);
   assert.deepEqual(vouch.ruleLabels(facts({ position: 3 })), [READY]);
   assert.deepEqual(vouch.ruleLabels(facts({ position: 4 })), [OVER_LIMIT, INCOMPLETE]);
-  assert.deepEqual(vouch.ruleLabels(facts({ position: 7, linkedIssues: [] })), [NOT_A_BUG_FIX, OVER_LIMIT, INCOMPLETE]);
+  assert.deepEqual(vouch.ruleLabels(facts({ position: 7, linkedIssues: [{ labels: ["enhancement"] }] })), [OVER_LIMIT, INCOMPLETE]);
   assert.deepEqual(vouch.ruleLabels(facts({ position: 7, tier: "trusted" })), [READY]);
 });
 
@@ -1027,12 +1034,17 @@ test("only the newest run of each check counts", () => {
   assert.deepEqual(checks, [{ name: "linked-issue", conclusion: "SUCCESS" }, { name: "vouch", conclusion: null }]);
 });
 
-test("the bug-fix-only status: failure only for an outsider's non-bug-fix", () => {
-  assert.equal(vouch.bugFixStatus("outsider", [NOT_A_BUG_FIX, INCOMPLETE]).state, "failure");
-  assert.ok(vouch.bugFixStatus("outsider", [NOT_A_BUG_FIX]).description.length <= 140);
-  assert.equal(vouch.bugFixStatus("outsider", [READY]).state, "success");
-  assert.equal(vouch.bugFixStatus("trusted", [READY]).state, "success");
+test("the bug-fix-only status is never a failure: every ruled pull request gets success", () => {
+  for (const tier of ["outsider", "trusted"]) {
+    for (const rules of [[READY], [INCOMPLETE], [OVER_LIMIT, INCOMPLETE], [NOT_A_BUG_FIX, INCOMPLETE]]) {
+      const status = vouch.bugFixStatus(tier, rules);
+      assert.equal(status.state, "success", `${tier} ${rules}`);
+      assert.equal(status.description, OK_DESCRIPTION);
+      assert.ok(status.description.length <= 140);
+    }
+  }
   assert.equal(vouch.bugFixStatus("outsider", null), null);
+  for (const tier of ["team", "bot", "denounced"]) assert.equal(vouch.bugFixStatus(tier, [READY]), null, tier);
 });
 
 const BUG = pr(100, "reporter", { labels: ["bug"] });
@@ -1055,17 +1067,46 @@ async function event(github, action, pull, extra = {}) {
   return invoke("run", { github, eventName: "pull_request_target", payload });
 }
 
-test("a new outsider pull request that closes no bug gets the labels, a failing status and stays open", async () => {
-  const pull = fresh(50, "stranger", { linked: [101] });
-  const github = fakeGithub({ pulls: [pull], issues: [BUG, FEATURE] });
-  await event(github, "opened", pull);
-  assert.deepEqual(ruleWrites(github), [["add", 50, NOT_A_BUG_FIX, INCOMPLETE], ["status", "sha50", "failure"]]);
-  const [status] = github.named("repos.createCommitStatus");
-  assert.equal(status.params.context, "bug-fix-only");
-  assert.equal(status.params.target_url, "https://github.com/acme/ardia/blob/main/CONTRIBUTING.md#pull-requests");
-  assert.match(status.params.description, /bug fixes only/);
-  assert.deepEqual(github.named("pulls.update"), []);
-  assert.equal(github.named("issues.createComment").length, 1);
+test("a complete outsider feature is ready with a passing status, whether its issue is an enhancement or unlabelled", async () => {
+  for (const issue of [FEATURE, pr(101, "reporter")]) {
+    const pull = fresh(50, "stranger", { linked: [101] });
+    const github = fakeGithub({ pulls: [pull], issues: [BUG, issue] });
+    await event(github, "opened", pull);
+    assert.deepEqual(ruleWrites(github), [["add", 50, READY], ["status", "sha50", "success"]]);
+    const [status] = github.named("repos.createCommitStatus");
+    assert.equal(status.params.context, "bug-fix-only");
+    assert.equal(status.params.target_url, RULES_URL);
+    assert.equal(status.params.description, OK_DESCRIPTION);
+    assert.deepEqual(github.named("pulls.update"), []);
+    assert.deepEqual(github.named("issues.addLabels").map((call) => call.params.labels)[0], [vouch.UNVOUCHED]);
+    assert.equal(github.named("issues.createComment").length, 1);
+  }
+});
+
+test("an outsider's feature pull request still waits at the fork CI gate until a maintainer starts it", async () => {
+  const skipped = await gateFor({ author: "stranger", association: "CONTRIBUTOR" });
+  assert.equal(skipped.result.run, false);
+  assert.match(skipped.core.summaries[0], /run-ci/);
+  const started = await gateFor({ author: "stranger", association: "CONTRIBUTOR", labels: ["run-ci"] });
+  assert.equal(started.result.run, true);
+  const denounced = await gateFor({ author: "mallory", labels: ["run-ci"], permissions: { mallory: "read" } });
+  assert.equal(denounced.result.run, false);
+});
+
+test("an outsider's leftover not-a-bug-fix label and failing status are cleared on the next push", async () => {
+  const pull = fresh(66, "stranger", {
+    linked: [101],
+    labels: [NOT_A_BUG_FIX, INCOMPLETE],
+    bugFix: { state: "FAILURE", description: "From outside the team we take bug fixes only: no linked issue is labelled bug", targetUrl: RULES_URL },
+  });
+  const github = fakeGithub({ pulls: [pull], issues: [FEATURE] });
+  await event(github, "synchronize", pull);
+  assert.deepEqual(ruleWrites(github), [
+    ["add", 66, READY],
+    ["remove", 66, NOT_A_BUG_FIX],
+    ["remove", 66, INCOMPLETE],
+    ["status", "sha66", "success"],
+  ]);
 });
 
 test("a complete outsider bug fix is ready with a passing status", async () => {
@@ -1128,7 +1169,7 @@ test("a push or edit to a team or bot pull request costs no API call", async () 
 });
 
 test("an outsider's push reads the pull request once and their open pull requests once, and writes only what changed", async () => {
-  const pull = fresh(63, "stranger", { association: "CONTRIBUTOR", labels: [vouch.READY], bugFix: { state: "SUCCESS", description: "A linked issue is labelled bug", targetUrl: "https://github.com/acme/ardia/blob/main/CONTRIBUTING.md#pull-requests" } });
+  const pull = fresh(63, "stranger", { association: "CONTRIBUTOR", labels: [vouch.READY], bugFix: OK_STATUS });
   const github = fakeGithub({ pulls: [pull], issues: [BUG] });
   await event(github, "synchronize", pull);
   assert.deepEqual(github.calls.map((call) => call.name), ["graphql.VouchRulePull", "pulls.list"]);
@@ -1205,7 +1246,7 @@ test("the over-limit note is posted once, with the limit filled in", async () =>
 test("closing one pull request takes over-limit off the author's next one", async () => {
   const { pulls, github } = stranglerFixture();
   pulls[3].labels = [{ name: OVER_LIMIT }, { name: INCOMPLETE }];
-  for (const pull of pulls.slice(0, 3)) pull.rules.bugFix = { state: "SUCCESS", description: "A linked issue is labelled bug", targetUrl: "https://github.com/acme/ardia/blob/main/CONTRIBUTING.md#pull-requests" };
+  for (const pull of pulls.slice(0, 3)) pull.rules.bugFix = OK_STATUS;
   pulls[3].rules.bugFix = pulls[0].rules.bugFix;
   pulls[0].state = "closed";
   await event(github, "closed", pulls[0]);
@@ -1230,7 +1271,7 @@ test("the status is written only when it changes", async () => {
   const url = "https://github.com/acme/ardia/blob/main/CONTRIBUTING.md#pull-requests";
   const same = fresh(80, "stranger", {
     labels: [READY],
-    bugFix: { state: "SUCCESS", description: "A linked issue is labelled bug", targetUrl: url },
+    bugFix: { ...OK_STATUS, targetUrl: url },
   });
   const github = fakeGithub({ pulls: [same], issues: [BUG] });
   await event(github, "edited", same);
@@ -1270,6 +1311,25 @@ test("a failed check the retired Linked issue workflow left on a head never keep
   assert.deepEqual(ruleWrites(other)[0], ["add", 95, INCOMPLETE]);
 });
 
+test("the Land gate's own failing check run never keeps a pull request incomplete, since it fails by design for unvouched authors and until `land`", async () => {
+  const gate = (overrides = {}) => ({ __typename: "CheckRun", name: "Land gate", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-11-15T03:00:00Z", checkSuite: { app: { slug: "github-actions" } }, ...overrides });
+  const build = { __typename: "CheckRun", name: "app", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-11-15T02:00:00Z", checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request", workflow: { name: "Rust" } } } };
+  const failedBuild = { ...build, conclusion: "FAILURE" };
+  const verdicts = async (number, checks) => {
+    const pull = fresh(number, "stranger", { checks });
+    const github = fakeGithub({ pulls: [pull], issues: [BUG] });
+    await event(github, "edited", pull);
+    return ruleWrites(github)[0];
+  };
+  assert.deepEqual(await verdicts(96, [build, gate()]), ["add", 96, READY]);
+  assert.deepEqual(await verdicts(97, [gate({ checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request_target", workflow: { name: "Land" } } } })]), ["add", 97, READY]);
+  assert.deepEqual(await verdicts(98, [failedBuild, gate()]), ["add", 98, INCOMPLETE]);
+  assert.deepEqual(await verdicts(99, [gate({ checkSuite: { app: { slug: "someone-else" } } })]), ["add", 99, INCOMPLETE]);
+  assert.deepEqual(await verdicts(101, [gate({ checkSuite: null })]), ["add", 101, INCOMPLETE]);
+  assert.deepEqual(await verdicts(102, [{ __typename: "StatusContext", context: "Land gate", state: "FAILURE", createdAt: "2026-11-15T03:00:00Z" }]), ["add", 102, INCOMPLETE]);
+  assert.equal(vouch.LAND_GATE_CHECK, require("../land/gate.cjs").GATE);
+});
+
 test("open bot review threads and failing head checks keep a pull request incomplete", async () => {
   const pull = fresh(93, "stranger", {
     threads: [{ by: "coderabbitai[bot]" }, { by: "alice" }],
@@ -1293,23 +1353,24 @@ test("open bot review threads and failing head checks keep a pull request incomp
 });
 
 test("on a base other than the default branch, the description's closing references are read", async () => {
-  const pull = fresh(94, "stranger", { base: "release", linked: [], body: `Fixes #100, closes #7\n${SHOT}` });
-  const issues = [BUG, { ...pr(7, "x"), pull_request: {}, labels: [{ name: "bug" }] }];
+  const held = pr(100, "reporter", { labels: ["enhancement"], assignees: ["alice"] });
+  const issues = [held, { ...pr(7, "x"), pull_request: {}, labels: [{ name: "bug" }] }];
+  const pull = fresh(94, "stranger", { created_at: CLAIMED, base: "release", linked: [], body: `Fixes #100, closes #7\n${SHOT}` });
   const github = fakeGithub({ pulls: [pull], issues });
   await event(github, "edited", pull);
-  assert.deepEqual(ruleWrites(github)[0], ["add", 94, READY]);
-  const notABug = fresh(95, "stranger", { base: "release", linked: [], body: `Fixes #7\n${SHOT}` });
-  const other = fakeGithub({ pulls: [notABug], issues });
-  await event(other, "edited", notABug);
-  assert.deepEqual(ruleWrites(other)[0], ["add", 95, NOT_A_BUG_FIX, INCOMPLETE]);
-  const onMain = fresh(96, "stranger", { linked: [], body: `Fixes #100\n${SHOT}` });
+  assert.deepEqual(ruleWrites(github)[0], ["add", 94, ALREADY_CLAIMED, INCOMPLETE]);
+  const onlyAPull = fresh(95, "stranger", { created_at: CLAIMED, base: "release", linked: [], body: `Fixes #7\n${SHOT}` });
+  const other = fakeGithub({ pulls: [onlyAPull], issues });
+  await event(other, "edited", onlyAPull);
+  assert.deepEqual(ruleWrites(other)[0], ["add", 95, READY]);
+  const onMain = fresh(96, "stranger", { created_at: CLAIMED, linked: [], body: `Fixes #100\n${SHOT}` });
   const main = fakeGithub({ pulls: [onMain], issues });
   await event(main, "edited", onMain);
-  assert.deepEqual(ruleWrites(main)[0], ["add", 96, NOT_A_BUG_FIX, INCOMPLETE]);
+  assert.deepEqual(ruleWrites(main)[0], ["add", 96, READY]);
   assert.deepEqual(main.named("issues.get"), []);
 });
 
-test("labelling an issue bug re-evaluates the open pull requests that close it", async () => {
+test("labelling an issue bug re-evaluates its open pull requests, and taking the label off never marks them not-a-bug-fix", async () => {
   const issue = pr(100, "reporter", { labels: ["bug"] });
   const linked = fresh(97, "stranger", { linked: [100], labels: [NOT_A_BUG_FIX, INCOMPLETE] });
   const closed = fresh(98, "stranger", { linked: [100], state: "closed", labels: [NOT_A_BUG_FIX] });
@@ -1322,23 +1383,40 @@ test("labelling an issue bug re-evaluates the open pull requests that close it",
     ["remove", 97, INCOMPLETE],
     ["status", "sha97", "success"],
   ]);
-  const unlabel = fakeGithub({ pulls: [fresh(97, "stranger", { linked: [100], labels: [READY] })], issues: [pr(100, "reporter")] });
+  const unlabel = fakeGithub({ pulls: [fresh(97, "stranger", { linked: [100], labels: [READY], bugFix: OK_STATUS })], issues: [pr(100, "reporter")] });
   await invoke("run", { github: unlabel, eventName: "issues", payload: { action: "unlabeled", label: { name: "Bug" }, issue: pr(100, "reporter") } });
-  assert.deepEqual(ruleWrites(unlabel), [["add", 97, NOT_A_BUG_FIX, INCOMPLETE], ["remove", 97, READY], ["status", "sha97", "failure"]]);
+  assert.deepEqual(ruleWrites(unlabel), []);
   const otherLabel = fakeGithub({ pulls: [linked], issues: [issue] });
   await invoke("run", { github: otherLabel, eventName: "issues", payload: { action: "labeled", label: { name: "ui" }, issue } });
   assert.deepEqual(otherLabel.calls, []);
 });
 
-test("/recheck evaluates the rules of that pull request", async () => {
-  const pull = fresh(110, "stranger", { linked: [], labels: [vouch.UNVOUCHED] });
-  const github = fakeGithub({ pulls: [pull] });
+test("/recheck evaluates the rules of that pull request and clears a leftover not-a-bug-fix and failing status", async () => {
+  const pull = fresh(110, "stranger", {
+    linked: [101],
+    labels: [vouch.UNVOUCHED, NOT_A_BUG_FIX, INCOMPLETE],
+    bugFix: { state: "FAILURE", description: "old", targetUrl: RULES_URL },
+  });
+  const github = fakeGithub({ pulls: [pull], issues: [FEATURE] });
   await invoke("run", {
     github,
     eventName: "issue_comment",
     payload: { action: "created", comment: { body: "/recheck" }, issue: { ...pull, created_at: NEW, pull_request: {} } },
   });
-  assert.deepEqual(ruleWrites(github), [["add", 110, NOT_A_BUG_FIX, INCOMPLETE], ["status", "sha110", "failure"]]);
+  assert.deepEqual(ruleWrites(github), [
+    ["add", 110, READY],
+    ["remove", 110, NOT_A_BUG_FIX],
+    ["remove", 110, INCOMPLETE],
+    ["status", "sha110", "success"],
+  ]);
+  const incomplete = fresh(111, "stranger", { linked: [101], body: "Closes #101", labels: [vouch.UNVOUCHED, NOT_A_BUG_FIX] });
+  const other = fakeGithub({ pulls: [incomplete], issues: [FEATURE] });
+  await invoke("run", {
+    github: other,
+    eventName: "issue_comment",
+    payload: { action: "created", comment: { body: "/recheck" }, issue: { ...incomplete, created_at: NEW, pull_request: {} } },
+  });
+  assert.deepEqual(ruleWrites(other), [["add", 111, INCOMPLETE], ["remove", 111, NOT_A_BUG_FIX], ["status", "sha111", "success"]]);
 });
 
 function ruleSweepFixture() {
@@ -1347,10 +1425,10 @@ function ruleSweepFixture() {
     const created = new Date(Date.parse(NEW) + index * 60000).toISOString();
     pulls.push(fresh(200 + index, `person${index}`, { created_at: created, labels: [READY] }));
   }
-  pulls.push(fresh(300, "stranger", { linked: [] }));
+  pulls.push(fresh(300, "stranger", { linked: [101], labels: [NOT_A_BUG_FIX, INCOMPLETE], bugFix: { state: "FAILURE", description: "old", targetUrl: RULES_URL } }));
   pulls.push(pr(301, "stranger", { created_at: OLD, linked: [], labels: [READY] }));
   pulls.push(fresh(302, "stranger", { state: "closed", linked: [] }));
-  return fakeGithub({ pulls, issues: [BUG] });
+  return fakeGithub({ pulls, issues: [BUG, FEATURE] });
 }
 
 test("the sweep pages through new open pull requests 25 at a time and fixes their rule labels", async () => {
@@ -1360,9 +1438,12 @@ test("the sweep pages through new open pull requests 25 at a time and fixes thei
   assert.deepEqual(pages.map((call) => [call.params.first, call.params.after]), [[25, null], [25, "25"]]);
   const touched = new Set(ruleWrites(github).map((write) => write[1]));
   assert.ok(touched.has(300) && !touched.has(301) && !touched.has(302));
-  assert.deepEqual(result.rules.find((change) => change.number === 300).add, [NOT_A_BUG_FIX, INCOMPLETE]);
-  assert.match(core.summaries[0], /pull request #300: \+not-a-bug-fix \+incomplete status failure/);
-  assert.match(core.summaries[0], /\| `ready` \| 30 \|/);
+  const swept = result.rules.find((change) => change.number === 300);
+  assert.deepEqual([swept.add, swept.remove, swept.status], [[READY], [NOT_A_BUG_FIX, INCOMPLETE], "success"]);
+  assert.match(core.summaries[0], /pull request #300: \+ready -not-a-bug-fix -incomplete status success/);
+  assert.match(core.summaries[0], /\| `ready` \| 31 \|/);
+  assert.doesNotMatch(core.summaries[0], /\| `not-a-bug-fix` \|/);
+  assert.ok(!github.named("repos.createCommitStatus").some((call) => call.params.state !== "success"));
 });
 
 test("a dry-run sweep writes no rule labels, statuses or notes but reports them", async () => {
@@ -1402,6 +1483,48 @@ test("our own stale bug-fix-only status never blocks ready, but a check run with
   assert.deepEqual(ruleWrites(second)[0], ["add", 96, INCOMPLETE]);
 });
 
+test("a contributor who joined the team has a leftover not-a-bug-fix and failed bug-fix-only cleared, and nothing else", async () => {
+  const failed = { state: "FAILURE", description: "From outside the team we take bug fixes only: no linked issue is labelled bug", targetUrl: RULES_URL };
+  const leftover = fresh(500, "shivamhwp", { linked: [101], labels: [vouch.TRUSTED, NOT_A_BUG_FIX, INCOMPLETE], bugFix: failed });
+  const clean = fresh(501, "shivamhwp", { linked: [], labels: [vouch.TRUSTED, INCOMPLETE], draft: true, mergeable: "CONFLICTING" });
+  const passed = fresh(502, "mantrakp04", { linked: [], labels: [vouch.TRUSTED], bugFix: OK_STATUS });
+  const github = fakeGithub({ pulls: [leftover, clean, passed], issues: [FEATURE] });
+  const { result, core } = await invoke("run", { github, eventName: "schedule" });
+  assert.deepEqual(ruleWrites(github), [["remove", 500, NOT_A_BUG_FIX], ["status", "sha500", "success"]]);
+  const [status] = github.named("repos.createCommitStatus");
+  assert.deepEqual([status.params.context, status.params.description, status.params.target_url], ["bug-fix-only", OK_DESCRIPTION, RULES_URL]);
+  assert.deepEqual(result.rules.map((change) => change.number), [500]);
+  assert.match(core.summaries[0], /pull request #500: -not-a-bug-fix status success/);
+
+  const pushed = fresh(503, "shivamhwp", { linked: [], labels: [vouch.TRUSTED, NOT_A_BUG_FIX] });
+  const onPush = fakeGithub({ pulls: [pushed] });
+  await event(onPush, "synchronize", pushed);
+  assert.deepEqual(ruleWrites(onPush), [["remove", 503, NOT_A_BUG_FIX]]);
+  assert.deepEqual(onPush.named("graphql.VouchMergeable"), []);
+
+  const statusOnly = fresh(504, "shivamhwp", { linked: [], labels: [vouch.TRUSTED], bugFix: failed });
+  const onRecheck = fakeGithub({ pulls: [statusOnly] });
+  await invoke("run", {
+    github: onRecheck,
+    eventName: "issue_comment",
+    payload: { action: "created", comment: { body: "/recheck" }, issue: { ...statusOnly, created_at: NEW, pull_request: {} } },
+  });
+  assert.deepEqual(ruleWrites(onRecheck), [["status", "sha504", "success"]]);
+
+  const cleanRecheck = fakeGithub({ pulls: [passed] });
+  await invoke("run", {
+    github: cleanRecheck,
+    eventName: "issue_comment",
+    payload: { action: "created", comment: { body: "/recheck" }, issue: { ...passed, created_at: NEW, pull_request: {} } },
+  });
+  assert.deepEqual(cleanRecheck.writes(), []);
+
+  const opened = fresh(505, "shivamhwp", { linked: [], labels: [NOT_A_BUG_FIX], bugFix: failed });
+  const onOpen = fakeGithub({ pulls: [opened] });
+  await event(onOpen, "reopened", opened);
+  assert.deepEqual(ruleWrites(onOpen), [["remove", 505, NOT_A_BUG_FIX], ["status", "sha505", "success"]]);
+});
+
 test("a team member with no write access is trusted: no note, and the gate lets the build run", async () => {
   const pull = fresh(97, "shivamhwp", { linked: [] });
   const github = fakeGithub({ pulls: [pull] });
@@ -1413,18 +1536,18 @@ test("a team member with no write access is trusted: no note, and the gate lets 
 });
 
 test("the sweep reads a pull request again before it writes, so a change made meanwhile wins", async () => {
-  const pull = fresh(98, "stranger", { linked: [101] });
-  const issues = [BUG, { ...FEATURE, labels: [...FEATURE.labels] }];
+  const pull = fresh(98, "stranger", { created_at: CLAIMED, linked: [101] });
+  const issues = [BUG, { ...FEATURE, assignees: [] }];
   const github = fakeGithub({ pulls: [pull], issues });
   const graphql = github.graphql;
   github.graphql = async (query, variables) => {
     const answer = await graphql(query, variables);
-    if (/query VouchRulePulls/.test(query)) issues[1].labels.push({ name: "bug" });
+    if (/query VouchRulePulls/.test(query)) issues[1].assignees.push({ login: "alice", type: "User" });
     return answer;
   };
   await invoke("run", { github, eventName: "schedule" });
   assert.equal(github.named("graphql.VouchRulePull").length, 1);
-  assert.deepEqual(ruleWrites(github), [["add", 98, READY], ["status", "sha98", "success"]]);
+  assert.deepEqual(ruleWrites(github), [["add", 98, vouch.ALREADY_CLAIMED, INCOMPLETE], ["status", "sha98", "success"]]);
 });
 
 const { ALREADY_CLAIMED } = vouch;
@@ -1480,13 +1603,15 @@ test("a command is exactly /take or /drop, trimmed and in any case", () => {
   for (const body of ["/take please", "/takes", "take", "", null, "> /take"]) assert.equal(vouch.claimCommand(body), null, String(body));
 });
 
-test("take decision: someone else's hold first, then the outsider's bug rule and cap; trusted and team have neither", () => {
+test("take decision: someone else's hold first, then the outsider's cap on any issue; trusted and team have no cap", () => {
   const free = heldIssue({ labels: [] });
   assert.equal(vouch.takeDecision({ login: "x", tier: "outsider", issue: heldIssue({ assignees: ["alice"] }) }).outcome, "taken");
+  assert.equal(vouch.takeDecision({ login: "x", tier: "outsider", issue: heldIssue({ assignees: ["alice"], labels: ["enhancement"] }) }).outcome, "taken");
   assert.equal(vouch.takeDecision({ login: "alice", tier: "outsider", issue: heldIssue({ assignees: ["Alice"], labels: [] }) }).outcome, "kept");
-  assert.equal(vouch.takeDecision({ login: "x", tier: "outsider", issue: free }).outcome, "not-a-bug");
-  assert.equal(vouch.takeDecision({ login: "x", tier: "outsider", issue: heldIssue(), held: 2 }).outcome, "assign");
-  assert.equal(vouch.takeDecision({ login: "x", tier: "outsider", issue: heldIssue(), held: 3 }).outcome, "at-limit");
+  for (const labels of [[], ["enhancement"], ["bug"]]) {
+    assert.equal(vouch.takeDecision({ login: "x", tier: "outsider", issue: heldIssue({ labels }), held: 2 }).outcome, "assign", String(labels));
+    assert.equal(vouch.takeDecision({ login: "x", tier: "outsider", issue: heldIssue({ labels }), held: 3 }).outcome, "at-limit", String(labels));
+  }
   for (const tier of ["trusted", "team"]) assert.equal(vouch.takeDecision({ login: "x", tier, issue: free, held: 9 }).outcome, "assign", tier);
   assert.equal(vouch.dropDecision({ login: "ALICE", issue: heldIssue({ assignees: ["alice"] }) }).outcome, "release");
   assert.equal(vouch.dropDecision({ login: "bob", issue: heldIssue({ assignees: ["alice"], pulls: [{ number: 1, createdAt: CLAIMED, login: "bob" }] }) }).outcome, "refuse");
@@ -1547,22 +1672,23 @@ test("/take on an issue held by an earlier pull request names that pull request;
   assert.deepEqual(claimWrites(mine).slice(0, 2), [["assign", 120, "stranger"], ["react", 1, "+1"]]);
 });
 
-test("an outsider's /take needs a bug and stays under the cap; a trusted contributor or the team needs neither", async () => {
-  const feature = claimIssue(120, { labels: [] });
-  const notABug = fakeGithub({ issues: [feature], comments: { 120: [comment(1, "stranger", "/take")] } });
-  await command(notABug, feature);
-  assert.deepEqual(claimWrites(notABug), [
-    ["react", 1, "-1"],
-    ["reply", 120, "@stranger, bug fixes only, see acme/ardia on main."],
-    ["minimize", "IC_1", "RESOLVED"],
-  ]);
-  const others = (login) => [121, 122, 123].map((number) => claimIssue(number, { assignees: [login] }));
-  const bug = claimIssue(120);
-  const capped = fakeGithub({ issues: [bug, ...others("stranger")], comments: { 120: [comment(1, "stranger", "/take")] } });
-  await command(capped, bug);
-  assert.deepEqual(claimWrites(capped), [["react", 1, "-1"], ["reply", 120, "@stranger, you hold 3 issues already."], ["minimize", "IC_1", "RESOLVED"]]);
-  const underCap = fakeGithub({ issues: [claimIssue(120), ...others("stranger").slice(1)], comments: { 120: [comment(1, "stranger", "/take")] } });
-  await command(underCap, claimIssue(120));
+test("an outsider can /take a feature or unlabelled issue but stays under the cap; a trusted contributor or the team has no cap", async () => {
+  for (const labels of [["enhancement"], []]) {
+    const feature = claimIssue(120, { labels });
+    const taken = fakeGithub({ issues: [feature], comments: { 120: [comment(1, "stranger", "/take")] } });
+    await command(taken, feature);
+    assert.deepEqual(claimWrites(taken), [["assign", 120, "stranger"], ["react", 1, "+1"], ["minimize", "IC_1", "RESOLVED"]], String(labels));
+  }
+  const others = (login) => [121, 122, 123].map((number) => claimIssue(number, { assignees: [login], labels: ["enhancement"] }));
+  for (const labels of [["bug"], ["enhancement"]]) {
+    const wanted = claimIssue(120, { labels });
+    const capped = fakeGithub({ issues: [wanted, ...others("stranger")], comments: { 120: [comment(1, "stranger", "/take")] } });
+    await command(capped, wanted);
+    assert.deepEqual(claimWrites(capped), [["react", 1, "-1"], ["reply", 120, "@stranger, you hold 3 issues already."], ["minimize", "IC_1", "RESOLVED"]], String(labels));
+    assert.deepEqual(wanted.assignees, [], String(labels));
+  }
+  const underCap = fakeGithub({ issues: [claimIssue(120, { labels: ["enhancement"] }), ...others("stranger").slice(1)], comments: { 120: [comment(1, "stranger", "/take")] } });
+  await command(underCap, claimIssue(120, { labels: ["enhancement"] }));
   assert.deepEqual(claimWrites(underCap)[0], ["assign", 120, "stranger"]);
   for (const login of ["alice", "shivamhwp"]) {
     const trustedIssue = claimIssue(120, { labels: [] });

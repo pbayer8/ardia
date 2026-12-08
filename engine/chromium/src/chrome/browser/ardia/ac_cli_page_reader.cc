@@ -3,12 +3,15 @@
 #include "chrome/browser/ardia/ac_cli_page_reader.h"
 
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <utility>
+#include <vector>
 
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "chrome/browser/ardia/ac_cli_ops.h"
+#include "chrome/browser/ardia/ac_cli_page_signals.h"
 #include "chrome/browser/ardia/ac_cli_tab_ops.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
@@ -20,6 +23,8 @@ namespace {
 constexpr base::TimeDelta kSessionPoll = base::Milliseconds(25);
 constexpr int kMaxSessionPolls = 40;
 constexpr size_t kMaxOwnersPerSession = 48;
+constexpr char kTooManyElements[] =
+    "the page has more elements than Ardia reads at once";
 
 std::string TokenOf(content::RenderFrameHost* frame) {
   return frame->GetDevToolsFrameToken().ToString();
@@ -29,24 +34,16 @@ const std::string* StringAt(const base::ListValue& strings,
                             const base::Value* index) {
   if (!index || !index->is_int() || index->GetInt() < 0 ||
       static_cast<size_t>(index->GetInt()) >= strings.size() ||
-      !strings[index->GetInt()].is_string()) {
-    return nullptr;
-  }
+      !strings[index->GetInt()].is_string()) return nullptr;
   return &strings[index->GetInt()].GetString();
 }
 
 std::optional<gfx::RectF> RectAt(const base::ListValue* list, size_t at) {
-  if (!list || at >= list->size() || !(*list)[at].is_list()) {
-    return std::nullopt;
-  }
+  if (!list || at >= list->size() || !(*list)[at].is_list()) return std::nullopt;
   const base::ListValue& rect = (*list)[at].GetList();
-  if (rect.size() != 4) {
-    return std::nullopt;
-  }
+  if (rect.size() != 4) return std::nullopt;
   for (const base::Value& value : rect) {
-    if (!value.is_double() && !value.is_int()) {
-      return std::nullopt;
-    }
+    if (!value.is_double() && !value.is_int()) return std::nullopt;
   }
   return gfx::RectF(rect[0].GetDouble(), rect[1].GetDouble(),
                     rect[2].GetDouble(), rect[3].GetDouble());
@@ -67,9 +64,7 @@ PageReader::PageReader(content::WebContents* contents,
 PageReader::~PageReader() = default;
 
 void PageReader::DidFinishNavigation(content::NavigationHandle* navigation) {
-  if (!navigation->HasCommitted() || navigation->IsSameDocument()) {
-    return;
-  }
+  if (!navigation->HasCommitted() || navigation->IsSameDocument()) return;
   if (content::RenderFrameHost* frame = navigation->GetRenderFrameHost()) {
     stale_tokens_.insert(TokenOf(frame));
   }
@@ -78,7 +73,50 @@ void PageReader::DidFinishNavigation(content::NavigationHandle* navigation) {
 void PageReader::Read(Done done) {
   done_ = std::move(done);
   if (!Plan()) {
+    content::RenderFrameHost* main = contents_->GetPrimaryMainFrame();
+    failed_permanently_ = main && CliFrameRefused(main);
     return Fail("this page can't be read");
+  }
+  TryMojoSnapshot();
+}
+
+void PageReader::TryMojoSnapshot() {
+  RefreshSessions();
+  std::vector<MojoPlannedFrame> frames;
+  frames.reserve(planned_.size());
+  for (const Planned& p : planned_) {
+    frames.push_back({p.token, p.parent, p.local_root, p.session, p.reachable});
+  }
+  base::WeakPtr<PageReader> self = weak_factory_.GetWeakPtr();
+  base::ScopedClosureRunner cancel = StartMojoPageSnapshot(
+      contents_, std::move(frames), planned_tokens_, scale_,
+      base::BindOnce(&PageReader::OnMojoSnapshot, self));
+  if (self && done_ && !waiting_sessions_ && phase_ == 0) {
+    mojo_cancel_ = std::move(cancel);
+  } else {
+    cancel.ReplaceClosure(base::OnceClosure());
+  }
+}
+
+void PageReader::OnMojoSnapshot(MojoSnapshotOutcome outcome) {
+  mojo_cancel_.ReplaceClosure(base::OnceClosure());
+  if (!done_) return;
+  if (outcome.status == MojoSnapshotOutcome::Status::kOk && outcome.model) {
+    RefreshSessions();
+    for (size_t i = 0; i < planned_.size() && i < outcome.model->frames.size(); ++i) {
+      outcome.model->frames[i].session = planned_[i].session;
+      outcome.model->frames[i].reachable = planned_[i].reachable;
+    }
+    outcome.model->frames_truncated =
+        outcome.model->frames_truncated || truncated_;
+    return std::move(done_).Run(std::move(*outcome.model));
+  }
+  if (outcome.status == MojoSnapshotOutcome::Status::kOversized) {
+    return FailOversized(outcome.error);
+  }
+  if (outcome.status == MojoSnapshotOutcome::Status::kError) {
+    failed_permanently_ = outcome.failed_permanently;
+    return Fail(outcome.error);
   }
   WaitForSessions();
 }
@@ -125,7 +163,7 @@ bool PageReader::Plan() {
   return !planned_.empty();
 }
 
-void PageReader::WaitForSessions() {
+bool PageReader::RefreshSessions() {
   const std::string& main_token = planned_[0].token;
   bool missing = false;
   for (Planned& planned : planned_) {
@@ -137,74 +175,131 @@ void PageReader::WaitForSessions() {
     planned.session = planned.reachable ? found->second : std::string();
     missing = missing || !planned.reachable;
   }
-  if (missing && ++session_polls_ <= kMaxSessionPolls) {
+  return !missing;
+}
+
+void PageReader::NotifySessionAttached() {
+  if (!waiting_sessions_ || !done_ || !RefreshSessions()) return;
+  waiting_sessions_ = false;
+  poll_.Stop();
+  BeginRead();
+}
+
+void PageReader::WaitForSessions() {
+  if (!RefreshSessions() && ++session_polls_ <= kMaxSessionPolls) {
+    waiting_sessions_ = true;
     poll_.Start(FROM_HERE, kSessionPoll,
                 base::BindOnce(&PageReader::WaitForSessions,
                                weak_factory_.GetWeakPtr()));
     return;
   }
-  ReadMetrics();
+  waiting_sessions_ = false;
+  BeginRead();
 }
 
-void PageReader::ReadMetrics() {
-  probe_->Send("Page.getLayoutMetrics", base::DictValue(),
-               base::BindOnce(&PageReader::GotMetrics,
-                              weak_factory_.GetWeakPtr()));
+void PageReader::BeginRead() {
+  frames_.clear();
+  frames_.resize(planned_.size());
+  metrics_ok_ = false;
+  main_tree_failed_ = false;
+  main_tree_error_.clear();
+  retained_ax_nodes_ = 0;
+  retained_ax_bytes_ = 0;
+  retained_dom_nodes_ = 0;
+  large_reads_.clear();
+  large_in_flight_ = 0;
+  phase_ = 0;
+  waiting_ = 0;
+  Step();
+}
+
+void PageReader::QueueLargeRead(std::string method,
+                                base::DictValue params,
+                                std::string session,
+                                CdpDone done) {
+  large_reads_.push_back({std::move(method), std::move(params),
+                          std::move(session), std::move(done)});
+}
+
+void PageReader::PumpLargeReads() {
+  base::WeakPtr<PageReader> self = weak_factory_.GetWeakPtr();
+  while (self && done_ && large_in_flight_ < kMaxLargeReadsInFlight &&
+         !large_reads_.empty()) {
+    LargeRead read = std::move(large_reads_.front());
+    large_reads_.pop_front();
+    ++large_in_flight_;
+    probe_->Send(read.method, std::move(read.params),
+                 base::BindOnce(&PageReader::LargeReadDone, self,
+                                std::move(read.done)),
+                 read.session);
+  }
+}
+
+void PageReader::LargeReadDone(CdpDone done, CdpResult result) {
+  --large_in_flight_;
+  base::WeakPtr<PageReader> self = weak_factory_.GetWeakPtr();
+  std::move(done).Run(std::move(result));
+  if (self) PumpLargeReads();
 }
 
 void PageReader::GotMetrics(CdpResult result) {
+  --waiting_;
   const base::DictValue* visual =
       result.has_value() ? result->FindDict("cssVisualViewport") : nullptr;
-  if (!visual) {
-    return Fail("the page's viewport couldn't be read");
+  if (visual) {
+    metrics_ok_ = true;
+    viewport_ = gfx::SizeF(visual->FindDouble("clientWidth").value_or(0),
+                           visual->FindDouble("clientHeight").value_or(0));
   }
-  viewport_ = gfx::SizeF(visual->FindDouble("clientWidth").value_or(0),
-                         visual->FindDouble("clientHeight").value_or(0));
-  frames_.clear();
-  frames_.resize(planned_.size());
-  phase_ = 0;
   Step();
 }
 
 void PageReader::Step() {
-  if (waiting_ > 0) {
+  if (!done_ || waiting_ > 0) {
     return;
   }
+  base::WeakPtr<PageReader> self = weak_factory_.GetWeakPtr();
   switch (phase_++) {
     case 0: {
+      ++waiting_;
+      ++waiting_;
+      probe_->Send("Page.getLayoutMetrics", base::DictValue(),
+                   base::BindOnce(&PageReader::GotMetrics,
+                                  weak_factory_.GetWeakPtr()));
+      if (!self) {
+        return;
+      }
       std::set<std::string> sessions;
       for (const Planned& planned : planned_) {
         if (planned.reachable) {
           sessions.insert(planned.session);
         }
       }
-      waiting_ = static_cast<int>(sessions.size());
       for (const std::string& session : sessions) {
-        probe_->Send("DOMSnapshot.captureSnapshot",
-                     base::DictValue()
-                         .Set("computedStyles", base::ListValue())
-                         .Set("includeDOMRects", true),
-                     base::BindOnce(&PageReader::GotSnapshot,
-                                    weak_factory_.GetWeakPtr(), session),
-                     session);
+        ++waiting_;
+        QueueLargeRead("DOMSnapshot.captureSnapshot",
+                       base::DictValue()
+                           .Set("computedStyles", base::ListValue())
+                           .Set("includeDOMRects", true),
+                       session,
+                       base::BindOnce(&PageReader::GotSnapshot,
+                                      weak_factory_.GetWeakPtr(), session));
       }
-      break;
-    }
-    case 1: {
       for (size_t i = 0; i < planned_.size(); ++i) {
         if (!planned_[i].reachable) {
           continue;
         }
         ++waiting_;
-        probe_->Send("Accessibility.getFullAXTree",
-                     base::DictValue().Set("frameId", planned_[i].token),
-                     base::BindOnce(&PageReader::GotTree,
-                                    weak_factory_.GetWeakPtr(), i),
-                     planned_[i].session);
+        QueueLargeRead("Accessibility.getFullAXTree",
+                       base::DictValue().Set("frameId", planned_[i].token),
+                       planned_[i].session,
+                       base::BindOnce(&PageReader::GotTree,
+                                      weak_factory_.GetWeakPtr(), i));
       }
-      break;
-    }
-    case 2: {
+      PumpLargeReads();
+      if (!self) {
+        return;
+      }
       for (size_t i = 1; i < planned_.size(); ++i) {
         const int parent = planned_[i].parent;
         if (!planned_[i].reachable || parent < 0 ||
@@ -217,10 +312,17 @@ void PageReader::Step() {
                      base::BindOnce(&PageReader::GotFrameOwner,
                                     weak_factory_.GetWeakPtr(), i),
                      planned_[parent].session);
+        if (!self) {
+          return;
+        }
       }
+      --waiting_;
       break;
     }
-    case 3: {
+    case 1: {
+      if (!metrics_ok_) {
+        return Fail("the page's viewport couldn't be read");
+      }
       std::set<std::string> unresolved;
       for (size_t i = 1; i < planned_.size(); ++i) {
         const int parent = planned_[i].parent;
@@ -229,6 +331,7 @@ void PageReader::Step() {
         }
       }
       if (!unresolved.empty()) {
+        ++waiting_;
         for (const auto& [session, owners] : owners_by_session_) {
           if (!unresolved.contains(session)) {
             continue;
@@ -241,21 +344,30 @@ void PageReader::Step() {
                                         weak_factory_.GetWeakPtr(), owner,
                                         session),
                          session);
+            if (!self) {
+              return;
+            }
           }
         }
+        --waiting_;
       }
       break;
     }
     default:
       return Finish();
   }
-  if (waiting_ == 0) {
+  if (self && waiting_ == 0) {
     Step();
   }
 }
 
 void PageReader::GotSnapshot(std::string session, CdpResult result) {
   --waiting_;
+  truncated_ = truncated_ || !result.has_value();
+  if (!result.has_value() && session == planned_[0].session &&
+      CdpReplyOverCap(result.error())) {
+    return FailOversized(kTooManyElements);
+  }
   const base::ListValue* documents =
       result.has_value() ? result->FindList("documents") : nullptr;
   const base::ListValue* strings =
@@ -272,6 +384,14 @@ void PageReader::GotSnapshot(std::string session, CdpResult result) {
     if (!frame || !ids || !planned_tokens_.contains(*frame)) {
       continue;
     }
+    if (ids->size() > kMaxRetainedDomNodes - retained_dom_nodes_) {
+      if (*frame == planned_[0].token) {
+        return FailOversized(kTooManyElements);
+      }
+      truncated_ = true;
+      continue;
+    }
+    retained_dom_nodes_ += ids->size();
     DocRead read;
     if (const std::string* url =
             StringAt(*strings, document->Find("documentURL"))) {
@@ -320,22 +440,13 @@ void PageReader::GotSnapshot(std::string session, CdpResult result) {
         }
       }
     }
-    std::map<int, size_t> node_of;
-    for (size_t i = 0; i < ids->size(); ++i) {
-      if ((*ids)[i].is_int()) {
-        node_of.emplace((*ids)[i].GetInt(), i);
-      }
-    }
-    const auto id_index = [&](int id) {
-      auto found = node_of.find(id);
-      return found == node_of.end() ? ids->size() : found->second;
-    };
     const base::ListValue* layout_nodes =
         layout ? layout->FindList("nodeIndex") : nullptr;
     const base::ListValue* bounds = layout ? layout->FindList("bounds") : nullptr;
     const base::ListValue* client = layout ? layout->FindList("clientRects") : nullptr;
     for (size_t k = 0; layout_nodes && k < layout_nodes->size(); ++k) {
-      const int id = id_at((*layout_nodes)[k]);
+      const base::Value& raw_index = (*layout_nodes)[k];
+      const int id = id_at(raw_index);
       std::optional<gfx::RectF> rect = RectAt(bounds, k);
       if (id <= 0 || !rect) {
         continue;
@@ -347,9 +458,11 @@ void PageReader::GotSnapshot(std::string session, CdpResult result) {
       if (std::optional<gfx::RectF> inner = RectAt(client, k)) {
         read.client.emplace(id, *inner);
       }
-      if (read.frame_size.IsEmpty() && names &&
-          static_cast<size_t>(id_index(id)) < names->size()) {
-        const std::string* name = StringAt(*strings, &(*names)[id_index(id)]);
+      if (read.frame_size.IsEmpty() && names && raw_index.is_int() &&
+          raw_index.GetInt() >= 0 &&
+          static_cast<size_t>(raw_index.GetInt()) < names->size()) {
+        const std::string* name =
+            StringAt(*strings, &(*names)[static_cast<size_t>(raw_index.GetInt())]);
         if (name && *name == "#document") {
           read.frame_size = rect->size();
         }
@@ -367,19 +480,39 @@ void PageReader::GotSnapshot(std::string session, CdpResult result) {
 
 void PageReader::GotTree(size_t frame, CdpResult result) {
   --waiting_;
-  if (result.has_value()) {
-    if (base::ListValue* nodes = result->FindList("nodes")) {
-      frames_[frame].ax_nodes = std::move(*nodes);
-    }
+  base::ListValue* nodes =
+      result.has_value() ? result->FindList("nodes") : nullptr;
+  const std::optional<size_t> bytes =
+      nodes && nodes->size() <= kMaxRetainedAxNodes - retained_ax_nodes_
+          ? RetainedBytesWithin(*nodes,
+                                kMaxRetainedAxBytes - retained_ax_bytes_)
+          : std::nullopt;
+  if (nodes && !bytes) {
+    result = base::unexpected(std::string(kTooManyElements));
+    nodes = nullptr;
+  }
+  if (!result.has_value() && frame == 0 &&
+      (result.error() == kTooManyElements || CdpReplyOverCap(result.error()))) {
+    return FailOversized("the page's accessibility tree couldn't be read: " +
+                         result.error());
+  }
+  if (nodes) {
+    retained_ax_nodes_ += nodes->size();
+    retained_ax_bytes_ += *bytes;
+    frames_[frame].ax_nodes = std::move(*nodes);
+  } else if (!result.has_value() && frame == 0) {
+    main_tree_failed_ = true;
+    main_tree_error_ =
+        "the page's accessibility tree couldn't be read: " + result.error();
+  } else if (!result.has_value()) {
+    truncated_ = true;
   }
   Step();
 }
 
 void PageReader::GotFrameOwner(size_t frame, CdpResult result) {
   --waiting_;
-  if (result.has_value()) {
-    frames_[frame].owner_dom = result->FindInt("backendNodeId").value_or(0);
-  }
+  if (result.has_value()) frames_[frame].owner_dom = result->FindInt("backendNodeId").value_or(0);
   Step();
 }
 
@@ -399,6 +532,10 @@ void PageReader::GotOwner(int owner, std::string session, CdpResult result) {
 }
 
 void PageReader::Finish() {
+  if (main_tree_failed_) {
+    return Fail(main_tree_error_);
+  }
+  bool documents_changed = false;
   for (size_t i = 0; i < planned_.size(); ++i) {
     frames_[i].token = planned_[i].token;
     frames_[i].parent = planned_[i].parent;
@@ -408,10 +545,13 @@ void PageReader::Finish() {
       }
       frames_[i].ax_nodes.clear();
       truncated_ = true;
+      documents_changed = true;
     }
     content::RenderFrameHost* live = FrameWithToken(contents_, planned_[i].token);
+    documents_changed = documents_changed || !live;
     if (!live || CliFrameRefused(live)) {
       if (i == 0) {
+        failed_permanently_ = live != nullptr;
         return Fail("this page can't be read");
       }
       frames_[i].ax_nodes.clear();
@@ -421,22 +561,34 @@ void PageReader::Finish() {
   std::string error;
   std::optional<PageModel> model =
       BuildPageModel(frames_, docs_, scale_, viewport_, &error);
-  if (!model) {
-    return Fail(error);
-  }
+  if (!model) return Fail(error);
   for (size_t i = 0; i < planned_.size() && i < model->frames.size(); ++i) {
     model->frames[i].local_root = planned_[i].local_root;
     model->frames[i].session = planned_[i].session;
     model->frames[i].reachable = planned_[i].reachable;
   }
   model->frames_truncated = model->frames_truncated || truncated_;
+  model->documents_changed = documents_changed;
+  model->main_frame_id = planned_[0].token;
+  if (content::RenderFrameHost* main = contents_->GetPrimaryMainFrame()) {
+    model->main_nav_seq = GetDocumentNavSeq(main);
+  }
   std::move(done_).Run(std::move(*model));
 }
 
+void PageReader::FailOversized(const std::string& why) {
+  content::RenderFrameHost* main = contents_->GetPrimaryMainFrame();
+  const bool stale = stale_tokens_.contains(planned_[0].token) || !main ||
+                     TokenOf(main) != planned_[0].token;
+  failed_permanently_ = !stale;
+  large_reads_.clear();
+  poll_.Stop();
+  weak_factory_.InvalidateWeakPtrs();
+  Fail(stale ? "the page navigated while Ardia read it" : why);
+}
+
 void PageReader::Fail(const std::string& why) {
-  if (done_) {
-    std::move(done_).Run(base::unexpected(why));
-  }
+  if (done_) std::move(done_).Run(base::unexpected(why));
 }
 
 }

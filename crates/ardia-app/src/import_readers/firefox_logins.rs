@@ -26,27 +26,11 @@ enum Cipher {
     TripleDes,
 }
 
-#[link(name = "System", kind = "dylib")]
-unsafe extern "C" {
-    fn CCCrypt(
-        op: u32,
-        alg: u32,
-        options: u32,
-        key: *const u8,
-        key_length: usize,
-        iv: *const u8,
-        data_in: *const u8,
-        data_in_length: usize,
-        data_out: *mut u8,
-        data_out_available: usize,
-        data_out_moved: *mut usize,
-    ) -> i32;
-}
-
 fn cbc_decrypt(cipher: Cipher, key: &[u8], iv: &[u8], data: &[u8]) -> Option<Bytes> {
-    let (alg, key_len, block) = match cipher {
-        Cipher::Aes => (0u32, 32usize, 16usize),
-        Cipher::TripleDes => (2u32, 24usize, 8usize),
+    use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
+    let (key_len, block) = match cipher {
+        Cipher::Aes => (32usize, 16usize),
+        Cipher::TripleDes => (24usize, 8usize),
     };
     if key.len() < key_len
         || iv.len() != block
@@ -55,27 +39,22 @@ fn cbc_decrypt(cipher: Cipher, key: &[u8], iv: &[u8], data: &[u8]) -> Option<Byt
     {
         return None;
     }
-    let mut out = Zeroizing::new(vec![0u8; data.len() + block]);
-    let mut moved = 0usize;
-    let status = unsafe {
-        CCCrypt(
-            1,
-            alg,
-            0,
-            key.as_ptr(),
-            key_len,
-            iv.as_ptr(),
-            data.as_ptr(),
-            data.len(),
-            out.as_mut_ptr(),
-            out.len(),
-            &mut moved,
-        )
-    };
-    if status != 0 || moved > out.len() {
-        return None;
+    let key = &key[..key_len];
+    let mut out = Zeroizing::new(data.to_vec());
+    match cipher {
+        Cipher::Aes => {
+            cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
+                .ok()?
+                .decrypt_padded_mut::<NoPadding>(&mut out)
+                .ok()?;
+        }
+        Cipher::TripleDes => {
+            cbc::Decryptor::<des::TdesEde3>::new_from_slices(key, iv)
+                .ok()?
+                .decrypt_padded_mut::<NoPadding>(&mut out)
+                .ok()?;
+        }
     }
-    out.truncate(moved);
     Some(unpad_leniently(out, block))
 }
 

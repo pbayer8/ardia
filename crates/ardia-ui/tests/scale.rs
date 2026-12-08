@@ -510,6 +510,7 @@ mod mac {
             gpui::take_frame_request_sites();
             gpui::take_animation_frame_requests();
             self.cx.take_presents(self.handle);
+            let before = self.demand().layout_nodes_last_frame;
             let started = Instant::now();
             self.cx.simulate_display_frame(self.handle);
             let took = started.elapsed();
@@ -518,7 +519,7 @@ mod mac {
             if frames.same_turn_presents > 0 {
                 frames.drawn = 1;
                 frames.times.push(took);
-                frames.max_layout_nodes = self.demand().layout_nodes_last_frame;
+                frames.max_layout_nodes = before.max(self.demand().layout_nodes_last_frame);
             }
             frames.note_sites();
             frames
@@ -897,24 +898,48 @@ mod mac {
         dir
     }
 
+    const SCALE_PARTS: &[&str] = &["owner", "auto-hiding-sidebar", "tabs-on-top"];
+
     pub fn main() {
         if let Some(dir) = std::env::var_os("ARDIA_SCALE_SESSION_DIR") {
             measure("session", Path::new(&dir));
             return;
         }
-        let small_dir = fixture(Shape::owner(), "1x");
-        let large_dir = fixture(Shape::owner().times(4), "4x");
-        let hiding_dir = fixture(Shape::owner().auto_hiding(), "1x-auto-hide");
-        let top_dir = fixture(Shape::owner().on_top(), "1x-top");
-        let small = measure("owner-sized", &small_dir);
-        let large = measure("4x owner", &large_dir);
-        let hiding = measure("owner-sized, auto-hiding sidebar", &hiding_dir);
-        let top = measure("owner-sized, auto-hiding tabs on top", &top_dir);
-        for dir in [&small_dir, &large_dir, &hiding_dir, &top_dir] {
-            let _ = std::fs::remove_dir_all(dir);
+        let part = std::env::var("ARDIA_SCALE_PART").ok();
+        let wanted = |name: &str| part.as_deref().is_none_or(|only| only == name);
+        if part
+            .as_deref()
+            .is_some_and(|only| !SCALE_PARTS.contains(&only))
+        {
+            eprintln!("FAIL ARDIA_SCALE_PART={part:?} is none of {SCALE_PARTS:?}");
+            std::process::exit(1);
+        }
+        let mut reports = Vec::new();
+        let mut sizes = None;
+        if wanted("owner") {
+            let small_dir = fixture(Shape::owner(), "1x");
+            let large_dir = fixture(Shape::owner().times(4), "4x");
+            let small = measure("owner-sized", &small_dir);
+            let large = measure("4x owner", &large_dir);
+            for dir in [&small_dir, &large_dir] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            sizes = Some((reports.len(), reports.len() + 1));
+            reports.push(small);
+            reports.push(large);
+        }
+        if wanted("auto-hiding-sidebar") {
+            let hiding_dir = fixture(Shape::owner().auto_hiding(), "1x-auto-hide");
+            reports.push(measure("owner-sized, auto-hiding sidebar", &hiding_dir));
+            let _ = std::fs::remove_dir_all(&hiding_dir);
+        }
+        if wanted("tabs-on-top") {
+            let top_dir = fixture(Shape::owner().on_top(), "1x-top");
+            reports.push(measure("owner-sized, auto-hiding tabs on top", &top_dir));
+            let _ = std::fs::remove_dir_all(&top_dir);
         }
         let mut problems = Vec::new();
-        for report in [&small, &large, &hiding, &top] {
+        for report in &reports {
             if report.idle.drawn > 0 {
                 problems.push(format!(
                     "{}: an idle window drew {} frames, requested by {}",
@@ -997,13 +1022,16 @@ mod mac {
                 )
             })
         };
-        problems.extend(grow(
-            "redraw",
-            small.steady.max_layout_nodes,
-            large.steady.max_layout_nodes,
-        ));
-        for kind in ["tab switch", "profile swipe", "sidebar toggle"] {
-            problems.extend(grow(kind, small.nodes(kind), large.nodes(kind)));
+        if let Some((small, large)) = sizes {
+            let (small, large) = (&reports[small], &reports[large]);
+            problems.extend(grow(
+                "redraw",
+                small.steady.max_layout_nodes,
+                large.steady.max_layout_nodes,
+            ));
+            for kind in ["tab switch", "profile swipe", "sidebar toggle"] {
+                problems.extend(grow(kind, small.nodes(kind), large.nodes(kind)));
+            }
         }
         if !problems.is_empty() {
             for problem in &problems {

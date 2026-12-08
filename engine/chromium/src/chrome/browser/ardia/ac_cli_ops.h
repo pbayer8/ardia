@@ -48,9 +48,25 @@ struct EngineCliCounts {
   uint64_t screenshots = 0;
   uint64_t screenshots_hidden = 0;
   uint64_t screenshots_failed = 0;
+  uint64_t screenshots_downscaled = 0;
+  uint64_t screenshots_instant = 0;
+  uint64_t screenshots_instant_fallbacks = 0;
   uint64_t cancelled = 0;
   uint64_t clicks_unverified = 0;
   uint64_t refused = 0;
+  uint64_t probes_reused = 0;
+  uint64_t probes_missed = 0;
+  uint64_t quick_rechecks = 0;
+  uint64_t quick_recheck_fallbacks = 0;
+  uint64_t page_deltas = 0;
+  uint64_t page_deltas_unchanged = 0;
+  uint64_t page_deltas_full_fallback = 0;
+  uint64_t screenshots_som = 0;
+  uint64_t screenshots_unchanged = 0;
+  uint64_t screenshots_ref_crop = 0;
+  uint64_t acts = 0;
+  uint64_t acts_failed = 0;
+  uint64_t acts_not_delivered = 0;
 };
 
 EngineCliCounts& CliCounts();
@@ -70,6 +86,35 @@ std::optional<std::string> CliTabRefusal(content::WebContents* contents);
 bool CliFrameRefused(content::RenderFrameHost* frame);
 
 bool CliAnyFrameRefused(content::WebContents* contents);
+
+bool CliShowsLocalFile(content::WebContents* contents);
+
+bool CliPluginRefusedUrl(const GURL& url);
+
+bool CliFramePluginRestricted(content::RenderFrameHost* frame);
+
+bool CliShowsPluginRefusedUrl(content::WebContents* contents);
+
+inline constexpr char kCliLocalFilePage[] =
+    "this tab shows a file on this computer, which this caller can't read";
+
+inline constexpr char kCliPrivilegedPage[] =
+    "this tab shows a privileged page, which this caller can't read";
+
+inline std::optional<std::string> CliReadRefusal(
+    content::WebContents* contents,
+    bool allow_file_pages) {
+  if (std::optional<std::string> refused = CliTabRefusal(contents)) {
+    return refused;
+  }
+  if (!allow_file_pages && CliShowsLocalFile(contents)) {
+    return std::string(kCliLocalFilePage);
+  }
+  if (!allow_file_pages && CliShowsPluginRefusedUrl(contents)) {
+    return std::string(kCliPrivilegedPage);
+  }
+  return std::nullopt;
+}
 
 bool CliRefusedUrl(const GURL& url);
 

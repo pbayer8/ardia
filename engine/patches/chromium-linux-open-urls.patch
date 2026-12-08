@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/startup/BUILD.gn
 +++ b/chrome/browser/ui/startup/BUILD.gn
-@@ -302,6 +302,10 @@
+@@ -307,6 +307,10 @@
        deps += [ "//chrome/browser/ui/views/session_restore_infobar" ]
      }
  
@@ -13,7 +13,7 @@
          "startup_launch_infobar_delegate.cc",
 --- a/chrome/browser/ui/startup/startup_browser_creator.cc
 +++ b/chrome/browser/ui/startup/startup_browser_creator.cc
-@@ -152,11 +152,33 @@
+@@ -153,11 +153,33 @@
  #include "chrome/browser/ui/startup/focus/focus_handler.h"
  #endif
  
@@ -47,7 +47,7 @@
  // Dumps the current set of the browser process's histograms to |output_file|.
  // The file is overwritten if it exists. This function should only be called in
  // the blocking pool.
-@@ -729,6 +751,16 @@
+@@ -731,6 +753,16 @@
                                    StartupProfileInfo profile_info,
                                    const Profiles& last_opened_profiles) {
    TRACE_EVENT0("startup", "StartupBrowserCreator::Start");
@@ -64,7 +64,7 @@
    return ProcessCmdLineImpl(cmd_line, cur_dir,
                              chrome::startup::IsProcessStartup::kYes,
                              profile_info, last_opened_profiles);
-@@ -1562,6 +1594,13 @@
+@@ -1589,6 +1621,13 @@
      return;
    }
  

@@ -1,1 +1,0 @@
-Update checks run at launch because the last one was longer ago than the channel's interval (the Mac was asleep or Ardia was quit)

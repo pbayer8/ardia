@@ -305,7 +305,7 @@ impl OnboardingWindowView {
             .text_color(ink.subtitle)
             .hover(move |s| s.text_color(ink.title))
             .on_click(open)
-            .child("Have a setup code?")
+            .child(crate::i18n::t("Have a setup code?"))
             .into_any_element()
     }
 

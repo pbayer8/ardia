@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
-use crate::primitives::controls::{Segmented, shadow, tooltip};
+use crate::primitives::controls::{Segmented, tooltip};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::theme_bridge::hsla;
 use crate::window::chrome::Chrome;
@@ -36,10 +36,10 @@ pub const SUBTITLE: &str = "Pick the theme color and layout that feel right for 
 pub const LAYOUTS: &str = "Choose how you would like to view your tabs:";
 pub const SIDE: &str = "Sidebar on the";
 
-#[derive(Default)]
 struct PersonalizeUi {
     open: bool,
     selected: usize,
+    focus: gpui::FocusHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +414,12 @@ fn theme_editor(
     let host = std::sync::Arc::clone(&corner.host);
     ThemeEditor {
         id: SharedString::from(format!("personalize-theme:{}", corner.window.as_str())),
+        subject: SharedString::from(
+            corner
+                .profile
+                .as_ref()
+                .map_or_else(String::new, |id| id.as_str().to_owned()),
+        ),
         theme,
         start: Some(original),
         selected,
@@ -508,6 +514,7 @@ fn panel(
     corner: &PersonalizeCorner,
     selected: usize,
     ui: gpui::Entity<PersonalizeUi>,
+    focus: gpui::FocusHandle,
     close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let p = &corner.p;
@@ -524,147 +531,149 @@ fn panel(
             cx.stop_propagation();
             close(window, cx);
         });
-    let sheet = div()
-        .id("personalize-panel")
-        .debug_selector(|| "personalize-panel".into())
-        .absolute()
-        .right(px(INSET))
-        .bottom(px(INSET + BUTTON + PANEL_GAP_ABOVE_BUTTON))
-        .w(px(PANEL_WIDTH))
-        .rounded(px(PANEL_RADIUS))
-        .bg(p.popover_fill)
-        .border(px(0.5))
-        .border_color(p.popover_border)
-        .shadow(vec![shadow(gpui::black().opacity(0.3), 10., 24.)])
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .p(px(PANEL_PAD))
-        .flex()
-        .flex_col()
-        .gap(px(PANEL_PAD))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(crate::primitives::tokens::type_size::title()))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .child(TITLE),
-                )
-                .child(
-                    div()
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .line_height(px(17.))
-                        .text_color(p.text_secondary)
-                        .child(SUBTITLE),
-                ),
-        )
-        .child(div().flex().flex_wrap().gap(px(SWATCH_GAP)).children(
-            ProfileColor::ALL.into_iter().map(|color| {
-                swatch(
-                    color,
-                    corner.chosen == Some(color),
-                    corner.profile.clone(),
-                    &corner.emit,
-                    p,
-                )
-            }),
-        ))
-        .child(theme_editor(corner, selected, ui))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .text_color(p.text_secondary)
-                        .child(LAYOUTS),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .id("personalize-tab-layout")
-                                .a11y(crate::primitives::a11y::Role::RadioGroup, "Tab layout")
-                                .flex()
-                                .gap(px(10.))
-                                .child(layout_card(
-                                    "personalize-layout-sidebar",
-                                    TabLayout::Sidebar,
-                                    corner.side,
-                                    "Sidebar",
-                                    "Tabs down the side",
-                                    side_on,
-                                    corner.window.clone(),
-                                    &corner.emit,
-                                    p,
-                                    ink,
-                                ))
-                                .child(layout_card(
-                                    "personalize-layout-top",
-                                    TabLayout::Top,
-                                    SidebarSide::Left,
-                                    "Classic",
-                                    "Tabs along the top",
-                                    !side_on,
-                                    corner.window.clone(),
-                                    &corner.emit,
-                                    p,
-                                    ink,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .px(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .when(!side_on, |this| this.opacity(OFF_OPACITY))
-                                .child(
-                                    div()
-                                        .text_size(
-                                            px(crate::primitives::tokens::type_size::small()),
-                                        )
-                                        .text_color(p.text_secondary)
-                                        .child(SIDE),
-                                )
-                                .child(
-                                    Segmented::new(
-                                        "personalize-side",
-                                        usize::from(corner.side == SidebarSide::Right),
+    let sheet =
+        crate::primitives::controls::glass_panel("personalize-panel", p.glass, PANEL_RADIUS, p)
+            .debug_selector(|| "personalize-panel".into())
+            .absolute()
+            .right(px(INSET))
+            .bottom(px(INSET + BUTTON + PANEL_GAP_ABOVE_BUTTON))
+            .w(px(PANEL_WIDTH))
+            .occlude()
+            .track_focus(&focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !window.default_prevented() && focus.contains_focused(window, cx) {
+                    window.focus(&focus, cx);
+                }
+                cx.stop_propagation();
+            })
+            .p(px(PANEL_PAD))
+            .flex()
+            .flex_col()
+            .gap(px(PANEL_PAD))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(crate::primitives::tokens::type_size::title()))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(TITLE),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::primitives::tokens::type_size::small()))
+                            .line_height(px(17.))
+                            .text_color(p.text_secondary)
+                            .child(SUBTITLE),
+                    ),
+            )
+            .child(div().flex().flex_wrap().gap(px(SWATCH_GAP)).children(
+                ProfileColor::ALL.into_iter().map(|color| {
+                    swatch(
+                        color,
+                        corner.chosen == Some(color),
+                        corner.profile.clone(),
+                        &corner.emit,
+                        p,
+                    )
+                }),
+            ))
+            .child(theme_editor(corner, selected, ui))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(crate::primitives::tokens::type_size::small()))
+                            .text_color(p.text_secondary)
+                            .child(LAYOUTS),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .id("personalize-tab-layout")
+                                    .a11y(crate::primitives::a11y::Role::RadioGroup, "Tab layout")
+                                    .flex()
+                                    .gap(px(10.))
+                                    .child(layout_card(
+                                        "personalize-layout-sidebar",
+                                        TabLayout::Sidebar,
+                                        corner.side,
+                                        "Sidebar",
+                                        "Tabs down the side",
+                                        side_on,
+                                        corner.window.clone(),
+                                        &corner.emit,
                                         p,
+                                        ink,
+                                    ))
+                                    .child(layout_card(
+                                        "personalize-layout-top",
+                                        TabLayout::Top,
+                                        SidebarSide::Left,
+                                        "Classic",
+                                        "Tabs along the top",
+                                        !side_on,
+                                        corner.window.clone(),
+                                        &corner.emit,
+                                        p,
+                                        ink,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .when(!side_on, |this| this.opacity(OFF_OPACITY))
+                                    .child(
+                                        div()
+                                            .text_size(px(
+                                                crate::primitives::tokens::type_size::small(),
+                                            ))
+                                            .text_color(p.text_secondary)
+                                            .child(SIDE),
                                     )
-                                    .option("Left", None)
-                                    .option("Right", None)
-                                    .on_select(
-                                        move |index, window, cx| {
-                                            if !side_on {
-                                                return;
-                                            }
-                                            let side = if index == 1 { "right" } else { "left" };
-                                            side_emit.send(
-                                                Msg::Store(Action::UpdateSettings {
-                                                    patch: SettingsPatch::new()
-                                                        .set("sidebarSide", side),
-                                                    from_sync: false,
-                                                }),
-                                                window,
-                                                cx,
-                                            );
-                                        },
+                                    .child(
+                                        Segmented::new(
+                                            "personalize-side",
+                                            usize::from(corner.side == SidebarSide::Right),
+                                            p,
+                                        )
+                                        .option("Left", None)
+                                        .option("Right", None)
+                                        .on_select(
+                                            move |index, window, cx| {
+                                                if !side_on {
+                                                    return;
+                                                }
+                                                let side =
+                                                    if index == 1 { "right" } else { "left" };
+                                                side_emit.send(
+                                                    Msg::Store(Action::UpdateSettings {
+                                                        patch: SettingsPatch::new()
+                                                            .set("sidebarSide", side),
+                                                        from_sync: false,
+                                                    }),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
                                     ),
-                                ),
-                        ),
-                ),
-        );
+                            ),
+                    ),
+            );
     div()
         .absolute()
         .inset_0()
@@ -681,10 +690,15 @@ impl RenderOnce for PersonalizeCorner {
                 self.window.as_str()
             ))),
             cx,
-            |_, _| PersonalizeUi::default(),
+            |_, cx| PersonalizeUi {
+                open: false,
+                selected: 0,
+                focus: cx.focus_handle(),
+            },
         );
         let open = state.read(cx).open;
         let selected = state.read(cx).selected;
+        let panel_focus = state.read(cx).focus.clone();
         let editor_ui = state.clone();
         let p = self.p;
         let toggle = state.clone();
@@ -697,12 +711,18 @@ impl RenderOnce for PersonalizeCorner {
             .inset_0()
             .when(open, |this| {
                 this.child(
-                    gpui::deferred(panel(&self, selected, editor_ui, move |_, cx| {
-                        close.update(cx, |open, cx| {
-                            open.open = false;
-                            cx.notify();
-                        })
-                    }))
+                    gpui::deferred(panel(
+                        &self,
+                        selected,
+                        editor_ui,
+                        panel_focus,
+                        move |_, cx| {
+                            close.update(cx, |open, cx| {
+                                open.open = false;
+                                cx.notify();
+                            })
+                        },
+                    ))
                     .with_priority(PANEL_PRIORITY),
                 )
             })

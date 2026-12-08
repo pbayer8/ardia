@@ -14,54 +14,7 @@ fn target_dir() -> PathBuf {
         .to_path_buf()
 }
 
-fn plugin_host_beside_the_app() {
-    static BUILT: std::sync::Once = std::sync::Once::new();
-    BUILT.call_once(|| {
-        let binary = Path::new(env!("CARGO_BIN_EXE_ardia"));
-        let profile_dir = binary
-            .parent()
-            .expect("the binary sits in <target>/<profile>");
-        let profile = profile_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("a profile folder")
-            .to_owned();
-        let own_target = target_dir().join("plugin-broker");
-        let mut build = Command::new("cargo");
-        build
-            .args([
-                "build",
-                "--locked",
-                "-p",
-                "ardia-plugin-host",
-                "--manifest-path",
-            ])
-            .arg(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../packages/plugin-broker/Cargo.toml"),
-            )
-            .env("CARGO_TARGET_DIR", &own_target);
-        if profile == "release" {
-            build.arg("--release");
-        }
-        let built = build.output().expect("cargo runs");
-        assert!(
-            built.status.success(),
-            "the plugin host didn't build: {}",
-            text(&built)
-        );
-        std::fs::copy(
-            own_target.join(&profile).join("ardia-plugin-host"),
-            profile_dir.join("ardia-plugin-host"),
-        )
-        .expect("the plugin host is copied beside the app");
-    });
-}
-
 fn run(args: &[&str], cwd: &Path) -> Output {
-    if args.contains(&"--skip-build") {
-        plugin_host_beside_the_app();
-    }
     Command::new("bash")
         .arg(script())
         .args(args)

@@ -1,0 +1,6 @@
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 100
+too-many-arguments-threshold = 7
+max-struct-bools = 3
+max-fn-params-bools = 2
+type-complexity-threshold = 250

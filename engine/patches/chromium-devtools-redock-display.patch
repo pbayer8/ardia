@@ -33,7 +33,7 @@
  void RenderWidgetHostNSViewBridge::SetBounds(const gfx::Rect& rect) {
 --- a/content/browser/renderer_host/render_widget_host_view_mac.mm
 +++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
-@@ -458,6 +458,14 @@
+@@ -414,6 +414,14 @@
      // changes (e.g, due to MigrateNSViewBridge), see
      // https://crbug.com/1222976#c49.
      ns_view_->DisableDisplay();

@@ -1,7 +1,10 @@
+use std::time::Duration;
+
 use ardia_state::model::TabLayout;
+use ardia_state::omnibox::Suggestion;
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{Action, NewTab, TabId};
-use gpui::TestAppContext;
+use ardia_state::{Action, NewTab, PageUpdate, TabId};
+use gpui::{AppContext as _, TestAppContext};
 
 use super::support::Browser;
 use crate::host::UiHost as _;
@@ -50,12 +53,663 @@ fn blank_tab(browser: &Browser, cx: &mut TestAppContext) -> TabId {
     tab
 }
 
+const EXTENSION_NEW_TAB: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/newtab.html";
+
+fn view_at(raw: usize) -> ardia_engine::NativeViewHandle {
+    ardia_engine::NativeViewHandle(raw as *mut std::ffi::c_void)
+}
+
+fn extension_new_tab(browser: &Browser, cx: &mut TestAppContext) -> TabId {
+    let tab = browser
+        .host
+        .store()
+        .dispatch(Action::NewTab {
+            window: browser.window.clone(),
+            tab: NewTab {
+                url: Some(EXTENSION_NEW_TAB.to_owned()),
+                ..NewTab::default()
+            },
+        })
+        .expect("a new tab")
+        .tab
+        .expect("a tab id");
+    browser.host.open_extension_new_tab_page_in(tab.clone());
+    cx.run_until_parked();
+    tab
+}
+
+fn extension_page(cx: &mut TestAppContext, layout: Layout) -> Browser {
+    let browser = browser(cx, layout, false);
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    extension_new_tab(&browser, cx);
+    browser.redraw(cx);
+    browser
+}
+
 fn boxes(browser: &Browser, cx: &mut TestAppContext) -> (bool, bool) {
     browser.redraw(cx);
     (
         browser.bounds(cx, "ntp-bar").is_some(),
         browser.bounds(cx, "command-panel").is_some(),
     )
+}
+
+#[gpui::test]
+fn an_extensions_new_tab_page_leaves_the_page_free_until_the_bar_is_clicked(
+    cx: &mut TestAppContext,
+) {
+    for layout in [Layout::Vertical, Layout::Horizontal] {
+        let browser = extension_page(cx, layout);
+        let field = "url-field";
+        assert!(
+            browser.bounds(cx, "command-panel").is_none(),
+            "{layout:?}: nothing covers the extension's page"
+        );
+        assert!(
+            browser.bounds(cx, field).is_some(),
+            "{layout:?}: the omnibar is still there"
+        );
+        assert!(
+            browser.bounds(cx, "ntp-bar").is_none(),
+            "{layout:?}: no centred New Tab hero sits over the page"
+        );
+        browser.typed(cx, "h");
+        let (open, hero, placement, typed, searched) =
+            browser.view(cx, |v| {
+                (
+                    v.panel.is_open(),
+                    v.panel.is_hero(),
+                    v.panel.placement.clone(),
+                    v.panel.typed().to_owned(),
+                    v.panel.result.items.iter().any(
+                        |item| matches!(item, Suggestion::Search { query, .. } if query == "h"),
+                    ),
+                )
+            });
+        assert!(open && !hero, "{layout:?}: typing opens the top bar");
+        assert_eq!(
+            placement,
+            ardia_state::windows::CommandBarPlacementState::Field
+        );
+        assert_eq!(typed, "h", "{layout:?}: the first key is kept");
+        assert!(searched, "{layout:?}: the seeded character has suggestions");
+        browser.keys(cx, "escape");
+        browser.click(cx, field);
+        let (open, hero, placement, typed) = browser.view(cx, |v| {
+            (
+                v.panel.is_open(),
+                v.panel.is_hero(),
+                v.panel.placement.clone(),
+                v.panel.typed().to_owned(),
+            )
+        });
+        assert!(open && !hero, "{layout:?}: the top bar, not the hero");
+        assert_eq!(
+            placement,
+            ardia_state::windows::CommandBarPlacementState::Field,
+            "{layout:?}: the bar sits in the omnibar"
+        );
+        assert_eq!(
+            typed, "",
+            "{layout:?}: the chrome-extension address isn't pre-filled"
+        );
+        browser.keys(cx, "escape");
+        assert!(
+            !browser.view(cx, |v| v.panel.is_open()),
+            "{layout:?}: escape closes the bar"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_sidebar_address_hides_an_extensions_new_tab_page(cx: &mut TestAppContext) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("addressBar", "sidebar"),
+            from_sync: false,
+        },
+    );
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    extension_new_tab(&browser, cx);
+    browser.redraw(cx);
+    assert!(
+        browser.bounds(cx, "arc-address").is_some(),
+        "the sidebar omnibar stays"
+    );
+    browser.typed(cx, "h");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "h",
+        "typing still opens the omnibar"
+    );
+    browser.keys(cx, "escape");
+    browser.click(cx, "arc-address");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "",
+        "the sidebar field does not pre-fill the extension address"
+    );
+}
+
+#[gpui::test]
+fn a_typed_extension_address_stays_a_normal_page(cx: &mut TestAppContext) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser.new_tab(
+        cx,
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/other.html",
+    );
+    browser.redraw(cx);
+    browser.typed(cx, "h");
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "typing does not open the omnibar unless this is the extension's own new tab"
+    );
+    browser.click(cx, "url-field");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/other.html",
+        "a typed extension address is pre-filled like any other page"
+    );
+}
+
+#[gpui::test]
+fn a_direct_visit_to_the_override_address_shows_it_and_keeps_typing_on_the_page(
+    cx: &mut TestAppContext,
+) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    browser.new_tab(cx, EXTENSION_NEW_TAB);
+    browser.redraw(cx);
+    browser.typed(cx, "h");
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "typing on a directly visited override address stays on the page"
+    );
+    browser.click(cx, "url-field");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        EXTENSION_NEW_TAB,
+        "a directly visited override address is shown like any other page"
+    );
+}
+
+#[gpui::test]
+fn retyping_the_override_address_hands_the_keyboard_to_the_page(cx: &mut TestAppContext) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    let opened = extension_new_tab(&browser, cx);
+    browser
+        .host
+        .set_native_views(opened.clone(), Some(view_at(0x4100_7500)), None);
+    browser.redraw(cx);
+    browser.typed(cx, EXTENSION_NEW_TAB);
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        EXTENSION_NEW_TAB,
+        "the extension's own new tab page sends typing to the omnibar"
+    );
+    browser.keys(cx, "enter");
+    settle_page_focus(&browser, cx);
+    assert_eq!(
+        browser.active(),
+        opened,
+        "Enter loads the address in the same tab"
+    );
+    assert_eq!(
+        browser
+            .host
+            .extension_new_tab_page(&browser.window, &opened),
+        None,
+        "retyping the override address makes it an ordinary page"
+    );
+    let (panel_open, root_focused, page_focused) = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            (
+                view.panel.is_open(),
+                view.focus.is_focused(window),
+                view.natives
+                    .focus_handle(&opened, cx)
+                    .is_some_and(|handle| handle.is_focused(window)),
+            )
+        })
+        .expect("the window is open");
+    assert!(
+        !panel_open && !root_focused && page_focused,
+        "retyping the override address hands the keyboard to the page (root={root_focused} page={page_focused})"
+    );
+}
+
+fn settle_page_focus(browser: &Browser, cx: &mut TestAppContext) {
+    let frames = (crate::window::browser_window::PAGE_FOCUS_RETRY.as_micros()
+        / Duration::from_micros(16_667).as_micros()) as usize
+        + 3;
+    for _ in 0..frames {
+        cx.executor().advance_clock(Duration::from_micros(16_667));
+        cx.update_window(browser.handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn option_typed_characters_open_the_omnibar_on_an_extensions_new_tab_page(cx: &mut TestAppContext) {
+    for (key, typed) in [("k", "˚"), ("2", "€"), ("l", "@"), ("5", "[")] {
+        let browser = extension_page(cx, Layout::Vertical);
+        cx.dispatch_keystroke(
+            browser.handle.into(),
+            gpui::Keystroke {
+                key: key.into(),
+                key_char: Some(typed.into()),
+                modifiers: gpui::Modifiers {
+                    alt: true,
+                    ..gpui::Modifiers::default()
+                },
+                ..gpui::Keystroke::default()
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            browser.view(cx, |view| view.panel.typed().to_owned()),
+            typed,
+            "⌥{key} types {typed} into the omnibar"
+        );
+    }
+    let browser = extension_page(cx, Layout::Vertical);
+    for modifiers in [
+        gpui::Modifiers {
+            alt: true,
+            control: true,
+            ..gpui::Modifiers::default()
+        },
+        gpui::Modifiers {
+            alt: true,
+            platform: true,
+            ..gpui::Modifiers::default()
+        },
+    ] {
+        cx.dispatch_keystroke(
+            browser.handle.into(),
+            gpui::Keystroke {
+                key: "k".into(),
+                key_char: Some("˚".into()),
+                modifiers,
+                ..gpui::Keystroke::default()
+            },
+        );
+        cx.run_until_parked();
+        assert!(
+            !browser.view(cx, |view| view.panel.is_open()),
+            "a shortcut chord with ⌥ does not type into the omnibar ({modifiers:?})"
+        );
+    }
+}
+
+#[gpui::test]
+fn an_option_character_does_not_open_the_omnibar_over_the_tab_switcher(cx: &mut TestAppContext) {
+    let browser = extension_page(cx, Layout::Vertical);
+    browser.act(
+        cx,
+        Action::SetShortcut {
+            id: ardia_state::ctrl_tab_keys::SWITCHER_FORWARD.to_owned(),
+            shortcut: ardia_state::shortcuts::Shortcut::parse_glyphs("⌥K"),
+        },
+    );
+    browser.keys(cx, "alt-k");
+    assert!(crate::sidebar::tab_switcher::is_open(
+        browser.window.as_str()
+    ));
+    cx.dispatch_keystroke(
+        browser.handle.into(),
+        gpui::Keystroke {
+            key: "j".into(),
+            key_char: Some("∆".into()),
+            modifiers: gpui::Modifiers {
+                alt: true,
+                ..gpui::Modifiers::default()
+            },
+            ..gpui::Keystroke::default()
+        },
+    );
+    cx.run_until_parked();
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "an unbound ⌥ character stays out of the omnibar while the switcher is open"
+    );
+}
+
+#[gpui::test]
+fn clicking_into_an_extensions_new_tab_split_pane_keeps_the_keyboard_there(
+    cx: &mut TestAppContext,
+) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    let home = extension_new_tab(&browser, cx);
+    let article = browser.new_tab(cx, "https://example.com/article");
+    browser.act(
+        cx,
+        Action::SplitTabs {
+            tabs: vec![article.clone(), home.clone()],
+            orientation: ardia_state::model::Orientation::Horizontal,
+        },
+    );
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: article.clone(),
+        },
+    );
+    browser
+        .host
+        .set_native_views(article.clone(), Some(view_at(0x4100_7600)), None);
+    browser
+        .host
+        .set_native_views(home.clone(), Some(view_at(0x4100_7700)), None);
+    browser.redraw(cx);
+    assert_eq!(browser.active(), article);
+    let clicked = browser
+        .handle
+        .update(cx, |view, window, cx| view.natives.focus(&home, window, cx))
+        .expect("the window is open");
+    assert!(clicked, "the click focuses the extension page's view");
+    cx.run_until_parked();
+    browser.redraw(cx);
+    settle_page_focus(&browser, cx);
+    let (page_focused, root_focused, waiting) = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            (
+                view.natives
+                    .focus_handle(&home, cx)
+                    .is_some_and(|handle| handle.is_focused(window)),
+                view.focus.is_focused(window),
+                view.waits_for_page_focus(),
+            )
+        })
+        .expect("the window is open");
+    assert_eq!(browser.active(), home, "the clicked pane becomes active");
+    assert!(
+        page_focused && !root_focused && !waiting,
+        "the clicked field keeps the keyboard (page={page_focused} root={root_focused} waiting={waiting})"
+    );
+
+    for url in ["https://example.com/next", EXTENSION_NEW_TAB] {
+        browser.act(
+            cx,
+            Action::UpdatePage {
+                tab: home.clone(),
+                update: PageUpdate {
+                    url: Some(url.to_owned()),
+                    ..PageUpdate::default()
+                },
+            },
+        );
+        browser.redraw(cx);
+    }
+    let parked = browser
+        .handle
+        .update(cx, |view, window, _cx| view.focus.is_focused(window))
+        .expect("the window is open");
+    assert!(
+        parked,
+        "Back to the extension page after leaving it parks the keyboard again"
+    );
+    browser.typed(cx, "h");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "h",
+        "the first key after Back opens the omnibar"
+    );
+}
+
+#[gpui::test]
+fn closing_an_article_restores_typing_on_an_extensions_new_tab_page(cx: &mut TestAppContext) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    let new_tab = extension_new_tab(&browser, cx);
+    browser
+        .host
+        .set_native_views(new_tab.clone(), Some(view_at(0x4100_7100)), None);
+    let article = browser.new_tab(cx, "https://example.com/article");
+    browser
+        .host
+        .set_native_views(article.clone(), Some(view_at(0x4100_7200)), None);
+    browser.redraw(cx);
+    let article_focused = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.natives.focus(&article, window, cx)
+        })
+        .expect("the window is open");
+    assert!(article_focused, "the article holds the keyboard before ⌘W");
+    browser.keys(cx, "cmd-w");
+    assert_eq!(browser.active(), new_tab);
+    let (root_focused, native_focused, waiting) = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            (
+                view.focus.is_focused(window),
+                view.natives.holds_focus(window, cx),
+                view.waits_for_page_focus(),
+            )
+        })
+        .expect("the window is open");
+    assert!(
+        root_focused && !waiting,
+        "closing the article returns the keyboard to Ardia (native={native_focused})"
+    );
+    browser.typed(cx, "h");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "h",
+        "the first key after closing the article opens the omnibar"
+    );
+}
+
+#[gpui::test]
+fn back_and_forward_between_an_article_and_an_extensions_new_tab_page_keep_the_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    let tab = browser.new_tab(cx, "https://example.com/article");
+    browser.host.open_extension_new_tab_page_in(tab.clone());
+    browser
+        .host
+        .set_native_views(tab.clone(), Some(view_at(0x4100_7300)), None);
+    browser.redraw(cx);
+    let article_focused = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            let focused = view.natives.focus(&tab, window, cx);
+            view.pane_focused(tab.clone(), window, cx);
+            focused
+        })
+        .expect("the window is open");
+    assert!(article_focused, "the article starts with the keyboard");
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: PageUpdate {
+                url: Some(EXTENSION_NEW_TAB.to_owned()),
+                ..PageUpdate::default()
+            },
+        },
+    );
+    browser.redraw(cx);
+    let parked = browser
+        .handle
+        .update(cx, |view, window, _cx| {
+            view.focus.is_focused(window) && !view.waits_for_page_focus()
+        })
+        .expect("the window is open");
+    assert!(parked, "Back parks the keyboard on Ardia");
+    browser.typed(cx, "h");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "h",
+        "the first key after Back opens the omnibar"
+    );
+    browser.keys(cx, "escape");
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: PageUpdate {
+                url: Some("https://example.com/article".to_owned()),
+                ..PageUpdate::default()
+            },
+        },
+    );
+    browser.redraw(cx);
+    let page_focused = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.natives
+                .focus_handle(&tab, cx)
+                .is_some_and(|handle| handle.is_focused(window))
+        })
+        .expect("the window is open");
+    assert!(
+        page_focused,
+        "leaving the extension page returns the keyboard to the article"
+    );
+    browser.typed(cx, "h");
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "typing on the article does not open the omnibar"
+    );
+}
+
+#[gpui::test]
+fn a_pending_page_focus_cannot_steal_the_keyboard_back_from_an_extensions_new_tab_page(
+    cx: &mut TestAppContext,
+) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser
+        .host
+        .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
+    let tab = browser.new_tab(cx, "https://example.com/article");
+    browser.host.open_extension_new_tab_page_in(tab.clone());
+    browser.redraw(cx);
+    assert!(
+        browser.view(cx, |view| view.waits_for_page_focus()),
+        "the article waits for its view before taking the keyboard"
+    );
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: PageUpdate {
+                url: Some(EXTENSION_NEW_TAB.to_owned()),
+                ..PageUpdate::default()
+            },
+        },
+    );
+    browser.redraw(cx);
+    browser
+        .host
+        .set_native_views(tab.clone(), Some(view_at(0x4100_7400)), None);
+    browser.redraw(cx);
+    let retry = (crate::window::browser_window::PAGE_FOCUS_RETRY.as_micros()
+        / Duration::from_micros(16_667).as_micros()) as usize
+        + 3;
+    for _ in 0..retry {
+        cx.executor().advance_clock(Duration::from_micros(16_667));
+        cx.update_window(browser.handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+    }
+    let (parked, waiting, page_focused) = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            (
+                view.focus.is_focused(window),
+                view.waits_for_page_focus(),
+                view.natives
+                    .focus_handle(&tab, cx)
+                    .is_some_and(|handle| handle.is_focused(window)),
+            )
+        })
+        .expect("the window is open");
+    assert!(
+        parked && !waiting && !page_focused,
+        "the extension page keeps the keyboard after its view arrives (waiting={waiting} page={page_focused})"
+    );
+}
+
+#[gpui::test]
+fn function_keys_and_an_open_peek_do_not_type_into_the_omnibar(cx: &mut TestAppContext) {
+    let browser = extension_page(cx, Layout::Vertical);
+    cx.dispatch_keystroke(
+        browser.handle.into(),
+        gpui::Keystroke {
+            key: "f5".into(),
+            key_char: Some("h".into()),
+            modifiers: gpui::Modifiers {
+                function: true,
+                ..gpui::Modifiers::default()
+            },
+            ..gpui::Keystroke::default()
+        },
+    );
+    cx.run_until_parked();
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "a function key does not open the omnibar"
+    );
+    browser.act(
+        cx,
+        Action::OpenPeek {
+            window: browser.window.clone(),
+            url: "https://peek.example".into(),
+            source: Some(browser.active()),
+        },
+    );
+    browser.redraw(cx);
+    browser
+        .handle
+        .update(cx, |view, window, cx| window.focus(&view.focus, cx))
+        .expect("the window is open");
+    browser.typed(cx, "h");
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "an open peek keeps the first key"
+    );
+    browser.act(
+        cx,
+        Action::ClosePeek {
+            window: browser.window.clone(),
+        },
+    );
+    browser.redraw(cx);
+    browser.typed(cx, "h");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "h",
+        "closing the peek restores typing on the extension page"
+    );
 }
 
 #[gpui::test]

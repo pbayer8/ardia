@@ -1,1 +1,0 @@
-Linux only: counted in state/app/linuxCommandInstall.ts, gated by installsCommandItself = ardiaCommand && !plugins; on Mac the command ships as the Command Line plugin, so these were never counted.

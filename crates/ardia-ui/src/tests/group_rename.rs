@@ -1,0 +1,167 @@
+use ardia_state::{Action, GroupId, TabId};
+use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px};
+
+use super::support::{Browser, tab_row};
+use crate::host::NativeMenuItem;
+use crate::mock::HostCall;
+use crate::msg::RenameTarget;
+
+fn group(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    tabs: &[&TabId],
+    name: &str,
+    pinned: bool,
+) -> GroupId {
+    browser.act(
+        cx,
+        Action::GroupTabs {
+            tabs: tabs.iter().map(|t| (*t).clone()).collect(),
+            name: name.into(),
+            pinned,
+        },
+    );
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    browser
+        .state()
+        .groups
+        .values()
+        .find(|g| g.name == name)
+        .map(|g| g.id.clone())
+        .expect("the group")
+}
+
+fn header_over(browser: &Browser, cx: &mut TestAppContext, first: &TabId) -> Bounds<Pixels> {
+    let row = tab_row(browser, cx, first);
+    let height = px(ardia_theme::layout::sidebar::row_height());
+    Bounds::new(
+        point(row.origin.x, row.origin.y - height),
+        gpui::size(row.size.width, height),
+    )
+}
+
+fn right_click_rename(browser: &Browser, cx: &mut TestAppContext, header: Bounds<Pixels>) {
+    browser.host.set_menu_pick(Some(Some("rename".into())));
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(header.center(), MouseButton::Right, Modifiers::none());
+    visual.simulate_mouse_up(header.center(), MouseButton::Right, Modifiers::none());
+    visual.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        shown_menu(browser)
+            .iter()
+            .any(|item| item.id == "rename" && item.title == "Rename…"),
+        "Rename is on the group menu itself"
+    );
+}
+
+fn shown_menu(browser: &Browser) -> Vec<NativeMenuItem> {
+    browser
+        .host
+        .calls()
+        .into_iter()
+        .find_map(|call| match call {
+            HostCall::ShowMenu(items) => Some(items),
+            _ => None,
+        })
+        .expect("a native group menu")
+}
+
+fn renaming(browser: &Browser, cx: &mut TestAppContext) -> Option<RenameTarget> {
+    browser.view(cx, |view| view.ui.rename.clone())
+}
+
+fn name(browser: &Browser, group: &GroupId) -> String {
+    browser
+        .state()
+        .group(group.as_str())
+        .map(|g| g.name.clone())
+        .expect("the group")
+}
+
+fn rename_in_place(browser: &Browser, cx: &mut TestAppContext, group: &GroupId, to: &str) {
+    assert_eq!(
+        renaming(browser, cx),
+        Some(RenameTarget::Group(group.clone())),
+        "Rename opens the field on the group's row"
+    );
+    assert!(
+        browser.bounds(cx, "rename-input").is_some(),
+        "the field is drawn in the sidebar"
+    );
+    browser.typed(cx, to);
+    browser.keys(cx, "enter");
+    assert_eq!(renaming(browser, cx), None);
+    assert_eq!(name(browser, group), to);
+}
+
+#[gpui::test]
+fn the_group_menu_renames_the_group_in_place(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let a = browser.new_tab(cx, "https://a.example/");
+    let trip = group(&browser, cx, &[&a], "Trip", false);
+    let header = header_over(&browser, cx, &a);
+    right_click_rename(&browser, cx, header);
+    let menu = shown_menu(&browser);
+    let customize = menu
+        .iter()
+        .find(|item| item.title == "Customize")
+        .expect("Customize stays");
+    assert!(
+        customize
+            .children
+            .iter()
+            .all(|item| item.title != "Rename…"),
+        "Rename moved out of Customize"
+    );
+    assert!(customize.children.iter().any(|item| item.title == "Color"));
+    rename_in_place(&browser, cx, &trip, "Holiday");
+}
+
+#[gpui::test]
+fn a_pinned_group_renames_in_place_from_its_menu(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let a = browser.new_tab(cx, "https://a.example/");
+    let docs = group(&browser, cx, &[&a], "Docs", true);
+    assert!(browser.state().group(docs.as_str()).unwrap().pinned);
+    let header = header_over(&browser, cx, &a);
+    right_click_rename(&browser, cx, header);
+    rename_in_place(&browser, cx, &docs, "Reading");
+}
+
+#[gpui::test]
+fn a_nested_group_renames_in_place_and_leaves_its_parent(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let t: Vec<TabId> = (0..3)
+        .map(|i| browser.new_tab(cx, &format!("https://n{i}.test/")))
+        .collect();
+    browser.settle_rows(cx);
+    let work = group(&browser, cx, &[&t[0], &t[1], &t[2]], "Work", false);
+    let inner = group(&browser, cx, &[&t[0], &t[1]], "Inner", false);
+    assert_eq!(
+        browser.state().group(inner.as_str()).unwrap().parent_id,
+        Some(work.clone())
+    );
+    let header = header_over(&browser, cx, &t[0]);
+    right_click_rename(&browser, cx, header);
+    rename_in_place(&browser, cx, &inner, "Drafts");
+    assert_eq!(name(&browser, &work), "Work");
+}
+
+#[gpui::test]
+fn escape_keeps_the_group_name(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let a = browser.new_tab(cx, "https://a.example/");
+    let trip = group(&browser, cx, &[&a], "Trip", false);
+    let header = header_over(&browser, cx, &a);
+    right_click_rename(&browser, cx, header);
+    assert_eq!(
+        renaming(&browser, cx),
+        Some(RenameTarget::Group(trip.clone()))
+    );
+    browser.typed(cx, "Holiday");
+    browser.keys(cx, "escape");
+    assert_eq!(renaming(&browser, cx), None);
+    assert_eq!(name(&browser, &trip), "Trip");
+}

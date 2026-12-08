@@ -307,6 +307,20 @@ fn link_url(value: Option<&Value>) -> Result<String, ControlError> {
     }
 }
 
+fn folder_title(value: Option<&Value>) -> Result<String, ControlError> {
+    let title = value.and_then(Value::as_str).unwrap_or_default().trim();
+    if title.is_empty() {
+        return Err(bad("A folder needs a name."));
+    }
+    Ok(title.to_owned())
+}
+
+fn link_title(value: Option<&Value>, url: &str) -> String {
+    value
+        .and_then(Value::as_str)
+        .map_or_else(|| url.to_owned(), |title| title.trim().to_owned())
+}
+
 fn ids_in(s: &BrowserState) -> HashSet<BookmarkId> {
     s.bookmarks
         .values()
@@ -345,10 +359,7 @@ fn add(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let s = now(c);
     let (profile, parent) = place_of(&s, p)?;
     let url = link_url(p.get("url"))?;
-    let title = p
-        .get("title")
-        .and_then(Value::as_str)
-        .map_or_else(|| url.clone(), str::to_owned);
+    let title = link_title(p.get("title"), &url);
     let before = ids_in(&s);
     act(
         c,
@@ -366,17 +377,14 @@ fn add(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
 fn add_folder(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let s = now(c);
     let (profile, parent) = place_of(&s, p)?;
+    let title = folder_title(p.get("title"))?;
     let before = ids_in(&s);
     act(
         c,
         Action::AddBookmarkFolder {
             profile,
             parent,
-            title: p
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            title,
             index: index_param(p),
         },
     )?;
@@ -396,12 +404,19 @@ fn update(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> 
         Some(u) => Some(link_url(Some(u))?),
         None => None,
     };
+    let title = match p.get("title") {
+        Some(title) if matches!(node, BookmarkNode::Folder { .. }) => {
+            Some(folder_title(Some(title))?)
+        }
+        Some(title) => title.as_str().map(|title| title.trim().to_owned()),
+        None => None,
+    };
     act(
         c,
         Action::UpdateBookmark {
             profile: found.owner,
             id: node.id().clone(),
-            title: p.get("title").and_then(Value::as_str).map(str::to_owned),
+            title,
             url,
         },
     )?;
@@ -588,3 +603,25 @@ pub const METHODS: &[SocketMethod] = &[
         wait: None,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_need_a_name_and_links_may_go_untitled() {
+        for blank in [None, Some(json!("")), Some(json!("  \t ")), Some(json!(7))] {
+            let refused = folder_title(blank.as_ref()).unwrap_err();
+            assert_eq!(
+                (refused.code, refused.message.as_str()),
+                ("bad_request", "A folder needs a name.")
+            );
+        }
+        assert_eq!(folder_title(Some(&json!("  Work "))).unwrap(), "Work");
+        let url = "https://solo.example/";
+        assert_eq!(link_title(Some(&json!("")), url), "");
+        assert_eq!(link_title(Some(&json!("   ")), url), "");
+        assert_eq!(link_title(Some(&json!(" Solo ")), url), "Solo");
+        assert_eq!(link_title(None, url), url);
+    }
+}

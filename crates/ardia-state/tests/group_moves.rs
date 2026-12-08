@@ -89,3 +89,32 @@ fn a_group_dropped_into_another_nests_and_pins_with_it() {
     );
     check_invariants(&w.state);
 }
+
+#[test]
+fn a_nested_group_can_leave_its_only_child_parent() {
+    let mut w = World::new();
+    let win = w.open();
+    let inner_tab = w.open_tab(&win, "inner.com");
+    w.act(Action::GroupTabs {
+        tabs: vec![inner_tab.clone()],
+        name: "Outer".into(),
+        pinned: false,
+    });
+    w.act(Action::GroupTabs {
+        tabs: vec![inner_tab.clone()],
+        name: "Inner".into(),
+        pinned: false,
+    });
+    let outer = group_of(&w, "Outer");
+    let inner = group_of(&w, "Inner");
+    w.act(Action::MoveGroup {
+        group: inner.clone(),
+        before: None,
+        pinned: false,
+        parent: None,
+    });
+    assert!(!w.state.groups.contains_key(&outer));
+    assert_eq!(w.state.groups[&inner].parent_id, None);
+    assert_eq!(w.state.groups[&inner].tab_ids, vec![inner_tab]);
+    check_invariants(&w.state);
+}

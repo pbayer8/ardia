@@ -339,6 +339,7 @@ export function ChromeSurface({
   onShownEnd,
   underlay = false,
   sampleHold = null,
+  surface: surfaceOverride,
   testID,
   style,
   children,
@@ -360,13 +361,15 @@ export function ChromeSurface({
   onShownEnd?: (event: { nativeEvent: { shown: boolean } }) => void;
   underlay?: boolean;
   sampleHold?: string | null;
+  surface?: ChromeStyle;
   testID?: string;
   style?: StyleProp<ViewStyle>;
   children?: ReactNode;
 }) {
   const look = useProfileLook();
   const theme = useTheme();
-  const surface = useChromeStyle();
+  const chosenSurface = useChromeStyle();
+  const surface = surfaceOverride ?? chosenSurface;
   const clarity = useGlassClarity();
   const privateContext = useIncognitoLook();
   const browsingPrivately = useGlassPrivately();

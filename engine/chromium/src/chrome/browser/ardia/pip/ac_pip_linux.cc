@@ -2,7 +2,6 @@
 
 #include <unistd.h>
 
-#include <vector>
 
 #include "ardia/core/ac_launch_switches.h"
 #include "base/check.h"
@@ -262,12 +261,6 @@ void ResetArdiaPictureInPictureFade(gfx::NativeWindow window) {
   window->layer()->GetAnimator()->StopAnimatingProperty(
       ui::LayerAnimationElement::OPACITY);
   window->layer()->SetOpacity(1.0f);
-}
-
-bool PresentArdiaPictureInPictureControls(
-    gfx::NativeWindow window,
-    const std::vector<ArdiaPipNativeControl>& controls) {
-  return false;
 }
 
 void PrepareArdiaPictureInPicture(views::Widget* widget,

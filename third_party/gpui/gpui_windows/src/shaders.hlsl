@@ -97,6 +97,7 @@ struct TransformationMatrix {
 };
 
 static const float M_PI_F = 3.141592653f;
+static const float SHADOW_KNOCKOUT_UNITS_PER_PIXEL = 64.0f;
 static const float3 GRAYSCALE_FACTORS = float3(0.2126f, 0.7152f, 0.0722f);
 
 static const uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
@@ -398,7 +399,7 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
             break;
         }
         case 2: {
-            float pattern_height_encoded = background.gradient_angle_or_pattern_height;
+            float pattern_height_encoded = abs(background.gradient_angle_or_pattern_height);
             float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
             float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
             float pattern_height = pattern_width + pattern_interval;
@@ -408,7 +409,11 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
             float2 stripe_direction = float2(cos(stripe_angle), sin(stripe_angle));
             float pattern_period = pattern_height * sin(stripe_angle);
             float threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
-            float pattern = fmod(dot(position - bounds.origin, stripe_direction), pattern_period);
+            float2 relative = position - bounds.origin;
+            if (background.gradient_angle_or_pattern_height < 0.0) {
+                relative.y = bounds.size.y - relative.y;
+            }
+            float pattern = fmod(dot(relative, stripe_direction), pattern_period);
             float distance = min(pattern, pattern_period - pattern) - threshold;
             color.a *= saturate(0.5 - distance);
             break;
@@ -886,7 +891,7 @@ struct Shadow {
     Bounds shape_bounds;
     Corners shape_corner_radii;
     uint inset;
-    uint pad; // align to 8 bytes
+    uint knockout;
 };
 
 struct PreparedBlurredRoundedRect {
@@ -981,6 +986,10 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
     return output;
 }
 
+float shadow_knockout_offset(uint bits) {
+    return float(int(bits & 0xffffu) - 32768) / SHADOW_KNOCKOUT_UNITS_PER_PIXEL;
+}
+
 float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
     Shadow shadow = shadows[input.shadow_id];
 
@@ -999,6 +1008,12 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha = 1.0 - alpha;
         float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
+    } else if (shadow.knockout != 0u) {
+        Bounds knocked_out = shadow.shape_bounds;
+        knocked_out.origin.x -= shadow_knockout_offset(shadow.knockout);
+        knocked_out.origin.y -= shadow_knockout_offset(shadow.knockout >> 16);
+        float knocked_out_distance = quad_sdf(input.position.xy, knocked_out, shadow.shape_corner_radii);
+        alpha *= saturate(0.5 + knocked_out_distance);
     }
 
     return input.color * float4(1., 1., 1., alpha);

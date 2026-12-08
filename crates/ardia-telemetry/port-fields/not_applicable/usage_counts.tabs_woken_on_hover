@@ -1,1 +1,0 @@
-Counts the old app's hover wake of a sleeping tab. GPUI never wakes a tab on hover (#6276).

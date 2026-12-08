@@ -143,6 +143,10 @@ SELECT properties['version'] AS v, countIf(properties['first'] = 'true') AS firs
 FROM telemetry.events WHERE event = 'update_check' AND match(v, '^[0-9]+\\.[0-9]+\\.[0-9]+$')
 GROUP BY v ORDER BY v;
 
+-- dnf and zypper checks of the .rpm repository per day and client (nginx, like update_check; no version is sent)
+SELECT toDate(timestamp) AS day, properties['client'] AS client, count() AS checks
+FROM telemetry.events WHERE event = 'rpm_repo_check' GROUP BY day, client ORDER BY day DESC, client;
+
 -- Opted-in app users by version, last 7 days
 SELECT properties['$app_version'] AS version, uniqExact(distinct_id)
 FROM telemetry.events WHERE APP AND timestamp > now() - INTERVAL 7 DAY GROUP BY version ORDER BY 2 DESC;
@@ -153,12 +157,15 @@ FROM telemetry.events WHERE APP AND timestamp > now() - INTERVAL 7 DAY GROUP BY 
 ```sql
 -- New exceptions, site and app (last 24 h), grouped by type and message
 SELECT if(APP, 'app', 'site') AS where, properties['$exception_types'] AS type,
-       substring(properties['$exception_values'], 1, 120) AS message, properties['$app_version'] AS app_version,
+       substring(properties['$exception_values'], 1, 120) AS message,
+       if(properties['crashed_version'] != '', properties['crashed_version'], properties['$app_version']) AS app_version,
        count(), uniqExact(distinct_id), max(timestamp)
 FROM telemetry.events WHERE event = '$exception' AND (SITE OR APP) AND timestamp > now() - INTERVAL 24 HOUR
 GROUP BY where, type, message, app_version ORDER BY 5 DESC LIMIT 30;
 -- The stack is in properties['$exception_list'] (JSON). Plain warnings/errors (not events): telemetry.logs.
 ```
+
+A native crash is sent by the next launch, so `$app_version` names the build that reported it. `crashed_version` and `crashed_build` name the build that crashed, but only browser-process reports (`source = 'native_crash'`) carry them, and only when the crash report's version could be read. Helper reports (`source = 'helper_crash'`) never do, so the recipe falls back to `$app_version` for them, and after an update a helper crash is grouped under the reporting build.
 
 ## Replays
 

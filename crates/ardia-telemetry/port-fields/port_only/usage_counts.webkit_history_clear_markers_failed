@@ -1,1 +1,0 @@
-Times clearing a profile's WebKit tab history couldn't write its clear marker, so that folder's tab history isn't saved again for the session

@@ -1,10 +1,7 @@
-use std::time::Duration;
-
 use ardia_state::unread::Unread;
 use ardia_theme::motion::Spring;
 use gpui::{
-    Animation, AnimationExt, AnyElement, FontWeight, Hsla, IntoElement, ParentElement,
-    SharedString, Styled, div, rgba,
+    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, rgba,
 };
 
 use crate::scale::px;
@@ -65,26 +62,14 @@ pub fn ink_is_dark(ink: Option<Hsla>, dark: bool) -> bool {
     ink.map_or(dark, |ink| ink.l > 0.5)
 }
 
-fn animation_key(place: &str, unread: &Unread) -> SharedString {
+pub fn row_unread_width(unread: &Unread) -> f32 {
     match unread {
-        Unread::Dot => SharedString::from(format!("unread-{place}-dot")),
-        Unread::Count(label) => SharedString::from(format!("unread-{place}-{label}")),
+        Unread::Dot => UNREAD_DOT,
+        Unread::Count(label) => {
+            let glyphs = label.chars().count().max(1) as f32;
+            (glyphs * 7.2 + ROW_PILL.pad_x * 2.0).max(ROW_PILL.height)
+        }
     }
-}
-
-fn shown(element: gpui::Div, key: SharedString) -> AnyElement {
-    let settle = SHOW_SPRING.settling_time(0.01);
-    element
-        .with_animation(
-            key,
-            Animation::new(Duration::from_secs_f64(settle)),
-            move |this, progress| {
-                let value = SHOW_SPRING.value(f64::from(progress) * settle, 0.0) as f32;
-                this.opacity(value.clamp(0.0, 1.0))
-                    .scale(HIDDEN_SCALE + (1.0 - HIDDEN_SCALE) * value)
-            },
-        )
-        .into_any_element()
 }
 
 fn pill(label: &str, size: PillSize, fill: Hsla, ink: Hsla) -> gpui::Div {
@@ -120,13 +105,10 @@ pub fn unread_count(unread: &Unread, row_ink: Option<Hsla>, dark: bool) -> AnyEl
         Unread::Dot => dot(ink.row_dot),
         Unread::Count(label) => pill(label, ROW_PILL, ink.row_fill, ink.row_ink),
     };
-    shown(
-        div().flex_none().ml(px(UNREAD_INLINE_GAP)).child(badge),
-        animation_key("row", unread),
-    )
+    div().flex_none().child(badge).into_any_element()
 }
 
-pub fn tile_unread(unread: &Unread, dark: bool) -> AnyElement {
+pub fn tile_unread(unread: &Unread, dark: bool) -> gpui::Div {
     let ink = unread_ink(dark);
     let (inset, badge) = match unread {
         Unread::Dot => (TILE_DOT_INSET, dot(ink.row_dot)),
@@ -135,14 +117,11 @@ pub fn tile_unread(unread: &Unread, dark: bool) -> AnyElement {
             pill(label, TILE_PILL, ink.tile_fill, ink.row_ink),
         ),
     };
-    shown(
-        div()
-            .absolute()
-            .top(px(inset))
-            .right(px(inset))
-            .child(badge),
-        animation_key("tile", unread),
-    )
+    div()
+        .absolute()
+        .top(px(inset))
+        .right(px(inset))
+        .child(badge)
 }
 
 #[cfg(test)]

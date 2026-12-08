@@ -70,10 +70,24 @@ object PageLoginScript {
   const page = document;
   const valueOf = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
   const visible = (el) => !!el && el.isConnected && !el.disabled && !el.readOnly && el.getClientRects().length > 0;
-  const isCurrentPassword = (el) => !!el && el.tagName === "INPUT" && el.type === "password" && (el.getAttribute("autocomplete") || "").toLowerCase() !== "new-password";
+  const autocompleteTokens = (el) => (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+  const oneTimeCode = (el) => autocompleteTokens(el).includes("one-time-code");
+  const isCurrentPassword = (el) => !!el && el.tagName === "INPUT" && el.type === "password" && !autocompleteTokens(el).includes("new-password") && !oneTimeCode(el);
   const passwordIn = (root) => Array.from((root || document).querySelectorAll("input[type=password]")).find((el) => visible(el) && isCurrentPassword(el)) || null;
   const TEXT_LIKE = ["text", "email", "tel"];
   const isTextLike = (el) => !!el && el.tagName === "INPUT" && TEXT_LIKE.includes(el.type);
+  const IDENTIFIER_HINT = /^(?:user(?:name)?|login|email|identifier|account)$/i;
+  const isLoginIdentifier = (el) => {
+    if (!visible(el) || !isTextLike(el) || oneTimeCode(el)) return false;
+    const tokens = autocompleteTokens(el);
+    if (tokens.includes("new-password")) return false;
+    if (el.type === "email") return true;
+    if (tokens.some((token) => token === "username" || token === "email" || token === "webauthn")) return true;
+    const name = el.getAttribute("name") || "";
+    const id = el.getAttribute("id") || "";
+    return IDENTIFIER_HINT.test(name) || IDENTIFIER_HINT.test(id);
+  };
+  const sameFormInputs = (el) => Array.from((el.form || document).querySelectorAll("input")).filter((input) => input.form === el.form);
   const usernameFor = (password) => {
     const scope = password.form || document;
     const fields = Array.from(scope.querySelectorAll("input")).filter((el) => visible(el) && isTextLike(el));
@@ -81,10 +95,13 @@ object PageLoginScript {
   };
   const loginField = (el) => {
     if (!el || el.tagName !== "INPUT" || !visible(el)) return null;
-    if (el.type === "password") return isCurrentPassword(el) ? { password: el, username: usernameFor(el), form: el.form, focused: el } : null;
+    if (el.type === "password") return isCurrentPassword(el) ? { password: el, username: usernameFor(el), form: el.form, focused: el, usernameOnly: false } : null;
     const password = passwordIn(el.form || document);
-    if (!password) return null;
-    return usernameFor(password) === el ? { password, username: el, form: password.form, focused: el } : null;
+    if (password) return usernameFor(password) === el ? { password, username: el, form: password.form, focused: el, usernameOnly: false } : null;
+    const same = sameFormInputs(el);
+    if (same.some((input) => input.type === "password" && visible(input))) return null;
+    const usernames = same.filter((input) => visible(input) && isTextLike(input) && !oneTimeCode(input) && !autocompleteTokens(input).includes("new-password"));
+    return usernames.length === 1 && usernames[0] === el && isLoginIdentifier(el) ? { password: null, username: el, form: el.form, focused: el, usernameOnly: true } : null;
   };
   const bound = new Map();
   const MOST_BOUND = 32;
@@ -92,18 +109,18 @@ object PageLoginScript {
   const bind = (found) => {
     const id = mint();
     if (bound.size >= MOST_BOUND) bound.delete(bound.keys().next().value);
-    bound.set(id, { password: weak(found.password), username: weak(found.username), form: weak(found.form), focused: weak(found.focused), hasUsername: !!found.username, hasForm: !!found.form });
+    bound.set(id, { password: weak(found.password), username: weak(found.username), form: weak(found.form), focused: weak(found.focused), hasPassword: !!found.password, hasUsername: !!found.username, hasForm: !!found.form, usernameOnly: !!found.usernameOnly });
     return id;
   };
   const resolve = (id) => {
     const record = bound.get(id);
     if (!record) return null;
-    const password = record.password.deref();
+    const password = record.password ? record.password.deref() : null;
     const username = record.username ? record.username.deref() : null;
     const form = record.form ? record.form.deref() : null;
     const focused = record.focused.deref();
-    if (!password || !focused || (record.hasUsername && !username) || (record.hasForm && !form)) return null;
-    return { password, username, form, focused };
+    if (!focused || (record.hasPassword && !password) || (record.hasUsername && !username) || (record.hasForm && !form)) return null;
+    return { password, username, form, focused, usernameOnly: record.usernameOnly };
   };
   let active = null;
   let filling = false;
@@ -118,7 +135,8 @@ object PageLoginScript {
     if (!found) return hide();
     const id = bind(found);
     active = id;
-    send("loginField:" + JSON.stringify({ t: token, f: id, p: e.target === found.password }));
+    const report = found.usernameOnly ? { t: token, f: id, p: false, u: true } : { t: token, f: id, p: e.target === found.password };
+    send("loginField:" + JSON.stringify(report));
   }, true);
   addEventListener("focusout", (e) => {
     if (!e.isTrusted || filling || !active) return;
@@ -127,7 +145,7 @@ object PageLoginScript {
     setTimeout(() => {
       const now = document.activeElement;
       const current = active && resolve(active);
-      if (active && (!current || (now !== current.password && now !== current.username))) hide();
+      if (active && (!current || !((current.password && now === current.password) || (current.username && now === current.username)))) hide();
     }, 0);
   }, true);
   addEventListener("pagehide", hide, true);
@@ -136,7 +154,6 @@ object PageLoginScript {
   const elementsOf = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get;
   const inputsOf = (form) => Array.from(elementsOf.call(form)).filter((el) => el instanceof HTMLInputElement);
   const scopeOf = (field) => (field.form ? inputsOf(field.form) : Array.from(document.querySelectorAll("input")).filter((el) => !el.form));
-  const oneTimeCode = (el) => (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).includes("one-time-code");
   const lonePassword = (inputs) => {
     const all = inputs.filter((el) => el.type === "password" && usable(el));
     return all.length === 1 && !oneTimeCode(all[0]) ? all[0] : null;
@@ -220,13 +237,18 @@ object PageLoginScript {
     if (!control || control.type !== "submit" || !control.form) return;
     submitted(lonePassword(inputsOf(control.form)));
   }, true);
-  const stillTheBoundField = (found) => {
-    if (!found || document !== page) return false;
+  const stillTheBoundField = (found, expectUsernameOnly) => {
+    if (!found || document !== page || !!found.usernameOnly !== expectUsernameOnly) return false;
     const { password, username, form, focused } = found;
-    if (!password.isConnected || password.ownerDocument !== page || !isCurrentPassword(password) || !visible(password) || password.form !== form) return false;
-    if (username && (!username.isConnected || username.ownerDocument !== page || username.form !== form || !isTextLike(username) || !visible(username))) return false;
     const now = document.activeElement;
-    return now === focused || now === password || now === username;
+    if (expectUsernameOnly) {
+      if (password || !username || !username.isConnected || username.ownerDocument !== page || username.form !== form || !isLoginIdentifier(username)) return false;
+      if (sameFormInputs(username).some((input) => input.type === "password" && visible(input))) return false;
+      return !!now && (now === focused || now === username);
+    }
+    if (!password || !password.isConnected || password.ownerDocument !== page || !isCurrentPassword(password) || !visible(password) || password.form !== form) return false;
+    if (username && (!username.isConnected || username.ownerDocument !== page || username.form !== form || !isTextLike(username) || !visible(username))) return false;
+    return !!now && (now === focused || now === password || now === username);
   };
   const announce = (el) => {
     el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -243,32 +265,44 @@ object PageLoginScript {
       lastSubmit = null;
       return;
     }
-    if (typeof data !== "string" || data.slice(0, 10) !== "loginFill:") return;
+    const isUsernameFill = typeof data === "string" && data.slice(0, 18) === "loginFillUsername:";
+    const isPasswordFill = typeof data === "string" && data.slice(0, 10) === "loginFill:";
+    if (!isPasswordFill && !isUsernameFill) return;
     let fill = null;
     try {
-      fill = JSON.parse(data.slice(10));
+      fill = JSON.parse(data.slice(isUsernameFill ? 18 : 10));
     } catch (error) {
       return;
     }
-    if (!fill || fill.t !== token || typeof fill.f !== "string" || typeof fill.p !== "string" || !fill.p || typeof fill.u !== "string") return;
+    if (isUsernameFill) {
+      if (!fill || fill.t !== token || typeof fill.f !== "string" || typeof fill.u !== "string" || !fill.u) return;
+    } else {
+      if (!fill || fill.t !== token || typeof fill.f !== "string" || typeof fill.p !== "string" || !fill.p || typeof fill.u !== "string") return;
+    }
     const id = fill.f;
     let wrote = false;
     filling = true;
     try {
       const found = resolve(id);
       bound.delete(id);
-      if (stillTheBoundField(found)) {
-        const writeUsername = !!(found.username && fill.u);
-        if (writeUsername) valueOf.set.call(found.username, fill.u);
-        valueOf.set.call(found.password, fill.p);
-        fill.p = "";
-        if (writeUsername) announce(found.username);
-        announce(found.password);
-        wrote = true;
+      if (stillTheBoundField(found, isUsernameFill)) {
+        if (isUsernameFill) {
+          valueOf.set.call(found.username, fill.u);
+          announce(found.username);
+          wrote = true;
+        } else {
+          const writeUsername = !!(found.username && fill.u);
+          if (writeUsername) valueOf.set.call(found.username, fill.u);
+          valueOf.set.call(found.password, fill.p);
+          fill.p = "";
+          if (writeUsername) announce(found.username);
+          announce(found.password);
+          wrote = true;
+        }
       }
     } catch (error) {
     } finally {
-      fill.p = "";
+      if (typeof fill.p === "string") fill.p = "";
       filling = false;
       send((wrote ? "loginFilled:" : "loginFillRefused:") + JSON.stringify({ t: token, f: id }));
     }

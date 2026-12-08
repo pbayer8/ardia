@@ -1,1 +1,0 @@
-Reports React Native windows left blank by its own view tree (stand-in views lent or leaving, the launch veil, frame holds, hidden React views; packages/ardiacore/ios/ArdiaPaintProbe.mm). GPUI draws every window from one Metal layer per frame and has none of those views.

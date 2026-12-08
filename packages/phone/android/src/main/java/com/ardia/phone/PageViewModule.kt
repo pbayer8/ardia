@@ -7,6 +7,7 @@ import android.net.Uri
 import com.ardia.browser.NightShadeMode
 import com.ardia.browser.PageRequest
 import com.ardia.browser.PageZoom
+import com.ardia.browser.SiteStorage
 import com.ardia.browser.ReadableContentException
 import com.ardia.browser.WebsiteDataKind
 import expo.modules.interfaces.permissions.PermissionsStatus
@@ -287,6 +288,8 @@ class PageViewModule : Module() {
 
         Function("pictureInPictureSupported") { -> PictureInPicture.supported(context) }
 
+        Function("confirmsWebsiteDataDeletion") { -> SiteStorage.confirmsDeletion }
+
         AsyncFunction("setMediaSettings") { settings: Map<String, Any?> -> PhonePages.setMediaSettings(context, settings).also { PictureInPicture.settingsChanged() } }.runOnQueue(Queues.MAIN)
 
         AsyncFunction("saveState") { pageId: String -> PhonePages.saveState(pageId) }.runOnQueue(Queues.MAIN)
@@ -459,6 +462,8 @@ class PageViewModule : Module() {
             Prop("obscuredInsets") { view: PageView, insets: List<Double>? ->
                 view.obscuredInsets = insets?.takeIf { it.size == 2 }?.let { it[0].coerceAtLeast(0.0) to it[1].coerceAtLeast(0.0) } ?: (0.0 to 0.0)
             }
+
+            Prop("fittedBottomInset") { view: PageView, inset: Double? -> view.fittedBottomInset = (inset ?: 0.0).coerceAtLeast(0.0) }
 
             Prop("obscuredColors") { view: PageView, colours: List<Double?>? ->
                 val pair = colours?.takeIf { it.size == 2 }

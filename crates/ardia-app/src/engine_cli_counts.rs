@@ -40,6 +40,8 @@ const TOKEN_COMMANDS: Fields = &[
 
 const PAGE_SIGNALS: Fields = &[
     ("consoleReads", "cli_page_signal_console_reads"),
+    ("networkReads", "cli_page_signal_network_reads"),
+    ("pageDeltaReads", "cli_page_signal_page_delta_reads"),
     ("focusedOrigins", "cli_page_signal_focused_origins"),
     ("originMismatches", "cli_page_signal_origin_mismatches"),
     ("hitTests", "cli_page_signal_hit_tests"),
@@ -47,6 +49,15 @@ const PAGE_SIGNALS: Fields = &[
     ("hitTestsCancelled", "cli_page_signal_hit_tests_cancelled"),
     ("remoteFrames", "cli_page_signal_remote_frames"),
     ("occluded", "cli_page_signal_occluded"),
+];
+
+const NETWORK_RING: Fields = &[
+    ("captured", "cli_network_ring_captured"),
+    ("evicted", "cli_network_ring_evicted"),
+    ("reads", "cli_network_ring_reads"),
+    ("rings", "cli_network_ring_rings"),
+    ("slow", "cli_network_ring_slow"),
+    ("failed", "cli_network_ring_failed"),
 ];
 
 const ENGINE_CLI: Fields = &[
@@ -72,15 +83,41 @@ const ENGINE_CLI: Fields = &[
     ("screenshots", "cli_engine_screenshots"),
     ("screenshotsHidden", "cli_engine_screenshots_hidden"),
     ("screenshotsFailed", "cli_engine_screenshots_failed"),
+    ("screenshotsDownscaled", "cli_engine_screenshots_downscaled"),
+    ("screenshotsInstant", "cli_engine_screenshots_instant"),
+    (
+        "screenshotsInstantFallbacks",
+        "cli_engine_screenshots_instant_fallbacks",
+    ),
     ("cancelled", "cli_engine_cancelled"),
     ("clicksUnverified", "cli_engine_clicks_unverified"),
     ("refused", "cli_engine_refused"),
+    ("probesReused", "cli_engine_probes_reused"),
+    ("probesMissed", "cli_engine_probes_missed"),
+    ("quickRechecks", "cli_engine_quick_rechecks"),
+    (
+        "quickRecheckFallbacks",
+        "cli_engine_quick_recheck_fallbacks",
+    ),
+    ("pageDeltas", "cli_engine_page_deltas"),
+    ("pageDeltasUnchanged", "cli_engine_page_deltas_unchanged"),
+    (
+        "pageDeltasFullFallback",
+        "cli_engine_page_deltas_full_fallback",
+    ),
+    ("screenshotsSom", "cli_engine_screenshots_som"),
+    ("screenshotsUnchanged", "cli_engine_screenshots_unchanged"),
+    ("screenshotsRefCrop", "cli_engine_screenshots_ref_crop"),
+    ("acts", "cli_engine_acts"),
+    ("actsFailed", "cli_engine_acts_failed"),
+    ("actsNotDelivered", "cli_engine_acts_not_delivered"),
 ];
 
-const GROUPS: [(&str, Fields); 4] = [
+const GROUPS: [(&str, Fields); 5] = [
     ("windowlessPages", WINDOWLESS_PAGES),
     ("tokenCommands", TOKEN_COMMANDS),
     ("pageSignals", PAGE_SIGNALS),
+    ("networkRing", NETWORK_RING),
     ("engineCli", ENGINE_CLI),
 ];
 

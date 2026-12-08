@@ -18,7 +18,9 @@
 #include "ardia/win/main.h"
 #include "ardia/win/page_links.h"
 #include "ardia/win/private_sessions.h"
+#include "ardia/win/profile_ops.h"
 #include "ardia/win/profiles.h"
+#include "ardia/win/region_shape.h"
 #include "ardia/win/renderer_efficiency.h"
 #include "ardia/win/tab_calls.h"
 #include "ardia/win/tab_events.h"
@@ -214,6 +216,29 @@ int Scaled(double value, double scale) {
   return static_cast<int>(std::lround(value * scale));
 }
 
+HRGN RoundedRegion(int left, int top, int right, int bottom, int radius) {
+  const std::vector<region_shape::Row> rows =
+      region_shape::RoundedRows(left, top, right, bottom, radius);
+  if (rows.empty()) {
+    return ::CreateRectRgn(0, 0, 0, 0);
+  }
+  std::vector<char> data(sizeof(RGNDATAHEADER) + rows.size() * sizeof(RECT));
+  RGNDATA* region = reinterpret_cast<RGNDATA*>(data.data());
+  region->rdh.dwSize = sizeof(RGNDATAHEADER);
+  region->rdh.iType = RDH_RECTANGLES;
+  region->rdh.nCount = static_cast<DWORD>(rows.size());
+  region->rdh.nRgnSize = static_cast<DWORD>(rows.size() * sizeof(RECT));
+  region->rdh.rcBound = {left, top, right, bottom};
+  RECT* rects = reinterpret_cast<RECT*>(region->Buffer);
+  for (size_t index = 0; index < rows.size(); ++index) {
+    const region_shape::Row& row = rows[index];
+    rects[index] = {row.left, row.top, row.right, row.bottom};
+  }
+  HRGN made =
+      ::ExtCreateRegion(nullptr, static_cast<DWORD>(data.size()), region);
+  return made ? made : ::CreateRectRgn(left, top, right, bottom);
+}
+
 void Shape(HWND window,
            int x,
            int y,
@@ -226,10 +251,7 @@ void Shape(HWND window,
     ::SetWindowRgn(window, nullptr, TRUE);
     return;
   }
-  HRGN region = radius > 0
-                    ? ::CreateRoundRectRgn(0, 0, width + 1, height + 1,
-                                           radius * 2, radius * 2)
-                    : ::CreateRectRgn(0, 0, width, height);
+  HRGN region = RoundedRegion(0, 0, width, height, radius);
   if (holes) {
     for (const base::Value& entry : *holes) {
       const base::ListValue* hole = entry.GetIfList();
@@ -248,12 +270,8 @@ void Shape(HWND window,
       const int cut_top = Scaled(top, scale) - y;
       const int cut_right = Scaled(left + wide, scale) - x;
       const int cut_bottom = Scaled(top + high, scale) - y;
-      HRGN cut = round > 0
-                     ? ::CreateRoundRectRgn(cut_left, cut_top, cut_right + 1,
-                                            cut_bottom + 1, round * 2,
-                                            round * 2)
-                     : ::CreateRectRgn(cut_left, cut_top, cut_right,
-                                       cut_bottom);
+      HRGN cut =
+          RoundedRegion(cut_left, cut_top, cut_right, cut_bottom, round);
       ::CombineRgn(region, region, cut, RGN_DIFF);
       ::DeleteObject(cut);
     }
@@ -355,6 +373,10 @@ void Host::Call(const std::string& verb,
   }
   if (verb == "tab.create") {
     CreateTab(std::move(args), window, std::move(reply));
+    return;
+  }
+  if (verb == "profile.op") {
+    RunProfileOp(std::move(args), std::move(reply));
     return;
   }
   if (verb == "tab.call") {
@@ -924,6 +946,7 @@ base::DictValue Host::Info() {
     wanted.Append(entry.second);
   }
   result.Set("keyboardWanted", std::move(wanted));
+  result.Set("reportsQuitCancelled", true);
   return result;
 }
 

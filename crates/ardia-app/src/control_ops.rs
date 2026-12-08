@@ -6,8 +6,10 @@ pub mod devtools_inspect;
 pub mod downloads;
 pub mod extensions;
 pub mod favicons;
+pub mod features;
 pub mod files;
 pub mod history;
+pub mod interceptors;
 pub mod issues;
 pub mod kit;
 pub mod live;
@@ -16,6 +18,7 @@ pub mod media;
 pub mod menus;
 pub mod offscreen;
 pub mod old;
+pub mod page_window_drag;
 #[cfg(test)]
 mod parity;
 pub mod peek;

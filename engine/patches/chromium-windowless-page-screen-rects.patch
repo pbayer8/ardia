@@ -11,7 +11,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
  namespace content {
  namespace {
  
-@@ -720,7 +723,9 @@ void RenderWidgetHostImpl::SendScreenRects() {
+@@ -698,7 +701,9 @@ void RenderWidgetHostImpl::SendScreenRects() {
    if (waiting_for_screen_rects_ack_) {
      return;
    }
@@ -71,7 +71,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/cont
    return view_bounds_in_window_dip_ +
           window_frame_in_screen_dip_.OffsetFromOrigin();
  }
-@@ -1567,6 +1592,13 @@ void CombineTextNodesAndMakeCallback(SpeechCallback callback,
+@@ -1573,6 +1598,13 @@ void CombineTextNodesAndMakeCallback(SpeechCallback callback,
  }
  
  gfx::Rect RenderWidgetHostViewMac::GetBoundsInScreen() {

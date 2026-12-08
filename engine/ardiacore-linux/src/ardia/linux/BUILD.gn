@@ -32,6 +32,7 @@ action("page_script") {
 
 mojom("page_mojom") {
   sources = [ "mojom/page.mojom" ]
+  deps = [ "//third_party/blink/public/mojom/tokens" ]
 }
 
 source_set("page_agent") {
@@ -68,12 +69,34 @@ source_set("open_urls") {
   sources = [
     "ac_linux_launch_urls.cc",
     "ac_linux_launch_urls.h",
-    "ac_linux_open_urls.cc",
-    "ac_linux_open_urls.h",
   ]
+  public_deps = [ ":open_urls_core" ]
   deps = [
     "//ardia/core:launch_switches",
     "//base",
+    "//url",
+  ]
+}
+
+source_set("open_urls_core") {
+  sources = [
+    "ac_linux_open_urls.cc",
+    "ac_linux_open_urls.h",
+  ]
+}
+
+source_set("hand_off") {
+  sources = [
+    "ac_linux_hand_off.cc",
+    "ac_linux_hand_off.h",
+    "ac_linux_hand_off_launch.cc",
+    "ac_linux_hand_off_launch.h",
+  ]
+  deps = [
+    ":open_urls_core",
+    "//base",
+    "//chrome/common:constants",
+    "//components/url_formatter",
     "//url",
   ]
 }
@@ -113,6 +136,7 @@ source_set("linux") {
     "ac_linux_app_host.cc",
     "ac_linux_app_host.h",
     "ac_linux_app_launch_policy.h",
+    "ac_linux_component_extension_policy.h",
     "ac_linux_auto_pip.h",
     "ac_linux_autofill_prompts.cc",
     "ac_linux_autofill_trigger.cc",
@@ -246,6 +270,7 @@ source_set("linux") {
     "ac_linux_page_commands.cc",
     "ac_linux_page_commands.h",
     "ac_linux_page_commits.h",
+    "ac_linux_page_holes.h",
     "ac_linux_page_channel.cc",
     "ac_linux_page_channel.h",
     "ac_linux_page_lease.cc",
@@ -256,6 +281,7 @@ source_set("linux") {
     "ac_linux_page_prompts.cc",
     "ac_linux_page_prompts.h",
     "ac_linux_page_prompts_internal.h",
+    "ac_linux_page_shortcuts.h",
     "ac_linux_page_state.cc",
     "ac_linux_page_state.h",
     "ac_linux_page_status.cc",
@@ -355,6 +381,9 @@ source_set("linux") {
     "ac_linux_sync_service.h",
     "ac_linux_sync_vault.cc",
     "ac_linux_sync_vault.h",
+    "ac_linux_wayland_host.cc",
+    "ac_linux_wayland_host.h",
+    "ac_linux_wayland_keys.h",
     "ac_linux_x11_host.cc",
     "ac_linux_x11_host.h",
     "public/ardia_engine_api.h",
@@ -421,6 +450,7 @@ source_set("linux") {
     "//components/content_settings/core/browser",
     "//components/content_settings/core/common",
     "//components/crash/core/common:crash_key",
+    "//components/crx_file",
     "//components/dbus",
     "//components/download/public/common:public",
     "//components/favicon/content",

@@ -5,7 +5,6 @@ export type LoginsState = { supported: boolean; providerEnabled: boolean; count:
 
 type LoginsNative = {
   state(): Promise<LoginsState>;
-  openProviderSettings?(): Promise<void>;
   setEnabled?(on: boolean): Promise<LoginsState>;
   fill?(pageID: string): Promise<boolean>;
   removeFromPhone?(): Promise<LoginsState>;
@@ -30,9 +29,6 @@ export function loginsStateOf(raw: unknown): LoginsState {
 
 export const logins = {
   state: async (): Promise<LoginsState> => (native ? loginsStateOf(await native.state()) : UNSUPPORTED),
-  openProviderSettings: async (): Promise<void> => {
-    if (native?.openProviderSettings) await native.openProviderSettings();
-  },
   setEnabled: async (on: boolean): Promise<LoginsState> => (native?.setEnabled ? loginsStateOf(await native.setEnabled(on === true)) : UNSUPPORTED),
   fill: async (pageID: string): Promise<boolean> => (native?.fill ? (await native.fill(pageID)) === true : false),
   removeFromPhone: async (): Promise<LoginsState> => (native?.removeFromPhone ? loginsStateOf(await native.removeFromPhone()) : UNSUPPORTED),

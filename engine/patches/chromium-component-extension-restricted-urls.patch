@@ -18,7 +18,7 @@
  namespace extensions {
  
  namespace {
-@@ -127,8 +131,12 @@
+@@ -128,8 +132,12 @@
  
  bool PermissionsData::IsRestrictedUrl(const GURL& document_url,
                                        std::string* error) const {

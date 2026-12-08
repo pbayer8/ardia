@@ -1,1 +1,0 @@
-Counts React Native's onLayout debounce while the content card resizes (components ContentCard.tsx); GPUI lays out every frame and has no settle-measure step.

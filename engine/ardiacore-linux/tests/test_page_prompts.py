@@ -10,6 +10,7 @@ REPO = ROOT.parents[1]
 LINUX = ROOT / 'src/ardia/linux'
 HOST = (LINUX / 'ac_linux_host.cc').read_text()
 PATCH = (REPO / 'engine/patches/chromium-linux-page-prompts.patch').read_text()
+SHARED_PATCH = (REPO / 'engine/patches/chromium-page-prompt-hooks.patch').read_text()
 SERIES = (REPO / 'engine/patches/series').read_text()
 PASSWORDS = (LINUX / 'ac_linux_password_prompts.cc').read_text()
 PERMISSIONS = (LINUX / 'ac_linux_permission_prompts.cc').read_text()
@@ -73,22 +74,25 @@ class PagePromptPolicyTest(unittest.TestCase):
 
 
 class PagePromptWiringTest(unittest.TestCase):
-    def test_patch_is_linux_only_and_hooks_each_prompt(self):
-        self.assertIn('chromium chromium-linux-page-prompts.patch linux\n', SERIES)
+    def test_patches_hook_each_prompt(self):
+        self.assertIn('chromium chromium-page-prompt-hooks.patch\n', SERIES)
+        self.assertIn('chromium chromium-linux-page-prompts.patch linux,win\n', SERIES)
         for path in ('chrome/browser/ui/views/permissions/permission_prompt_factory.cc',
                      'components/permissions/permission_request_manager.cc',
                      'chrome/browser/ui/views/file_system_access/file_system_access_restore_permission_bubble_view.cc',
-                     'chrome/browser/external_protocol/external_protocol_handler.cc',
-                     'chrome/browser/ui/views/autofill/autofill_bubble_handler_impl.cc',
+                     'chrome/browser/external_protocol/external_protocol_handler.cc'):
+            self.assertIn(f'+++ b/{path}\n', SHARED_PATCH)
+            self.assertNotIn(f'+++ b/{path}\n', PATCH)
+        for path in ('chrome/browser/ui/views/autofill/autofill_bubble_handler_impl.cc',
                      'chrome/browser/ui/passwords/manage_passwords_ui_controller.cc'):
             self.assertIn(f'+++ b/{path}\n', PATCH)
-        self.assertIn('+  if (!delegate && g_ardia_external_protocol_dialog &&\n', PATCH)
+        self.assertIn('+  if (!delegate && g_ardia_external_protocol_dialog &&\n', SHARED_PATCH)
         forwarded = re.findall(r'^\+  if \(AutofillBubbleHandler\* ardia = ArdiaAutofillBubbleHandler\(web_contents\)\) \{$', PATCH, re.M)
         self.assertEqual(len(forwarded), 18)
 
     def test_every_hook_the_patch_defines_is_installed(self):
         for hook in ('g_ardia_create_permission_prompt', 'g_ardia_file_system_restore_prompt',
-                     'g_ardia_linux_permission_tab_shown'):
+                     'g_ardia_permission_tab_shown'):
             self.assertIn(f'  {hook} = ', PERMISSIONS)
         self.assertIn('  g_ardia_external_protocol_dialog = &AskHost;', EXTERNAL)
         self.assertIn('  g_ardia_password_bubble = &HandlePasswordBubble;', PASSWORDS)

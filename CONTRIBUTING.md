@@ -1,25 +1,25 @@
 # Contributing to Ardia
 
 Ardia is a macOS browser with Dia's polish and Arc's sidebar, running on Chrome's own framework (Chromium 157). Two
-people run it, with a lot of help from coding agents, and ship nightlies most days. From outside the team we take bug
-fixes, and only bug fixes. This page is the rules, and what the owner keeps asking for in review, written down so you
-don't have to learn it there.
+people run it, with a lot of help from coding agents, and ship nightlies most days. We take bug fixes and features
+from anyone. This page is the rules, and what the owner keeps asking for in review, written down so you don't have to
+learn it there.
 
 ## Who can send what
 
-We are short of review time, not of ideas or code. Reviewing a pull request takes longer than writing one, so what
-you can send depends on who you are.
+We are short of review time, not of ideas or code. Reviewing a pull request takes longer than writing one, so how
+much you can have open at once depends on who you are.
 
-| You are | You can send |
-| --- | --- |
-| Anyone | A bug fix |
-| On the vouched list, `.github/VOUCHED.td` | Bug fixes and features |
-| The team, `.github/TEAM.td` | Anything |
+| You are | You can send | Limits |
+| --- | --- | --- |
+| Anyone | Bug reports, feature requests, bug fixes and features | 3 claimed issues and 3 open PRs; CI waits for a maintainer |
+| On the vouched list, `.github/VOUCHED.td` | The same | None; CI runs by itself |
+| The team, `.github/TEAM.td` | Anything | None |
 
 A crash, a regression, and something that shipped and behaves wrong are bugs. A new setting, a new shortcut, a
-restyle, a new platform, and a Dia feature Ardia doesn't have yet are features, even when the pull request calls it a
-fix. Feature ideas go in [Ideas](https://github.com/ardia-browser/ardia/discussions/categories/ideas), not in an
-issue or a pull request.
+restyle, a new platform, and a Dia feature Ardia doesn't have yet are features. Both start as an issue: use the bug
+report or feature request form. If you only have a rough idea and want to talk it through first, post it in
+[Ideas](https://github.com/ardia-browser/ardia/discussions/categories/ideas).
 
 The best help often isn't a pull request:
 
@@ -38,13 +38,13 @@ behave more like Dia is almost always welcome. A change that restyles it to tast
 
 Out of scope:
 
-- **AI features in the base browser.** AI ships only as a first-party plugin on the plugin host (#2462, #2463), off
+- **AI features in the base browser.** AI ships only as a first-party Plugins v3 plugin (#2462, #2463), off
   until the user enables it. Dia's AI rows in `spec/dia-parity.md` stay ⏸ until the plugin ships them.
 - **Accounts or sign-in of our own.** Sync goes through the user's iCloud Drive and nothing else.
 - **Telemetry that carries browsing data.** Crash reports are opt-in and never include sites or searches.
 
-`spec/dia-parity.md` is the checklist of what's done and what isn't. If you're vouched and want something to
-do, pick from there, and update its row in the same PR.
+`spec/dia-parity.md` is the checklist of what's done and what isn't. If you want something to do, pick from there,
+open or claim its issue, and update its row in the same PR.
 
 ## Getting it running
 
@@ -79,11 +79,10 @@ Where things live:
 | Path | What |
 | --- | --- |
 | `crates/` | The GPUI desktop app |
-| `apps/browser` | Shared browser source for the website demo |
-| `packages/ardiacore` | The engine, ArdiaCore: Chrome's framework and the native modules the app calls |
-| `packages/demo-shell` | Host bindings used by the website demo |
+| `apps/browser` | Repo conventions, security boundary table, and official plugins pin |
+| `packages/ardiacore` | Prebuilt engine index, fetch/strip scripts, and engine fixtures |
 | `packages/core` | Omnibox parsing and suggestions, pure TypeScript with tests |
-| `packages/import`, `packages/sync`, `packages/shaders` | Importing from other browsers, iCloud sync, Metal views |
+| `packages/core-rs`, `packages/sync`, `packages/plugin-sdk` | Shared Rust cores, iCloud sync, plugin SDK |
 | `engine/` | Our patches to Chromium and our Chrome-side code |
 | `apps/site` | ardia.dev (Astro) |
 | `infra/<service>` | Deploy setups, one folder per service |
@@ -143,12 +142,9 @@ to follow real wall-clock time doesn't count as proof.
   stay.
 - Read the surrounding code first and match its naming and idioms. New features go in new files where that makes
   sense.
-- Read `apps/browser/store-api.md` before you touch app state.
-- Skills live only in the root `.claude/skills`. Deploy setups live only in `infra/<service>`.
-- Patched npm dependencies live in `patches/`, listed in `pnpm-workspace.yaml`. `.agents/guides/architecture.md` explains how
-  to change one.
-- When the shared UI starts needing desktop host code older hosts lack, bump `NATIVE_API_VERSION` in
-  `apps/browser/src/platform/nativeApi.ts`.
+- Repo skills live only in `.agents/skills` (linked as `.claude/skills`) and hold only Ardia-specific maintainer
+  workflows (`release`, `stats`). Personal workflow skills and generic design or language skills belong in your own
+  agent's user directory, so the repo never overrides them. Deploy setups live only in `infra/<service>`.
 
 ## Testing
 
@@ -157,6 +153,9 @@ Tests run the real production code. A copy of the logic inside a test proves not
 
 Run what covers your change, once before and once after, then the checks next to it. You don't need the full suite
 for a small fix.
+
+Building or running the app locally is not required before you open a PR. If you have limited compute, or don't have
+the full Xcode or Rust toolchain, push the fix and let CI run the build and the checks; its results are on the PR.
 
 ```sh
 pnpm typecheck
@@ -185,9 +184,9 @@ prompts, re-auth) needs a strong reason in the PR.
 
 ## Reporting a bug
 
-Use the bug report form; blank issues are off, and feature requests go to
-[Ideas](https://github.com/ardia-browser/ardia/discussions/categories/ideas). The form adds the `bug` label, and a
-maintainer takes it off when the report turns out to be a feature request.
+Use the bug report form; blank issues are off. The form adds the `bug` label. Something Ardia doesn't do yet goes in
+the feature request form instead, which adds `enhancement`: say what you want, why it helps, and show how Dia or Arc
+does it if they do. A maintainer swaps the label when a report lands in the wrong form.
 
 The fastest bug to fix is one with a screen recording. Include:
 
@@ -200,13 +199,13 @@ The fastest bug to fix is one with a screen recording. Include:
 
 ## Claiming an issue
 
-One person works on an issue at a time, so two people don't fix the same bug. Before you start, look at the issue's
+One person works on an issue at a time, so two people don't build the same thing. Before you start, look at the issue's
 assignee and its linked pull requests. If either is someone else, the issue is taken: pick another one, or ask on
 it. [This search](https://github.com/ardia-browser/ardia/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+-linked%3Apr)
 lists the free ones.
 
 - **Take it.** Comment `/take` and you're assigned; or open a pull request, a draft is fine, with `Closes #<issue>`.
-  From outside the vouched list you can take issues labelled `bug`, and be assigned 3 at a time.
+  Anyone can take any open issue, bug or feature. From outside the vouched list you can be assigned 3 at a time.
 - **Give it back.** Comment `/drop` when you stop, and close your pull request if you opened one: an open pull
   request holds the issue for as long as it stays open. A claim with no pull request lapses by itself after 5 quiet
   days: no comment from you, no pull request of yours closed in that time.
@@ -219,26 +218,28 @@ issue.
 
 ## Pull requests
 
-- **Issue first.** Every PR closes an issue. Open one (or find the existing one) describing the bug or the request
-  before you open the PR, then put `Closes #<issue>` in the PR description. A PR with no linked issue fails the
+- **Issue first.** Every PR closes an issue. Open one (or find the existing one) with the bug report or feature
+  request form before you open the PR, then put `Closes #<issue>` in the PR description. A PR with no linked issue fails the
   "Land gate" check and won't be reviewed. Take the issue first ([Claiming an issue](#claiming-an-issue)): one
   person's PRs may close the same issue, but a PR for an issue someone else holds gets `already-claimed`. GitHub
   links an issue only for a PR into `main`; for a PR stacked on another PR's branch the check reads
   `Closes #<issue>` from the description itself.
-- **A bug fix, unless you're vouched.** From outside the vouched list, the issue your PR closes has to carry the
-  `bug` label. If it doesn't, the PR gets `not-a-bug-fix` and a failed `bug-fix-only` status. When a maintainer
-  labels the issue `bug`, both clear by themselves.
+- **Bug fixes and features.** Anyone can send either. A feature still has to fit
+  [What we will and won't take](#what-we-will-and-wont-take): it makes Ardia behave more like Dia, or Arc for the
+  sidebar, and puts no AI in the base browser.
 - **One problem per PR.** Fix one problem and include everything that fix needs: code, tests, docs. Cleanup,
   refactors and a second fix go in their own PRs. Describe the change the way a user would notice it ("dragging a
   tab onto another groups them").
 - **Show that it works.** Under Verification, say how you reproduced the bug and what you saw after the fix, with
   screenshots, or a video when the change is about motion or timing, ideally next to Dia's. Upload them to the PR;
   don't commit them. "Tests pass" is not evidence. A change with nothing to see still has something to show: the
-  failing check before and the passing one after.
+  failing check before and the passing one after. You don't need a local build to open the PR: push it, let CI
+  build and test it, and add screenshots or a video once you or a maintainer can build it.
 - **Handle the review bots.** Greptile reviews every PR, and CodeRabbit joins once a maintainer starts it. Fix or
   answer each comment and resolve its thread.
 - **`ready` and `incomplete`.** A PR is `ready` when it has a screenshot or video, no open bot threads, no conflicts
-  with `main` and no failed check. Otherwise it is `incomplete`. The labels update on every push and once a day;
+  with `main` and no failed check (the Land gate doesn't count: it only says whether a maintainer can land the PR).
+  Otherwise it is `incomplete`. The labels update on every push and once a day;
   comment `/recheck` to update them now. We look at `ready` PRs first.
 - **3 open PRs per person**, unless you're vouched. A fourth gets `over-limit` and waits until one of your earlier
   ones is merged or closed.
@@ -249,8 +250,8 @@ issue.
   closes. Any push or comment takes the label off, and commenting on a PR it closed reopens it. `ready`, `pinned`
   and `keep-open` PRs are never touched.
 - **Getting vouched.** Maintainers vouch for contributors with [vouch](https://github.com/mitchellh/vouch). The list
-  is `.github/VOUCHED.td`; collaborators and bots always count as vouched. Being vouched means we take features from
-  you, so it follows a few good bug fixes, not a first pull request. A maintainer comments `vouch` on your issue or
+  is `.github/VOUCHED.td`; collaborators and bots always count as vouched. Being vouched means your builds run
+  without a maintainer and the 3-at-a-time limits are off, so it follows a few good pull requests, not a first one. A maintainer comments `vouch` on your issue or
   pull request (`vouch @you` on someone else's), which adds you to the list until a maintainer removes you. Until
   then your PR carries `vouch:unvouched`, and the iOS and Android builds and CodeRabbit wait for a maintainer to
   start them with the `run-ci` label; you don't need to push again.
@@ -277,10 +278,14 @@ follow `apps/site/src/content/release-notes/README.md`. The site has to look rig
 
 Plenty of Ardia was written by agents, so using one is fine. Point it at `AGENTS.md` and `.agents/guides/architecture.md`
 first. Those files hold the owner's standing rules (hidden test instances, no focus stealing, isolated builds, the
-no-comments rule), and they're why a change goes in without a long back-and-forth. For risky logic (races, object
-lifetimes, security, migrations, sync), get a second model to review the change before and after, and reproduce each
-finding before acting on it. Check the agent's diff yourself before you open the PR. You're the one answering for it.
-End the PR description with the model and harness that did the work.
+no-comments rule), and they're why a change goes in without a long back-and-forth. Your own instructions to the agent
+come first: if you tell it to skip local builds, it pushes and lets CI check the change, and it never needs a full
+local app build or the full toolchain to open a PR. If you want a second opinion on risky logic (races, object
+lifetimes, security, migrations, sync), ask for one with the provider and model of your choice, and reproduce each
+finding before acting on it; an agent doesn't start another provider's model unless you ask. The local multi-agent
+guards (`scripts/agent/guard-git`, `scripts/agent/guard-kill` and a pre-push hook) are off unless you turn them on
+with `scripts/agent/guard-launch --enable`. Check the agent's diff yourself before you open the PR. You're the one
+answering for it. End the PR description with the model and harness that did the work.
 
 ## License
 

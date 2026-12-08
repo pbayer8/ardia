@@ -459,7 +459,7 @@ impl AppCoordinator {
                 return UnloadOutcome::Busy("blocker".into());
             }
         }
-        let shown: HashSet<TabId> = crate::tab_lifecycle::shown_everywhere(&state);
+        let shown: HashSet<TabId> = self.shown_or_mounted_everywhere(&state);
         let hosted: Vec<(TabId, EngineTabId)> = self
             .bridge
             .lock()
@@ -812,636 +812,331 @@ impl AppCoordinator {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ardia_engine::{BrowserEngine, EngineWindowId, MockBrowserEngine, Rect, ServiceEvent};
+    use ardia_state::actions::{Action, NewTab};
+    use ardia_state::ids::IdGen;
+    use ardia_state::model::TabPin;
+    use ardia_state::new_tab_extensions::NewTabCandidate;
+    use ardia_state::persistence::session::SessionData;
+    use ardia_state::profiles::Profile;
+    use ardia_state::settings::{SettingsPatch, UnloadProfilesAfter};
+    use ardia_state::store::now_ms;
+    use ardia_state::windows::WindowKind;
+    use ardia_state::{BrowserStore, WindowId};
+    use ardia_theme::ProfileColor;
+    use ardia_ui::settings::data::SettingsQuery;
+    use serde_json::{Map, Value, json};
+
     use super::*;
-    use ardia_state::settings::UnloadProfilesAfter;
+    use crate::control_scope::ControlScope;
+    use crate::coordinator::CoordinatorConfig;
+    use crate::hidden_windows::{HiddenReservation, LONGEST_RETRY, Purpose, State as HiddenState};
+    use crate::reconcile::{ExpectedProfile, canonical_profile_folder};
+    use crate::tab_lifecycle::tests::World;
+
+    const FIVE_MIN: Millis = 5 * 60_000;
 
     fn set(items: &[&str]) -> HashSet<String> {
-        items.iter().map(|item| (*item).to_owned()).collect()
+        items.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    #[test]
-    fn an_idle_profile_unloaded_and_opened_again_is_counted_with_its_reload_time() {
-        use ardia_state::actions::Action;
-        let started = crate::telemetry::test_client::start(true);
-        let consent = ardia_telemetry::consent_now();
-        let world = crate::tab_lifecycle::tests::World::new(0);
-        let app = &world.app;
-        let work = app
-            .dispatch_quietly(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .and_then(|outcome| outcome.profile)
-            .expect("a profile");
-        app.dispatch_quietly(Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("memorySaver", true)
-                .set("unloadProfilesAfter", "5m"),
-            from_sync: false,
-        });
-        world.pump();
-        let delay = 5 * 60_000;
-        let folder = app.store().snapshot().engine_profile(&work);
-        let unload_at = |at: Millis| {
-            assert!(app.resolve_profile(&work).is_some(), "work is loaded");
-            app.bridge.lock().extension_watched.insert(work.clone());
-            app.check_idle_profiles(&app.store().snapshot(), at);
-            app.check_idle_profiles(&app.store().snapshot(), at + delay);
-            assert!(app.engine_profile(&work).is_none(), "work was unloaded");
-            assert!(!app.bridge.lock().extension_watched.contains(&work));
-        };
-        let taken = || ardia_telemetry::counts::take(consent.as_ref());
-        let field = |counts: &serde_json::Map<String, serde_json::Value>, name: &str| {
-            counts
-                .get(name)
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-        };
-        taken();
-        unload_at(1_000_000);
-        assert_eq!(field(&taken(), "profiles_unloaded"), 1);
-        assert!(app.resolve_profile(&work).is_some());
-        world.pump();
-        let counts = taken();
-        assert_eq!(field(&counts, "unloaded_profiles_reopened"), 1);
-        assert!(
-            app.bridge.lock().lifecycle.profiles.reopened_at.is_empty(),
-            "the reload closes the reopening"
-        );
-        assert!(
-            app.resolve_profile(&work).is_some(),
-            "a loaded profile isn't reopened"
-        );
-        assert_eq!(field(&taken(), "unloaded_profiles_reopened"), 0);
-
-        unload_at(2_000_000);
-        app.note_profile_reopening(&folder);
-        std::thread::sleep(Duration::from_millis(20));
-        let id = app.engine_profile(&work);
-        assert!(id.is_none());
-        assert!(app.resolve_profile(&work).is_some());
-        world.pump();
-        let counts = taken();
-        assert_eq!(field(&counts, "profiles_unloaded"), 1);
-        assert_eq!(field(&counts, "unloaded_profiles_reopened"), 1);
-        assert!(field(&counts, "unloaded_profile_reload_ms") >= 20);
-        drop(started);
+    fn count_field(counts: &Map<String, Value>, name: &str) -> u64 {
+        counts.get(name).and_then(Value::as_u64).unwrap_or(0)
     }
 
-    #[test]
-    fn a_profile_holding_cli_tabs_stays_loaded_and_is_counted_once() {
-        use ardia_state::actions::Action;
-        let _serial = crate::control_tabs::HOLD_TESTS.lock();
-        let _scope = crate::control_scope::ControlScope::isolated();
-        crate::control_tabs::release_all_holds();
-        let started = crate::telemetry::test_client::start(true);
-        let consent = ardia_telemetry::consent_now();
-        let world = crate::tab_lifecycle::tests::World::new(1);
-        let app = &world.app;
-        let work = app
-            .dispatch_quietly(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .and_then(|outcome| outcome.profile)
-            .expect("a profile");
-        app.dispatch_quietly(Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("memorySaver", true)
-                .set("unloadProfilesAfter", "5m"),
-            from_sync: false,
-        });
-        let tab = world.hidden[0].clone();
-        app.dispatch_quietly(Action::MoveTabsToProfile {
-            tabs: vec![tab.clone()],
-            profile: work.clone(),
-            before: None,
-            background: true,
-        });
-        world.pump();
-        let state = app.store().snapshot();
-        assert_eq!(state.tab(tab.as_str()).map(|t| &t.profile_id), Some(&work));
-        let folder = crate::reconcile::canonical_profile_folder(&state, &work);
-        assert!(!shown_engine_profiles(&state).contains(&folder));
-        assert!(app.resolve_profile(&work).is_some(), "work is loaded");
-        crate::control_tabs::hold_tabs_for_tests("agent", vec![tab.clone()]);
-        assert!(cli_held_engine_profiles(&state).contains(&folder));
-        let delay = 5 * 60_000;
-        let kept = || {
-            ardia_telemetry::counts::take(consent.as_ref())
-                .get("profiles_kept_for_cli")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-        };
-        let due = |at: Millis| {
-            app.bridge
-                .lock()
-                .lifecycle
-                .profiles
-                .idle
-                .due(&folder, at, Some(delay))
-        };
-        kept();
-        app.check_idle_profiles(&state, 1_000_000);
-        app.check_idle_profiles(&state, 1_000_000 + delay);
-        assert!(!due(1_000_000 + delay), "a held profile isn't idle");
-        assert!(app.engine_profile(&work).is_some(), "work stays loaded");
-        assert_eq!(
-            app.unload_idle_profile(&folder, 1_000_000 + delay, false),
-            UnloadOutcome::Busy("notDue".into())
-        );
-        assert_eq!(kept(), 1);
-        app.check_idle_profiles(&state, 1_000_000 + 2 * delay);
-        assert_eq!(kept(), 0, "counted once per hold");
-        crate::control_tabs::release_all_holds();
-        app.tend_profiles(&state, 1_000_000 + 3 * delay);
-        assert!(app.bridge.lock().lifecycle.profiles.kept_for_cli.is_empty());
-        assert!(due(1_000_000 + 4 * delay), "idle once the hold ends");
-        crate::control_tabs::hold_tabs_for_tests("agent", vec![tab]);
-        app.check_idle_profiles(&state, 1_000_000 + 4 * delay);
-        assert_eq!(kept(), 1, "a new hold counts again");
-        crate::control_tabs::release_all_holds();
-        drop(started);
-    }
-
-    fn unload_world() -> (
-        crate::tab_lifecycle::tests::World,
-        ProfileId,
-        EngineProfileId,
-        ardia_engine::EngineWindowId,
-    ) {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::Action;
-        let world = crate::tab_lifecycle::tests::World::new(1);
-        let work = world
-            .app
-            .dispatch_quietly(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .and_then(|outcome| outcome.profile)
-            .expect("a profile");
-        world.app.dispatch_quietly(Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("memorySaver", true)
-                .set("unloadProfilesAfter", "5m"),
-            from_sync: false,
-        });
-        world.pump();
-        assert!(world.app.resolve_profile(&work).is_some());
-        let engine_profile = world.app.engine_profile(&work).expect("an engine profile");
-        let engine = world.engine.clone();
-        let hidden = world
-            .app
-            .hidden_window(
-                engine_profile,
-                crate::hidden_windows::Purpose::Offscreen,
-                || {
-                    engine
-                        .create_window(ardia_engine::Rect::new(0.0, 0.0, 640.0, 400.0))
-                        .ok()
-                },
-                |_| true,
-            )
-            .expect("a hidden window");
-        (world, work, engine_profile, hidden)
-    }
-
-    #[test]
-    fn a_profile_with_an_empty_hidden_window_closes_it_and_unloads_once_it_is_gone() {
-        use ardia_engine::BrowserEngine;
-        let _scope = crate::control_scope::ControlScope::isolated();
-        let (world, work, engine_profile, hidden) = unload_world();
-        world.app.set_hidden_timers(false);
-        world.engine.hold_window_closes(hidden, true);
-        let state = world.app.store().snapshot();
-        let folder = state.engine_profile(&work);
-        let delay = 5 * 60_000;
-        world.app.check_idle_profiles(&state, 1_000_000);
-        assert_eq!(
-            world
-                .app
-                .unload_idle_profile(&folder, 1_000_000 + delay, true),
-            UnloadOutcome::Busy("hidden".into())
-        );
-        assert_eq!(
-            world.app.hidden_state(hidden),
-            Some(crate::hidden_windows::State::Closing),
-            "the engine held the close back"
-        );
-        assert_eq!(
-            world
-                .app
-                .unload_idle_profile(&folder, 1_000_000 + delay, true),
-            UnloadOutcome::Busy("hidden".into()),
-            "a window that is still closing keeps the profile"
-        );
-        world.engine.hold_window_closes(hidden, false);
-        world.app.tick_hidden_windows_at(
-            std::time::Instant::now() + crate::hidden_windows::LONGEST_RETRY,
-        );
-        world.pump();
-        assert_eq!(
-            world.app.hidden_state(hidden),
-            None,
-            "asked again, it closed and its WindowClosed ended it"
-        );
-        assert_eq!(
-            world
-                .app
-                .unload_idle_profile(&folder, 1_000_000 + delay, true),
-            UnloadOutcome::Unloaded
-        );
-        assert!(
-            world.engine.profile_info(engine_profile).is_err(),
-            "the profile is released"
-        );
-    }
-
-    #[test]
-    fn a_profile_whose_hidden_window_is_being_moved_into_stays_loaded() {
-        use ardia_state::actions::Action;
-        let _scope = crate::control_scope::ControlScope::isolated();
-        let (world, work, engine_profile, hidden) = unload_world();
-        let tab = world.hidden[0].clone();
-        world.app.dispatch_quietly(Action::MoveTabsToProfile {
-            tabs: vec![tab.clone()],
-            profile: work.clone(),
-            before: None,
-            background: true,
-        });
-        world.pump();
-        assert!(
-            world.app.engine_tab(&tab).is_some(),
-            "the work tab has a page"
-        );
-        let held = world
-            .app
-            .reserve_hidden(
-                engine_profile,
-                crate::hidden_windows::Purpose::Offscreen,
-                || None,
-                |_| true,
-            )
-            .expect("the existing window");
-        assert_eq!(held.window, hidden);
-        let state = world.app.store().snapshot();
-        let folder = state.engine_profile(&work);
-        let delay = 5 * 60_000;
-        world.app.check_idle_profiles(&state, 1_000_000);
-        assert_eq!(
-            world
-                .app
-                .unload_idle_profile(&folder, 1_000_000 + delay, true),
-            UnloadOutcome::Busy("hidden".into())
-        );
-        assert_eq!(
-            world.app.hidden_state(hidden),
-            Some(crate::hidden_windows::State::Reserved(1)),
-            "the window a request holds stays"
-        );
-        assert!(
-            world.app.engine_tab(&tab).is_some(),
-            "the profile's tabs keep their pages while a request holds its hidden window"
-        );
-        drop(held);
-    }
-
-    #[test]
-    fn periodic_release_keeps_a_profile_alive_while_a_hidden_window_owns_it() {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::Action;
-        let _scope = crate::control_scope::ControlScope::isolated();
-        let (world, work, engine_profile, hidden) = unload_world();
-        world.app.set_hidden_timers(false);
-        let tab = world.hidden[0].clone();
-        world.app.dispatch_quietly(Action::MoveTabsToProfile {
-            tabs: vec![tab.clone()],
-            profile: work.clone(),
-            before: None,
-            background: true,
-        });
-        world.pump();
-        assert!(world.app.engine_tab(&tab).is_some());
-        world.app.dispatch_quietly(Action::CloseTabs {
-            tabs: vec![tab],
-            last_closes_window: false,
-        });
-        world.pump();
-
-        let held = world
-            .app
-            .reserve_hidden(
-                engine_profile,
-                crate::hidden_windows::Purpose::Offscreen,
-                || None,
-                |_| true,
-            )
-            .expect("the existing hidden window");
-        assert_eq!(held.window, hidden);
-        world
-            .app
-            .release_unused_profiles(&world.app.store().snapshot());
-        assert_eq!(
-            world.app.engine_profile(&work),
-            Some(engine_profile),
-            "reserved hidden window keeps the normal space profile bound"
-        );
-        assert!(
-            world.engine.profile_info(engine_profile).is_ok(),
-            "reserved hidden window keeps the engine profile alive"
-        );
-
-        world.engine.hold_window_closes(hidden, true);
-        drop(held);
-        world.app.close_hidden(hidden);
-        assert_eq!(
-            world.app.hidden_state(hidden),
-            Some(crate::hidden_windows::State::Closing)
-        );
-        world
-            .app
-            .release_unused_profiles(&world.app.store().snapshot());
-        assert_eq!(
-            world.app.engine_profile(&work),
-            Some(engine_profile),
-            "a hidden window awaiting close confirmation still keeps the profile bound"
-        );
-        assert!(
-            world.engine.profile_info(engine_profile).is_ok(),
-            "a hidden window awaiting close confirmation still keeps the engine profile alive"
-        );
-
-        world.engine.hold_window_closes(hidden, false);
-        world.app.tick_hidden_windows_at(
-            std::time::Instant::now() + crate::hidden_windows::LONGEST_RETRY,
-        );
-        world.pump();
-        assert_eq!(world.app.hidden_state(hidden), None);
-        assert_eq!(
-            world.app.engine_profile(&work),
-            None,
-            "once the hidden window closes, the unused profile releases cleanly"
-        );
-        assert!(world.engine.profile_info(engine_profile).is_err());
-    }
-
-    #[test]
-    fn orphaned_engine_profile_waits_for_hidden_window_before_releasing() {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::Action;
-        let _scope = crate::control_scope::ControlScope::isolated();
-        let (world, work, old_engine_profile, hidden) = unload_world();
-        world.app.set_hidden_timers(false);
-        let personal = ProfileId::default_profile();
-        let held = world
-            .app
-            .reserve_hidden(
-                old_engine_profile,
-                crate::hidden_windows::Purpose::Offscreen,
-                || None,
-                |_| true,
-            )
-            .expect("the existing hidden window");
-        assert_eq!(held.window, hidden);
-
-        world.app.dispatch_quietly(Action::ShareProfileData {
-            profile: work,
-            with: personal,
-        });
-        world.pump();
-        assert!(
-            world.engine.profile_info(old_engine_profile).is_ok(),
-            "abandoning a profile must not release it while a hidden window still owns it"
-        );
-
-        world
-            .app
-            .release_unused_profiles(&world.app.store().snapshot());
-        assert!(
-            world.engine.profile_info(old_engine_profile).is_ok(),
-            "periodic release must not drop an orphaned profile owned by a hidden window"
-        );
-
-        drop(held);
-        world.app.close_hidden(hidden);
-        world.app.tick_hidden_windows_at(
-            std::time::Instant::now() + crate::hidden_windows::LONGEST_RETRY,
-        );
-        world.pump();
-        assert_eq!(world.app.hidden_state(hidden), None);
-        assert!(
-            world.engine.profile_info(old_engine_profile).is_err(),
-            "once the hidden window closes, the orphaned profile releases"
-        );
-    }
-
-    #[test]
-    fn deleting_space_whose_profile_has_a_hidden_window_lets_the_hidden_window_close_cleanly() {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::Action;
-        let _scope = crate::control_scope::ControlScope::isolated();
-        let (world, work, old_engine_profile, hidden) = unload_world();
-        world.app.set_hidden_timers(false);
-        let personal = ProfileId::default_profile();
-        let side = world
-            .app
-            .dispatch_quietly(Action::CreateProfile {
-                name: "Side".into(),
-                color: None,
-                icon: None,
-            })
-            .and_then(|outcome| outcome.profile)
-            .expect("side profile");
-        world.app.dispatch_quietly(Action::ShareProfileData {
-            profile: side.clone(),
-            with: work.clone(),
-        });
-        world.pump();
-
-        let held = world
-            .app
-            .reserve_hidden(
-                old_engine_profile,
-                crate::hidden_windows::Purpose::Offscreen,
-                || None,
-                |_| true,
-            )
-            .expect("the existing hidden window");
-        assert_eq!(held.window, hidden);
-
-        world.app.dispatch_quietly(Action::ShareProfileData {
-            profile: work,
-            with: personal,
-        });
-        world.pump();
-
-        world
-            .app
-            .dispatch_quietly(Action::DeleteProfile { profile: side });
-        world.pump();
-        assert!(
-            world.engine.profile_info(old_engine_profile).is_err(),
-            "deleting the last space deletes its orphaned engine profile immediately"
-        );
-
-        drop(held);
-        world.app.close_hidden(hidden);
-        world.app.tick_hidden_windows_at(
-            std::time::Instant::now() + crate::hidden_windows::LONGEST_RETRY,
-        );
-        world.pump();
-        assert_eq!(
-            world.app.hidden_state(hidden),
-            None,
-            "a hidden window whose profile was deleted must still close cleanly instead of retrying forever"
-        );
-    }
-
-    #[test]
-    fn deleting_case_alias_space_keeps_surviving_space_data_and_same_folder_share_keeps_pages() {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::Action;
-        use ardia_state::profiles::Profile;
-        use ardia_theme::ProfileColor;
-        let _scope = crate::control_scope::ControlScope::isolated();
-        let mut state = BrowserState::from_session(
-            ardia_state::persistence::session::SessionData::fresh(Default::default()),
-            0,
-        );
-        let lower = ProfileId::new("work");
-        let upper = ProfileId::new("Work");
-        let prefixed = ProfileId::new("Profile work");
-        for (id, name, color) in [
-            (lower.clone(), "work", ProfileColor::Blue),
-            (upper.clone(), "Work", ProfileColor::Green),
-            (prefixed.clone(), "Profile work", ProfileColor::Purple),
-        ] {
-            std::sync::Arc::make_mut(&mut state.profiles).insert(
-                id.clone(),
-                std::sync::Arc::new(Profile::new(id.clone(), name, color, 0)),
-            );
-            std::sync::Arc::make_mut(&mut state.profile_order).push(id);
+    fn pump_app(app: &AppCoordinator) {
+        for _ in 0..8 {
+            if app.pump().rounds == 0 {
+                break;
+            }
         }
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            state,
-            ardia_state::ids::IdGen::with_launch("case-and-alias"),
-        ));
-        let engine = std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
-        let shared: std::sync::Arc<dyn BrowserEngine> = engine.clone();
-        let app = crate::coordinator::AppCoordinator::new(
-            store,
-            shared,
-            crate::coordinator::CoordinatorConfig::default(),
-        );
-        app.start();
-        let window = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: Some(lower.clone()),
-                url: Some("https://work.example/".into()),
+    }
+
+    fn pump_parked(app: &AppCoordinator) {
+        for _ in 0..12 {
+            app.poll_parked();
+            if app.pump().rounds == 0 && app.poll_parked() == 0 {
+                break;
+            }
+        }
+    }
+
+    fn delete_profiles(app: &AppCoordinator, profiles: Vec<ProfileId>) {
+        for profile in profiles {
+            app.dispatch_action(Action::DeleteProfile { profile })
+                .unwrap();
+        }
+        pump_app(app);
+    }
+
+    struct Harness {
+        world: World,
+        window: WindowId,
+    }
+
+    impl Harness {
+        fn new(hidden: usize) -> Self {
+            let world = World::new(hidden);
+            let window = world.app.store().snapshot().window_order[0].clone();
+            Self { world, window }
+        }
+
+        fn app(&self) -> &Arc<AppCoordinator> {
+            &self.world.app
+        }
+
+        fn snap(&self) -> Arc<BrowserState> {
+            self.app().store().snapshot()
+        }
+
+        fn pump(&self) {
+            self.world.pump();
+        }
+
+        fn ep(&self, p: &ProfileId) -> Option<EngineProfileId> {
+            self.app().engine_profile(p)
+        }
+
+        fn et(&self, t: &TabId) -> Option<EngineTabId> {
+            self.app().engine_tab(t)
+        }
+
+        fn alive(&self, ep: EngineProfileId) -> bool {
+            self.world.engine.profile_info(ep).is_ok()
+        }
+
+        fn create_profile(&self, name: &str) -> ProfileId {
+            let act = Action::CreateProfile {
+                name: name.into(),
+                color: None,
+                icon: None,
+            };
+            self.app().dispatch_action(act).unwrap().profile.unwrap()
+        }
+
+        fn share(&self, profile: &ProfileId, with: &ProfileId) {
+            let act = Action::ShareProfileData {
+                profile: profile.clone(),
+                with: with.clone(),
+            };
+            self.app().dispatch_action(act).unwrap();
+        }
+
+        fn switch(&self, profile: &ProfileId) {
+            let act = Action::SwitchProfile {
+                window: self.window.clone(),
+                profile: profile.clone(),
+            };
+            self.app().dispatch_action(act).unwrap();
+        }
+
+        fn new_tab(&self, profile: &ProfileId, url: &str, pin: Option<TabPin>) -> TabId {
+            let tab = NewTab {
+                url: Some(url.into()),
+                profile: Some(profile.clone()),
+                pin,
+                ..NewTab::default()
+            };
+            let act = Action::NewTab {
+                window: self.window.clone(),
+                tab,
+            };
+            self.app().dispatch_action(act).unwrap().tab.unwrap()
+        }
+
+        fn open_incognito(&self, profile: &ProfileId, url: Option<&str>) -> WindowId {
+            let act = Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: Some(profile.clone()),
+                url: url.map(str::to_owned),
                 frame: None,
-            })
-            .unwrap()
-            .window
-            .expect("window");
-        for _ in 0..8 {
-            if app.pump().rounds == 0 {
-                break;
-            }
+            };
+            self.app().dispatch_action(act).unwrap().window.unwrap()
         }
-        let tab = app
-            .store()
-            .snapshot()
-            .tabs
-            .values()
-            .find(|t| t.profile_id == lower && t.url == "https://work.example/")
-            .map(|t| t.id.clone())
-            .expect("work tab");
-        let live_tab = app.engine_tab(&tab).expect("live engine tab");
-        let work_engine = app.engine_profile(&lower).expect("work engine loaded");
 
-        app.dispatch_action(Action::ShareProfileData {
-            profile: lower.clone(),
-            with: prefixed.clone(),
-        })
-        .unwrap();
-        for _ in 0..8 {
-            if app.pump().rounds == 0 {
-                break;
-            }
+        fn move_tab(&self, tab: &TabId, profile: &ProfileId) {
+            let act = Action::MoveTabsToProfile {
+                tabs: vec![tab.clone()],
+                profile: profile.clone(),
+                before: None,
+                background: true,
+            };
+            self.app().dispatch_quietly(act);
+            self.pump();
         }
-        assert_eq!(
-            app.engine_tab(&tab),
-            Some(live_tab),
-            "sharing between aliases of the same canonical folder must keep live pages open"
-        );
-        assert_eq!(app.engine_profile(&lower), Some(work_engine));
 
-        app.dispatch_action(Action::DeleteProfile { profile: prefixed })
-            .unwrap();
-        app.dispatch_action(Action::DeleteProfile { profile: lower })
-            .unwrap();
-        for _ in 0..8 {
-            if app.pump().rounds == 0 {
-                break;
-            }
+        fn share_quietly(&self, profile: &ProfileId, with: &ProfileId) {
+            let act = Action::ShareProfileData {
+                profile: profile.clone(),
+                with: with.clone(),
+            };
+            self.app().dispatch_quietly(act);
+            self.pump();
         }
-        assert!(
-            engine.profile_info(work_engine).is_ok(),
-            "deleting a space must not delete its engine profile while a case-alias space survives"
-        );
 
-        app.dispatch_action(Action::DeleteProfile { profile: upper })
-            .unwrap();
-        for _ in 0..8 {
-            if app.pump().rounds == 0 {
-                break;
-            }
+        fn close_tabs(&self, tabs: Vec<TabId>) {
+            self.app()
+                .dispatch_action(Action::CloseTabs {
+                    tabs,
+                    last_closes_window: false,
+                })
+                .unwrap();
+            self.pump();
         }
-        assert!(
-            engine.profile_info(work_engine).is_err(),
-            "deleting the last surviving case-alias space must delete the orphaned engine profile"
-        );
-        let _ = window;
+
+        fn enable_unload(&self) {
+            let patch = SettingsPatch::new()
+                .set("memorySaver", true)
+                .set("unloadProfilesAfter", "5m");
+            self.app()
+                .dispatch_action(Action::UpdateSettings {
+                    patch,
+                    from_sync: false,
+                })
+                .unwrap();
+        }
+
+        fn canonical(&self, profile: &ProfileId) -> String {
+            canonical_profile_folder(&self.snap(), profile)
+        }
+
+        fn unload_idle(&self, folder: &str, at: Millis, force: bool) -> UnloadOutcome {
+            self.app().unload_idle_profile(folder, at, force)
+        }
+
+        fn release_unused(&self) {
+            self.app().release_unused_profiles(&self.snap());
+        }
+
+        fn next_wait(&self, insert_for: Option<&ProfileId>) -> u64 {
+            let mut b = self.app().bridge.lock();
+            b.next_profile_wait = b.next_profile_wait.wrapping_add(1).max(1);
+            let id = b.next_profile_wait;
+            if let Some(p) = insert_for {
+                b.profile_waits.insert(p.clone(), id);
+            }
+            id
+        }
+
+        fn ready(
+            &self,
+            p: &ProfileId,
+            wait: u64,
+            raw: String,
+            res: Result<EngineProfileId, ardia_engine::EngineError>,
+        ) {
+            self.app()
+                .profile_ready(p, wait, ExpectedProfile::Regular(raw), res);
+        }
+
+        fn load_profile(&self, folder: &str) -> EngineProfileId {
+            futures::executor::block_on(self.world.engine.load_profile(folder)).unwrap()
+        }
+
+        fn count_service(&self, name: &str, reply: Value) -> Arc<AtomicUsize> {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let cnt = calls.clone();
+            self.world.engine.set_service_handler(name, move |_, _| {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                Ok(reply.clone())
+            });
+            calls
+        }
+
+        fn dl_folder(&self, p: &ProfileId) -> Option<String> {
+            self.app().cached_download_settings(p).map(|s| s.folder)
+        }
+
+        fn reserve(&self, ep: EngineProfileId) -> HiddenReservation {
+            self.app()
+                .reserve_hidden(ep, Purpose::Offscreen, || None, |_| true)
+                .unwrap()
+        }
+
+        fn tick_hidden(&self) {
+            self.app()
+                .tick_hidden_windows_at(Instant::now() + LONGEST_RETRY);
+            self.pump();
+        }
+
+        fn finish_close(&self, hidden: EngineWindowId) {
+            self.app().close_hidden(hidden);
+            self.tick_hidden();
+        }
+
+        fn with_hidden() -> (Self, ProfileId, EngineProfileId, EngineWindowId) {
+            let h = Self::new(1);
+            h.app().set_hidden_timers(false);
+            let work = h.create_profile("Work");
+            h.enable_unload();
+            h.pump();
+            assert!(h.app().resolve_profile(&work).is_some());
+            let ep = h.ep(&work).unwrap();
+            let eng = h.world.engine.clone();
+            let create = || eng.create_window(Rect::new(0.0, 0.0, 640.0, 400.0)).ok();
+            let hidden = h
+                .app()
+                .hidden_window(ep, Purpose::Offscreen, create, |_| true)
+                .unwrap();
+            (h, work, ep, hidden)
+        }
+    }
+
+    fn app_with_profiles(
+        launch: &str,
+        profiles: &[(&str, ProfileColor)],
+        open_profile: &ProfileId,
+        configure: impl FnOnce(&MockBrowserEngine),
+    ) -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>, WindowId) {
+        let mut state = BrowserState::from_session(SessionData::fresh(Default::default()), 0);
+        for &(name, color) in profiles {
+            let id = ProfileId::new(name);
+            let prof = Arc::new(Profile::new(id.clone(), name, color, 0));
+            Arc::make_mut(&mut state.profiles).insert(id.clone(), prof);
+            Arc::make_mut(&mut state.profile_order).push(id);
+        }
+        let store = Arc::new(BrowserStore::in_memory(state, IdGen::with_launch(launch)));
+        let engine = Arc::new(MockBrowserEngine::started());
+        configure(&engine);
+        let shared: Arc<dyn BrowserEngine> = engine.clone();
+        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+        app.start();
+        let act = Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: Some(open_profile.clone()),
+            url: Some("https://work.example/".into()),
+            frame: None,
+        };
+        let window = app.dispatch_action(act).unwrap().window.unwrap();
+        (app, engine, window)
     }
 
     #[test]
-    fn the_unload_delay_needs_memory_saver() {
+    fn unload_delay_eligibility_and_idle_tracking() {
         let mut settings = Settings::default();
         assert_eq!(profile_unload_delay(&settings), None);
         settings.unload_profiles_after = UnloadProfilesAfter::FifteenMinutes;
         assert_eq!(profile_unload_delay(&settings), Some(15 * 60_000));
         settings.memory_saver = false;
         assert_eq!(profile_unload_delay(&settings), None);
-    }
 
-    #[test]
-    fn personal_and_private_profiles_never_unload() {
-        assert!(!unloadable(""));
-        assert!(!unloadable("private-1@work"));
-        assert!(unloadable("work"));
-    }
+        assert!(!unloadable("") && !unloadable("private-1@work") && unloadable("work"));
 
-    #[test]
-    fn a_profile_unloads_once_it_has_been_idle_for_the_delay() {
         let mut idle = IdleProfiles::default();
-        let delay = Some(5 * 60_000);
-        let loaded = set(&["work", "play"]);
+        let (delay, loaded) = (Some(FIVE_MIN), set(&["work", "play"]));
         assert!(idle.ready(&loaded, &set(&["work"]), 0, delay).is_empty());
         assert!(
             idle.ready(&loaded, &set(&["work"]), 4 * 60_000, delay)
                 .is_empty()
         );
         assert_eq!(
-            idle.ready(&loaded, &set(&["work"]), 5 * 60_000, delay),
-            vec!["play".to_owned()]
+            idle.ready(&loaded, &set(&["work"]), FIVE_MIN, delay),
+            ["play"]
         );
-        assert!(idle.due("play", 5 * 60_000, delay));
-        assert!(!idle.due("work", 5 * 60_000, delay));
+        assert!(idle.due("play", FIVE_MIN, delay) && !idle.due("work", FIVE_MIN, delay));
         idle.note_shown(&set(&["play"]), 6 * 60_000);
         assert!(!idle.due("play", 20 * 60_000, delay));
         assert!(
@@ -1450,1060 +1145,601 @@ mod tests {
         );
         assert_eq!(
             idle.ready(&loaded, &set(&["play"]), 11 * 60_000, delay),
-            vec!["work".to_owned()]
+            ["work"]
         );
         assert!(idle.ready(&loaded, &set(&[]), 11 * 60_000, None).is_empty());
         assert!(!idle.due("work", 11 * 60_000, delay));
     }
 
     #[test]
-    fn releasing_unused_shared_data_profile_keeps_both_spaces_working_for_pins_and_search() {
-        use ardia_state::actions::{Action, NewTab};
-        use ardia_state::model::TabPin;
-        let world = crate::tab_lifecycle::tests::World::new(0);
-        let app = &world.app;
-        let window = app.store().snapshot().window_order[0].clone();
+    fn idle_profile_unload_reload_time_and_cli_hold_telemetry() {
+        let _serial = crate::control_tabs::HOLD_TESTS.lock();
+        let _scope = ControlScope::isolated();
+        crate::control_tabs::release_all_holds();
+        let _started = crate::telemetry::test_client::start(true);
+        let consent = ardia_telemetry::consent_now();
+        let taken = || ardia_telemetry::counts::take(consent.as_ref());
+
+        let h = Harness::new(0);
+        let app = h.app();
+        let work = h.create_profile("Work");
+        h.enable_unload();
+        h.pump();
+        let folder = h.snap().engine_profile(&work);
+        let unload_at = |at: Millis| {
+            assert!(app.resolve_profile(&work).is_some());
+            app.bridge.lock().extension_watched.insert(work.clone());
+            app.check_idle_profiles(&h.snap(), at);
+            app.check_idle_profiles(&h.snap(), at + FIVE_MIN);
+            assert!(h.ep(&work).is_none() && !app.bridge.lock().extension_watched.contains(&work));
+        };
+        taken();
+        unload_at(1_000_000);
+        assert_eq!(count_field(&taken(), "profiles_unloaded"), 1);
+        assert!(app.resolve_profile(&work).is_some());
+        h.pump();
+        assert_eq!(count_field(&taken(), "unloaded_profiles_reopened"), 1);
+        assert!(app.bridge.lock().lifecycle.profiles.reopened_at.is_empty());
+        assert!(app.resolve_profile(&work).is_some());
+        assert_eq!(count_field(&taken(), "unloaded_profiles_reopened"), 0);
+
+        unload_at(2_000_000);
+        app.note_profile_reopening(&folder);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(h.ep(&work).is_none() && app.resolve_profile(&work).is_some());
+        h.pump();
+        let counts = taken();
+        assert_eq!(count_field(&counts, "profiles_unloaded"), 1);
+        assert_eq!(count_field(&counts, "unloaded_profiles_reopened"), 1);
+        assert!(count_field(&counts, "unloaded_profile_reload_ms") >= 20);
+
+        let h = Harness::new(1);
+        let app = h.app();
+        let work = h.create_profile("Work");
+        h.enable_unload();
+        let tab = h.world.hidden[0].clone();
+        h.move_tab(&tab, &work);
+        let state = h.snap();
+        assert_eq!(state.tab(tab.as_str()).map(|t| &t.profile_id), Some(&work));
+        let folder = canonical_profile_folder(&state, &work);
+        assert!(
+            !shown_engine_profiles(&state).contains(&folder)
+                && app.resolve_profile(&work).is_some()
+        );
+        crate::control_tabs::hold_tabs_for_tests("agent", vec![tab.clone()]);
+        assert!(cli_held_engine_profiles(&state).contains(&folder));
+        let kept = || count_field(&taken(), "profiles_kept_for_cli");
+        let due = |at: Millis| {
+            app.bridge
+                .lock()
+                .lifecycle
+                .profiles
+                .idle
+                .due(&folder, at, Some(FIVE_MIN))
+        };
+        kept();
+        app.check_idle_profiles(&state, 1_000_000);
+        app.check_idle_profiles(&state, 1_000_000 + FIVE_MIN);
+        assert!(!due(1_000_000 + FIVE_MIN) && h.ep(&work).is_some());
+        assert_eq!(
+            h.unload_idle(&folder, 1_000_000 + FIVE_MIN, false),
+            UnloadOutcome::Busy("notDue".into())
+        );
+        assert_eq!(kept(), 1);
+        app.check_idle_profiles(&state, 1_000_000 + 2 * FIVE_MIN);
+        assert_eq!(kept(), 0);
+        crate::control_tabs::release_all_holds();
+        app.tend_profiles(&state, 1_000_000 + 3 * FIVE_MIN);
+        assert!(app.bridge.lock().lifecycle.profiles.kept_for_cli.is_empty());
+        assert!(due(1_000_000 + 4 * FIVE_MIN));
+        crate::control_tabs::hold_tabs_for_tests("agent", vec![tab]);
+        app.check_idle_profiles(&state, 1_000_000 + 4 * FIVE_MIN);
+        assert_eq!(kept(), 1);
+        crate::control_tabs::release_all_holds();
+    }
+
+    #[test]
+    fn hidden_windows_guard_idle_unload_periodic_release_and_orphaned_spaces() {
+        let _scope = ControlScope::isolated();
+        let busy_hidden = UnloadOutcome::Busy("hidden".into());
         let personal = ProfileId::default_profile();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        let side = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Side".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("side profile");
-        app.dispatch_action(Action::ShareProfileData {
-            profile: side.clone(),
-            with: work.clone(),
-        })
-        .unwrap();
-        world.pump();
 
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: work.clone(),
-        })
-        .unwrap();
-        let work_tab = app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some("https://work.example/".into()),
-                    profile: Some(work.clone()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        world.pump();
-        assert!(app.engine_tab(&work_tab).is_some());
+        let (h, work, ep, hidden) = Harness::with_hidden();
+        h.world.engine.hold_window_closes(hidden, true);
+        let state = h.snap();
+        let folder = state.engine_profile(&work);
+        h.app().check_idle_profiles(&state, 1_000_000);
+        assert_eq!(
+            h.unload_idle(&folder, 1_000_000 + FIVE_MIN, true),
+            busy_hidden
+        );
+        assert_eq!(h.app().hidden_state(hidden), Some(HiddenState::Closing));
+        assert_eq!(
+            h.unload_idle(&folder, 1_000_000 + FIVE_MIN, true),
+            busy_hidden
+        );
+        h.world.engine.hold_window_closes(hidden, false);
+        h.tick_hidden();
+        assert_eq!(h.app().hidden_state(hidden), None);
+        assert_eq!(
+            h.unload_idle(&folder, 1_000_000 + FIVE_MIN, true),
+            UnloadOutcome::Unloaded
+        );
+        assert!(!h.alive(ep));
 
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: side.clone(),
-        })
-        .unwrap();
-        let pinned = app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some("https://pinned.example/".into()),
-                    profile: Some(side.clone()),
-                    pin: Some(TabPin::Row),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        world.pump();
-        assert!(app.engine_tab(&pinned).is_some());
+        let (h, work, ep, hidden) = Harness::with_hidden();
+        let tab = h.world.hidden[0].clone();
+        h.move_tab(&tab, &work);
+        assert!(h.et(&tab).is_some());
+        let held = h.reserve(ep);
+        assert_eq!(held.window, hidden);
+        let state = h.snap();
+        let folder = state.engine_profile(&work);
+        h.app().check_idle_profiles(&state, 1_000_000);
+        assert_eq!(
+            h.unload_idle(&folder, 1_000_000 + FIVE_MIN, true),
+            busy_hidden
+        );
+        assert_eq!(h.app().hidden_state(hidden), Some(HiddenState::Reserved(1)));
+        assert!(h.et(&tab).is_some());
+        drop(held);
 
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: personal,
-        })
-        .unwrap();
-        let shared_tabs: Vec<TabId> = app
-            .store()
-            .snapshot()
+        let (h, work, ep, hidden) = Harness::with_hidden();
+        let tab = h.world.hidden[0].clone();
+        h.move_tab(&tab, &work);
+        assert!(h.et(&tab).is_some());
+        h.close_tabs(vec![tab]);
+        let held = h.reserve(ep);
+        assert_eq!(held.window, hidden);
+        h.release_unused();
+        assert!(h.ep(&work) == Some(ep) && h.alive(ep));
+        h.world.engine.hold_window_closes(hidden, true);
+        drop(held);
+        h.app().close_hidden(hidden);
+        assert_eq!(h.app().hidden_state(hidden), Some(HiddenState::Closing));
+        h.release_unused();
+        assert!(h.ep(&work) == Some(ep) && h.alive(ep));
+        h.world.engine.hold_window_closes(hidden, false);
+        h.tick_hidden();
+        assert!(h.app().hidden_state(hidden).is_none() && h.ep(&work).is_none() && !h.alive(ep));
+
+        let (h, work, old_ep, hidden) = Harness::with_hidden();
+        let held = h.reserve(old_ep);
+        assert_eq!(held.window, hidden);
+        h.share_quietly(&work, &personal);
+        assert!(h.alive(old_ep));
+        h.release_unused();
+        assert!(h.alive(old_ep));
+        drop(held);
+        h.finish_close(hidden);
+        assert!(h.app().hidden_state(hidden).is_none() && !h.alive(old_ep));
+
+        let (h, work, old_ep, hidden) = Harness::with_hidden();
+        let side = h.create_profile("Side");
+        h.share_quietly(&side, &work);
+        let held = h.reserve(old_ep);
+        assert_eq!(held.window, hidden);
+        h.share_quietly(&work, &personal);
+        h.app()
+            .dispatch_quietly(Action::DeleteProfile { profile: side });
+        h.pump();
+        assert!(!h.alive(old_ep));
+        drop(held);
+        h.finish_close(hidden);
+        assert_eq!(h.app().hidden_state(hidden), None);
+    }
+
+    #[test]
+    fn shared_profile_release_unload_and_failed_load_recovery_keep_pins_and_search_working() {
+        let h = Harness::new(0);
+        let app = h.app();
+        let personal = ProfileId::default_profile();
+        let (work, side) = (h.create_profile("Work"), h.create_profile("Side"));
+        h.share(&side, &work);
+        h.pump();
+
+        h.switch(&work);
+        let work_tab = h.new_tab(&work, "https://work.example/", None);
+        h.pump();
+        assert!(h.et(&work_tab).is_some());
+
+        h.switch(&side);
+        let pinned = h.new_tab(&side, "https://pinned.example/", Some(TabPin::Row));
+        h.pump();
+        assert!(h.et(&pinned).is_some());
+
+        h.switch(&personal);
+        let snap = h.snap();
+        let shared = snap
             .tabs
             .values()
-            .filter(|t| t.profile_id == work || t.profile_id == side)
-            .map(|t| t.id.clone())
-            .collect();
-        app.dispatch_action(Action::CloseTabs {
-            tabs: shared_tabs,
-            last_closes_window: false,
-        })
-        .unwrap();
-        world.pump();
-        assert!(
-            app.store().snapshot().tab(pinned.as_str()).is_some(),
-            "closing a pinned tab unloads it while keeping the pin in the sidebar"
-        );
-        assert!(
-            app.engine_tab(&pinned).is_none(),
-            "pinned tab must be unloaded before releasing the unused shared profile"
-        );
+            .filter(|t| t.profile_id == work || t.profile_id == side);
+        h.close_tabs(shared.map(|t| t.id.clone()).collect());
+        assert!(h.snap().tab(pinned.as_str()).is_some() && h.et(&pinned).is_none());
 
-        app.tend_profiles(
-            &app.store().snapshot(),
-            ardia_state::store::now_ms() + RELEASE_EVERY_MS + 1,
-        );
-        world.pump();
-        assert!(
-            app.engine_profile(&work).is_none() && app.engine_profile(&side).is_none(),
-            "releasing an unused shared folder must forget every space mapped to it"
-        );
+        app.tend_profiles(&h.snap(), now_ms() + RELEASE_EVERY_MS + 1);
+        h.pump();
+        assert!(h.ep(&work).is_none() && h.ep(&side).is_none());
 
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: side.clone(),
-        })
-        .unwrap();
-        world.pump();
+        h.switch(&side);
+        h.pump();
         app.dispatch_action(Action::ActivateTab {
             tab: pinned.clone(),
         })
         .unwrap();
-        world.pump();
-        assert!(
-            app.engine_tab(&pinned).is_some(),
-            "pinned tab in shared space must open after unused profile release"
-        );
-        assert!(
-            app.service_profile_dir(&side).is_some(),
-            "shared space must have a service profile dir for search suggestions"
-        );
-        let search = app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: NewTab {
-                    url: Some("https://www.google.com/search?q=ardia".into()),
-                    profile: Some(side),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        world.pump();
-        assert!(
-            app.engine_tab(&search).is_some(),
-            "search in shared space must open after unused profile release"
-        );
-    }
+        h.pump();
+        assert!(h.et(&pinned).is_some() && app.service_profile_dir(&side).is_some());
+        let search = h.new_tab(&side, "https://www.google.com/search?q=ardia", None);
+        h.pump();
+        assert!(h.et(&search).is_some());
 
-    #[test]
-    fn unloading_a_shared_profile_reopens_cleanly_and_waits_for_a_loading_sibling() {
-        use ardia_state::actions::{Action, NewTab};
-        use ardia_state::model::TabPin;
-        let world = crate::tab_lifecycle::tests::World::new(0);
-        let app = &world.app;
-        let window = app.store().snapshot().window_order[0].clone();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        let side = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Side".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("side profile");
-        app.dispatch_action(Action::ShareProfileData {
-            profile: side.clone(),
-            with: work.clone(),
-        })
-        .unwrap();
-        app.dispatch_action(Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("memorySaver", true)
-                .set("unloadProfilesAfter", "5m"),
-            from_sync: false,
-        })
-        .unwrap();
-        world.pump();
-
-        let delay = 5 * 60_000;
-        let folder = crate::reconcile::canonical_profile_folder(&app.store().snapshot(), &work);
+        let h = Harness::new(0);
+        let app = h.app();
+        let (work, side) = (h.create_profile("Work"), h.create_profile("Side"));
+        h.share(&side, &work);
+        h.enable_unload();
+        h.pump();
+        let folder = h.canonical(&work);
         assert!(app.resolve_profile(&work).is_some());
-        world.pump();
-        {
-            let mut bridge = app.bridge.lock();
-            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
-            let wait_id = bridge.next_profile_wait;
-            bridge.profile_waits.insert(side.clone(), wait_id);
-        }
-        app.check_idle_profiles(&app.store().snapshot(), 1_000_000);
+        h.pump();
+        h.next_wait(Some(&side));
+        app.check_idle_profiles(&h.snap(), 1_000_000);
         assert_eq!(
-            app.unload_idle_profile(&folder, 1_000_000 + delay, false),
-            UnloadOutcome::Busy("loading".into()),
-            "a shared folder must not unload while a sibling space is loading it"
+            h.unload_idle(&folder, 1_000_000 + FIVE_MIN, false),
+            UnloadOutcome::Busy("loading".into())
         );
         app.bridge.lock().profile_waits.remove(&side);
-
         assert!(app.resolve_profile(&side).is_some());
-        world.pump();
-        app.check_idle_profiles(&app.store().snapshot(), 2_000_000);
-        app.check_idle_profiles(&app.store().snapshot(), 2_000_000 + delay);
-        assert!(app.engine_profile(&work).is_none());
-        assert!(app.engine_profile(&side).is_none());
+        h.pump();
+        app.check_idle_profiles(&h.snap(), 2_000_000);
+        app.check_idle_profiles(&h.snap(), 2_000_000 + FIVE_MIN);
+        assert!(h.ep(&work).is_none() && h.ep(&side).is_none());
+        h.switch(&side);
+        let pinned = h.new_tab(&side, "https://pinned.example/", Some(TabPin::Row));
+        h.pump();
+        assert!(h.et(&pinned).is_some());
 
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: side.clone(),
-        })
-        .unwrap();
-        let pinned = app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: NewTab {
-                    url: Some("https://pinned.example/".into()),
-                    profile: Some(side),
-                    pin: Some(TabPin::Row),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        world.pump();
-        assert!(app.engine_tab(&pinned).is_some());
-    }
-
-    #[test]
-    fn a_space_recovering_from_failed_profile_loads_opens_pinned_tabs_and_search() {
-        use ardia_state::actions::{Action, NewTab};
-        use ardia_state::model::TabPin;
-        let world = crate::tab_lifecycle::tests::World::new(0);
-        let app = &world.app;
-        let window = app.store().snapshot().window_order[0].clone();
-        let side = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Side".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("side profile");
-        app.dispatch_action(Action::ShareProfileData {
-            profile: side.clone(),
-            with: ProfileId::default_profile(),
-        })
-        .unwrap();
-        world.pump();
-
-        let folder = app.store().snapshot().engine_profile(&side);
+        let h = Harness::new(0);
+        let app = h.app();
+        let side = h.create_profile("Side");
+        h.share(&side, &personal);
+        h.pump();
+        let folder = h.snap().engine_profile(&side);
         for _ in 0..4 {
-            let wait_id = {
-                let mut bridge = app.bridge.lock();
-                bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
-                let id = bridge.next_profile_wait;
-                bridge.profile_waits.insert(side.clone(), id);
-                id
-            };
-            app.profile_ready(
-                &side,
-                wait_id,
-                crate::reconcile::ExpectedProfile::Regular(folder.clone()),
-                Err(ardia_engine::EngineError::failed("transient failure")),
-            );
+            let wait = h.next_wait(Some(&side));
+            let err = Err(ardia_engine::EngineError::failed("transient"));
+            h.ready(&side, wait, folder.clone(), err);
         }
-
-        let (stale_wait, newer_wait) = {
-            let mut bridge = app.bridge.lock();
-            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
-            let stale = bridge.next_profile_wait;
-            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
-            let newer = bridge.next_profile_wait;
-            bridge.profile_waits.insert(side.clone(), newer);
-            (stale, newer)
-        };
-        app.profile_ready(
-            &side,
-            stale_wait,
-            crate::reconcile::ExpectedProfile::Regular("Profile stale".into()),
-            Err(ardia_engine::EngineError::failed("obsolete failure")),
-        );
+        let (stale_wait, newer_wait) = (h.next_wait(None), h.next_wait(Some(&side)));
+        let err = Err(ardia_engine::EngineError::failed("obsolete"));
+        h.ready(&side, stale_wait, "Profile stale".into(), err);
         assert_eq!(
             app.bridge.lock().profile_waits.get(&side),
-            Some(&newer_wait),
-            "an obsolete completion must not clear a newer load wait"
+            Some(&newer_wait)
         );
         app.bridge.lock().profile_waits.remove(&side);
-
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: side.clone(),
-        })
-        .unwrap();
-        let pinned = app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some("https://pinned.example/".into()),
-                    profile: Some(side.clone()),
-                    pin: Some(TabPin::Row),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        world.pump();
-        assert!(
-            app.engine_tab(&pinned).is_some(),
-            "pinned tab must open after earlier transient profile load failures"
-        );
-        let search = app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: NewTab {
-                    url: Some("https://www.google.com/search?q=ardia".into()),
-                    profile: Some(side),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        world.pump();
-        assert!(
-            app.engine_tab(&search).is_some(),
-            "search must open after earlier transient profile load failures"
-        );
+        h.switch(&side);
+        let pinned = h.new_tab(&side, "https://pinned.example/", Some(TabPin::Row));
+        h.pump();
+        assert!(h.et(&pinned).is_some());
+        let search = h.new_tab(&side, "https://www.google.com/search?q=ardia", None);
+        h.pump();
+        assert!(h.et(&search).is_some());
     }
 
     #[test]
     fn reloading_and_rebinding_profiles_unwedge_settings_downloads_extensions_and_private_windows()
     {
-        use ardia_state::actions::{Action, NewTab};
-        use ardia_state::windows::WindowKind;
-        use ardia_ui::settings::data::SettingsQuery;
-        use serde_json::json;
+        let h = Harness::new(0);
+        let (app, eng) = (h.app(), &h.world.engine);
+        let gate = eng.gate();
+        eng.set_service_handler("ac_downloads_settings", |p, _| {
+            if p.ends_with("Default") || p.is_empty() {
+                Ok(json!({ "folder": "/tmp/personal-dl", "askWhereToSave": false }))
+            } else {
+                Ok(json!({ "folder": "/tmp/work-dl", "askWhereToSave": true }))
+            }
+        });
+        let work = h.create_profile("Work");
+        h.switch(&work);
+        let _ = h.new_tab(&work, "https://work.example/", None);
+        h.pump();
+        let work_ep = h.ep(&work).unwrap();
 
-        let world = crate::tab_lifecycle::tests::World::new(0);
-        let app = &world.app;
-        world
-            .engine
-            .set_service_handler("ac_downloads_settings", |profile, _| {
-                if profile.ends_with("Default") || profile.is_empty() {
-                    Ok(json!({ "folder": "/tmp/personal-dl", "askWhereToSave": false }))
-                } else {
-                    Ok(json!({ "folder": "/tmp/work-dl", "askWhereToSave": true }))
-                }
-            });
-        let window = app.store().snapshot().window_order[0].clone();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: work.clone(),
-        })
-        .unwrap();
-        let _ = app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: NewTab {
-                    url: Some("https://work.example/".into()),
-                    profile: Some(work.clone()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap();
-        world.pump();
-        let work_engine = app.engine_profile(&work).expect("work loaded");
+        let _ = h.dl_folder(&work);
+        h.pump();
+        assert_eq!(h.dl_folder(&work), Some("/tmp/work-dl".into()));
 
-        let _ = app.cached_download_settings(&work);
-        world.pump();
-        assert_eq!(
-            app.cached_download_settings(&work)
-                .map(|settings| settings.folder),
-            Some("/tmp/work-dl".into())
-        );
-
-        let password_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let password_counter = password_calls.clone();
-        world
-            .engine
-            .set_service_handler("ac_passwords_list", move |_, _| {
-                password_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(json!({ "credentials": [] }))
-            });
+        let pw_calls = h.count_service("ac_passwords_list", json!({ "credentials": [] }));
         let query = SettingsQuery::Passwords(work.clone());
-        world.engine.gate().hold_services(&["ac_passwords_list"]);
+        gate.hold_services(&["ac_passwords_list"]);
         {
-            let mut bridge = app.bridge.lock();
-            let _ = bridge.begin_extension_load(&work, false);
-            assert!(bridge.extension_loads.contains_key(&work));
+            let mut b = app.bridge.lock();
+            let _ = b.begin_extension_load(&work, false);
+            assert!(b.extension_loads.contains_key(&work));
         }
         let _ = app.settings_value_of(&query);
-        let held_password = world.engine.gate().held().pop().expect("held passwords");
-        app.forget_engine_profile(work_engine);
-        assert!(
-            !app.bridge.lock().extension_loads.contains_key(&work),
-            "reloading a profile must clear in-flight extension_loads"
-        );
-        world.engine.gate().stop_holding();
-        world.engine.gate().release(held_password.id);
-        world.pump();
+        let held_pw = gate.held().pop().unwrap();
+        app.forget_engine_profile(work_ep);
+        assert!(!app.bridge.lock().extension_loads.contains_key(&work));
+        gate.stop_holding();
+        gate.release(held_pw.id);
+        h.pump();
         let _ = app.resolve_profile(&work);
-        world.pump();
-        let before_retry = password_calls.load(std::sync::atomic::Ordering::SeqCst);
+        h.pump();
+        let before = pw_calls.load(Ordering::SeqCst);
         let _ = app.settings_value_of(&query);
-        world.pump();
-        assert!(
-            password_calls.load(std::sync::atomic::Ordering::SeqCst) > before_retry,
-            "settings reads must not stay wedged after reloading an engine profile"
-        );
+        h.pump();
+        assert!(pw_calls.load(Ordering::SeqCst) > before);
 
-        world
-            .engine
-            .gate()
-            .hold_services(&["ac_downloads_settings"]);
+        gate.hold_services(&["ac_downloads_settings"]);
         app.bridge.lock().settings_data.forget_profile(&work);
-        let _ = app.cached_download_settings(&work);
-        let held_download = world.engine.gate().held().pop().expect("held downloads");
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work.clone(),
-            with: ProfileId::default_profile(),
-        })
-        .unwrap();
-        world.engine.gate().stop_holding();
-        world.engine.gate().release(held_download.id);
-        world.pump();
-        let _ = app.cached_download_settings(&work);
-        world.pump();
-        assert_eq!(
-            app.cached_download_settings(&work)
-                .map(|settings| settings.folder),
-            Some("/tmp/personal-dl".into()),
-            "sharing data must clear old download settings, drop stale replies, and read the new folder"
-        );
+        let _ = h.dl_folder(&work);
+        let held_dl = gate.held().pop().unwrap();
+        h.share(&work, &ProfileId::default_profile());
+        gate.stop_holding();
+        gate.release(held_dl.id);
+        h.pump();
+        let _ = h.dl_folder(&work);
+        h.pump();
+        assert_eq!(h.dl_folder(&work), Some("/tmp/personal-dl".into()));
 
         app.bridge.lock().profile_failures.insert(work.clone(), 4);
-        let private_window = app
-            .dispatch_action(Action::OpenWindow {
-                kind: WindowKind::Incognito,
-                profile: Some(work.clone()),
-                url: None,
-                frame: None,
-            })
-            .unwrap()
-            .window
-            .expect("private window");
-        assert!(
-            !app.bridge.lock().profile_failures.contains_key(&work),
-            "opening a private window must clear the original profile failure budget"
-        );
-        let _ = private_window;
+        let _private = h.open_incognito(&work, None);
+        assert!(!app.bridge.lock().profile_failures.contains_key(&work));
     }
 
     #[test]
-    fn stale_recovery_is_bounded_late_abandoned_loads_release_and_new_tab_cache_clears_on_rebind() {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::Action;
-        use ardia_state::new_tab_extensions::NewTabCandidate;
-        use ardia_state::settings::SettingsPatch;
-
-        let world = crate::tab_lifecycle::tests::World::new(0);
-        let app = &world.app;
-        let window = app.store().snapshot().window_order[0].clone();
+    fn stale_recovery_late_loads_new_tab_cache_and_private_rebind_stay_clean() {
+        let h = Harness::new(0);
+        let app = h.app();
+        let personal = ProfileId::default_profile();
+        let patch = SettingsPatch::new().set("newTabOpens", "page");
         app.dispatch_action(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("newTabOpens", "page"),
+            patch,
             from_sync: false,
         })
         .unwrap();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: work.clone(),
-        })
-        .unwrap();
-        world.pump();
+        let work = h.create_profile("Work");
+        h.switch(&work);
+        h.pump();
 
-        app.bridge.lock().new_tab_pages.set_list(
-            work.clone(),
-            vec![NewTabCandidate {
-                id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                enabled: true,
-                new_tab_page: Some("index.html".into()),
-                new_tab_rank: Some(1.0),
-            }],
-            ardia_state::store::now_ms(),
-        );
-        assert_eq!(
-            app.new_tab_page_choice(&window).url.as_deref(),
-            Some("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/index.html")
-        );
-
-        let old_raw = app.store().snapshot().engine_profile(&work);
-        let old_folder = crate::reconcile::canonical_profile_folder(&app.store().snapshot(), &work);
-        let stale_wait = {
-            let mut bridge = app.bridge.lock();
-            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
-            bridge.next_profile_wait
+        let ext_url = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/index.html";
+        let cand = NewTabCandidate {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            enabled: true,
+            new_tab_page: Some("index.html".into()),
+            new_tab_rank: Some(1.0),
         };
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work.clone(),
-            with: ProfileId::default_profile(),
-        })
-        .unwrap();
-        world.pump();
+        app.bridge
+            .lock()
+            .new_tab_pages
+            .set_list(work.clone(), vec![cand], now_ms());
+        assert_eq!(
+            app.new_tab_page_choice(&h.window).url.as_deref(),
+            Some(ext_url)
+        );
 
+        let (old_raw, old_folder) = (h.snap().engine_profile(&work), h.canonical(&work));
+        let stale_wait = h.next_wait(None);
+        h.share(&work, &personal);
+        h.pump();
         assert_ne!(
-            app.new_tab_page_choice(&window).url.as_deref(),
-            Some("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/index.html"),
-            "rebinding a space must clear cached New Tab extension overrides from the old folder"
+            app.new_tab_page_choice(&h.window).url.as_deref(),
+            Some(ext_url)
         );
 
-        let late_loaded = futures::executor::block_on(world.engine.load_profile(&old_folder))
-            .expect("late profile");
-        assert!(world.engine.profile_info(late_loaded).is_ok());
-        app.profile_ready(
-            &work,
-            stale_wait,
-            crate::reconcile::ExpectedProfile::Regular(old_raw),
-            Ok(late_loaded),
-        );
-        assert!(
-            world.engine.profile_info(late_loaded).is_err(),
-            "a late load completion for an abandoned folder must release its handle"
-        );
+        let late_loaded = h.load_profile(&old_folder);
+        assert!(h.alive(late_loaded));
+        h.ready(&work, stale_wait, old_raw, Ok(late_loaded));
+        assert!(!h.alive(late_loaded));
 
-        let side = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Side".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("side profile");
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: side.clone(),
-        })
-        .unwrap();
-        world.pump();
-        let side_folder =
-            crate::reconcile::canonical_profile_folder(&app.store().snapshot(), &side);
+        let side = h.create_profile("Side");
+        h.switch(&side);
+        h.pump();
+        let side_folder = h.canonical(&side);
         for _ in 0..5 {
-            let current = app.engine_profile(&side).unwrap_or_else(|| {
-                let loaded = futures::executor::block_on(world.engine.load_profile(&side_folder))
-                    .expect("reload side");
+            let current = h.ep(&side).unwrap_or_else(|| {
+                let loaded = h.load_profile(&side_folder);
                 app.bridge.lock().profiles.insert(side.clone(), loaded);
                 loaded
             });
             app.recover_stale_engine_profile(current, &side);
         }
-        assert!(
-            app.resolve_profile(&side).is_none(),
-            "repeated consecutive stale-profile recoveries must stop instead of looping forever"
-        );
-        app.dispatch_action(Action::SwitchProfile {
-            window,
-            profile: side.clone(),
-        })
-        .unwrap();
-        world.pump();
-        assert!(
-            app.engine_profile(&side).is_some(),
-            "an explicit user action must reset the bounded recovery counter"
-        );
-    }
+        assert!(app.resolve_profile(&side).is_none());
+        h.switch(&side);
+        h.pump();
+        assert!(h.ep(&side).is_some());
 
-    #[test]
-    fn private_window_rebinds_unloaded_sibling_releases_handle_and_recovery_keeps_new_tab_waiter() {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::{Action, NewTab};
-        use ardia_state::windows::WindowKind;
-
-        let world = crate::tab_lifecycle::tests::World::new(0);
-        let app = &world.app;
-        let window = app.store().snapshot().window_order[0].clone();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        let side = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Side".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("side profile");
-        app.dispatch_action(Action::ShareProfileData {
-            profile: side.clone(),
-            with: work.clone(),
-        })
-        .unwrap();
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: work.clone(),
-        })
-        .unwrap();
-        world.pump();
-
-        let private_window = app
-            .dispatch_action(Action::OpenWindow {
-                kind: WindowKind::Incognito,
-                profile: Some(work.clone()),
-                url: Some("https://private.example/".into()),
-                frame: None,
-            })
-            .unwrap()
-            .window
-            .expect("private window");
-        world.pump();
-        let private_profile = app
-            .store()
-            .snapshot()
-            .window(private_window.as_str())
-            .expect("private window in state")
-            .profile_id
-            .clone();
-        let old_private_engine = app
-            .engine_profile(&private_profile)
-            .expect("old private profile loaded");
-        let old_work_engine = app.engine_profile(&work).expect("work loaded");
-        assert!(app.engine_profile(&side).is_none());
-
-        let private_tab = app
-            .store()
-            .snapshot()
+        let h = Harness::new(0);
+        let app = h.app();
+        let (work, side) = (h.create_profile("Work"), h.create_profile("Side"));
+        h.share(&side, &work);
+        h.switch(&work);
+        h.pump();
+        let pwin = h.open_incognito(&work, Some("https://private.example/"));
+        h.pump();
+        let pprof = h.snap().window(pwin.as_str()).unwrap().profile_id.clone();
+        let (old_priv, old_work) = (h.ep(&pprof).unwrap(), h.ep(&work).unwrap());
+        assert!(h.ep(&side).is_none());
+        let snap = h.snap();
+        let ptab = snap
             .tabs
             .values()
-            .find(|tab| tab.profile_id == private_profile)
-            .expect("private tab")
+            .find(|t| t.profile_id == pprof)
+            .unwrap()
             .id
             .clone();
-        let closing = app.pages_closed_by(&Action::ShareProfileData {
+        let share = Action::ShareProfileData {
             profile: work.clone(),
-            with: ProfileId::default_profile(),
-        });
-        assert!(
-            closing.unloaded.contains(&private_tab),
-            "sharing profile data must include associated private tabs in leave confirmation"
-        );
-
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work,
-            with: ProfileId::default_profile(),
-        })
-        .unwrap();
-        world.pump();
-        let new_private_engine = app
-            .engine_profile(&private_profile)
-            .expect("rebound private profile loaded");
-        assert_ne!(
-            new_private_engine, old_private_engine,
-            "sharing a space's data must rebind existing private windows to the new data folder"
-        );
-
-        app.dispatch_action(Action::ShareProfileData {
-            profile: side,
-            with: ProfileId::default_profile(),
-        })
-        .unwrap();
-        world.pump();
-        assert!(
-            world.engine.profile_info(old_work_engine).is_err(),
-            "moving an unloaded sibling off an orphaned folder must release the abandoned engine handle"
-        );
-
-        let late_a = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Late A".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("late a");
-        let late_b = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Late B".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("late b");
-        app.dispatch_action(Action::ShareProfileData {
-            profile: late_b.clone(),
-            with: late_a.clone(),
-        })
-        .unwrap();
-        let late_raw = app.store().snapshot().engine_profile(&late_a);
-        let late_folder =
-            crate::reconcile::canonical_profile_folder(&app.store().snapshot(), &late_a);
-        let late_wait = {
-            let mut bridge = app.bridge.lock();
-            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
-            bridge.next_profile_wait
+            with: personal.clone(),
         };
-        app.dispatch_action(Action::ShareProfileData {
-            profile: late_a.clone(),
-            with: ProfileId::default_profile(),
-        })
-        .unwrap();
-        let late_handle = futures::executor::block_on(world.engine.load_profile(&late_folder))
-            .expect("late handle");
-        app.profile_ready(
-            &late_a,
-            late_wait,
-            crate::reconcile::ExpectedProfile::Regular(late_raw),
-            Ok(late_handle),
-        );
-        app.dispatch_action(Action::ShareProfileData {
-            profile: late_b,
-            with: ProfileId::default_profile(),
-        })
-        .unwrap();
-        world.pump();
-        assert!(
-            world.engine.profile_info(late_handle).is_err(),
-            "a late load completing while a sibling stays unloaded must be orphaned and released once that sibling moves off"
-        );
+        assert!(app.pages_closed_by(&share).unloaded.contains(&ptab));
+        h.share(&work, &personal);
+        h.pump();
+        assert_ne!(h.ep(&pprof), Some(old_priv));
+        h.share(&side, &personal);
+        h.pump();
+        assert!(!h.alive(old_work));
 
-        let extension_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let extension_counter = extension_calls.clone();
-        world
-            .engine
-            .set_service_handler("ac_extensions_list", move |_, _| {
-                extension_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(serde_json::json!({ "extensions": [] }))
-            });
-        let third = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Third".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("third profile");
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: third.clone(),
-        })
-        .unwrap();
-        world.pump();
-        let third_engine = app.engine_profile(&third).expect("third loaded");
-        let pending_tab = app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some("about:blank".into()),
-                    profile: Some(third.clone()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("new tab");
-        world.engine.gate().hold_services(&["ac_extensions_list"]);
+        let (late_a, late_b) = (h.create_profile("Late A"), h.create_profile("Late B"));
+        h.share(&late_b, &late_a);
+        let (late_raw, late_folder) = (h.snap().engine_profile(&late_a), h.canonical(&late_a));
+        let late_wait = h.next_wait(None);
+        h.share(&late_a, &personal);
+        let late_handle = h.load_profile(&late_folder);
+        h.ready(&late_a, late_wait, late_raw, Ok(late_handle));
+        h.share(&late_b, &personal);
+        h.pump();
+        assert!(!h.alive(late_handle));
+
+        let ext_calls = h.count_service("ac_extensions_list", json!({ "extensions": [] }));
+        let third = h.create_profile("Third");
+        h.switch(&third);
+        h.pump();
+        let third_ep = h.ep(&third).unwrap();
+        let pending = h.new_tab(&third, "about:blank", None);
+        h.world.engine.gate().hold_services(&["ac_extensions_list"]);
         app.bridge.lock().new_tab_pages.forget_profile(&third);
-        app.settle_new_tab_page(&window, &pending_tab);
+        app.settle_new_tab_page(&h.window, &pending);
         assert!(app.bridge.lock().new_tab_pages.has_waiter(&third));
-        app.forget_engine_profile(third_engine);
-        assert!(
-            app.bridge.lock().new_tab_pages.has_waiter(&third),
-            "stale engine profile recovery must preserve pending New Tab override waiters"
-        );
-        world.engine.gate().stop_holding();
-        let before_reload = extension_calls.load(std::sync::atomic::Ordering::SeqCst);
+        app.forget_engine_profile(third_ep);
+        assert!(app.bridge.lock().new_tab_pages.has_waiter(&third));
+        h.world.engine.gate().stop_holding();
+        let before = ext_calls.load(Ordering::SeqCst);
         let _ = app.resolve_profile(&third);
-        world.pump();
-        assert!(
-            extension_calls.load(std::sync::atomic::Ordering::SeqCst) > before_reload,
-            "reloading the recovered profile must re-fetch extensions to fulfill the preserved New Tab waiter"
-        );
+        h.pump();
+        assert!(ext_calls.load(Ordering::SeqCst) > before);
     }
 
     #[test]
-    fn symlink_and_distinct_case_directories_respect_filesystem_identity() {
+    fn case_alias_symlink_and_history_sharing_respect_canonical_folder_identity() {
+        let _scope = ControlScope::isolated();
+        let pid = ProfileId::new;
+        let (lower, upper, prefixed) = (pid("work"), pid("Work"), pid("Profile work"));
+        let profiles = [
+            ("work", ProfileColor::Blue),
+            ("Work", ProfileColor::Green),
+            ("Profile work", ProfileColor::Purple),
+        ];
+        let (app, engine, _win) = app_with_profiles("case-and-alias", &profiles, &lower, |_| {});
+        pump_app(&app);
+        let snap = app.store().snapshot();
+        let tab = snap
+            .tabs
+            .values()
+            .find(|t| t.profile_id == lower && t.url == "https://work.example/")
+            .unwrap()
+            .id
+            .clone();
+        let (live_tab, work_ep) = (
+            app.engine_tab(&tab).unwrap(),
+            app.engine_profile(&lower).unwrap(),
+        );
+        let share = Action::ShareProfileData {
+            profile: lower.clone(),
+            with: prefixed.clone(),
+        };
+        app.dispatch_action(share).unwrap();
+        pump_app(&app);
+        assert_eq!(
+            (app.engine_tab(&tab), app.engine_profile(&lower)),
+            (Some(live_tab), Some(work_ep))
+        );
+        delete_profiles(&app, vec![prefixed.clone(), lower.clone()]);
+        assert!(engine.profile_info(work_ep).is_ok());
+        delete_profiles(&app, vec![upper]);
+        assert!(engine.profile_info(work_ep).is_err());
+
         let dir = std::env::temp_dir().join(format!(
             "ardia-dir-identity-{}-{}",
             std::process::id(),
-            ardia_state::store::now_ms()
+            now_ms()
         ));
-        let work = dir.join("Profile work");
-        let other = dir.join("Profile other");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        assert_eq!(dir_identity_match(&work, &other), Some(false));
+        let (work_dir, other_dir) = (dir.join("Profile work"), dir.join("Profile other"));
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        assert_eq!(dir_identity_match(&work_dir, &other_dir), Some(false));
         assert_eq!(
-            dir_identity_match(&work, &dir.join("Profile missing")),
+            dir_identity_match(&work_dir, &dir.join("Profile missing")),
             Some(false)
         );
         #[cfg(unix)]
         {
             let office = dir.join("Profile Office");
-            std::os::unix::fs::symlink(&work, &office).unwrap();
-            assert_eq!(dir_identity_match(&work, &office), Some(true));
-            assert_eq!(dir_identity_match(&other, &office), Some(false));
+            std::os::unix::fs::symlink(&work_dir, &office).unwrap();
+            assert_eq!(dir_identity_match(&work_dir, &office), Some(true));
+            assert_eq!(dir_identity_match(&other_dir, &office), Some(false));
         }
-        let upper = dir.join("Profile Work");
-        if std::fs::metadata(&upper).is_err() {
-            std::fs::create_dir_all(&upper).unwrap();
-            assert_eq!(dir_identity_match(&work, &upper), Some(false));
+        let upper_dir = dir.join("Profile Work");
+        if std::fs::metadata(&upper_dir).is_err() {
+            std::fs::create_dir_all(&upper_dir).unwrap();
+            assert_eq!(dir_identity_match(&work_dir, &upper_dir), Some(false));
         }
-
         #[cfg(unix)]
         {
-            use ardia_engine::BrowserEngine;
-            use ardia_state::actions::Action;
-            use ardia_state::profiles::Profile;
-            use ardia_theme::ProfileColor;
-            let _scope = crate::control_scope::ControlScope::isolated();
-            let mut state = BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(Default::default()),
-                0,
-            );
-            let p_work = ProfileId::new("work");
-            let p_upper = ProfileId::new("Work");
-            let p_office = ProfileId::new("Office");
-            for (id, name, color) in [
-                (p_work.clone(), "work", ProfileColor::Blue),
-                (p_upper.clone(), "Work", ProfileColor::Green),
-                (p_office.clone(), "Office", ProfileColor::Purple),
-            ] {
-                std::sync::Arc::make_mut(&mut state.profiles).insert(
-                    id.clone(),
-                    std::sync::Arc::new(Profile::new(id.clone(), name, color, 0)),
-                );
-                std::sync::Arc::make_mut(&mut state.profile_order).push(id);
-            }
-            let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-                state,
-                ardia_state::ids::IdGen::with_launch("symlink-delete-guard"),
-            ));
-            let engine = std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
-            engine.set_profile_root(dir.display().to_string());
-            let shared: std::sync::Arc<dyn BrowserEngine> = engine.clone();
-            let app = crate::coordinator::AppCoordinator::new(
-                store,
-                shared,
-                crate::coordinator::CoordinatorConfig::default(),
-            );
-            app.start();
-            let _window = app
-                .dispatch_action(Action::OpenWindow {
-                    kind: ardia_state::windows::WindowKind::Main,
-                    profile: Some(p_work.clone()),
-                    url: Some("https://work.example/".into()),
-                    frame: None,
-                })
-                .unwrap()
-                .window
-                .expect("window");
-            for _ in 0..8 {
-                if app.pump().rounds == 0 {
-                    break;
-                }
-            }
-            let work_engine = app.engine_profile(&p_work).expect("work loaded");
-
-            app.dispatch_action(Action::DeleteProfile { profile: p_work })
-                .unwrap();
-            app.dispatch_action(Action::DeleteProfile { profile: p_upper })
-                .unwrap();
-            for _ in 0..8 {
-                if app.pump().rounds == 0 {
-                    break;
-                }
-            }
-            assert!(
-                engine.profile_info(work_engine).is_ok(),
-                "deleting an unopened case variant must not delete a live handle still used by a symlinked space"
-            );
-
-            app.dispatch_action(Action::DeleteProfile { profile: p_office })
-                .unwrap();
-            for _ in 0..8 {
-                if app.pump().rounds == 0 {
-                    break;
-                }
-            }
-            assert!(
-                engine.profile_info(work_engine).is_err(),
-                "deleting the final symlinked space must delete the orphaned handle"
-            );
+            let (p_work, p_upper, p_office) = (pid("work"), pid("Work"), pid("Office"));
+            let sym = [
+                ("work", ProfileColor::Blue),
+                ("Work", ProfileColor::Green),
+                ("Office", ProfileColor::Purple),
+            ];
+            let root = dir.display().to_string();
+            let (app, engine, _win) =
+                app_with_profiles("symlink-delete-guard", &sym, &p_work, |e| {
+                    e.set_profile_root(root);
+                });
+            pump_app(&app);
+            let work_ep = app.engine_profile(&p_work).unwrap();
+            delete_profiles(&app, vec![p_work, p_upper]);
+            assert!(engine.profile_info(work_ep).is_ok());
+            delete_profiles(&app, vec![p_office]);
+            assert!(engine.profile_info(work_ep).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn sharing_between_same_canonical_folder_aliases_refreshes_history_and_routes_events() {
-        use ardia_engine::BrowserEngine;
-        use ardia_state::actions::Action;
-        use ardia_state::profiles::Profile;
-        use ardia_theme::ProfileColor;
-        let _scope = crate::control_scope::ControlScope::isolated();
-        let mut state = BrowserState::from_session(
-            ardia_state::persistence::session::SessionData::fresh(Default::default()),
-            0,
-        );
-        let lower = ProfileId::new("work");
-        let prefixed = ProfileId::new("Profile work");
-        for (id, name, color) in [
-            (lower.clone(), "work", ProfileColor::Blue),
-            (prefixed.clone(), "Profile work", ProfileColor::Purple),
-        ] {
-            std::sync::Arc::make_mut(&mut state.profiles).insert(
-                id.clone(),
-                std::sync::Arc::new(Profile::new(id.clone(), name, color, 0)),
-            );
-            std::sync::Arc::make_mut(&mut state.profile_order).push(id);
-        }
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            state,
-            ardia_state::ids::IdGen::with_launch("share-alias-history"),
-        ));
-        let engine = std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
-        engine.set_service_handler("ac_history_query", |_, _| {
-            Ok(serde_json::json!({
-                "entries": [{
-                    "u": "https://work.example/page",
-                    "t": "Work Page",
-                    "n": 1,
-                    "v": [1_795_000_000_000_i64]
-                }]
-            }))
+        let hist = [
+            ("work", ProfileColor::Blue),
+            ("Profile work", ProfileColor::Purple),
+        ];
+        let (app, _eng, _win) = app_with_profiles("share-alias-history", &hist, &lower, |e| {
+            e.set_service_handler("ac_history_query", |_, _| {
+                Ok(json!({ "entries": [{ "u": "https://work.example/page", "t": "Work Page", "n": 1, "v": [1_795_000_000_000_i64] }] }))
+            });
         });
-        let shared: std::sync::Arc<dyn BrowserEngine> = engine;
-        let app = crate::coordinator::AppCoordinator::new(
-            store,
-            shared,
-            crate::coordinator::CoordinatorConfig::default(),
-        );
-        app.start();
-        let _window = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: Some(lower.clone()),
-                url: Some("https://work.example/".into()),
-                frame: None,
-            })
-            .unwrap()
-            .window
-            .expect("window");
-        for _ in 0..12 {
-            app.poll_parked();
-            if app.pump().rounds == 0 && app.poll_parked() == 0 {
-                break;
-            }
-        }
-        assert!(
-            app.store()
-                .snapshot()
-                .history_of(&lower)
-                .is_some_and(|h| h.entries().any(|e| e.url == "https://work.example/page"))
-        );
-
-        app.dispatch_quietly(Action::RecordVisit {
+        let has = |url: &str| {
+            let snap = app.store().snapshot();
+            snap.history_of(&lower)
+                .is_some_and(|h| h.entries().any(|e| e.url == url))
+        };
+        pump_parked(&app);
+        assert!(has("https://work.example/page"));
+        let visit = Action::RecordVisit {
             profile: lower.clone(),
             url: "https://webkit-only.example/".into(),
             title: "WebKit Only".into(),
             favicon: None,
-        });
-        assert!(
-            app.store()
-                .snapshot()
-                .history_of(&lower)
-                .is_some_and(|h| h.entries().any(|e| e.url == "https://webkit-only.example/"))
-        );
-
-        app.dispatch_action(Action::ShareProfileData {
+        };
+        app.dispatch_quietly(visit);
+        assert!(has("https://webkit-only.example/"));
+        let share = Action::ShareProfileData {
             profile: lower.clone(),
             with: prefixed,
-        })
-        .unwrap();
-        for _ in 0..12 {
-            app.poll_parked();
-            if app.pump().rounds == 0 && app.poll_parked() == 0 {
-                break;
-            }
-        }
-        assert!(
-            app.store()
-                .snapshot()
-                .history_of(&lower)
-                .is_some_and(|h| h.entries().any(|e| e.url == "https://work.example/page")),
-            "sharing work with Profile work must reload history under the new key"
-        );
-        assert!(
-            app.store()
-                .snapshot()
-                .history_of(&lower)
-                .is_some_and(|h| h.entries().any(|e| e.url == "https://webkit-only.example/")),
-            "sharing work with Profile work must preserve WebKit-only history entries"
-        );
-
-        app.engine_history_changed(&ardia_engine::ServiceEvent {
+        };
+        app.dispatch_action(share).unwrap();
+        pump_parked(&app);
+        assert!(has("https://work.example/page") && has("https://webkit-only.example/"));
+        let payload = json!({
+            "profile": "/mock/Profile work",
+            "changes": [{ "kind": "deleted", "urls": ["https://work.example/page"] }],
+        });
+        let ev = ServiceEvent {
             topic: "history.changed".into(),
             profile: Some("/mock/Profile work".into()),
             off_the_record: false,
-            payload: serde_json::json!({
-                "profile": "/mock/Profile work",
-                "changes": [{
-                    "kind": "deleted",
-                    "urls": ["https://work.example/page"]
-                }]
-            }),
-        });
-        assert!(
-            app.store()
-                .snapshot()
-                .history_of(&lower)
-                .is_none_or(|h| h.entries().all(|e| e.url != "https://work.example/page")),
-            "history deletion events for Profile work must reach spaces keyed by Profile work"
-        );
+            payload,
+        };
+        app.engine_history_changed(&ev);
+        assert!(!has("https://work.example/page"));
     }
 }

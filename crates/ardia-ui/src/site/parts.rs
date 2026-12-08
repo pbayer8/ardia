@@ -297,9 +297,9 @@ pub fn prompt_popover(
     width: f32,
     body: AnyElement,
     close: Option<Click>,
-) -> gpui::Stateful<gpui::Div> {
+) -> crate::primitives::controls::PagePanel {
     let p = c.p;
-    glass_panel(id, false, panel::RADIUS, p)
+    glass_panel(id, p.glass, panel::RADIUS, p)
         .w(px(width))
         .relative()
         .text_color(p.text)
@@ -387,12 +387,13 @@ pub struct PanelRow {
     pub leading: Option<AnyElement>,
     pub icon_color: Option<Hsla>,
     pub title: SharedString,
+    pub accessible_name: Option<SharedString>,
     pub detail: Option<SharedString>,
     pub accessory: Vec<AnyElement>,
     pub on_click: Option<Click>,
     pub disabled: bool,
     pub destructive: bool,
-    pub selected: bool,
+    pub selected: Option<bool>,
     pub tooltip: Option<SharedString>,
     pub double_click: Option<Click>,
     pub glass_backing: GlassBacking,
@@ -406,12 +407,13 @@ impl PanelRow {
             leading: None,
             icon_color: None,
             title: title.into(),
+            accessible_name: None,
             detail: None,
             accessory: Vec::new(),
             on_click: None,
             disabled: false,
             destructive: false,
-            selected: false,
+            selected: None,
             tooltip: None,
             double_click: None,
             glass_backing: GlassBacking::Native,
@@ -443,6 +445,11 @@ impl PanelRow {
         self
     }
 
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
+
     pub fn accessory(mut self, accessory: AnyElement) -> Self {
         self.accessory.push(accessory);
         self
@@ -464,7 +471,7 @@ impl PanelRow {
     }
 
     pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
+        self.selected = Some(selected);
         self
     }
 
@@ -507,6 +514,16 @@ impl PanelRow {
         let click = self.on_click.filter(|_| pressable);
         div()
             .id(ElementId::Name(self.id))
+            .when(pressable && self.selected.is_none(), |this| {
+                this.a11y_button(self.title.clone())
+            })
+            .when_some(self.selected, |this, selected| {
+                this.a11y(
+                    Role::ListBoxOption,
+                    self.accessible_name.unwrap_or_else(|| self.title.clone()),
+                )
+                .aria_selected(selected)
+            })
             .debug_selector(move || selector)
             .min_h(px(panel::ROW_HEIGHT))
             .mx(px(panel::ROW_INSET))
@@ -517,7 +534,7 @@ impl PanelRow {
             .items_center()
             .gap(px(panel::ICON_GAP))
             .when(self.disabled, |this| this.opacity(UNAVAILABLE_OPACITY))
-            .when(self.selected, |this| this.bg(p.row_selected))
+            .when(self.selected == Some(true), |this| this.bg(p.row_selected))
             .when(pressable && c.look.glass, |this| {
                 this.cursor_pointer()
                     .relative()

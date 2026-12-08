@@ -1,0 +1,8 @@
+id: no-nested-option
+valid:
+  - "enum Patch<T> { Keep, Clear, Set(T) }"
+  - "struct State { value: Option<String> }"
+invalid:
+  - "struct State { value: Option<Option<String>> }"
+  - "struct State { value: Option<std::option::Option<String>> }"
+  - "fn lookup() -> std::option::Option<Option<u32>> { None }"

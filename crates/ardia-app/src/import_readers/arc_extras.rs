@@ -5,7 +5,6 @@ use md5::{Digest, Md5};
 use serde_json::{Map, Value, json};
 
 use super::arc_sidebar::bounded_read;
-#[cfg(target_os = "macos")]
 use super::favicons::{
     self, ImportedFavicon, MAXIMUM_PAGES, MAXIMUM_PNG_BYTES, MAXIMUM_TOTAL_BYTES, PNG_SIGNATURE,
 };
@@ -310,7 +309,6 @@ pub fn icon_file_name(item_id: &str) -> String {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
 pub fn cached_favicons(
     folder: &Path,
     root: &Path,

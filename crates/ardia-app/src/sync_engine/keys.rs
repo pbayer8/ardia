@@ -195,6 +195,9 @@ impl KeyStore for SecretServiceKeyStore {
 }
 
 #[cfg(any(windows, test))]
+static SEALED_KEY_FILES: Mutex<()> = Mutex::new(());
+
+#[cfg(any(windows, test))]
 pub struct SealedKeyStore {
     folder: crate::os_secrets::sealed_folder::SealedFolder,
 }
@@ -227,21 +230,28 @@ impl KeyStore for SealedKeyStore {
     }
 
     fn save(&self, secret: &[u8], account: &str) -> bool {
-        plain_account(account)
-            && self
-                .folder
-                .save(account, secret)
-                .inspect_err(|problem| {
-                    log::warn!("[sync] the sync key couldn't be saved: {problem}")
-                })
-                .is_ok()
+        if !plain_account(account) {
+            return false;
+        }
+        let _serialized = SEALED_KEY_FILES.lock();
+        self.folder
+            .save(account, secret)
+            .inspect_err(|problem| log::warn!("[sync] the sync key couldn't be saved: {problem}"))
+            .is_ok()
     }
 
     fn delete(&self, account: &str) {
-        if plain_account(account)
-            && let Err(problem) = self.folder.delete(account)
-        {
-            log::warn!("[sync] the sync key couldn't be removed: {problem}");
+        if !plain_account(account) {
+            return;
+        }
+        let _serialized = SEALED_KEY_FILES.lock();
+        for removed in [
+            self.folder.delete(account),
+            self.folder.delete_earlier(account),
+        ] {
+            if let Err(problem) = removed {
+                log::warn!("[sync] the sync key couldn't be removed: {problem}");
+            }
         }
     }
 }
@@ -273,7 +283,24 @@ impl SecureKeyStore for SealedKeyStore {
         if !plain_account(account) {
             return Err("invalid sync key account".into());
         }
-        self.folder.load(account)
+        let _serialized = SEALED_KEY_FILES.lock();
+        if let Some(found) = self.folder.load(account)? {
+            return Ok(Some(found));
+        }
+        let Some(earlier) = self.folder.load_earlier(account)? else {
+            return Ok(None);
+        };
+        let adopted = self.folder.save(account, &earlier).is_ok()
+            && self
+                .folder
+                .load(account)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| stored.as_slice() == earlier.as_slice());
+        if !adopted {
+            log::warn!("[sync] the sync key couldn't move to its new file name yet");
+        }
+        Ok(Some(earlier))
     }
 }
 
@@ -427,6 +454,7 @@ impl KeyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os_secrets::sealed_folder::{MixingSealer, Sealer};
 
     #[test]
     fn test_instances_keep_the_key_in_a_private_file() {
@@ -577,6 +605,162 @@ mod tests {
         assert_eq!(legacy.load("DEVICE3").unwrap().as_slice(), &[4u8; 32]);
     }
 
+    fn earlier_app_key(dir: &Path, account: &str, secret: &[u8], test_instance: bool) -> PathBuf {
+        let purpose = format!(
+            "ardia-sync-key/v1{}/{account}",
+            if test_instance { "/test-instance" } else { "" }
+        );
+        let path = dir.join("Sync").join(format!("sync-key-{account}.dpapi"));
+        std::fs::create_dir_all(dir.join("Sync")).unwrap();
+        std::fs::write(&path, MixingSealer.seal(secret, &purpose).unwrap()).unwrap();
+        path
+    }
+
+    fn sealed_store(dir: &Path, test_instance: bool) -> SealedKeyStore {
+        SealedKeyStore::new(
+            dir,
+            test_instance,
+            Box::new(crate::os_secrets::sealed_folder::MixingSealer),
+        )
+    }
+
+    const NEW_NAME: &str = "Sync/sync-key-x444556494345.dpapi";
+    const EARLIER_NAME: &str = "Sync/sync-key-DEVICE.dpapi";
+
+    #[test]
+    fn earlier_windows_key_unlocks_sync_and_moves_to_the_new_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = earlier_app_key(dir.path(), "DEVICE", &[3u8; 32], false);
+        assert!(earlier.ends_with(EARLIER_NAME));
+        let store = AdoptingKeyStore::new(Box::new(sealed_store(dir.path(), false)), dir.path());
+        assert_eq!(store.load("DEVICE").unwrap().as_slice(), &[3u8; 32]);
+        assert!(dir.path().join(NEW_NAME).is_file());
+        assert!(earlier.is_file());
+        std::fs::remove_file(&earlier).unwrap();
+        assert_eq!(store.load("DEVICE").unwrap().as_slice(), &[3u8; 32]);
+    }
+
+    #[test]
+    fn earlier_windows_key_is_read_only_under_a_name_the_earlier_app_could_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sealed_store(dir.path(), false);
+        let longest = "p".repeat(64);
+        for account in ["xylophone", "a_b-9", longest.as_str()] {
+            earlier_app_key(dir.path(), account, &[2u8; 32], false);
+            assert_eq!(store.load(account).unwrap().as_slice(), &[2u8; 32]);
+        }
+        let too_long = "p".repeat(65);
+        for account in [too_long.as_str(), "x4431", "X4431", "h4431"] {
+            earlier_app_key(dir.path(), account, &[2u8; 32], false);
+            assert!(store.load(account).is_none(), "{account}");
+        }
+    }
+
+    #[test]
+    fn earlier_windows_key_never_replaces_the_key_in_the_new_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = earlier_app_key(dir.path(), "DEVICE", &[3u8; 32], false);
+        assert!(sealed_store(dir.path(), false).save(&[4u8; 32], "DEVICE"));
+        let before = std::fs::read(&earlier).unwrap();
+        let store = AdoptingKeyStore::new(Box::new(sealed_store(dir.path(), false)), dir.path());
+        assert_eq!(store.load("DEVICE").unwrap().as_slice(), &[4u8; 32]);
+        assert_eq!(std::fs::read(&earlier).unwrap(), before);
+    }
+
+    #[test]
+    fn earlier_windows_key_is_never_moved_after_a_failed_read_of_the_new_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = earlier_app_key(dir.path(), "DEVICE", &[3u8; 32], false);
+        let unreadable = dir.path().join(NEW_NAME);
+        std::fs::write(&unreadable, [0u8; 8]).unwrap();
+        let store = AdoptingKeyStore::new(Box::new(sealed_store(dir.path(), false)), dir.path());
+        assert!(store.load("DEVICE").is_none());
+        assert_eq!(std::fs::read(&unreadable).unwrap(), [0u8; 8]);
+        assert!(earlier.is_file());
+    }
+
+    #[test]
+    fn earlier_windows_key_of_the_real_instance_is_never_read_by_a_scratch_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        earlier_app_key(dir.path(), "DEVICE", &[3u8; 32], false);
+        let scratch = AdoptingKeyStore::new(Box::new(sealed_store(dir.path(), true)), dir.path());
+        assert!(scratch.load("DEVICE").is_none());
+        assert!(!dir.path().join(NEW_NAME).exists());
+        earlier_app_key(dir.path(), "OTHER", &[5u8; 32], true);
+        assert_eq!(scratch.load("OTHER").unwrap().as_slice(), &[5u8; 32]);
+    }
+
+    #[test]
+    fn earlier_windows_key_goes_away_with_the_new_one_when_sync_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = earlier_app_key(dir.path(), "DEVICE", &[3u8; 32], false);
+        let store = AdoptingKeyStore::new(Box::new(sealed_store(dir.path(), false)), dir.path());
+        assert!(store.load("DEVICE").is_some());
+        store.delete("DEVICE");
+        assert!(!earlier.exists());
+        assert!(!dir.path().join(NEW_NAME).exists());
+        assert!(store.load("DEVICE").is_none());
+    }
+
+    #[test]
+    fn earlier_windows_key_delete_leaves_another_accounts_new_file_name_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sealed_store(dir.path(), false);
+        assert!(store.save(&[6u8; 32], "DEVICE"));
+        store.delete("x444556494345");
+        assert_eq!(store.load("DEVICE").unwrap().as_slice(), &[6u8; 32]);
+    }
+
+    struct HeldSealer {
+        sealing: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Sealer for HeldSealer {
+        fn seal(&self, plain: &[u8], entropy: &str) -> Result<Vec<u8>, String> {
+            self.sealing.send(()).unwrap();
+            self.release.lock().recv().unwrap();
+            MixingSealer.seal(plain, entropy)
+        }
+
+        fn open(&self, sealed: &[u8], entropy: &str) -> Option<Zeroizing<Vec<u8>>> {
+            MixingSealer.open(sealed, entropy)
+        }
+    }
+
+    #[test]
+    fn forgetting_the_key_while_the_earlier_one_moves_leaves_no_key_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        earlier_app_key(dir.path(), "DEVICE", &[3u8; 32], false);
+        let (sealing, sealing_seen) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let moving = SealedKeyStore::new(
+            dir.path(),
+            false,
+            Box::new(HeldSealer {
+                sealing,
+                release: Mutex::new(released),
+            }),
+        );
+        let forgetting = sealed_store(dir.path(), false);
+        let (forgotten_sender, forgotten) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mover = scope.spawn(|| moving.load("DEVICE"));
+            sealing_seen.recv().unwrap();
+            let forgetter = scope.spawn(|| {
+                forgetting.delete("DEVICE");
+                forgotten_sender.send(()).unwrap();
+            });
+            let _ = forgotten.recv_timeout(std::time::Duration::from_millis(300));
+            release.send(()).unwrap();
+            assert_eq!(mover.join().unwrap().unwrap().as_slice(), &[3u8; 32]);
+            forgetter.join().unwrap();
+        });
+        assert!(!dir.path().join(NEW_NAME).exists());
+        assert!(!dir.path().join(EARLIER_NAME).exists());
+        assert!(forgetting.load("DEVICE").is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_windows_key_store_seals_with_dpapi() {
@@ -595,6 +779,29 @@ mod tests {
         );
         store.delete("DEVICE2");
         assert!(store.load("DEVICE2").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn earlier_windows_key_opens_with_the_real_dpapi() {
+        let dir = tempfile::tempdir().unwrap();
+        let sealed = crate::os_secrets::dpapi::protect(
+            &[8u8; 32],
+            Some(b"ardia-sync-key/v1/test-instance/DEVICE6"),
+            "Ardia sync key",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("Sync")).unwrap();
+        std::fs::write(dir.path().join("Sync/sync-key-DEVICE6.dpapi"), sealed).unwrap();
+        let store = store_for(dir.path(), true);
+        assert_eq!(store.load("DEVICE6").unwrap().as_slice(), &[8u8; 32]);
+        assert!(
+            dir.path()
+                .join("Sync/sync-key-x44455649434536.dpapi")
+                .is_file()
+        );
+        store.delete("DEVICE6");
+        assert!(!dir.path().join("Sync/sync-key-DEVICE6.dpapi").exists());
     }
 
     #[cfg(target_os = "linux")]

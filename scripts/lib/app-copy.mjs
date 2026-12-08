@@ -68,7 +68,7 @@ export function adhocEntitlements(plist) {
 }
 
 export function prepareApp(app, dir, { bundle = null, entitlements: extra = [], adhoc = false } = {}) {
-  const installed = (path) => path.startsWith("/Applications/");
+  const installed = (path) => path.toLowerCase().startsWith("/applications/");
   if (installed(resolve(app))) throw new Error(`${app} is installed in /Applications: pass a build or a copy`);
   const source = realpathSync(resolve(app));
   if (installed(source)) throw new Error(`${app} is installed in /Applications: pass a build or a copy`);

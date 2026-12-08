@@ -23,7 +23,7 @@ gpui = { path = "../gpui", default-features = false }
 anyhow = "1.0.86"
 async-task = "4.7"
 block2 = "0.6"
-collections = { git = "https://github.com/zed-industries/zed", rev = "a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281", version = "0.1.0" }
+collections = { git = "https://github.com/longbridge/gpui-fast", rev = "5ac1f03aa1d9a570159c06db4996f35de1e1a1ba", version = "0.1.0" }
 core-foundation = "0.10"
 core-foundation-sys = "0.8.6"
 core-graphics = "0.24"
@@ -32,7 +32,7 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "blo
 etagere = "0.2"
 futures = "0.3.34"
 font-kit = { git = "https://github.com/zed-industries/font-kit", rev = "94b0f28166665e8fd2f53ff6d268a14955c82269", package = "zed-font-kit", version = "0.14.1-zed", default-features = false, optional = true, features = ["source"] }
-gpui_util = { git = "https://github.com/zed-industries/zed", rev = "a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281" }
+gpui_util = { git = "https://github.com/longbridge/gpui-fast", rev = "5ac1f03aa1d9a570159c06db4996f35de1e1a1ba" }
 image = { version = "0.25.1", default-features = false, features = [ "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp", ] }
 libc = "0.2"
 log = { version = "0.4", default-features = false, features = ["std"] }

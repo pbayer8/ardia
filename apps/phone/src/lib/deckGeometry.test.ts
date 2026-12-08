@@ -552,3 +552,38 @@ test("close button hit test stays active throughout its fade and follows animate
   const shiftedCenter = deckCloseCenter(g, 1.5 - 1, true, 8, 20);
   assert.equal(deckCloseAt(g, 2, ids, from, 0, 0.5, 1, 8, 20, shiftedCenter.x, shiftedCenter.y), 1);
 });
+
+test("deckCardAt hit-tests animated lifted card bounds in paint order so an exposed rear card wins", () => {
+  const g = deckGeometry(393, 852, 59, 34, 0, "ios");
+  assert.equal(deckCardAt(g, 2, 0, 310, 650, 0, Infinity, -1, 0), 1);
+  assert.equal(deckCardAt(g, 2, 0, 310, 650, 0, Infinity, 1, -130), 0);
+  assert.equal(deckCardAt(g, 2, 0, 310, g.cardCenterY - 130, 0, Infinity, 1, -130), 1);
+});
+
+test("deckCloseAt follows the lifted header and disables close hits once the header fades out", () => {
+  const g = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48, 55, "arc");
+  const ids = ["a", "b"];
+  const resting = deckCloseCenter(g, 0, true, 8, 20, 0);
+  const lifted = deckCloseCenter(g, 0, true, 8, 20, -48);
+  assert.equal(deckCloseAt(g, 2, ids, {}, 0, 1, 1, 8, 20, resting.x, resting.y, 1, -48), -1);
+  assert.equal(deckCloseAt(g, 2, ids, {}, 0, 1, 1, 8, 20, lifted.x, lifted.y, 1, -48), 1);
+  const faded = deckCloseCenter(g, 0, true, 8, 20, -120);
+  assert.equal(deckCloseAt(g, 2, ids, {}, 0, 1, 1, 8, 20, faded.x, faded.y, 1, -120), -1);
+});
+
+test("deckCardAt uses the same animated gap slots as deckCloseAt so a visible close button is not occluded during rearrange", () => {
+  const g = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48, 55, "arc");
+  const remaining = ["b", "c"];
+  const from = { a: 0, b: 1, c: 2 };
+  const scroll = 0;
+  const shift = 0;
+  const gap = 0.5;
+  const bSlot = deckSlot("b", 0, from, shift, gap);
+  const bClose = deckCloseCenter(g, bSlot - scroll, false, 8, 20, 0);
+  const cLift = -56;
+  const closing = deckCloseAt(g, 2, remaining, from, shift, gap, scroll, 8, 20, bClose.x, bClose.y, 1, cLift);
+  const card = deckCardAt(g, 2, scroll, bClose.x, bClose.y, 0, Infinity, 1, cLift, remaining, from, shift, gap);
+  assert.equal(closing, 0);
+  assert.equal(card, -1);
+  assert.ok(closing >= card, `expected closing ${closing} >= card ${card}`);
+});

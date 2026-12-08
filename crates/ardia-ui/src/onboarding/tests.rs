@@ -204,6 +204,21 @@ fn redo_prefills_from_current_settings_for_the_same_source() {
 }
 
 #[test]
+fn following_a_renamed_tile_keeps_the_saved_preset_and_prefill() {
+    let mut redo = Flow::redo(Some(Source::Brave), None);
+    let (preset, prefill) = (redo.preset, redo.prefill_preset);
+    redo.follow_tile(Some(Source::Edge));
+    assert_eq!(redo.source, Some(Source::Edge));
+    assert_eq!((redo.preset, redo.prefill_preset), (preset, prefill));
+    let mut fresh = Flow::new();
+    fresh.choose_source(Some(Source::Brave));
+    let (preset, prefill) = (fresh.preset, fresh.prefill_preset);
+    fresh.follow_tile(Some(Source::Edge));
+    assert_eq!(fresh.source, Some(Source::Edge));
+    assert_eq!((fresh.preset, fresh.prefill_preset), (preset, prefill));
+}
+
+#[test]
 fn resolve_prefers_draft_then_unchosen_preset_then_settings() {
     let mut cx = cx();
     let mut flow = Flow::new();

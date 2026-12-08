@@ -552,7 +552,7 @@ impl IconPickerView {
                                 .p(px(space::M))
                                 .text_size(px(crate::primitives::tokens::type_size::small()))
                                 .text_color(p.text_tertiary)
-                                .child("No matches"),
+                                .child(crate::i18n::t("No matches")),
                         )
                     }),
             )
@@ -717,8 +717,7 @@ impl Render for IconPickerView {
         let grid = self.grid(cx);
         let jumps = self.jumps(cx);
         let actions = self.action_row(cx);
-        div()
-            .id("icon-picker")
+        crate::primitives::controls::glass_panel("icon-picker", p.glass, radius::sheet(), &p)
             .debug_selector(|| "icon-picker".into())
             .track_focus(&self.focus)
             .absolute()
@@ -729,13 +728,7 @@ impl Render for IconPickerView {
             .flex()
             .flex_col()
             .gap(px(tokens::GAP))
-            .rounded(px(radius::sheet()))
-            .bg(p.popover_fill)
-            .border(px(tokens::HAIRLINE))
-            .border_color(p.popover_border)
-            .shadow(crate::primitives::controls::panel_shadows(&p))
             .occlude()
-            .child(crate::content::web_slot::page_hole(radius::sheet()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()

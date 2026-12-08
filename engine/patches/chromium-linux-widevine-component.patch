@@ -1,0 +1,49 @@
+--- a/components/component_updater/component_updater_service.cc
++++ b/components/component_updater/component_updater_service.cc
+@@ -61,6 +61,7 @@
+         "efniojlnjndmcbiieegkicadnoecjjef",
+         "giekcmmlnklenlaomppkphknjmnnpneh",
+         "hfnkpimlhhgieaddgfemjhofmfblmnib",
++        "oimompecagnajdejgnnjijobebaeigek",
+     });
+ 
+ }  // namespace
+--- a/components/component_updater/component_updater_service_unittest.cc
++++ b/components/component_updater/component_updater_service_unittest.cc
+@@ -767,10 +767,11 @@
+   const std::string crl_set = "hfnkpimlhhgieaddgfemjhofmfblmnib";
+   const std::string pki_metadata = "efniojlnjndmcbiieegkicadnoecjjef";
+   const std::string ssl_error_assistant = "giekcmmlnklenlaomppkphknjmnnpneh";
++  const std::string widevine_cdm = "oimompecagnajdejgnnjijobebaeigek";
+   const std::string denied = "jebgalgnebhfojomionfpkfelancnnkf";
+   const std::string unregistered = "ihfokbkgjpifnbbojhneepfflplebdkc";
+   for (const std::string& id :
+-       {crl_set, denied, pki_metadata, ssl_error_assistant}) {
++       {crl_set, denied, pki_metadata, ssl_error_assistant, widevine_cdm}) {
+     ASSERT_TRUE(component_updater().RegisterComponent(ComponentRegistration(
+         id, {}, base::ToVector(update_client::jebg_hash), base::Version("1.0"),
+         {}, {}, nullptr, base::MakeRefCounted<MockInstaller>(), false, true,
+@@ -794,12 +795,12 @@
+   std::move(crx_data_callback)
+       .Run(
+           {denied, crl_set, unregistered, pki_metadata, denied,
+-           ssl_error_assistant},
++           ssl_error_assistant, widevine_cdm},
+           base::BindLambdaForTesting(
+               [&](const std::vector<std::optional<update_client::CrxComponent>>&
+                       result) { crxs = result; }));
+ 
+-  ASSERT_EQ(6u, crxs.size());
++  ASSERT_EQ(7u, crxs.size());
+   EXPECT_FALSE(crxs[0]);
+   ASSERT_TRUE(crxs[1]);
+   EXPECT_EQ(crl_set, crxs[1]->app_id);
+@@ -809,6 +810,8 @@
+   EXPECT_FALSE(crxs[4]);
+   ASSERT_TRUE(crxs[5]);
+   EXPECT_EQ(ssl_error_assistant, crxs[5]->app_id);
++  ASSERT_TRUE(crxs[6]);
++  EXPECT_EQ(widevine_cdm, crxs[6]->app_id);
+ }
+ 
+ }  // namespace component_updater

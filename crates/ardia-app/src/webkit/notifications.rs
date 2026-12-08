@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::btree_map::OccupiedEntry;
-use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -1529,852 +1530,587 @@ fn now_ms() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_refused_web_notification_reports_the_old_apps_fields() {
-        use crate::notifications::{IconPosted, PostReport};
-        let sent = SentWeb {
-            title_length: 5,
-            body_length: 12,
-            icon_requested: true,
-            icon_failure: None,
-        };
-        let props = web_failure_properties(
-            &sent,
-            true,
-            &PostReport {
-                failed: true,
-                error_domain: Some("UNErrorDomain".into()),
-                error_code: Some(1),
-                icon: IconPosted::Rejected(Some(100)),
-            },
-        );
-        assert_eq!(props["icon_status"], "attachment_rejected");
-        assert_eq!(props["icon_error_code"], 100);
-        assert_eq!(props["error_domain"], "UNErrorDomain");
-        assert_eq!(props["error_code"], 1);
-        assert_eq!(props["title_length"], 5);
-        let mut keys: Vec<String> = props.keys().cloned().collect();
-        keys.push("error_type".into());
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ardia_telemetry::schema::old_events()[WEB_NOTIFICATION_FAILED_EVENT].fields
-        );
-        let other = web_failure_properties(
-            &SentWeb {
-                icon_failure: Some("too_large"),
-                ..sent
-            },
-            false,
-            &PostReport {
-                failed: true,
-                error_domain: Some("SomeOtherDomain".into()),
-                ..PostReport::default()
-            },
-        );
-        assert_eq!(other["icon_status"], "too_large");
-        assert_eq!(other["error_domain"], "other");
-        assert!(!other.contains_key("error_code"));
-        let plain = web_failure_properties(
-            &SentWeb {
-                icon_requested: false,
-                ..sent
-            },
-            false,
-            &PostReport::default(),
-        );
-        assert_eq!(plain["icon_status"], "none");
-    }
+    use crate::notifications::{IconPosted, PostDone};
+    use ardia_state::ids::IdGen;
+    use ardia_state::persistence::session::{LoadOptions, SessionData};
+    use ardia_state::{BrowserState, BrowserStore};
+    use std::sync::mpsc;
 
     fn notes_coordinator(launch: &str, background: bool) -> Arc<AppCoordinator> {
-        let store = Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch(launch),
-        ));
+        let state = BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        );
+        let store = Arc::new(BrowserStore::in_memory(state, IdGen::with_launch(launch)));
         let engine: Arc<dyn ardia_engine::BrowserEngine> =
             Arc::new(ardia_engine::MockBrowserEngine::started());
-        AppCoordinator::new(
-            store,
-            engine,
-            crate::CoordinatorConfig {
-                background,
-                ..crate::CoordinatorConfig::default()
-            },
-        )
+        let cfg = crate::CoordinatorConfig {
+            background,
+            ..Default::default()
+        };
+        AppCoordinator::new(store, engine, cfg)
     }
 
-    fn notes_app(launch: &str) -> (Arc<AppCoordinator>, TabId) {
-        let app = notes_coordinator(launch, true);
-        app.start();
-        app.pump();
-        let window = app
-            .dispatch_action(Action::OpenWindow {
+    struct NotesApp(Arc<AppCoordinator>, TabId);
+
+    impl NotesApp {
+        fn new(launch: &str) -> Self {
+            let app = notes_coordinator(launch, true);
+            app.start();
+            app.pump();
+            let act = Action::OpenWindow {
                 kind: WindowKind::Main,
                 profile: None,
                 url: Some("https://notes.example/".into()),
                 frame: None,
-            })
-            .unwrap()
-            .window
-            .unwrap();
-        app.pump();
-        let tab = app
-            .store()
-            .snapshot()
-            .active_tab(window.as_str())
-            .unwrap()
-            .id
-            .clone();
-        (app, tab)
-    }
-
-    #[cfg(any(target_os = "linux", windows))]
-    #[test]
-    fn a_hosted_background_launch_uses_silent_notifiers() {
-        let crate::cli::CliOutcome::Run(config) =
-            crate::cli::parse(["ardia".into(), "--background".into()], &|_| None)
-        else {
-            panic!("the hosted launch arguments must parse");
-        };
-        assert!(config.background);
-        let foreground = notes_coordinator("foreground-notifications", false);
-        let background = notes_coordinator("background-notifications", config.background);
-        assert!(!foreground.web_notifier().app_active());
-        assert!(background.web_notifier().app_active());
-        assert!(crate::notifications::system(config.background, None).app_active());
-    }
-
-    #[test]
-    fn an_old_or_removed_notification_cannot_focus_its_tab() {
-        let (app, tab) = notes_app("stale-notifications");
-        let id = "web:stale-notifications";
-        let wire = "old-notification";
-        let first = note_posted(id, wire);
-        let second = note_posted(id, wire);
-        let mut response = NotificationResponse {
-            id: id.into(),
-            action: "click".into(),
-            activation_token: Some("stale-token".into()),
-            info: vec![
-                ("tabId".into(), tab.to_string()),
-                ("engineId".into(), wire.into()),
-                ("postToken".into(), first.to_string()),
-            ],
-        };
-        assert!(app.handle_notification_response(&response));
-        assert_eq!(posted_entry(id).unwrap().post, second);
-        app.close_web_notification(wire);
-        response.info[2].1 = second.to_string();
-        assert!(app.handle_notification_response(&response));
-        assert!(
-            !app.take_effects()
-                .iter()
-                .any(|effect| matches!(effect, ShellEffect::ActivateNotification { .. }))
-        );
-    }
-
-    #[test]
-    fn a_failed_replacement_restores_the_previous_post() {
-        let id = "web:failed-replacement";
-        let previous = note_posted(id, "previous");
-        settle_post(id, previous, false);
-        let replacement = note_posted(id, "replacement");
-        settle_post(id, replacement, true);
-        let restored = posted_entry(id).unwrap();
-        assert_eq!(
-            (restored.engine.as_str(), restored.post),
-            ("previous", previous)
-        );
-        with_book(|book| book.posted.remove(id));
-    }
-
-    #[test]
-    fn two_failed_replacements_leave_the_visible_web_notification_clickable() {
-        let (app, tab) = notes_app("overlapping-replacements");
-        let id = "web:overlapping-replacements";
-        let visible = note_posted(id, "visible");
-        settle_post(id, visible, false);
-        let first = note_posted(id, "first");
-        assert!(with_book(|book| book.submitted(id, first)));
-        let second = note_posted(id, "second");
-        settle_post(id, first, true);
-        settle_post(id, second, true);
-        let response = NotificationResponse {
-            id: id.into(),
-            action: "click".into(),
-            activation_token: Some("visible-click".into()),
-            info: vec![
-                ("tabId".into(), tab.to_string()),
-                ("engineId".into(), "visible".into()),
-                ("postToken".into(), visible.to_string()),
-            ],
-        };
-        assert!(app.handle_notification_response(&response));
-        assert!(app.take_effects().iter().any(|effect| {
-            matches!(effect, ShellEffect::ActivateNotification { token, .. } if token.as_deref() == Some("visible-click"))
-        }));
-        app.close_web_notification("visible");
-    }
-
-    #[test]
-    fn a_clicked_submission_can_answer_before_settling_with_a_newer_post_waiting() {
-        let mut book = Book::default();
-        let id = "web:submitted-click";
-        let visible = book.note_posted(id, "visible");
-        book.settle_post(id, visible, false);
-        let replacement = book.note_posted(id, "replacement");
-        assert!(book.submitted(id, replacement));
-        let next = book.note_posted(id, "next");
-        assert!(book.respond(id, Some("replacement"), Some(replacement), "click"));
-        book.settle_post(id, replacement, false);
-        assert!(!book.respond(id, Some("replacement"), Some(replacement), "click"));
-        assert_eq!(book.posted[id].current().unwrap().post, next);
-    }
-
-    #[test]
-    fn closing_a_visible_post_withdraws_it_while_its_replacement_fetches() {
-        let (app, tab) = notes_app("close-visible-during-icon-fetch");
-        let notifier = Arc::new(crate::notifications::mock::MockNotifier::default());
-        assert!(app.web_notifier.set(notifier.clone()).is_ok());
-        let id = "web:close-visible-during-icon-fetch";
-        let first = note_posted(id, "visible-wire");
-        settle_post(id, first, false);
-        let next = note_posted(id, "fetching-wire");
-        app.close_web_notification("visible-wire");
-        assert_eq!(*notifier.removed.lock(), [id.to_owned()]);
-        assert_eq!(posted_entry(id).unwrap().post, next);
-        assert!(app.handle_notification_response(&NotificationResponse {
-            id: id.into(),
-            action: "click".into(),
-            activation_token: None,
-            info: vec![
-                ("engineId".into(), "visible-wire".into()),
-                ("postToken".into(), first.to_string()),
-                ("tabId".into(), tab.to_string()),
-            ],
-        }));
-        assert!(
-            !app.take_effects()
-                .iter()
-                .any(|effect| matches!(effect, ShellEffect::ActivateNotification { .. }))
-        );
-        assert!(with_book(|book| book.submitted(id, next)));
-        app.close_web_notification("fetching-wire");
-    }
-
-    #[test]
-    fn closing_a_visible_post_waits_for_its_submitted_replacement() {
-        use crate::notifications::PostDone;
-        use std::sync::mpsc;
-
-        struct DeferredNotifier {
-            posted: mpsc::Sender<PostDone>,
-            removed: std::sync::Mutex<Vec<String>>,
-        }
-
-        impl Notifier for DeferredNotifier {
-            fn post(&self, _: &str, _: &str, _: &str) {
-                unreachable!();
-            }
-
-            fn post_rich_reporting(&self, _: &RichNotification, done: PostDone) {
-                self.posted.send(done).expect("the test receives the post");
-            }
-
-            fn remove(&self, ids: &[String]) {
-                self.removed.lock().unwrap().extend_from_slice(ids);
-            }
-
-            fn app_active(&self) -> bool {
-                false
-            }
-        }
-
-        for failed in [false, true] {
-            let (app, _) = notes_app("close-visible-during-submission");
-            let (posted, reports) = mpsc::channel();
-            let notifier = Arc::new(DeferredNotifier {
-                posted,
-                removed: std::sync::Mutex::default(),
-            });
-            assert!(app.web_notifier.set(notifier.clone()).is_ok());
-            let id = format!("web:close-during-submission-{failed}");
-            let first = note_posted(&id, "close-submitted-predecessor");
-            settle_post(&id, first, false);
-            let next = note_posted(&id, "submitted-replacement");
-            app.post_web(
-                &posted_rich(&id, "submitted-replacement", next, None),
-                TempIcon::new(None),
-                SentWeb::default(),
-                crate::counted::token(),
-            );
-            let report = reports.try_recv().unwrap();
-            app.close_web_notification("close-submitted-predecessor");
-            assert!(notifier.removed.lock().unwrap().is_empty());
-            assert_eq!(posted_entry(&id).unwrap().post, next);
-            assert!(!with_book(|book| book.respond(
-                &id,
-                Some("close-submitted-predecessor"),
-                Some(first),
-                "click",
-            )));
-            report(PostReport {
-                failed,
-                ..PostReport::default()
-            });
+            };
+            let win = app.dispatch_action(act).unwrap().window.unwrap();
             app.pump();
-            if failed {
-                assert_eq!(
-                    notifier.removed.lock().unwrap().as_slice(),
-                    std::slice::from_ref(&id)
-                );
-                assert!(posted_entry(&id).is_none());
-            } else {
-                assert!(notifier.removed.lock().unwrap().is_empty());
-                assert_eq!(posted_entry(&id).unwrap().post, next);
-                app.close_web_notification("submitted-replacement");
-            }
+            let snap = app.store().snapshot();
+            Self(app, snap.active_tab(win.as_str()).unwrap().id.clone())
         }
-    }
 
-    #[test]
-    fn closing_a_submitted_replacement_only_withdraws_after_it_replaces_the_predecessor() {
-        for failed in [false, true] {
-            let mut book = Book::default();
-            let id = "web:close-submitted-replacement";
-            let first = book.note_posted(id, "predecessor");
-            assert!(!book.settle_post(id, first, false));
-            let replacement = book.note_posted(id, "replacement");
-            assert!(book.submitted(id, replacement));
-            assert!(book.close_engine("replacement").native.is_empty());
-            assert!(!book.respond(id, Some("replacement"), Some(replacement), "click"));
-            assert_eq!(book.settle_post(id, replacement, failed), !failed);
-            assert_eq!(book.take_deferred_withdrawal(id), !failed);
-            assert_eq!(
-                book.respond(id, Some("predecessor"), Some(first), "click"),
-                failed
-            );
-        }
-    }
-
-    #[test]
-    fn a_queued_replacement_close_does_not_withdraw_an_unconfirmed_predecessor() {
-        let mut book = Book::default();
-        let id = "web:queued-close";
-        let first = book.note_posted(id, "first");
-        assert!(book.submitted(id, first));
-        let second = book.note_posted(id, "second");
-        assert!(book.submitted(id, second));
-
-        let closed = book.close_engine("second");
-        assert!(closed.native.is_empty());
-        assert_eq!(closed.submissions, [(id.to_owned(), second)]);
-        assert!(!book.settle_post(id, second, true));
-        assert!(!book.settle_post(id, first, false));
-        assert!(book.respond(id, Some("first"), Some(first), "click"));
-    }
-
-    #[test]
-    fn a_late_success_of_an_earlier_submission_can_answer_after_replacement_fails() {
-        let mut book = Book::default();
-        let id = "web:earlier";
-        let earlier = book.note_posted(id, "earlier");
-        assert!(book.submitted(id, earlier));
-        let replacement = book.note_posted(id, "replacement");
-        book.settle_post(id, replacement, true);
-        book.settle_post(id, earlier, false);
-        assert!(book.respond(id, Some("earlier"), Some(earlier), "click"));
-    }
-
-    #[test]
-    fn a_late_failure_invalidates_only_the_matching_confirmed_post() {
-        let mut book = Book::default();
-        let id = "web:late-winrt-failure";
-        let earlier = book.note_posted(id, "earlier");
-        book.settle_post(id, earlier, false);
-        let latest = book.note_posted(id, "latest");
-        book.invalidate_confirmed(id, earlier);
-        assert!(!book.respond(id, Some("earlier"), Some(earlier), "click"));
-        book.settle_post(id, latest, false);
-        book.invalidate_confirmed(id, earlier);
-        assert_eq!(book.posted[id].current().unwrap().post, latest);
-        book.invalidate_confirmed(id, latest);
-        assert!(!book.posted.contains_key(id));
-    }
-
-    #[test]
-    fn web_failure_properties_preserve_the_winrt_domain_and_hresult() {
-        let code = -2_147_467_259_i64;
-        let props = web_failure_properties(
-            &SentWeb::default(),
-            false,
-            &PostReport {
-                failed: true,
-                error_domain: Some("WinRT".into()),
-                error_code: Some(code),
-                ..PostReport::default()
-            },
-        );
-        assert_eq!(props["error_domain"], "WinRT");
-        assert_eq!(props["error_code"], code);
-    }
-
-    #[test]
-    fn meeting_click_reaches_application_activation() {
-        let (app, _) = notes_app("meeting-activation");
-        let response = NotificationResponse {
-            id: "meeting:focus".into(),
-            action: "click".into(),
-            activation_token: None,
-            info: Vec::new(),
-        };
-        let action = std::cell::Cell::new(false);
-        assert!(
-            app.handle_notification_response_with_activation(&response, |received| {
-                action.set(received == "click");
+        fn click(&self, id: &str, w: &str, post: u64, tok: Option<&str>) -> Option<Option<String>> {
+            let res = NotificationResponse {
+                id: id.into(),
+                action: "click".into(),
+                activation_token: tok.map(str::to_owned),
+                info: vec![
+                    ("tabId".into(), self.1.to_string()),
+                    ("engineId".into(), w.into()),
+                    ("postToken".into(), post.to_string()),
+                ],
+            };
+            assert!(self.0.handle_notification_response(&res));
+            self.0.take_effects().into_iter().find_map(|e| match e {
+                ShellEffect::ActivateNotification { token, .. } => Some(token),
+                _ => None,
             })
-        );
-        assert!(action.get());
-    }
-
-    #[test]
-    fn recent_web_posts_still_answer_after_the_ownership_limit() {
-        let (app, tab) = notes_app("bounded-notification-ownership");
-        let wire = "bounded-wire";
-        let mut book = Book::default();
-        for index in 0..405 {
-            book.note_posted(&format!("web:bounded-{index}"), wire);
         }
-        assert!(!book.posted.contains_key("web:bounded-0"));
-        assert!(book.posted.contains_key("web:bounded-399"));
-        assert!(book.posted.contains_key("web:bounded-404"));
-        let latest = note_posted("web:bounded-404", wire);
-        let response = NotificationResponse {
-            id: "web:bounded-404".into(),
-            action: "click".into(),
-            activation_token: Some("recent-token".into()),
-            info: vec![
-                ("tabId".into(), tab.to_string()),
-                ("engineId".into(), wire.into()),
-                ("postToken".into(), latest.to_string()),
-            ],
-        };
-        let _ = app.take_effects();
-        assert!(app.handle_notification_response(&response));
-        assert!(
-            matches!(app.take_effects().iter().find(|effect| matches!(effect, ShellEffect::ActivateNotification { .. })),
-            Some(ShellEffect::ActivateNotification { token, .. }) if token.as_deref() == Some("recent-token"))
-        );
-        assert!(app.handle_notification_response(&response));
-        assert!(
-            !app.take_effects()
-                .iter()
-                .any(|effect| matches!(effect, ShellEffect::ActivateNotification { .. }))
-        );
-        app.close_web_notification(wire);
     }
 
-    fn taken(field: &str) -> u64 {
-        ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref())
-            .get(field)
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    }
-
-    #[test]
-    fn every_web_notification_a_page_hands_over_is_counted_once() {
-        let _started = crate::telemetry::test_client::start(true);
-        let (app, tab) = notes_app("notes-from-shim");
-        let _ = taken("web_notifications_from_shim");
-        for n in 0..2 {
-            app.show_web_notification(
-                &tab,
-                WebNote {
-                    wire: format!("wk-shim-{n}"),
-                    title: "Hi".into(),
-                    body: "there".into(),
-                    icon: None,
-                    tag: String::new(),
-                    silent: true,
-                    origin: "https://notes.example".into(),
-                },
-            );
-        }
-        assert_eq!(taken("web_notifications_from_shim"), 2);
-    }
-
-    #[test]
-    fn responses_to_notifications_the_engine_posted_are_counted_and_go_no_further() {
-        let _started = crate::telemetry::test_client::start(true);
-        let (app, _tab) = notes_app("notes-engine-response");
-        let _ = taken("worker_notification_responses");
-        assert!(app.handle_notification_response(&NotificationResponse {
+    fn plain_resp(id: &str, action: &str) -> NotificationResponse {
+        NotificationResponse {
+            id: id.into(),
+            action: action.into(),
             activation_token: None,
-            id: super::super::notification_hub::ENGINE_RESPONSE_ID.to_owned(),
-            action: String::new(),
             info: Vec::new(),
-        }));
-        assert!(!app.handle_notification_response(&NotificationResponse {
-            activation_token: None,
-            id: "other:1".to_owned(),
-            action: "click".to_owned(),
-            info: Vec::new(),
-        }));
-        assert_eq!(taken("worker_notification_responses"), 1);
-    }
-
-    #[test]
-    fn icon_failures_are_named_like_the_old_shims() {
-        assert_eq!(fetched_icon_failure(None), Some("download_failed"));
-        assert_eq!(fetched_icon_failure(Some(&[])), Some("empty"));
-        assert_eq!(fetched_icon_failure(Some(&[1, 2])), None);
-        assert_eq!(local_icon_failure("nonsense"), Some("invalid_url"));
-    }
-
-    #[test]
-    fn ids_follow_the_old_scheme() {
-        assert_eq!(mac_id("work", "https://a.com", "", "w"), "web:w");
-        assert_eq!(
-            mac_id("work", "https://a.com", "t", "w1"),
-            mac_id("work", "https://a.com", "t", "w2"),
-            "a tag replaces the site's earlier notification in the same profile"
-        );
-        assert_ne!(
-            mac_id("work", "https://a.com", "t", "w"),
-            mac_id("home", "https://a.com", "t", "w"),
-            "one profile's tag never replaces another profile's notification"
-        );
-        assert_ne!(
-            mac_id("work", "https://a.com", "t", "w"),
-            mac_id("work", "https://b.com", "t", "w")
-        );
-        assert!(mac_id("work", "https://a.com", "t", "w").starts_with("web:"));
-        let tab = TabId::from("tab-mw-1");
-        let wire = page_wire_id(&tab, "3");
-        assert!(wire.starts_with("wk-n"));
-        assert_eq!(live_page(&wire), Some((tab, "3".to_owned())));
-        assert_eq!(live_page("wk-n0000-7"), None);
-        assert!(
-            reply_script(&json!({ "type": "permission" })).contains("ardia:notification-reply")
-        );
-        assert_eq!(site_label("https://a.com:8443"), "a.com:8443");
-    }
-
-    #[test]
-    fn persistent_page_notifications_are_listed_and_replaced_by_tag() {
-        let entry = |wire: &str, tag: &str| ShownEntry {
-            wire: wire.into(),
-            profile: "w10-notify".into(),
-            tag: tag.into(),
-            scope: "https://a.com/app/".into(),
-            origin: "https://a.com".into(),
-            entry: json!({ "title": wire }),
-        };
-        assert_eq!(remember_shown(entry("wk-n1", "x")), None);
-        assert_eq!(remember_shown(entry("wk-n2", "y")), None);
-        assert_eq!(
-            remember_shown(entry("wk-n3", "x")).as_deref(),
-            Some("wk-n1")
-        );
-        let items = listed("w10-notify", "https://a.com/app/", "");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[1]["id"], "wk-n3");
-        assert_eq!(listed("w10-notify", "https://a.com/app/", "y").len(), 1);
-        assert!(shows("wk-n2", "w10-notify", "https://a.com"));
-        assert!(!shows("wk-n2", "w10-notify", "https://b.com"));
-        assert_eq!(forget_shown("wk-n2").map(|e| e.tag).as_deref(), Some("y"));
-        assert!(!shows("wk-n2", "w10-notify", "https://a.com"));
-        assert_eq!(
-            scope_of(&json!({ "scope": "https://a.com/app/" }), "https://a.com").as_deref(),
-            Some("https://a.com/app/")
-        );
-        assert_eq!(
-            scope_of(&json!({ "scope": "https://b.com/" }), "https://a.com"),
-            None
-        );
-    }
-
-    #[test]
-    fn a_new_document_cannot_take_an_older_documents_answer() {
-        let tab = TabId::from("tab-ask-commit");
-        let other = TabId::from("tab-ask-commit-other");
-        let Asking::New(old) = with_book(|book| book.ask(&tab, "p1", "https://a.com", "p")) else {
-            panic!("the first request should ask");
-        };
-        let Asking::New(kept) = with_book(|book| book.ask(&other, "p1", "https://a.com", "p"))
-        else {
-            panic!("another tab asks on its own");
-        };
-        assert_eq!(forget_asks(&tab), vec![old.clone()]);
-        assert!(with_book(|book| !book.asked.contains_key(&old)));
-        assert!(with_book(|book| book.asked.contains_key(&kept)));
-        let Asking::New(fresh) = with_book(|book| book.ask(&tab, "p1", "https://a.com", "p"))
-        else {
-            panic!("the new document asks again");
-        };
-        assert_ne!(fresh, old);
-        let page = include_str!("../../assets/webkit/notify_page.js");
-        assert!(page.contains(r#"const id = "p" + token + "-" + ++next;"#));
-        forget_asks(&tab);
-        forget_asks(&other);
-    }
-
-    #[test]
-    fn a_lookup_finishing_after_its_page_left_asks_nothing() {
-        let tab = TabId::from("tab-ask-late-lookup");
-        let asked_from = with_book(|book| book.document(&tab));
-        assert!(forget_asks(&tab).is_empty());
-        let late = with_book(|book| book.ask_in(asked_from, &tab, "pold-1", "https://a.com", "p"));
-        assert!(matches!(late, Asking::Gone));
-        assert!(with_book(|book| book.asked.values().all(|a| a.tab != tab)));
-        let now = with_book(|book| book.document(&tab));
-        let Asking::New(fresh) =
-            with_book(|book| book.ask_in(now, &tab, "pnew-1", "https://a.com", "p"))
-        else {
-            panic!("the page there now still asks");
-        };
-        assert!(with_book(|book| book.asked.contains_key(&fresh)));
-        forget_asks(&tab);
-    }
-
-    #[test]
-    fn concurrent_requests_from_one_tab_and_origin_share_one_prompt() {
-        let mut book = Book::default();
-        let tab = TabId::from("tab-ask-1");
-        let first = book.ask(&tab, "1", "https://a.com", "p");
-        let Asking::New(request_id) = first else {
-            panic!("the first request should ask");
-        };
-        assert_eq!(book.ask(&tab, "2", "https://a.com", "p"), Asking::Joined);
-        assert!(matches!(
-            book.ask(&tab, "3", "https://b.com", "p"),
-            Asking::New(_)
-        ));
-        assert!(matches!(
-            book.ask(&TabId::from("tab-ask-2"), "4", "https://a.com", "p"),
-            Asking::New(_)
-        ));
-        assert_eq!(book.asked[&request_id].page_ids, vec!["1", "2"]);
-        for n in 2..WAITERS_PER_PROMPT {
-            assert_eq!(
-                book.ask(&tab, &format!("x{n}"), "https://a.com", "p"),
-                Asking::Joined
-            );
         }
-        assert_eq!(book.ask(&tab, "over", "https://a.com", "p"), Asking::Full);
     }
 
-    #[test]
-    fn data_uri_icons_become_files() {
-        use base64::Engine as _;
-        let wide = png_of(200, 100);
-        let uri = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&wide)
-        );
-        let id = format!("web:work|https://a.com#t{}", std::process::id());
-        let file = icon_file(&id, &uri).unwrap();
-        let name = file.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.ends_with(".png"));
-        assert!(
-            !name.contains("a-com") && !name.contains("work"),
-            "the icon's file name doesn't spell out the site or profile: {name}"
-        );
-        let slashed = icon_file("web:a/b", &uri).unwrap();
-        let dashed = icon_file("web:a-b", &uri).unwrap();
-        let _ = std::fs::remove_file(&slashed);
-        let _ = std::fs::remove_file(&dashed);
-        assert_ne!(
-            slashed, dashed,
-            "two notifications never share an icon file"
-        );
-        let made = image::load_from_memory(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!((made.width(), made.height()), (ICON_SIDE, ICON_SIDE));
-        let _ = std::fs::remove_file(file);
-        assert!(icon_file("web:z", "data:image/png;base64,iVBORw0KGgo=").is_none());
-        assert_eq!(
-            icon_file_or_failure("web:y", "data:image/png;base64,iVBORw0KGgo="),
-            (None, Some("undecodable")),
-            "an inline icon that doesn't decode says so once"
-        );
-        assert!(icon_file("web:y", "javascript:alert(1)").is_none());
-        assert_eq!(percent_decode("a%20b"), b"a b");
+    fn post_visible(id: &str, wire: &str) -> u64 {
+        let p = note_posted(id, wire);
+        settle_post(id, p, false);
+        p
     }
 
-    fn posted_rich(mac: &str, engine: &str, post: u64, icon: Option<PathBuf>) -> RichNotification {
+    fn posted_rich(mac: &str, wire: &str, post: u64, icon: Option<PathBuf>) -> RichNotification {
+        let info = vec![
+            ("engineId".into(), wire.into()),
+            ("postToken".into(), post.to_string()),
+        ];
         RichNotification {
-            id: mac.to_owned(),
-            title: String::new(),
-            body: String::new(),
-            subtitle: None,
+            id: mac.into(),
             silent: true,
             icon,
-            thread: None,
             dismissible: true,
-            info: vec![
-                ("engineId".into(), engine.to_owned()),
-                ("postToken".into(), post.to_string()),
-            ],
+            info,
+            ..Default::default()
         }
     }
 
-    #[test]
-    fn each_post_of_a_replaced_notification_gets_its_own_icon_file() {
-        let png = png_of(16, 16);
-        let id = format!("web:replaced{}", std::process::id());
-        let first = write_icon_file(&id, &png).unwrap();
-        let second = write_icon_file(&id, &png).unwrap();
-        let both_there = first.exists() && second.exists();
-        let _ = std::fs::remove_file(&first);
-        let _ = std::fs::remove_file(&second);
-        assert_ne!(
-            first, second,
-            "the second post doesn't overwrite the first's icon"
-        );
-        assert!(both_there);
+    fn book_click(book: &mut Book, id: &str, engine: &str, post: u64) -> bool {
+        book.respond(id, Some(engine), Some(post), "click")
     }
 
-    #[test]
-    fn only_the_post_that_still_owns_its_id_is_shown_and_a_stale_icon_is_deleted() {
-        let mac = format!("web:owned{}", std::process::id());
-        let first = note_posted(&mac, "wire-same");
-        let second = note_posted(&mac, "wire-same");
-        let file = write_icon_file(&mac, &png_of(16, 16)).unwrap();
-        let guard = TempIcon::new(Some(file.clone()));
-        let stale = posted_rich(&mac, "wire-same", first, guard.path());
-        assert!(
-            !still_owns(&stale),
-            "a replaced post loses ownership even when the wire id repeats"
-        );
-        assert!(still_owns(&posted_rich(&mac, "wire-same", second, None)));
-        drop(guard);
-        assert!(
-            !file.exists(),
-            "dropping an unposted temp icon removes its file"
-        );
-    }
-
-    #[test]
-    fn a_temp_icon_is_deleted_unless_the_notifier_needs_the_file() {
-        let png = png_of(16, 16);
-        for (report, kept) in [
-            (
-                PostReport {
-                    failed: true,
-                    ..PostReport::default()
-                },
-                false,
-            ),
-            (
-                PostReport {
-                    icon: crate::notifications::IconPosted::Rejected(None),
-                    ..PostReport::default()
-                },
-                false,
-            ),
-            (
-                PostReport {
-                    icon: crate::notifications::IconPosted::Copied,
-                    ..PostReport::default()
-                },
-                false,
-            ),
-            (
-                PostReport {
-                    icon: crate::notifications::IconPosted::Attached,
-                    ..PostReport::default()
-                },
-                true,
-            ),
-        ] {
-            let file = write_icon_file("web:settled", &png).unwrap();
-            let mut guard = TempIcon::new(Some(file.clone()));
-            guard.settle(&report);
-            drop(guard);
-            let there = file.exists();
-            let _ = std::fs::remove_file(&file);
-            assert_eq!(there, kept, "{report:?}");
-        }
-    }
-
-    fn png_of(width: u32, height: u32) -> Vec<u8> {
+    fn png_of(w: u32, h: u32) -> Vec<u8> {
         let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]))
+        image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]))
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         png.into_inner()
     }
 
     #[test]
-    fn fetched_icons_are_fitted_like_the_old_favicon_store() {
-        let small = image::load_from_memory(&icon_png(&png_of(16, 16)).unwrap()).unwrap();
-        assert_eq!((small.width(), small.height()), (16, 16));
-        let tall = image::load_from_memory(&icon_png(&png_of(50, 300)).unwrap())
-            .unwrap()
-            .to_rgba8();
-        assert_eq!(tall.dimensions(), (64, 64));
-        assert_eq!(tall.get_pixel(0, 32)[3], 0);
-        assert_eq!(tall.get_pixel(32, 32)[3], 255);
-        assert!(icon_png(b"not an image").is_none());
+    fn a_refused_web_notification_reports_the_old_apps_fields() {
+        let props = |s: &SentWeb, denied, dom: Option<&str>, error_code, icon| {
+            let rep = PostReport {
+                failed: dom.is_some(),
+                error_domain: dom.map(str::to_owned),
+                error_code,
+                icon,
+            };
+            web_failure_properties(s, denied, &rep)
+        };
+        let sent = SentWeb {
+            title_length: 5,
+            body_length: 12,
+            icon_requested: true,
+            icon_failure: None,
+        };
+        let rej = IconPosted::Rejected(Some(100));
+        let p = props(&sent, true, Some("UNErrorDomain"), Some(1), rej);
         assert!(
-            icon_png(&png_of(4097, 1)).is_none(),
-            "an icon past its decode budget is refused before it is decoded"
+            p["icon_status"] == "attachment_rejected"
+                && p["icon_error_code"] == 100
+                && p["error_domain"] == "UNErrorDomain"
+                && p["error_code"] == 1
+                && p["title_length"] == 5
         );
-        assert!(fetched_icon_file("web:a", None).is_none());
-        assert!(fetched_icon_file("web:b", Some(Vec::new())).is_none());
-        assert!(fetched_icon_file("web:c", Some(vec![0; MAX_FETCHED_ICON_BYTES + 1])).is_none());
-        let file = fetched_icon_file("web:d", Some(png_of(128, 128))).unwrap();
-        let _ = std::fs::remove_file(file);
+        let mut keys: Vec<_> = p.keys().cloned().chain(["error_type".into()]).collect();
+        keys.sort_unstable();
+        let old = &ardia_telemetry::schema::old_events()[WEB_NOTIFICATION_FAILED_EVENT].fields;
+        assert_eq!(&keys, old);
+
+        let mut s2 = sent.clone();
+        s2.icon_failure = Some("too_large");
+        let p = props(&s2, false, Some("SomeOtherDomain"), None, IconPosted::None);
+        assert!(p["icon_status"] == "too_large" && p["error_domain"] == "other");
+        assert!(!p.contains_key("error_code"));
+
+        let mut s3 = sent;
+        s3.icon_requested = false;
+        assert_eq!(
+            props(&s3, false, None, None, IconPosted::None)["icon_status"],
+            "none"
+        );
+
+        let code = -2_147_467_259_i64;
+        let p = props(
+            &SentWeb::default(),
+            false,
+            Some("WinRT"),
+            Some(code),
+            IconPosted::None,
+        );
+        assert!(p["error_domain"] == "WinRT" && p["error_code"] == code);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_hosted_background_launch_uses_silent_notifiers() {
+        let crate::cli::CliOutcome::Run(cfg) =
+            crate::cli::parse(["ardia".into(), "--background".into()], &|_| None)
+        else {
+            panic!("the hosted launch arguments must parse");
+        };
+        let active = |l, bg| notes_coordinator(l, bg).web_notifier().app_active();
+        assert!(cfg.background && !active("fg-notes", false) && active("bg-notes", cfg.background));
+        assert!(crate::notifications::system(cfg.background, None).app_active());
+    }
+
+    #[test]
+    fn an_old_or_removed_notification_cannot_focus_its_tab() {
+        let app = NotesApp::new("stale-notifications");
+        let (id, wire) = ("web:stale-notifications", "old-notification");
+        let (first, second) = (note_posted(id, wire), note_posted(id, wire));
+        assert!(app.click(id, wire, first, Some("stale-token")).is_none());
+        assert_eq!(posted_entry(id).unwrap().post, second);
+        app.0.close_web_notification(wire);
+        assert!(app.click(id, wire, second, Some("stale-token")).is_none());
+    }
+
+    #[test]
+    fn replacement_close_and_activation_through_coordinator() {
+        let id = "web:failed-replacement";
+        let prev = post_visible(id, "previous");
+        let repl = note_posted(id, "replacement");
+        settle_post(id, repl, true);
+        let r = posted_entry(id).unwrap();
+        assert_eq!((r.engine.as_str(), r.post), ("previous", prev));
+        with_book(|b| b.posted.remove(id));
+
+        let app = NotesApp::new("overlapping-replacements");
+        let id = "web:overlap";
+        let vis = post_visible(id, "visible");
+        let first = note_posted(id, "first");
+        assert!(with_book(|b| b.submitted(id, first)));
+        let second = note_posted(id, "second");
+        settle_post(id, first, true);
+        settle_post(id, second, true);
+        let want = Some(Some("tok".into()));
+        assert_eq!(app.click(id, "visible", vis, Some("tok")), want);
+        app.0.close_web_notification("visible");
+
+        let wire = "bounded-wire";
+        let mut book = Book::default();
+        for i in 0..405 {
+            book.note_posted(&format!("web:bounded-{i}"), wire);
+        }
+        assert!(
+            !book.posted.contains_key("web:bounded-0")
+                && book.posted.contains_key("web:bounded-399")
+                && book.posted.contains_key("web:bounded-404")
+        );
+        let latest = note_posted("web:bounded-404", wire);
+        let _ = app.0.take_effects();
+        let hit = || app.click("web:bounded-404", wire, latest, Some("recent"));
+        assert_eq!(hit(), Some(Some("recent".into())));
+        assert!(hit().is_none());
+        app.0.close_web_notification(wire);
+
+        let m = plain_resp("meeting:focus", "click");
+        let got = std::cell::Cell::new(false);
+        let handled = app.0.handle_notification_response_with_activation(&m, |r| {
+            got.set(r == "click");
+        });
+        assert!(handled && got.get());
+
+        let app = NotesApp::new("close-visible-during-icon-fetch");
+        let notifier = Arc::new(crate::notifications::mock::MockNotifier::default());
+        assert!(app.0.web_notifier.set(notifier.clone()).is_ok());
+        let id = "web:fetch-close";
+        let first = post_visible(id, "vis-w");
+        let next = note_posted(id, "fetch-w");
+        app.0.close_web_notification("vis-w");
+        assert_eq!(*notifier.removed.lock(), [id.to_owned()]);
+        assert_eq!(posted_entry(id).unwrap().post, next);
+        assert!(app.click(id, "vis-w", first, None).is_none());
+        assert!(with_book(|b| b.submitted(id, next)));
+        app.0.close_web_notification("fetch-w");
+    }
+
+    #[test]
+    fn closing_a_visible_post_waits_for_its_submitted_replacement() {
+        struct Deferred(mpsc::Sender<PostDone>, Mutex<Vec<String>>);
+
+        impl Notifier for Deferred {
+            fn post(&self, _: &str, _: &str, _: &str) {
+                unreachable!();
+            }
+            fn post_rich_reporting(&self, _: &RichNotification, done: PostDone) {
+                self.0.send(done).expect("post received");
+            }
+            fn remove(&self, ids: &[String]) {
+                self.1.lock().unwrap().extend_from_slice(ids);
+            }
+            fn app_active(&self) -> bool {
+                false
+            }
+        }
+
+        for failed in [false, true] {
+            let app = NotesApp::new("close-during-sub");
+            let (tx, rx) = mpsc::channel();
+            let notifier = Arc::new(Deferred(tx, Mutex::default()));
+            let removed = || notifier.1.lock().unwrap().clone();
+            assert!(app.0.web_notifier.set(notifier.clone()).is_ok());
+            let id = format!("web:close-sub-{failed}");
+            let first = post_visible(&id, "sub-pred");
+            let next = note_posted(&id, "sub-repl");
+            let rich = posted_rich(&id, "sub-repl", next, None);
+            let icon = TempIcon::new(None);
+            app.0
+                .post_web(&rich, icon, SentWeb::default(), crate::counted::token());
+            let report = rx.try_recv().unwrap();
+            app.0.close_web_notification("sub-pred");
+            assert!(removed().is_empty() && posted_entry(&id).unwrap().post == next);
+            assert!(!with_book(|b| book_click(b, &id, "sub-pred", first)));
+            report(PostReport {
+                failed,
+                ..Default::default()
+            });
+            app.0.pump();
+            assert_eq!(removed(), if failed { vec![id.clone()] } else { vec![] });
+            assert_eq!(posted_entry(&id).map(|e| e.post), (!failed).then_some(next));
+            if !failed {
+                app.0.close_web_notification("sub-repl");
+            }
+        }
+    }
+
+    #[test]
+    fn book_replacement_and_close_state_machine() {
+        let settled = |b: &mut Book, id, w| {
+            let p = b.note_posted(id, w);
+            assert!(!b.settle_post(id, p, false));
+            p
+        };
+        let submitted = |b: &mut Book, id, w| {
+            let p = b.note_posted(id, w);
+            assert!(b.submitted(id, p));
+            p
+        };
+
+        let mut b = Book::default();
+        let id = "web:submitted-click";
+        let _ = settled(&mut b, id, "visible");
+        let repl = submitted(&mut b, id, "replacement");
+        let next = b.note_posted(id, "next");
+        assert!(book_click(&mut b, id, "replacement", repl));
+        b.settle_post(id, repl, false);
+        assert!(!book_click(&mut b, id, "replacement", repl));
+        assert_eq!(b.posted[id].current().unwrap().post, next);
+
+        let id = "web:queued-close";
+        let first = submitted(&mut b, id, "first");
+        let second = submitted(&mut b, id, "second");
+        let closed = b.close_engine("second");
+        assert!(closed.native.is_empty() && closed.submissions == [(id.to_owned(), second)]);
+        assert!(!b.settle_post(id, second, true) && !b.settle_post(id, first, false));
+        assert!(book_click(&mut b, id, "first", first));
+
+        let id = "web:earlier";
+        let earlier = submitted(&mut b, id, "earlier");
+        let repl = b.note_posted(id, "repl2");
+        b.settle_post(id, repl, true);
+        b.settle_post(id, earlier, false);
+        assert!(book_click(&mut b, id, "earlier", earlier));
+
+        let id = "web:late-winrt-failure";
+        let earlier = settled(&mut b, id, "earlier2");
+        let latest = b.note_posted(id, "latest");
+        b.invalidate_confirmed(id, earlier);
+        assert!(!book_click(&mut b, id, "earlier2", earlier));
+        b.settle_post(id, latest, false);
+        b.invalidate_confirmed(id, earlier);
+        assert_eq!(b.posted[id].current().unwrap().post, latest);
+        b.invalidate_confirmed(id, latest);
+        assert!(!b.posted.contains_key(id));
+
+        for failed in [false, true] {
+            let mut b = Book::default();
+            let id = "web:close-submitted-replacement";
+            let first = settled(&mut b, id, "predecessor");
+            let repl = submitted(&mut b, id, "replacement");
+            assert!(b.close_engine("replacement").native.is_empty());
+            assert!(!book_click(&mut b, id, "replacement", repl));
+            assert_eq!(b.settle_post(id, repl, failed), !failed);
+            assert_eq!(b.take_deferred_withdrawal(id), !failed);
+            assert_eq!(book_click(&mut b, id, "predecessor", first), failed);
+        }
+    }
+
+    #[test]
+    fn telemetry_counts_shim_and_engine_responses() {
+        let taken = |field: &str| {
+            ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref())
+                .get(field)
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let app = NotesApp::new("notes-telemetry");
+        let _ = taken("web_notifications_from_shim");
+        let _ = taken("worker_notification_responses");
+        for n in 0..2 {
+            let note = WebNote {
+                wire: format!("wk-shim-{n}"),
+                title: "Hi".into(),
+                body: "there".into(),
+                icon: None,
+                tag: String::new(),
+                silent: true,
+                origin: "https://notes.example".into(),
+            };
+            app.0.show_web_notification(&app.1, note);
+        }
+        assert_eq!(taken("web_notifications_from_shim"), 2);
+        let eng = super::super::notification_hub::ENGINE_RESPONSE_ID;
+        let other = plain_resp("other:1", "click");
+        assert!(app.0.handle_notification_response(&plain_resp(eng, "")));
+        assert!(!app.0.handle_notification_response(&other));
+        assert_eq!(taken("worker_notification_responses"), 1);
+    }
+
+    #[test]
+    fn ids_schemes_and_persistent_page_notifications() {
+        let (p, scope) = ("w10-notify", "https://a.com/app/");
+        let (a, b) = ("https://a.com", "https://b.com");
+        assert_eq!(fetched_icon_failure(None), Some("download_failed"));
+        assert_eq!(fetched_icon_failure(Some(&[])), Some("empty"));
+        assert_eq!(fetched_icon_failure(Some(&[1, 2])), None);
+        assert_eq!(local_icon_failure("nonsense"), Some("invalid_url"));
+
+        assert_eq!(mac_id("work", a, "", "w"), "web:w");
+        let tagged = mac_id("work", a, "t", "w1");
+        assert!(tagged.starts_with("web:") && tagged == mac_id("work", a, "t", "w2"));
+        assert!(tagged != mac_id("home", a, "t", "w1") && tagged != mac_id("work", b, "t", "w1"));
+        let tab = TabId::from("tab-mw-1");
+        let wire = page_wire_id(&tab, "3");
+        assert!(wire.starts_with("wk-n") && live_page(&wire) == Some((tab, "3".into())));
+        assert_eq!(live_page("wk-n0000-7"), None);
+        let js = reply_script(&json!({ "type": "permission" }));
+        assert!(js.contains("ardia:notification-reply"));
+        assert_eq!(site_label("https://a.com:8443"), "a.com:8443");
+
+        for (w, t, rep) in [
+            ("wk-n1", "x", None),
+            ("wk-n2", "y", None),
+            ("wk-n3", "x", Some("wk-n1")),
+        ] {
+            let e = ShownEntry {
+                wire: w.into(),
+                profile: p.into(),
+                tag: t.into(),
+                scope: scope.into(),
+                origin: a.into(),
+                entry: json!({ "title": w }),
+            };
+            assert_eq!(remember_shown(e).as_deref(), rep);
+        }
+        let items = listed(p, scope, "");
+        assert!(items.len() == 2 && items[1]["id"] == "wk-n3" && listed(p, scope, "y").len() == 1);
+        assert!(shows("wk-n2", p, a) && !shows("wk-n2", p, b));
+        assert_eq!(forget_shown("wk-n2").map(|e| e.tag).as_deref(), Some("y"));
+        assert!(!shows("wk-n2", p, a));
+        let sc = |u| scope_of(&json!({ "scope": u }), a);
+        assert_eq!(sc(scope).as_deref(), Some(scope));
+        assert_eq!(sc("https://b.com/"), None);
+    }
+
+    #[test]
+    fn permission_asks_respect_documents_and_prompt_limits() {
+        let a = "https://a.com";
+        let new_ask = |r: Asking| match r {
+            Asking::New(id) => id,
+            other => panic!("expected Asking::New, got {other:?}"),
+        };
+        let (tab, other) = (TabId::from("tab-ask-commit"), TabId::from("tab-ask-other"));
+        let ask = |t: &TabId| new_ask(with_book(|b| b.ask(t, "p1", a, "p")));
+        let (old, kept) = (ask(&tab), ask(&other));
+        assert_eq!(forget_asks(&tab), vec![old.clone()]);
+        assert!(with_book(
+            |b| !b.asked.contains_key(&old) && b.asked.contains_key(&kept)
+        ));
+        assert_ne!(ask(&tab), old);
+        let page = include_str!("../../assets/webkit/notify_page.js");
+        assert!(page.contains(r#"const id = "p" + token + "-" + ++next;"#));
+        forget_asks(&tab);
+        forget_asks(&other);
+
+        let tab = TabId::from("tab-ask-late");
+        let ask_in = |doc, id| with_book(|b| b.ask_in(doc, &tab, id, a, "p"));
+        let doc = with_book(|b| b.document(&tab));
+        assert!(forget_asks(&tab).is_empty() && ask_in(doc, "pold-1") == Asking::Gone);
+        assert!(with_book(|b| b.asked.values().all(|x| x.tab != tab)));
+        let fresh = new_ask(ask_in(with_book(|b| b.document(&tab)), "pnew-1"));
+        assert!(with_book(|b| b.asked.contains_key(&fresh)));
+        forget_asks(&tab);
+
+        let mut book = Book::default();
+        let tab = TabId::from("tab-ask-1");
+        let req = new_ask(book.ask(&tab, "1", a, "p"));
+        assert_eq!(book.ask(&tab, "2", a, "p"), Asking::Joined);
+        let _ = new_ask(book.ask(&tab, "3", "https://b.com", "p"));
+        let _ = new_ask(book.ask(&TabId::from("tab-ask-2"), "4", a, "p"));
+        assert_eq!(book.asked[&req].page_ids, vec!["1", "2"]);
+        for n in 2..WAITERS_PER_PROMPT {
+            assert_eq!(book.ask(&tab, &format!("x{n}"), a, "p"), Asking::Joined);
+        }
+        assert_eq!(book.ask(&tab, "over", a, "p"), Asking::Full);
+    }
+
+    #[test]
+    fn icons_are_fitted_isolated_and_cleaned_up() {
+        use base64::Engine as _;
+
+        let rm = |p: &PathBuf| {
+            let _ = std::fs::remove_file(p);
+        };
+        let check_pair = |a: PathBuf, b: PathBuf| {
+            let ok = a != b && a.exists() && b.exists();
+            rm(&a);
+            rm(&b);
+            assert!(ok);
+        };
+        let dims = |bytes: &[u8]| {
+            let img = image::load_from_memory(bytes).unwrap();
+            (img.width(), img.height())
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_of(200, 100));
+        let uri = format!("data:image/png;base64,{b64}");
+        let pid = std::process::id();
+        let file = icon_file(&format!("web:work|https://a.com#t{pid}"), &uri).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(".png") && !name.contains("a-com") && !name.contains("work"));
+        let sl = icon_file("web:a/b", &uri).unwrap();
+        let da = icon_file("web:a-b", &uri).unwrap();
+        check_pair(sl, da);
+        assert_eq!(dims(&std::fs::read(&file).unwrap()), (ICON_SIDE, ICON_SIDE));
+        rm(&file);
+        let bad = "data:image/png;base64,iVBORw0KGgo=";
+        assert!(icon_file("web:z", bad).is_none());
+        assert!(icon_file("web:y", "javascript:alert(1)").is_none());
+        let fail = icon_file_or_failure("web:y", bad);
+        assert_eq!(fail, (None, Some("undecodable")));
+        assert_eq!(percent_decode("a%20b"), b"a b");
+
+        let png = png_of(16, 16);
+        let id = format!("web:replaced{pid}");
+        let f1 = write_icon_file(&id, &png).unwrap();
+        let f2 = write_icon_file(&id, &png).unwrap();
+        check_pair(f1, f2);
+
+        let (mac, wire) = (format!("web:owned{pid}"), "wire-same");
+        let (p1, p2) = (note_posted(&mac, wire), note_posted(&mac, wire));
+        let file = write_icon_file(&mac, &png).unwrap();
+        let guard = TempIcon::new(Some(file.clone()));
+        assert!(!still_owns(&posted_rich(&mac, wire, p1, guard.path())));
+        assert!(still_owns(&posted_rich(&mac, wire, p2, None)));
+        drop(guard);
+        assert!(!file.exists());
+        with_book(|b| b.posted.remove(&mac));
+
+        for (failed, icon, kept) in [
+            (true, IconPosted::None, false),
+            (false, IconPosted::Rejected(None), false),
+            (false, IconPosted::Copied, false),
+            (false, IconPosted::Attached, true),
+        ] {
+            let rep = PostReport {
+                failed,
+                icon,
+                ..Default::default()
+            };
+            let file = write_icon_file("web:settled", &png).unwrap();
+            let mut guard = TempIcon::new(Some(file.clone()));
+            guard.settle(&rep);
+            drop(guard);
+            let there = file.exists();
+            rm(&file);
+            assert_eq!(there, kept, "{rep:?}");
+        }
+
+        assert_eq!(dims(&icon_png(&png).unwrap()), (16, 16));
+        let raw = icon_png(&png_of(50, 300)).unwrap();
+        let tall = image::load_from_memory(&raw).unwrap().to_rgba8();
+        let px = (tall.get_pixel(0, 32)[3], tall.get_pixel(32, 32)[3]);
+        assert_eq!((tall.dimensions(), px), ((64, 64), (0, 255)));
+        assert!(icon_png(b"not an image").is_none() && icon_png(&png_of(4097, 1)).is_none());
+        for (k, bytes) in [
+            ("web:a", None),
+            ("web:b", Some(Vec::new())),
+            ("web:c", Some(vec![0; MAX_FETCHED_ICON_BYTES + 1])),
+        ] {
+            assert!(fetched_icon_file(k, bytes).is_none());
+        }
+        rm(&fetched_icon_file("web:d", Some(png_of(128, 128))).unwrap());
         assert!(is_remote_icon("https://a.example/i.png"));
         assert!(!is_remote_icon("data:image/png;base64,"));
     }
 
     #[test]
     fn worker_windows_open_in_the_first_main_window_of_the_profile() {
-        use ardia_state::ids::IdGen;
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
-        use ardia_state::{BrowserState, BrowserStore};
-        let store = BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("w10n"),
-        );
-        let state = store.snapshot();
-        assert!(worker_window_for(&state, "").is_none());
-        let _ = store.dispatch(Action::OpenWindow {
-            kind: WindowKind::Incognito,
-            profile: None,
-            url: None,
-            frame: None,
-        });
-        let _ = store.dispatch(Action::OpenWindow {
-            kind: WindowKind::Main,
-            profile: None,
-            url: None,
-            frame: None,
-        });
-        let state = store.snapshot();
-        let main = state
-            .window_order
-            .iter()
-            .find(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .unwrap();
-        let profile = state.window(main.as_str()).unwrap().profile_id.clone();
-        let engine = state.engine_profile(&profile);
-        assert_eq!(worker_window_for(&state, &engine), Some((main, profile)));
-        assert!(worker_window_for(&state, "someone-else").is_none());
+        let app = notes_coordinator("w10n", true);
+        let store = app.store();
+        assert!(worker_window_for(&store.snapshot(), "").is_none());
+        for kind in [WindowKind::Incognito, WindowKind::Main] {
+            let act = Action::OpenWindow {
+                kind,
+                profile: None,
+                url: None,
+                frame: None,
+            };
+            let _ = store.dispatch(act);
+        }
+        let s = store.snapshot();
+        let is_main =
+            |id: &&ardia_state::WindowId| s.window(id.as_str()).unwrap().kind == WindowKind::Main;
+        let main = s.window_order.iter().find(is_main).cloned().unwrap();
+        let profile = s.window(main.as_str()).unwrap().profile_id.clone();
+        let engine = s.engine_profile(&profile);
+        assert_eq!(worker_window_for(&s, &engine), Some((main, profile)));
+        assert!(worker_window_for(&s, "someone-else").is_none());
     }
 }

@@ -1,1 +1,0 @@
-Linux and Windows only: noteWindowOpenedFloating is called only from apps/desktop/src/shellEntry.tsx.

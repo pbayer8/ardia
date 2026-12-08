@@ -554,6 +554,15 @@ pub fn when_ready(seconds: f64, then: Box<dyn FnOnce()>) {
     });
 }
 
+pub fn loads_waiting() -> usize {
+    with(|b| {
+        b.waiters
+            .iter()
+            .filter(|waiter| waiter.borrow().is_some())
+            .count()
+    })
+}
+
 pub fn state() -> Value {
     with(|b| {
         json!({

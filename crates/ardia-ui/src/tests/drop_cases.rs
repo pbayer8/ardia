@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::msg::{Emit, Msg};
 use crate::sidebar::drag::{
-    DragKind, DragState, DropContext, DropSpot, PaneDrag, SplitHalf, page_of, split_row_key,
+    DragKind, DragState, DragSubject, DropContext, DropSpot, LiftPhase, PaneDrag, SplitHalf,
+    page_of, split_row_key,
 };
 use crate::sidebar::model::{Entry, sections};
 use crate::window::browser_window::{DroppedTab, drop_tab_actions};
@@ -411,14 +412,17 @@ fn drag_state(
                 .find(|id| group.tab_ids.contains(id))
                 .cloned()
                 .expect("a member");
-            s.group = Some(g.clone());
-            s.group_members = Rc::new(group.tab_ids.iter().cloned().collect());
+            s.subject = DragSubject::Group {
+                id: g.clone(),
+                members: Rc::new(group.tab_ids.iter().cloned().collect()),
+                height: 0.0,
+            };
             (lead, DragKind::Group)
         }
     };
     s.dragging = Some(tab.clone());
     s.kind = Some(kind);
-    s.lifted = true;
+    s.lift = LiftPhase::Lifted;
     s.order = ctx.order.clone();
     s.moving = Rc::new(ctx.moving_with(&tab));
     s.hold_groups = target.hold == TabHold::Group;
@@ -705,6 +709,42 @@ fn drop_once(scene: usize, source: &str, spot: &str) -> Value {
     replay.project()
 }
 
+#[test]
+fn a_group_dragged_out_of_its_only_child_parent_is_promoted_to_root() {
+    let ops = r#"[
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://nested.test/"},
+        {"op":"group","ts":["t0"],"pinned":false},
+        {"op":"groupInside","g":"g0","ts":["t0"]}
+    ]"#;
+    let mut replay = scene_replay(ops);
+    let window = window_of(&replay);
+    let state = replay.store().snapshot();
+    let inner = state
+        .groups
+        .values()
+        .find(|group| group.parent_id.is_some())
+        .expect("the nested group")
+        .id
+        .clone();
+    let target = Target {
+        abstract_: Value::Null,
+        spot: Some(DropSpot::RowsEnd),
+        hold: TabHold::Split,
+    };
+    let ctx = context(&state, &window, target.hold);
+    let source = Source::Group(inner);
+    let (tab, drag) = drag_state(&ctx, &state, &source, &target);
+    let refused = apply(&mut replay, &window, ctx.messages(&tab, &drag));
+    assert!(
+        refused.is_empty(),
+        "the group drop was refused: {refused:?}"
+    );
+    let projection = replay.project();
+    assert!(projection["groups"].get("g0").is_none());
+    assert_eq!(projection["groups"]["g1"]["parent"], Value::Null);
+    assert_eq!(projection["groups"]["g1"]["tabs"], json!(["t0"]));
+}
+
 fn order_of(proj: &Value) -> String {
     proj["windows"][0]["order"]["p0"]
         .as_array()
@@ -806,8 +846,11 @@ fn a_folder_dropped_in_another_profiles_rows_moves_its_tabs_to_that_profile() {
     let mut drag = DragState::default();
     drag.dragging = Some(t1.clone());
     drag.kind = Some(DragKind::Tile);
-    drag.lifted = true;
-    drag.folder = Some((folder, Rc::new(vec![t1.clone(), t2.clone()])));
+    drag.lift = LiftPhase::Lifted;
+    drag.subject = DragSubject::Folder {
+        id: folder,
+        members: Rc::new(vec![t1.clone(), t2.clone()]),
+    };
     drag.spot = Some(DropSpot::BeforeRow(t3.clone()));
     let messages = ctx.messages(&t1, &drag);
     let refused = apply(&mut replay, &window, messages);
@@ -928,7 +971,7 @@ fn drops_above_a_group_led_by_a_reversed_split_land_above_the_whole_group() {
         let mut drag = DragState::default();
         drag.dragging = Some(tab.clone());
         drag.kind = Some(DragKind::Row);
-        drag.lifted = true;
+        drag.lift = LiftPhase::Lifted;
         drag.order = ctx.order.clone();
         drag.spot = Some(DropSpot::BeforeRow(header));
         if tab != t3 {
@@ -939,13 +982,16 @@ fn drops_above_a_group_led_by_a_reversed_split_land_above_the_whole_group() {
                 .cloned()
                 .collect();
             assert_eq!(shown, vec![t2.clone(), t1.clone()]);
-            drag.pane = Some(PaneDrag {
-                split: split_row_key(split.as_str()),
-                panes: Rc::new(shown),
-                from: 1,
-                lead: 0.0,
-                content: 200.0,
-            });
+            drag.subject = DragSubject::Pane {
+                drag: PaneDrag {
+                    split: split_row_key(split.as_str()),
+                    panes: Rc::new(shown),
+                    from: 1,
+                    lead: 0.0,
+                    content: 200.0,
+                },
+                slots: std::collections::HashMap::new(),
+            };
         }
         let messages = ctx.messages(&tab, &drag);
         apply(&mut replay, &window, messages);

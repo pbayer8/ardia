@@ -1,16 +1,20 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
+use super::os_fs::{holder_still_running, holder_text, parse_holder};
 use super::programs::{self, LEASES, Places};
+use crate::fs_modes::{NO_FOLLOW, OpenFlags, UnixMode};
+
+mod os;
+
+use os::Group;
 
 pub const MARKER: &str = ".after-update";
 pub const CLAIM: &str = ".after-update-claim";
@@ -22,7 +26,6 @@ pub const QUIT_BUDGET: Duration = Duration::from_millis(2500);
 pub const QUIT_STOPS_FILE: &str = "after-update-quit-stops.json";
 pub const PROGRAMS_HOME: &str = "ProgramsHome";
 const POLL: Duration = Duration::from_millis(10);
-const MEMBERS_CAP: usize = 4096;
 const STUCK: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,9 +49,9 @@ pub enum NotStarted {
 
 #[derive(Default)]
 struct Book {
-    groups: HashSet<i32>,
-    stopped: HashSet<i32>,
-    settling: HashSet<i32>,
+    groups: HashMap<u32, Arc<Group>>,
+    stopped: HashSet<u32>,
+    settling: HashSet<u32>,
     launching: usize,
     quitting: bool,
 }
@@ -62,88 +65,6 @@ static RUNS: LazyLock<Runs> = LazyLock::new(Runs::default);
 
 pub fn runs() -> &'static Runs {
     &RUNS
-}
-
-fn send(group: i32, signal: i32) {
-    unsafe {
-        libc::kill(-group, signal);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn leader_exited(pid: i32) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    loop {
-        let got = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if got == 0 {
-            return info.si_pid == pid;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return true;
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn leader_exited(pid: i32) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let got = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    got != 0 || unsafe { info.si_pid() } == pid
-}
-
-#[cfg(target_os = "macos")]
-fn group_members(group: i32) -> Vec<i32> {
-    let mut pids = vec![0 as libc::pid_t; MEMBERS_CAP];
-    let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-    let listed = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size) };
-    if listed < 0 {
-        return Vec::new();
-    }
-    pids.into_iter().filter(|pid| *pid > 0).collect()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn group_members(group: i32) -> Vec<i32> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| {
-                    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-                    let state = *fields.first()?;
-                    let pgrp: i32 = fields.get(2)?.parse().ok()?;
-                    Some(pgrp == group && state != "Z")
-                })
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
-fn members_left(group: i32) -> usize {
-    let leader_done = leader_exited(group);
-    group_members(group)
-        .into_iter()
-        .filter(|pid| !(leader_done && *pid == group))
-        .count()
 }
 
 fn until(limit: Duration, done: impl Fn() -> bool) -> bool {
@@ -169,6 +90,10 @@ impl Runs {
         book.groups.len() + book.launching
     }
 
+    fn group(&self, id: u32) -> Option<Arc<Group>> {
+        self.book.lock().groups.get(&id).cloned()
+    }
+
     pub fn spawn(
         &self,
         program: &Path,
@@ -191,57 +116,62 @@ impl Runs {
             .current_dir(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
-        let spawned = crate::spawn::spawn(&mut command);
+            .stderr(Stdio::null());
+        os::prepare(&mut command);
+        let spawned = crate::spawn::spawn(&mut command).and_then(Group::adopt);
         let mut book = self.book.lock();
-        let Ok(mut child) = spawned else {
+        let Ok((mut child, group)) = spawned else {
             book.launching -= 1;
             return Err(NotStarted::Failed);
         };
-        if book.quitting {
+        let refused = if book.quitting {
+            Some(NotStarted::Quitting)
+        } else {
+            group.start().err().map(|_| NotStarted::Failed)
+        };
+        if let Some(refused) = refused {
             drop(book);
-            send(child.id() as i32, libc::SIGKILL);
+            group.stop(true);
             let _ = child.wait();
             self.book.lock().launching -= 1;
-            return Err(NotStarted::Quitting);
+            return Err(refused);
         }
         book.launching -= 1;
-        book.groups.insert(child.id() as i32);
+        book.groups.insert(child.id(), Arc::new(group));
         Ok(child)
     }
 
-    fn signal_unless_stopped(&self, group: i32, signal: i32) -> bool {
+    fn stop_unless_stopped(&self, id: u32, hard: bool) -> bool {
         let book = self.book.lock();
-        if book.stopped.contains(&group) || !book.groups.contains(&group) {
+        let Some(group) = book.groups.get(&id).filter(|_| !book.stopped.contains(&id)) else {
             return false;
-        }
-        send(group, signal);
+        };
+        group.stop(hard);
         true
     }
 
-    fn end_group(&self, group: i32, grace: Duration) {
-        if !self.signal_unless_stopped(group, libc::SIGTERM) {
-            return;
+    fn end_group(&self, group: &Group, grace: Duration) -> bool {
+        if self.stop_unless_stopped(group.id(), false)
+            && !until(grace, || group.members_left() == 0)
+        {
+            self.stop_unless_stopped(group.id(), true);
+            until(grace, || group.members_left() == 0);
         }
-        if !until(grace, || members_left(group) == 0) {
-            self.signal_unless_stopped(group, libc::SIGKILL);
-            until(grace, || members_left(group) == 0);
-        }
+        group.members_left() == 0
     }
 
-    fn reap(&self, mut child: Child) -> Option<(std::process::ExitStatus, bool)> {
-        let group = child.id() as i32;
-        if !until(STUCK, || leader_exited(group)) {
+    fn reap(&self, mut child: Child, group: &Group) -> Option<(std::process::ExitStatus, bool)> {
+        let id = group.id();
+        if !until(STUCK, || group.leader_exited()) {
             return None;
         }
         let end = Instant::now() + QUIT_BUDGET + QUIT_REAP;
         let stopped = loop {
             let mut book = self.book.lock();
-            if !book.settling.contains(&group) || Instant::now() >= end {
-                book.groups.remove(&group);
-                book.settling.remove(&group);
-                break book.stopped.remove(&group);
+            if !book.settling.contains(&id) || Instant::now() >= end {
+                book.groups.remove(&id);
+                book.settling.remove(&id);
+                break book.stopped.remove(&id);
             }
             drop(book);
             std::thread::sleep(POLL);
@@ -249,26 +179,28 @@ impl Runs {
         child.wait().ok().map(|status| (status, stopped))
     }
 
-    pub fn wait(&self, child: Child, deadline: Duration, grace: Duration) -> Ended {
-        let group = child.id() as i32;
-        let stopped = || self.book.lock().stopped.contains(&group);
-        let exited = until(deadline, || leader_exited(group) || stopped()) && leader_exited(group);
+    pub fn wait(&self, mut child: Child, deadline: Duration, grace: Duration) -> Ended {
+        let id = child.id();
+        let Some(group) = self.group(id) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ended::Failed;
+        };
+        let stopped = || self.book.lock().stopped.contains(&id);
+        let exited =
+            until(deadline, || group.leader_exited() || stopped()) && group.leader_exited();
         if stopped() {
-            if !until(QUIT_GRACE + QUIT_REAP, || leader_exited(group)) {
+            if !until(QUIT_GRACE + QUIT_REAP, || group.leader_exited()) {
                 let book = self.book.lock();
-                if book.groups.contains(&group) {
-                    send(group, libc::SIGKILL);
+                if book.groups.contains_key(&id) {
+                    group.stop(true);
                 }
             }
-            self.reap(child);
+            self.reap(child, &group);
             return Ended::Interrupted;
         }
-        self.end_group(group, grace);
-        match self.reap(child) {
-            Some((_, true)) => Ended::Interrupted,
-            Some((status, false)) if exited => status.code().map_or(Ended::Failed, Ended::Code),
-            _ => Ended::Failed,
-        }
+        let drained = self.end_group(&group, grace);
+        ended(self.reap(child, &group), exited, drained)
     }
 
     pub fn begin_quit(&self) {
@@ -282,18 +214,18 @@ impl Runs {
             self.book.lock().launching == 0
         });
         let term_start = Instant::now();
-        let targets: Vec<i32> = {
+        let targets: Vec<Arc<Group>> = {
             let mut book = self.book.lock();
-            let fresh: Vec<i32> = book
+            let fresh: Vec<Arc<Group>> = book
                 .groups
                 .iter()
-                .filter(|g| !book.stopped.contains(*g))
-                .copied()
+                .filter(|(id, _)| !book.stopped.contains(*id))
+                .map(|(_, group)| Arc::clone(group))
                 .collect();
             for group in &fresh {
-                book.stopped.insert(*group);
-                book.settling.insert(*group);
-                send(*group, libc::SIGTERM);
+                book.stopped.insert(group.id());
+                book.settling.insert(group.id());
+                group.stop(false);
             }
             fresh
         };
@@ -304,13 +236,15 @@ impl Runs {
             });
             return stops;
         }
-        let mut pending: Vec<i32> = targets.clone();
+        let mut pending: Vec<Arc<Group>> = targets.clone();
         let term_end = term_start + grace.min(budget.saturating_sub(began.elapsed()));
         loop {
             pending.retain(|group| {
-                let gone = members_left(*group) == 0;
-                if gone {
+                let gone = group.members_left() == 0;
+                if gone && os::STOP_IS_GRACEFUL {
                     stops.exited_on_term += 1;
+                } else if gone {
+                    stops.killed += 1;
                 }
                 !gone
             });
@@ -319,29 +253,45 @@ impl Runs {
             }
             std::thread::sleep(POLL);
         }
-        stops.killed = pending.len() as u64;
+        stops.killed += pending.len() as u64;
         {
             let book = self.book.lock();
-            for group in pending.iter().filter(|g| book.groups.contains(*g)) {
-                send(*group, libc::SIGKILL);
+            for group in pending
+                .iter()
+                .filter(|group| book.groups.contains_key(&group.id()))
+            {
+                group.stop(true);
             }
         }
         let kill_end = began + budget.saturating_sub(QUIT_REAP);
         until(kill_end.saturating_duration_since(Instant::now()), || {
-            pending.iter().all(|group| members_left(*group) == 0)
+            pending.iter().all(|group| group.members_left() == 0)
         });
         {
             let mut book = self.book.lock();
             for group in &targets {
-                book.settling.remove(group);
+                book.settling.remove(&group.id());
             }
         }
         let left = budget.saturating_sub(began.elapsed());
         until(left, || {
             let book = self.book.lock();
-            book.launching == 0 && targets.iter().all(|g| !book.groups.contains(g))
+            book.launching == 0
+                && targets
+                    .iter()
+                    .all(|group| !book.groups.contains_key(&group.id()))
         });
         stops
+    }
+}
+
+fn ended(reaped: Option<(std::process::ExitStatus, bool)>, exited: bool, drained: bool) -> Ended {
+    match reaped {
+        Some((_, true)) => Ended::Interrupted,
+        Some((status, false)) if exited && drained => {
+            status.code().map_or(Ended::Failed, Ended::Code)
+        }
+        _ => Ended::Failed,
     }
 }
 
@@ -349,38 +299,20 @@ fn version_folder(places: &Places, plugin: &str, version: &str) -> PathBuf {
     places.plugin_store(plugin).join(version)
 }
 
-fn is_real_folder(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-}
-
 pub fn needs_run(places: &Places, plugin: &str, version: &str) -> bool {
     let folder = version_folder(places, plugin, version);
-    is_real_folder(&folder) && std::fs::symlink_metadata(folder.join(MARKER)).is_err()
+    super::os_fs::is_real_folder(&folder) && std::fs::symlink_metadata(folder.join(MARKER)).is_err()
 }
 
 fn create_new(path: &Path, text: &[u8]) -> bool {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .unix_mode(0o600)
+        .open_flags(NO_FOLLOW)
         .open(path)
         .and_then(|mut file| file.write_all(text))
         .is_ok()
-}
-
-#[cfg(target_os = "macos")]
-fn started_at(pid: i32) -> Option<u64> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    (read == size).then_some(info.pbi_start_tvsec)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn started_at(pid: i32) -> Option<u64> {
-    (unsafe { libc::kill(pid, 0) } == 0).then_some(0)
 }
 
 fn claim_is_live(claim: &Path) -> bool {
@@ -392,19 +324,12 @@ fn claim_is_live(claim: &Path) -> bool {
     if !meta.is_file() {
         return false;
     }
-    let Some(pid) = crate::opened_file::read_limited(file, 64)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.trim().parse::<i32>().ok())
-        .filter(|pid| *pid > 0)
+    let Some(text) =
+        crate::opened_file::read_limited(file, 128).and_then(|bytes| String::from_utf8(bytes).ok())
     else {
         return false;
     };
-    let written = meta
-        .modified()
-        .ok()
-        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    started_at(pid).is_some_and(|started| started <= written)
+    parse_holder(&text).is_some_and(|(pid, token)| holder_still_running(pid, token))
 }
 
 fn unique_beside(path: &Path) -> PathBuf {
@@ -428,7 +353,7 @@ fn create_whole(path: &Path, text: &[u8]) -> bool {
 
 pub fn claim(places: &Places, plugin: &str, version: &str) -> bool {
     let claim = version_folder(places, plugin, version).join(CLAIM);
-    let text = format!("{}\n", std::process::id());
+    let text = holder_text(std::process::id());
     programs::with_plugin_lock(places, plugin, || {
         if create_whole(&claim, text.as_bytes()) {
             return true;
@@ -446,19 +371,51 @@ pub fn release(places: &Places, plugin: &str, version: &str) {
     let _ = std::fs::remove_file(version_folder(places, plugin, version).join(CLAIM));
 }
 
-pub fn lease(places: &Places, plugin: &str, version: &str) -> Option<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Leased {
+    Held(PathBuf),
+    Unavailable,
+    Failed,
+}
+
+pub fn lease(places: &Places, plugin: &str, version: &str) -> Leased {
+    lease_touching(places, plugin, version, |file| {
+        file.set_modified(SystemTime::now())
+    })
+}
+
+fn lease_touching(
+    places: &Places,
+    plugin: &str,
+    version: &str,
+    touch: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Leased {
     let path = version_folder(places, plugin, version)
         .join(LEASES)
         .join(std::process::id().to_string());
-    std::fs::OpenOptions::new()
+    let fresh = unique_beside(&path);
+    let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-        .ok()
-        .map(|_| path)
+        .create_new(true)
+        .unix_mode(0o600)
+        .open_flags(NO_FOLLOW)
+        .open(&fresh)
+    else {
+        return Leased::Unavailable;
+    };
+    let stamped = file
+        .write_all(holder_text(std::process::id()).as_bytes())
+        .and_then(|()| touch(&file));
+    drop(file);
+    if stamped.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+        return Leased::Failed;
+    }
+    if std::fs::rename(&fresh, &path).is_err() {
+        let _ = std::fs::remove_file(&fresh);
+        return Leased::Unavailable;
+    }
+    Leased::Held(path)
 }
 
 pub fn mark(places: &Places, plugin: &str, version: &str) {
@@ -520,11 +477,12 @@ pub fn run_steps(runs: &Runs, run: &Run) -> Outcome {
         release(&run.places, &run.plugin, &run.version);
         return Outcome::Held;
     }
-    let leased = lease(&run.places, &run.plugin, &run.version);
+    let Leased::Held(leased) = lease(&run.places, &run.plugin, &run.version) else {
+        release(&run.places, &run.plugin, &run.version);
+        return Outcome::Failed;
+    };
     let outcome = run_claimed(runs, run);
-    if let Some(leased) = leased {
-        let _ = std::fs::remove_file(leased);
-    }
+    let _ = std::fs::remove_file(leased);
     release(&run.places, &run.plugin, &run.version);
     outcome
 }
@@ -590,8 +548,7 @@ pub fn record_quit_stops(data_dir: &Path, stops: QuitStops, consent: &str) {
 }
 
 fn read_quit_stops(path: &Path) -> (String, QuitStops) {
-    let Some(doc) = std::fs::read(path)
-        .ok()
+    let Some(doc) = crate::opened_file::read_regular(path, 4096, crate::opened_file::Links::Refuse)
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
         return (String::new(), QuitStops::default());

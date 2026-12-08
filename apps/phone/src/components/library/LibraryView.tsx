@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { BackHandler, FlatList, Pressable, RefreshControl, SectionList, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native";
+import { BackHandler, Pressable, RefreshControl, SectionList, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native";
+import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { BookmarkItem } from "../../platform/sync";
 import type { Point } from "../../lib/menuPlace";
@@ -45,6 +46,8 @@ import { actionWords, dismissWords } from "../../lib/sharedWords";
 import { listSheetWords } from "./listSheetWords";
 import { ConfirmSheet, Favicon, iconRoles, LoadingState, NoResultsState, FloatingMenu, font, LookBackdrop, radius, space, SwipeToDelete, Symbol, tabsLayout, tabsMotion, useSheetFrame, useTheme, type Confirmation, type MenuItem, type SymbolName, Tappable, FieldAccessory, controlSize, smoothCorners } from "../ui";
 import { libraryLayout, listRowLayout } from "./listSheetTokens";
+
+const AnimatedSectionList = Animated.createAnimatedComponent(SectionList) as unknown as typeof SectionList;
 
 const FOLDER = "folder:";
 const ROW_FAVICON = 20;
@@ -270,7 +273,7 @@ function HistoryList({ query, bottom, onMenu }: { query: string; bottom: number;
   if (!entries.length) return <EmptyState title="No History" message="Pages you visit here and on your Mac show up here." icon="clockArrow" />;
   if (!shown.length) return noResults(query);
   return (
-    <SectionList bounces={false} overScrollMode="never"
+    <AnimatedSectionList bounces={false} overScrollMode="never"
       testID="libraryHistory"
       sections={sections}
       keyExtractor={(entry) => entry.url}
@@ -342,7 +345,7 @@ function BookmarkList({ bookmarks, query, bottom, onMenu }: { bookmarks: Bookmar
   if (!bookmarks.length) return <EmptyState title="No Bookmarks" message={enabled ? "Bookmarks you save on your Mac show up here." : "Sync with your Mac to see its bookmarks here."} icon="star" />;
   if (matches && !matches.length) return noResults(trimmed);
   return (
-    <SectionList bounces={false}
+    <AnimatedSectionList bounces={false}
       testID="libraryBookmarks"
       sections={sections}
       keyExtractor={(item) => item.key}
@@ -363,7 +366,7 @@ function BookmarkFolder({ folder, bottom, onMenu }: { folder: BookmarkItem | nul
   const children = folder?.children ?? [];
   if (!children.length) return <EmptyState title="Empty Folder" message="" icon="folderFill" />;
   return (
-    <FlatList bounces={false} overScrollMode="never"
+    <Animated.FlatList bounces={false} overScrollMode="never"
       testID="libraryFolder"
       data={children}
       keyExtractor={(item) => item.key}
@@ -445,7 +448,7 @@ function DownloadList({ bottom, onMenu }: { bottom: number; onMenu: MenuOpener }
       </View>
     ) : undefined;
   return (
-    <FlatList
+    <Animated.FlatList
       testID="libraryDownloads"
       data={files}
       keyExtractor={(file) => file.uri}

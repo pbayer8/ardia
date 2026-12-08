@@ -21,19 +21,26 @@ import { tabForRemote } from "../tabs/pinnedTabs";
 import { isSyncableUrl, type BrowserTab } from "../tabs/tabModels";
 import { findTab } from "../tabs/tabsState";
 import { moveTargets } from "../tabs/spaces";
-import { showToast, TOAST_LONG_DURATION_MS } from "../toasts/store";
+import { showToast, TOAST_LONG_DURATION_MS, updateToast } from "../toasts/store";
 import { isPinnedOnMac, pinsOnTheirWay } from "./spaces";
 import { noteLocalChange, notePinSent, pickSpace, selectedProfile, selectedProfileId, startSyncSources, syncData, useSync } from "./store";
 import { copy } from "../../lib/platformCopy";
 import { countUsage, usageCountingWindow } from "../telemetry/telemetry";
 import {
   CONNECTED_TOAST,
-  COULD_NOT_SEND_DETAIL,
+  couldNotSendDetail,
   couldNotSendToast,
+  createSendDedupe,
+  createSendKey,
   pinAnnouncement,
   type PinOutcome,
+  queuedSendDetail,
+  queuedSendToast,
   receivedSender,
   receivedToast,
+  sendDedupeKey,
+  sendDisposition,
+  sendingToast,
   sendReceivers,
   sentDetail,
   sentToast,
@@ -207,13 +214,53 @@ export function sendTargetsFor(tab: BrowserTab | null): SyncedDevice[] {
 
 export const spaceMoveTargets = (tab: BrowserTab) => moveTargets(currentTabs().spaces, syncData().view.profiles, tab);
 
+const sendDedupe = createSendDedupe(3000);
+
 export async function sendTab(tab: BrowserTab, device: SyncedDevice) {
   if (!isSyncableUrl(tab.url)) return;
-  const countUsage = usageCountingWindow();
-  const sent = await settled(() => sync.send({ url: tab.url, title: tab.title, deviceId: device.id, profileSyncId: tab.profileSyncId, fromPrivateTab: tab.isPrivate }), false);
-  if (sent && !tab.isPrivate) countUsage("tabs_sent");
-  if (sent) showToast({ title: sentToast(device.name), detail: sentDetail(webHost(tab.url), tab.isPrivate), icon: "sent" });
-  else showToast({ title: couldNotSendToast(device.name), detail: COULD_NOT_SEND_DETAIL, icon: "warning" });
+  const profileSyncId = tab.profileSyncId ?? selectedProfileId();
+  const key = sendDedupeKey(tab.id, device.id, profileSyncId, tab.url);
+  if (!sendDedupe.tryStart(key, Date.now())) {
+    haptics.selection();
+    return;
+  }
+  let sent = false;
+  try {
+    const countUsage = usageCountingWindow();
+    const sendKey = createSendKey();
+    sent = await settled(() => sync.send({ url: tab.url, title: tab.title, deviceId: device.id, profileSyncId, fromPrivateTab: tab.isPrivate, key: sendKey }), false);
+    const afterEnqueue = (await settled(() => sync.status(), null)) ?? syncData().status;
+    if (sent) {
+      if (!tab.isPrivate) countUsage("tabs_sent");
+      const toastKey = `send-tab:${sendKey}`;
+      const detail = sentDetail(webHost(tab.url), tab.isPrivate);
+      if (afterEnqueue.isDemo) {
+        showToast({ key: toastKey, stage: "sent", title: sentToast(device.name), detail, icon: "sent" });
+      } else {
+        const queuedInitially = afterEnqueue.phase === "offline" || afterEnqueue.phase === "stalled" || afterEnqueue.phase === "needsFolderAccess";
+        const toastId = queuedInitially
+          ? showToast({ key: toastKey, stage: "queued", title: queuedSendToast(device.name), detail: queuedSendDetail(afterEnqueue.phase), icon: "sent" })
+          : showToast({ key: toastKey, stage: "sending", title: sendingToast(device.name), detail, icon: "sent" });
+        void settled(() => sync.syncNow(), undefined).then(async () => {
+          const [state, confirmed] = await Promise.all([
+            settled(() => sync.sendState(sendKey), null),
+            settled(() => sync.status(), null),
+          ]);
+          const status = confirmed ?? syncData().status;
+          const disposition = sendDisposition(status.phase, false, state, status.isDemo);
+          if (disposition === "sent") {
+            updateToast(toastId, { key: toastKey, stage: "sent", title: sentToast(device.name), detail, icon: "sent" });
+          } else if (disposition === "failed") {
+            updateToast(toastId, { key: toastKey, stage: "failed", title: couldNotSendToast(device.name), detail: couldNotSendDetail(status.phase, state), icon: "warning" });
+          } else if (!queuedInitially || status.phase !== afterEnqueue.phase) {
+            updateToast(toastId, { key: toastKey, stage: "queued", title: queuedSendToast(device.name), detail: queuedSendDetail(status.phase), icon: "sent" });
+          }
+        });
+      }
+    } else showToast({ title: couldNotSendToast(device.name), detail: couldNotSendDetail(afterEnqueue.phase), icon: "warning" });
+  } finally {
+    sendDedupe.finish(key, sent, Date.now());
+  }
 }
 
 export const isTabPinned = (tab: BrowserTab | null) => Boolean(tab && syncData().status.isEnabled && isPinnedOnMac(selectedProfile(), tab.url, pinsOnTheirWay(syncData().view, syncData().pinsOnTheirWay)));

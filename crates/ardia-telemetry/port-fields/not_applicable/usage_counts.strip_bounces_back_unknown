@@ -1,1 +1,0 @@
-Splits a bounce by the trigger ArdiaTabStrip.mm stamped on a tab strip transaction (packages/ardiacore/ios/ArdiaTabStrip.mm:187-231). The GPUI bridge reports Chromium's selection as one tabActivated event with no transaction or trigger (crates/ardia-engine/src/macos/bridge.mm:1168), so GPUI tells only an activation from an insert (crates/ardia-app/src/strip_follow.rs).

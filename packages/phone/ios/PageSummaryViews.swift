@@ -184,6 +184,7 @@ struct PageSummaryFooter: View {
     .buttonStyle(SummaryBarPress())
     .disabled(!enabled)
     .glassEffect(.regular, in: .circle)
+    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     .accessibilityLabel(Text(label))
   }
 
@@ -196,14 +197,15 @@ struct PageSummaryFooter: View {
         Button(action: onClose) {
           HStack(spacing: 6) {
             Image(systemName: "sparkle")
-              .font(.system(size: 13, weight: .semibold))
+              .font(.footnote.weight(.semibold))
               .foregroundStyle(model.look.look.swatchColor)
             Text(host ?? String(localized: "Summary"))
-              .font(.system(size: 15, weight: .medium))
+              .font(.subheadline.weight(.medium))
               .foregroundStyle(.primary.opacity(0.9))
               .lineLimit(1)
               .truncationMode(.middle)
           }
+          .dynamicTypeSize(...DynamicTypeSize.accessibility2)
           .padding(.horizontal, 16)
           .frame(maxWidth: .infinity)
           .frame(height: control)
@@ -218,6 +220,5 @@ struct PageSummaryFooter: View {
     .padding(.horizontal, PageSummaryMotion.barSideInset)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     .padding(.bottom, PageSummaryMotion.barBottomGap)
-    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
   }
 }

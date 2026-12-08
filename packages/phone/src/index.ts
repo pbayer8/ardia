@@ -97,6 +97,7 @@ export type {
   PinnedTile,
   ReceivedTab,
   RemoteTab,
+  SendState,
   SyncAttention,
   SyncedDevice,
   SyncFolderPick,
@@ -162,3 +163,4 @@ export type {
 } from "./pageTypes";
 export { MATERIAL_ROLES, materialColors, type MaterialRole, type MaterialSchemeChange, type NativeMaterialScheme, type NativeMaterialSchemes } from "./material";
 export { MaterialSearchBar, materialSearchBarIsNative, type MaterialSearchAppearance, type MaterialSearchBarHandle, type MaterialSearchBarProps } from "./materialSearchBar";
+export { MaterialMenuView, materialMenuIsNative, type MaterialMenuAppearance, type MaterialMenuItem, type MaterialMenuProps } from "./materialMenu";

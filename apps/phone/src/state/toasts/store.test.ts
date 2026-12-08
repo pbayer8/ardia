@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { dismissToast, holdToast, showToast, TOAST_ACTION_DURATION_MS, TOAST_DURATION_MS, TOAST_RELEASE_MS, toastDuration, useToasts } from "./store.ts";
+import { dismissToast, holdToast, showToast, TOAST_ACTION_DURATION_MS, TOAST_DURATION_MS, TOAST_RELEASE_MS, toastDuration, updateToast, useToasts } from "./store.ts";
 
 test("the same message shown again keeps the toast and only extends its time, as Compose's ToastCenter does", () => {
   mock.timers.enable({ apis: ["setTimeout"] });
@@ -95,5 +95,41 @@ test("a card is spoken as its title and detail unless it names its own spoken wo
     assert.equal(useToasts.getState().toast!.spoken, "3 Tabs from MacBook Pro");
   } finally {
     dismissToast();
+  }
+});
+
+test("updateToast updates matching or timed-out toasts with new stage, and never clobbers newer or dismissed toasts", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const sendingId = showToast({ key: "send-tab:1", stage: "sending", title: "Sending to Mac…", icon: "sent" });
+    assert.equal(updateToast(sendingId, { key: "send-tab:1", stage: "sent", title: "Sent to Mac", icon: "sent" }), true);
+    assert.equal(useToasts.getState().toast?.id, sendingId);
+    assert.equal(useToasts.getState().toast?.stage, "sent");
+    assert.equal(useToasts.getState().toast?.title, "Sent to Mac");
+
+    const slowId = showToast({ key: "send-tab:2", stage: "sending", title: "Sending to Mac…", icon: "sent" });
+    mock.timers.tick(TOAST_DURATION_MS + 100);
+    assert.equal(useToasts.getState().toast, null);
+    assert.equal(updateToast(slowId, { key: "send-tab:2", stage: "queued", title: "Queued for Mac", icon: "sent" }), true);
+    assert.equal(useToasts.getState().toast?.id, slowId);
+    assert.equal(useToasts.getState().toast?.stage, "queued");
+    assert.equal(useToasts.getState().toast?.title, "Queued for Mac");
+
+    const dismissedId = showToast({ key: "send-tab:3", stage: "sending", title: "Sending to Mac…", icon: "sent" });
+    dismissToast();
+    assert.equal(updateToast(dismissedId, { key: "send-tab:3", stage: "sent", title: "Sent to Mac", icon: "sent" }), false);
+    assert.equal(useToasts.getState().toast, null);
+
+    const firstSendId = showToast({ key: "send-tab:4", stage: "sending", title: "Sending to Mac…", icon: "sent" });
+    const newerId = showToast({ key: "send-tab:5", stage: "sending", title: "Sending to Mac…", icon: "sent" });
+    assert.notEqual(newerId, firstSendId);
+    assert.equal(updateToast(firstSendId, { key: "send-tab:4", stage: "queued", title: "Queued for Mac", icon: "sent" }), false);
+    assert.equal(useToasts.getState().toast?.id, newerId);
+    mock.timers.tick(TOAST_DURATION_MS + 100);
+    assert.equal(updateToast(firstSendId, { key: "send-tab:4", stage: "queued", title: "Queued for Mac", icon: "sent" }), false);
+    assert.equal(useToasts.getState().toast, null);
+  } finally {
+    dismissToast();
+    mock.timers.reset();
   }
 });

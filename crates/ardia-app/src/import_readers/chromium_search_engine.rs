@@ -309,6 +309,7 @@ mod tests {
             suggest_url: None,
             custom: true,
             extension: None,
+            brand_color: None,
         });
         assert_eq!(match_engine(&docs(), &again), known("docs-1"));
         let odd = ImportedSearchEngine {

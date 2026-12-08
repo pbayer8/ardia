@@ -1,1 +1,0 @@
-Reports pages that stop receiving hover because a React Native view covers them (cover_view, cover_window, heal_* name ArdiaHoverProbe's RN covering views and its healing). GPUI hit-tests its own element tree above page views, so the covering views and the heal do not exist.

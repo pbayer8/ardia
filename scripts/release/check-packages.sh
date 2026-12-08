@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-usage="usage: scripts/release/check-packages.sh <dist> <version>  (the update zip holds exactly Ardia.app with this build's id and version; the DMG holds exactly Ardia.app and the Applications link)"
+usage="usage: [ARDIA_ARCH=arm64|x86_64] scripts/release/check-packages.sh <dist> <version>  (the update zip holds exactly Ardia.app with this build's id and version; the DMG holds exactly Ardia.app and the Applications link)"
 dist="${1:?$usage}"
 version="${2:?$usage}"
 root="$(cd "$(dirname "$0")/../.." && pwd -P)"
-zip="$dist/Ardia-$version.zip"
-dmg="$dist/Ardia-$version.dmg"
+. "$root/scripts/lib/releases.sh"
+stem="$(mac_asset_stem "$version")"
+zip="$dist/$stem.zip"
+dmg="$dist/$stem.dmg"
 app_name="Ardia.app"
 status=0
 fail() { echo "FAIL $*"; status=1; }

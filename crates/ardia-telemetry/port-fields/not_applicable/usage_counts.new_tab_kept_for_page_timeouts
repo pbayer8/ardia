@@ -1,1 +1,0 @@
-React Native kept the New Tab page mounted but hidden after Enter so its teardown (about 14 ms) didn't delay the page's first frames, until the load ended or 1.5 s passed (apps/browser/src/state/tabs/newTabKeep.ts, commit b39b827b9). GPUI stops drawing the New Tab page on the next frame and has no teardown to put off.

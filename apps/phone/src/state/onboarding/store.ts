@@ -1,14 +1,10 @@
 import { create } from "zustand";
 import { haptics } from "../app/haptics";
-import { presentSearch } from "../search/store";
 import { closeSettings, openSettings } from "../settings/nav";
 import { defaultBrowserStatus, refreshDefaultBrowser } from "../settings/defaultBrowser";
 import { keepRestorable, restoredValue } from "../../platform/restorable";
 import { nextStep, offersDefaultBrowser, previousStep, restoredOnboardingStep, type OnboardingStep } from "../settings/settingsRules";
-import { currentPreferences, setPreference } from "../settings/store";
-import { useTabs } from "../tabs/store";
-import { heldLinks } from "../links/heldLinks";
-import { opensLaunchTray } from "../links/linkRules";
+import { setPreference } from "../settings/store";
 import { syncOffered } from "../../platform/system";
 
 export const useOnboarding = create<{ showing: boolean; step: OnboardingStep; forward: boolean; fromSettings: boolean }>()(() => ({ showing: false, step: "welcome", forward: true, fromSettings: false }));
@@ -59,8 +55,6 @@ export function showOnboardingFromSettings() {
 
 export function finishOnboarding() {
   if (useOnboarding.getState().showing) haptics.success();
-  const raisesTray = opensLaunchTray(currentPreferences().autoOpensKeyboard, heldLinks());
   setPreference("hasFinishedOnboarding", true);
   useOnboarding.setState({ showing: false });
-  if (raisesTray) presentSearch("home", "", useTabs.getState().incognito);
 }

@@ -5,7 +5,7 @@ import { Platform, StyleSheet, useWindowDimensions, View, type StyleProp, type V
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, { runOnJS, useAnimatedProps, useAnimatedStyle, useSharedValue, withSpring, withTiming } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { BAR_SHOWN, barShown, bottomBarCollapses, followScroll, obscuredBottom, pageInsets, type BarCollapse } from "../../lib/barCollapse";
+import { BAR_SHOWN, barShown, bottomBarCollapses, fittedBottom, followScroll, obscuredBottom, pageInsets, type BarCollapse } from "../../lib/barCollapse";
 import type { Design } from "../../lib/design";
 import { neighbours, PAGER } from "../../lib/pagerPhysics";
 import { SystemBarsFor } from "../../state/app/systemBars";
@@ -333,8 +333,10 @@ const BrowsingPage = memo(function BrowsingPage({ tab }: { tab: BrowserTab }) {
   useEffect(() => (staged && !collapse.hidden && !parked ? reportBarPill() : undefined), [staged, collapse.hidden, parked]);
   const layout = underBar ? { pageBottom: 0, toneBottom: design === "material" ? 0 : barSlotHeight } : pageInsets(collapse.collapses, barSlotHeight, browseLayout.pageOverlap);
   const fullscreen = usePages((s) => s.fullscreen[tab.id] ?? false);
-  const coveredBottom = obscuredBottom({ insetsScroll: Platform.OS === "ios", bar: barSlotHeight, collapses: collapse.collapses, cleared: fullscreen || finding || searching });
+  const barCleared = fullscreen || finding || searching;
+  const coveredBottom = obscuredBottom({ insetsScroll: Platform.OS === "ios", bar: barSlotHeight, collapses: collapse.collapses, cleared: barCleared });
   const obscured = underBar ? { top: insets.top, bottom: coveredBottom } : undefined;
+  const pageFitRoom = fittedBottom({ bar: barSlotHeight, cleared: barCleared, underBar, collapses: collapse.collapses, overlap: browseLayout.pageOverlap });
   const materialSummaryBottom = fullscreen || searching ? insets.bottom : collapse.collapsed ? insets.bottom + materialBottomBar.inset + materialBarPill.height : barSlotHeight;
   const summaryBottomInset = design === "material" ? materialSummaryBottom : undefined;
   const painted = useSharedValue(false);
@@ -462,7 +464,7 @@ const BrowsingPage = memo(function BrowsingPage({ tab }: { tab: BrowserTab }) {
         <Animated.View style={[StyleSheet.absoluteFill, styles.outgoing, { backgroundColor: pageTheme.canvas }, pager.outgoingCorner, pager.outgoing]}>
           {underBar ? null : <Animated.View testID="pageStatusStrip" style={[{ height: insets.top }, statusStyle]} />}
           <View testID="pageArea" style={[styles.page, { marginBottom: layout.pageBottom }]}>
-            <PageSurface key={tab.id} tab={tab} toneBottom={layout.toneBottom} toneSamplingPaused={toneSamplingPaused} obscured={obscured} summaryBottomInset={summaryBottomInset} pinsSafeArea={pulls ? true : undefined} parked={parked || undefined} onLaidOut={() => pageLaidOut(tab.id)} />
+            <PageSurface key={tab.id} tab={tab} toneBottom={layout.toneBottom} toneSamplingPaused={toneSamplingPaused} obscured={obscured} fittedBottom={pageFitRoom} summaryBottomInset={summaryBottomInset} pinsSafeArea={pulls ? true : undefined} parked={parked || undefined} onLaidOut={() => pageLaidOut(tab.id)} />
             <PageCover key={`${tab.id}:cover`} tab={tab} />
             <PageFailureView key={`${tab.id}:failure`} tabId={tab.id} />
           </View>

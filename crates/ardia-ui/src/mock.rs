@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use ardia_engine::{DownloadCommand, NativeViewHandle, PermissionResult};
+use ardia_engine::{
+    AutofillPromptAction, DownloadCommand, NativeViewHandle, PasswordPromptAction, PermissionResult,
+};
 use ardia_state::ids::IdGen;
 use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::tabs::FindState;
@@ -13,8 +15,8 @@ use gpui::{AnyWindowHandle, Image};
 use parking_lot::Mutex;
 
 use crate::host::{
-    ClearBrowsingData, Confirmation, HostTabView, NativeMenuItem, PageCommand, UiHost,
-    UtilityWindowKind,
+    CastCommand, ClearBrowsingData, Confirmation, HostTabView, ImportCommand, NativeMenuItem,
+    PageCommand, PageEngineCommand, UiHost, UpdateCommand, UtilityWindowKind,
 };
 use crate::host_data::{
     CastDeviceState, CastPanel, ExtensionItem, ExtensionList, ExtensionPopupView, HostSignal,
@@ -23,7 +25,23 @@ use crate::host_data::{
 use crate::pages::reader::ReaderStatus;
 
 pub const ZOOM_LEVELS: [f64; 17] = [
-    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    2.0 / 3.0,
+    0.75,
+    0.8,
+    0.9,
+    1.0,
+    1.1,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    5.0,
 ];
 
 pub fn zoom_after(current: f64, direction: i32) -> f64 {
@@ -47,14 +65,12 @@ pub fn zoom_after(current: f64, direction: i32) -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCall {
     RaiseWindow(WindowId),
+    Report(crate::report::state::ReportCommand),
     Live(ardia_state::live::LiveCommand),
     Settings(crate::settings::data::SettingsCall),
     SiteAnswer(TabId, crate::site::SiteAnswer),
     ContentBlocker(crate::site::model::ContentBlockerCommand),
-    AutomaticUpdates(bool),
-    UpdateChannel(crate::host::UpdateChannel),
-    CheckForUpdates,
-    InstallUpdate,
+    Update(UpdateCommand),
     PluginCommand(String, crate::host::PluginCommand),
     TurnPluginOff(String),
     RefreshSitePanel(TabId),
@@ -122,13 +138,13 @@ pub enum HostCall {
     },
     Password {
         tab: TabId,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
     },
     Autofill {
         tab: TabId,
         prompt: i64,
-        action: String,
+        action: AutofillPromptAction,
     },
     Extension {
         tab: TabId,
@@ -196,10 +212,7 @@ pub enum HostCall {
     Trash(String),
     OpenWhenDone(String),
     ToggleReader(TabId),
-    TogglePageEngine(TabId),
-    ResetPageEngine(TabId),
-    OpenPageIn(TabId, ardia_state::model::PageEngine),
-    SetEngineMode(ardia_state::settings::EngineMode),
+    PageEngine(PageEngineCommand),
     PageCommand {
         tab: TabId,
         command: PageCommand,
@@ -276,18 +289,22 @@ pub struct Staged {
     pub program_control: Option<crate::window::page_overlays::ProgramControl>,
     pub open_at_login: Option<crate::host::LoginItemState>,
     pub app_icons: Vec<crate::host::AppIconChoice>,
+    pub app_icon_note: Option<&'static str>,
     pub file_icons: HashMap<String, Arc<gpui::Image>>,
     pub calendar: Option<Arc<crate::live::CalendarView>>,
     pub frozen_picture: Option<Arc<gpui::Image>>,
+    pub frozen_tab_pictures: HashMap<TabId, Arc<gpui::Image>>,
     pub live: Option<Arc<ardia_state::live::LiveState>>,
 }
 
 #[derive(Default)]
 struct Recorded {
     tracks_page_slots: bool,
+    window_corner: Option<crate::host::WindowCorner>,
     editing_pages: HashMap<TabId, Option<bool>>,
     page_slots: Vec<(TabId, ardia_engine::Rect)>,
     page_holes: Vec<(TabId, ardia_engine::PageHole)>,
+    mounted_viewports: HashMap<WindowId, Vec<TabId>>,
     page_presses: std::collections::HashSet<WindowId>,
     inert_pages: std::collections::HashSet<WindowId>,
     tab_pictures: HashMap<TabId, Arc<gpui::RenderImage>>,
@@ -316,13 +333,19 @@ struct Recorded {
     hook_asks: Vec<HookAsk>,
     content_blocker: Option<crate::site::model::ContentBlockerView>,
     views: HashMap<TabId, (usize, usize)>,
+    retiring_pages: HashMap<TabId, (usize, bool)>,
+    resize_acks: HashMap<TabId, std::time::Duration>,
     devtools_layouts: HashMap<TabId, ardia_engine::DevToolsLayout>,
     page_focus_refused: std::collections::HashSet<TabId>,
+    page_focus_asks: Vec<TabId>,
+    pages_to_refocus: Vec<(WindowId, TabId)>,
     page_frames: HashMap<TabId, ardia_engine::PageFrame>,
     page_overlays: HashMap<TabId, crate::window::page_overlays::PageOverlay>,
     icon_themes: HashMap<TabId, IconTheme>,
     find_matches: u32,
     extensions: Vec<ExtensionItem>,
+    extension_new_tab_page: Option<String>,
+    extension_new_tab_tabs: HashMap<TabId, String>,
     popups: HashMap<WindowId, PopupRecord>,
     casts: HashMap<TabId, CastPanel>,
     import: Option<ImportProgress>,
@@ -353,6 +376,8 @@ struct Recorded {
     arc_themes: Vec<crate::host::ArcThemeChoice>,
     open_when_done: Vec<String>,
     webkit: bool,
+    no_calendar_source: bool,
+    no_global_shortcut: bool,
     engine_switching: bool,
     passkeys_entitled: bool,
     held_covers: Option<Vec<futures::channel::oneshot::Sender<Option<u64>>>>,
@@ -374,11 +399,22 @@ pub struct MockUiHost {
     store: Arc<BrowserStore>,
     recorded: Mutex<Recorded>,
     signal: HostSignal,
-    plugins: Mutex<Option<Arc<dyn crate::plugins::PluginHost>>>,
     media: Mutex<crate::media::session::MediaBook>,
     display: Mutex<HashMap<TabId, crate::media::share::DisplayRequest>>,
     shares: Mutex<HashMap<TabId, (TabId, crate::media::share::TabShare)>>,
     unlock_refused: Mutex<bool>,
+}
+
+thread_local! {
+    static HOSTS_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn next_launch_ids() -> IdGen {
+    let made = HOSTS_MADE.with(|made| {
+        made.set(made.get() + 1);
+        made.get()
+    });
+    IdGen::with_launch(format!("mock{made}"))
 }
 
 pub fn fresh_state() -> BrowserState {
@@ -389,13 +425,20 @@ pub fn fresh_state() -> BrowserState {
 }
 
 impl MockUiHost {
-    #[cfg(test)]
-    pub(crate) fn enable_page_slots(&self) {
+    pub fn enable_page_slots(&self) {
         self.recorded.lock().tracks_page_slots = true;
     }
 
-    #[cfg(test)]
-    pub(crate) fn measured_page_slots(&self) -> Vec<(TabId, ardia_engine::Rect)> {
+    pub fn mounted_viewports(&self, window: &WindowId) -> Vec<TabId> {
+        self.recorded
+            .lock()
+            .mounted_viewports
+            .get(window)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn measured_page_slots(&self) -> Vec<(TabId, ardia_engine::Rect)> {
         self.recorded.lock().page_slots.clone()
     }
 
@@ -409,8 +452,7 @@ impl MockUiHost {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn measured_page_holes_for(&self, tab: &TabId) -> Vec<ardia_engine::PageHole> {
+    pub fn measured_page_holes_for(&self, tab: &TabId) -> Vec<ardia_engine::PageHole> {
         self.recorded
             .lock()
             .page_holes
@@ -605,7 +647,6 @@ impl MockUiHost {
                 ..Recorded::default()
             }),
             signal: HostSignal::new(),
-            plugins: Mutex::new(None),
             media: Mutex::new(crate::media::session::MediaBook::default()),
             display: Mutex::new(HashMap::new()),
             shares: Mutex::new(HashMap::new()),
@@ -631,6 +672,11 @@ impl MockUiHost {
         self.shares
             .lock()
             .insert(tab.clone(), (capturer.clone(), share));
+        self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn clear_share_bar(&self, tab: &TabId) {
+        self.shares.lock().remove(tab);
         self.signal.emit(crate::host_data::HostTopics::PAGE);
     }
 
@@ -685,15 +731,10 @@ impl MockUiHost {
         recorded.official_failure = failure;
     }
 
-    pub fn set_plugins(&self, plugins: Option<Arc<dyn crate::plugins::PluginHost>>) {
-        *self.plugins.lock() = plugins;
-        self.signal.emit(crate::host_data::HostTopics::PLUGINS);
-    }
-
     pub fn fresh() -> Arc<Self> {
         Self::new(Arc::new(BrowserStore::in_memory(
             fresh_state(),
-            IdGen::with_launch("mock"),
+            next_launch_ids(),
         )))
     }
 
@@ -702,6 +743,14 @@ impl MockUiHost {
         recorded.webkit = offered;
         recorded.engine_switching = switching;
         recorded.passkeys_entitled = passkeys_entitled;
+    }
+
+    pub fn set_calendar_source(&self, offered: bool) {
+        self.recorded.lock().no_calendar_source = !offered;
+    }
+
+    pub fn set_global_shortcut(&self, offered: bool) {
+        self.recorded.lock().no_global_shortcut = !offered;
     }
 
     pub fn set_live(&self, live: ardia_state::live::LiveState) {
@@ -772,6 +821,10 @@ impl MockUiHost {
             .insert(tab.clone(), editing);
     }
 
+    pub fn set_window_corner(&self, corner: Option<crate::host::WindowCorner>) {
+        self.recorded.lock().window_corner = corner;
+    }
+
     pub fn set_native_views(
         &self,
         tab: TabId,
@@ -781,6 +834,22 @@ impl MockUiHost {
         let page = page.map_or(0, |view| view.as_ptr() as usize);
         let devtools = devtools.map_or(0, |view| view.as_ptr() as usize);
         self.recorded.lock().views.insert(tab, (page, devtools));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_retiring_page(&self, tab: TabId, view: NativeViewHandle, above: bool) {
+        self.recorded
+            .lock()
+            .retiring_pages
+            .insert(tab, (view.as_ptr() as usize, above));
+    }
+
+    pub fn set_resize_ack_latency(&self, tab: TabId, latency: Option<std::time::Duration>) {
+        let mut recorded = self.recorded.lock();
+        match latency {
+            Some(latency) => recorded.resize_acks.insert(tab, latency),
+            None => recorded.resize_acks.remove(&tab),
+        };
     }
 
     pub fn set_devtools_layout(&self, tab: TabId, layout: Option<ardia_engine::DevToolsLayout>) {
@@ -807,6 +876,15 @@ impl MockUiHost {
         self.recorded.lock().page_focus_refused.insert(tab);
     }
 
+    pub fn page_focus_asks(&self) -> Vec<TabId> {
+        self.recorded.lock().page_focus_asks.clone()
+    }
+
+    pub fn commit_document(&self, window: WindowId, tab: TabId) {
+        self.recorded.lock().pages_to_refocus.push((window, tab));
+        self.signal.emit(HostTopics::PAGE);
+    }
+
     pub fn open_window(&self, kind: WindowKind, url: Option<&str>) -> Option<WindowId> {
         self.store
             .dispatch(Action::OpenWindow {
@@ -830,6 +908,20 @@ impl MockUiHost {
 
     pub fn set_extensions(&self, items: Vec<ExtensionItem>) {
         self.recorded.lock().extensions = items;
+        self.signal.emit(HostTopics::EXTENSIONS);
+    }
+
+    pub fn set_extension_new_tab_page(&self, page: Option<String>) {
+        self.recorded.lock().extension_new_tab_page = page;
+        self.signal.emit(HostTopics::EXTENSIONS);
+    }
+
+    pub fn open_extension_new_tab_page_in(&self, tab: TabId) {
+        let mut recorded = self.recorded.lock();
+        if let Some(page) = recorded.extension_new_tab_page.clone() {
+            recorded.extension_new_tab_tabs.insert(tab, page);
+        }
+        drop(recorded);
         self.signal.emit(HostTopics::EXTENSIONS);
     }
 
@@ -1007,6 +1099,30 @@ impl MockUiHost {
     fn record(&self, call: HostCall) {
         self.recorded.lock().calls.push(call);
     }
+
+    fn act(&self, action: Action) -> Option<TabId> {
+        if let Action::Navigate { tab, input } = &action {
+            let mut recorded = self.recorded.lock();
+            let typed_home =
+                |page: &str| ardia_state::new_tab_extensions::same_page_address(input, page);
+            let typed = recorded
+                .extension_new_tab_tabs
+                .get(tab)
+                .is_some_and(|page| typed_home(page))
+                || recorded
+                    .extension_new_tab_page
+                    .as_deref()
+                    .is_some_and(typed_home);
+            if typed {
+                recorded.extension_new_tab_tabs.remove(tab);
+            }
+        }
+        self.store
+            .dispatch(action)
+            .inspect_err(|error| log::debug!("mock host action failed: {error}"))
+            .ok()?
+            .tab
+    }
 }
 
 impl UiHost for MockUiHost {
@@ -1025,6 +1141,10 @@ impl UiHost for MockUiHost {
 
     fn report(&self) -> Option<Arc<crate::report::state::ReportView>> {
         self.recorded.lock().report.clone()
+    }
+
+    fn report_command(&self, command: crate::report::state::ReportCommand) {
+        self.record(HostCall::Report(command));
     }
 
     fn updater(&self) -> Option<crate::host::UpdaterState> {
@@ -1070,12 +1190,29 @@ impl UiHost for MockUiHost {
         self.staged().app_icons
     }
 
+    fn app_icon_note(&self) -> Option<&'static str> {
+        self.staged().app_icon_note
+    }
+
     fn calendar(&self) -> Option<Arc<crate::live::CalendarView>> {
         self.staged().calendar
     }
 
     fn frozen_picture(&self, _window_id: &WindowId) -> Option<Arc<gpui::Image>> {
         self.staged().frozen_picture
+    }
+
+    fn frozen_picture_for_tab(
+        &self,
+        _window_id: &WindowId,
+        tab_id: &TabId,
+    ) -> Option<Arc<gpui::Image>> {
+        self.recorded
+            .lock()
+            .staged
+            .frozen_tab_pictures
+            .get(tab_id)
+            .cloned()
     }
 
     fn tab_picture(&self, tab_id: &TabId) -> Option<Arc<gpui::RenderImage>> {
@@ -1120,8 +1257,25 @@ impl UiHost for MockUiHost {
         true
     }
 
-    fn end_capture(&self, window_id: &WindowId) {
-        self.close_capture(HostCall::EndCapture(window_id.clone()));
+    fn capture_command(&self, command: crate::host::CaptureCommand) {
+        use crate::host::CaptureCommand;
+        match command {
+            CaptureCommand::End(window) => {
+                self.close_capture(HostCall::EndCapture(window));
+            }
+            CaptureCommand::Scrolled(window) => {
+                if let Some(shown) = self.recorded.lock().capture_shown.as_mut() {
+                    shown.current = false;
+                }
+                self.record(HostCall::CaptureScrolled(window));
+            }
+            CaptureCommand::Refresh(window) => {
+                self.record(HostCall::RefreshCapture(window));
+            }
+            CaptureCommand::Lookup { window, ask, point } => {
+                self.record(HostCall::CaptureLookup { window, ask, point });
+            }
+        }
     }
 
     fn capture_area(
@@ -1136,25 +1290,6 @@ impl UiHost for MockUiHost {
             area,
         });
         true
-    }
-
-    fn capture_scrolled(&self, window_id: &WindowId) {
-        if let Some(shown) = self.recorded.lock().capture_shown.as_mut() {
-            shown.current = false;
-        }
-        self.record(HostCall::CaptureScrolled(window_id.clone()));
-    }
-
-    fn refresh_capture(&self, window_id: &WindowId) {
-        self.record(HostCall::RefreshCapture(window_id.clone()));
-    }
-
-    fn capture_lookup(&self, window_id: &WindowId, ask: u64, point: (f32, f32)) {
-        self.record(HostCall::CaptureLookup {
-            window: window_id.clone(),
-            ask,
-            point,
-        });
     }
 
     fn capture_block(
@@ -1197,30 +1332,12 @@ impl UiHost for MockUiHost {
         self.staged().live
     }
 
-    fn set_automatic_updates(&self, on: bool) {
-        self.recorded
-            .lock()
-            .calls
-            .push(HostCall::AutomaticUpdates(on));
-    }
-
-    fn set_update_channel(&self, channel: crate::host::UpdateChannel) {
-        self.recorded
-            .lock()
-            .calls
-            .push(HostCall::UpdateChannel(channel));
+    fn update_command(&self, command: UpdateCommand) {
+        self.recorded.lock().calls.push(HostCall::Update(command));
     }
 
     fn pending_update(&self) -> Option<crate::host::PendingUpdate> {
         self.recorded.lock().pending_update.clone()
-    }
-
-    fn install_update(&self) {
-        self.recorded.lock().calls.push(HostCall::InstallUpdate);
-    }
-
-    fn check_for_updates(&self) {
-        self.recorded.lock().calls.push(HostCall::CheckForUpdates);
     }
 
     fn plugin_rows(&self) -> Vec<crate::host::PluginRow> {
@@ -1323,29 +1440,26 @@ impl UiHost for MockUiHost {
         self.display.lock().get(tab_id).cloned()
     }
 
-    fn answer_display_request(&self, tab_id: TabId, source: Option<String>, audio: bool) {
-        self.display.lock().remove(&tab_id);
-        self.record(HostCall::AnswerDisplay {
-            tab: tab_id,
-            source,
-            audio,
-        });
-    }
-
-    fn install_crx(&self, window_id: WindowId, path: String) {
-        self.record(HostCall::InstallCrx {
-            window: window_id,
-            path,
-        });
-    }
-
-    fn share_tab_with(&self, tab_id: TabId, shared: TabId, audio: bool) {
-        self.display.lock().remove(&tab_id);
-        self.record(HostCall::ShareTabWith {
-            tab: tab_id,
-            shared,
-            audio,
-        });
+    fn screen_share_command(&self, command: crate::host::ScreenShareCommand) {
+        use crate::host::ScreenShareCommand;
+        match command {
+            ScreenShareCommand::AnswerRequest { tab, source, audio } => {
+                self.display.lock().remove(&tab);
+                self.record(HostCall::AnswerDisplay { tab, source, audio });
+            }
+            ScreenShareCommand::ShareTabWith { tab, shared, audio } => {
+                self.display.lock().remove(&tab);
+                self.record(HostCall::ShareTabWith { tab, shared, audio });
+            }
+            ScreenShareCommand::RequestRecording
+            | ScreenShareCommand::StopSharing(_)
+            | ScreenShareCommand::ShareInstead { .. } => {}
+            ScreenShareCommand::DismissBar { tab, .. } => {
+                if let Some((_, share)) = self.shares.lock().get_mut(&tab) {
+                    share.dismissed.insert(tab);
+                }
+            }
+        }
     }
 
     fn share_bar(&self, tab_id: &TabId) -> Option<(TabId, crate::media::share::TabShare)> {
@@ -1381,15 +1495,13 @@ impl UiHost for MockUiHost {
         reply
     }
 
-    fn dismiss_share_bar(&self, _capturer: TabId, tab_id: TabId) {
-        if let Some((_, share)) = self.shares.lock().get_mut(&tab_id) {
-            share.dismissed.insert(tab_id.clone());
-        }
-    }
-
     fn shows_mini_player(&self, tab_id: &TabId) -> bool {
         let state = self.store.snapshot();
         self.media.lock().shows_mini_player(&state, tab_id)
+    }
+
+    fn window_corner(&self, _window: &gpui::Window) -> Option<crate::host::WindowCorner> {
+        self.recorded.lock().window_corner
     }
 
     fn page_editing_text(&self, tab_id: &TabId) -> Option<bool> {
@@ -1416,11 +1528,7 @@ impl UiHost for MockUiHost {
     }
 
     fn dispatch_for_tab(&self, action: Action) -> Option<TabId> {
-        self.store
-            .dispatch(action)
-            .inspect_err(|error| log::debug!("mock host action failed: {error}"))
-            .ok()?
-            .tab
+        self.act(action)
     }
 
     fn note_typed_navigation(&self, tab: &TabId, url: &str) {
@@ -1506,13 +1614,18 @@ impl UiHost for MockUiHost {
             tab: tab.clone(),
             direction,
         });
-        let current = self
-            .store
-            .read(|state| state.tab(tab.as_str()).map_or(1.0, |t| t.zoom));
-        self.dispatch(Action::SetZoom {
-            tab,
-            zoom: zoom_after(current, direction),
+        let (current, default) = self.store.read(|state| {
+            (
+                state.tab(tab.as_str()).map_or(1.0, |t| t.zoom),
+                state.settings.page_zoom(),
+            )
         });
+        let zoom = if direction == 0 {
+            default
+        } else {
+            zoom_after(current, direction)
+        };
+        self.dispatch(Action::SetZoom { tab, zoom });
     }
 
     fn find_in_page(&self, tab: TabId, query: String, forward: bool) {
@@ -1573,10 +1686,6 @@ impl UiHost for MockUiHost {
         self.record(HostCall::Pip(tab));
     }
 
-    fn show_cast(&self, tab: TabId) {
-        self.record(HostCall::Cast(tab));
-    }
-
     fn share_tab(&self, tab: TabId) {
         self.record(HostCall::Share(tab));
     }
@@ -1597,6 +1706,18 @@ impl UiHost for MockUiHost {
         }
     }
 
+    fn retiring_page(&self, tab_id: TabId) -> Option<crate::host::RetiringPage> {
+        let (view, above) = *self.recorded.lock().retiring_pages.get(&tab_id)?;
+        Some(crate::host::RetiringPage {
+            view: NativeViewHandle(view as *mut c_void),
+            above,
+        })
+    }
+
+    fn resize_ack_latency(&self, tab_id: &TabId) -> Option<std::time::Duration> {
+        self.recorded.lock().resize_acks.get(tab_id).copied()
+    }
+
     fn tab_native_views(&self, tab_id: TabId) -> Option<HostTabView> {
         let (page, devtools) = *self.recorded.lock().views.get(&tab_id)?;
         let handle = |raw: usize| (raw != 0).then_some(NativeViewHandle(raw as *mut c_void));
@@ -1611,8 +1732,26 @@ impl UiHost for MockUiHost {
         self.recorded.lock().tracks_page_slots
     }
 
+    fn set_mounted_viewports(&self, window: WindowId, tabs: Vec<TabId>) {
+        let mut recorded = self.recorded.lock();
+        if tabs.is_empty() {
+            recorded.mounted_viewports.remove(&window);
+        } else {
+            recorded.mounted_viewports.insert(window, tabs);
+        }
+    }
+
     fn take_page_press(&self, window: &WindowId) -> bool {
         self.recorded.lock().page_presses.remove(window)
+    }
+
+    fn take_pages_to_refocus(&self, window_id: &WindowId) -> Vec<TabId> {
+        let mut recorded = self.recorded.lock();
+        let (taken, kept) = std::mem::take(&mut recorded.pages_to_refocus)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(window, _)| window == window_id);
+        recorded.pages_to_refocus = kept;
+        taken.into_iter().map(|(_, tab)| tab).collect()
     }
 
     fn set_page_inert(&self, window: WindowId, inert: bool) {
@@ -1644,7 +1783,8 @@ impl UiHost for MockUiHost {
     }
 
     fn focus_page(&self, tab_id: TabId) -> Option<bool> {
-        let recorded = self.recorded.lock();
+        let mut recorded = self.recorded.lock();
+        recorded.page_focus_asks.push(tab_id.clone());
         let (page, _) = *recorded.views.get(&tab_id)?;
         (page != 0).then(|| !recorded.page_focus_refused.contains(&tab_id))
     }
@@ -1679,7 +1819,7 @@ impl UiHost for MockUiHost {
     fn resolve_password_prompt(
         &self,
         tab_id: TabId,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         _password: Option<String>,
     ) {
@@ -1690,7 +1830,7 @@ impl UiHost for MockUiHost {
         });
     }
 
-    fn resolve_autofill_prompt(&self, tab_id: TabId, prompt_id: i64, action: String) {
+    fn resolve_autofill_prompt(&self, tab_id: TabId, prompt_id: i64, action: AutofillPromptAction) {
         self.record(HostCall::Autofill {
             tab: tab_id,
             prompt: prompt_id,
@@ -1698,11 +1838,76 @@ impl UiHost for MockUiHost {
         });
     }
 
-    fn execute_extension_action(&self, tab_id: TabId, extension_id: String) {
-        self.record(HostCall::Extension {
-            tab: tab_id,
-            extension: extension_id,
-        });
+    fn extension_command(&self, command: crate::host::ExtensionCommand) {
+        use crate::host::ExtensionCommand;
+        match command {
+            ExtensionCommand::ExecuteAction { tab, extension_id } => {
+                self.record(HostCall::Extension {
+                    tab,
+                    extension: extension_id,
+                });
+            }
+            ExtensionCommand::SetPinned {
+                window,
+                extension_id,
+                pinned,
+            } => {
+                self.record(HostCall::PinExtension {
+                    window,
+                    extension: extension_id.clone(),
+                    pinned,
+                });
+                let changed = {
+                    let mut recorded = self.recorded.lock();
+                    let next = recorded
+                        .extensions
+                        .iter()
+                        .filter_map(|item| item.pinned_index)
+                        .max()
+                        .map_or(0, |last| last + 1);
+                    recorded
+                        .extensions
+                        .iter_mut()
+                        .find(|item| item.id == extension_id)
+                        .map(|item| {
+                            item.pinned = pinned;
+                            item.pinned_index = pinned.then_some(next);
+                        })
+                        .is_some()
+                };
+                if changed {
+                    self.signal.emit(HostTopics::EXTENSIONS);
+                }
+            }
+            ExtensionCommand::ClosePopup(window) => {
+                self.record(HostCall::CloseExtensionPopup(window.clone()));
+                if self.recorded.lock().popups.remove(&window).is_some() {
+                    self.signal.emit(HostTopics::EXTENSIONS);
+                }
+            }
+            ExtensionCommand::Remove {
+                window,
+                extension_id,
+            } => {
+                self.record(HostCall::RemoveExtension {
+                    window,
+                    extension: extension_id.clone(),
+                });
+                self.recorded
+                    .lock()
+                    .extensions
+                    .retain(|item| item.id != extension_id);
+                self.signal.emit(HostTopics::EXTENSIONS);
+            }
+            ExtensionCommand::InstallCrx { window, path } => {
+                self.record(HostCall::InstallCrx { window, path });
+            }
+            ExtensionCommand::Move { .. }
+            | ExtensionCommand::ToggleSidePanel { .. }
+            | ExtensionCommand::CloseSidePanel(_)
+            | ExtensionCommand::ResolveInstall { .. }
+            | ExtensionCommand::SetPinDialog { .. } => {}
+        }
     }
 
     fn open_little_ardia_in_main(&self, window_id: WindowId) {
@@ -1712,29 +1917,6 @@ impl UiHost for MockUiHost {
 
     fn open_utility_window(&self, kind: UtilityWindowKind) {
         self.record(HostCall::Utility(kind));
-    }
-
-    fn start_import(&self, source: String, profile_id: ProfileId) {
-        self.record(HostCall::Import {
-            source: source.clone(),
-            profile: profile_id,
-        });
-        let (browser, data) = source.split_once(':').unwrap_or((source.as_str(), ""));
-        let stages = data
-            .split(',')
-            .filter(|key| !key.is_empty())
-            .map(|key| ImportStage::new(key, key))
-            .collect();
-        let run = {
-            let mut recorded = self.recorded.lock();
-            recorded.imports += 1;
-            recorded.imports
-        };
-        let mut progress = ImportProgress::new(run, browser, stages);
-        if let Some(first) = progress.stages.first_mut() {
-            first.state = StageState::Running;
-        }
-        self.set_import_progress(Some(progress));
     }
 
     fn automation_approved(&self, _key: &str) -> bool {
@@ -1827,10 +2009,6 @@ impl UiHost for MockUiHost {
         Some(&self.signal)
     }
 
-    fn plugins(&self) -> Option<Arc<dyn crate::plugins::PluginHost>> {
-        self.plugins.lock().clone()
-    }
-
     fn extensions(&self, window_id: &WindowId) -> ExtensionList {
         let profile = self.store.read(|state| {
             state
@@ -1844,32 +2022,26 @@ impl UiHost for MockUiHost {
         }
     }
 
-    fn set_extension_pinned(&self, window_id: WindowId, extension_id: String, pinned: bool) {
-        self.record(HostCall::PinExtension {
-            window: window_id,
-            extension: extension_id.clone(),
-            pinned,
-        });
-        let changed = {
-            let mut recorded = self.recorded.lock();
-            let next = recorded
-                .extensions
-                .iter()
-                .filter_map(|item| item.pinned_index)
-                .max()
-                .map_or(0, |last| last + 1);
-            recorded
-                .extensions
-                .iter_mut()
-                .find(|item| item.id == extension_id)
-                .map(|item| {
-                    item.pinned = pinned;
-                    item.pinned_index = pinned.then_some(next);
-                })
-                .is_some()
-        };
-        if changed {
-            self.signal.emit(HostTopics::EXTENSIONS);
+    fn extension_new_tab_page(&self, _window_id: &WindowId, tab_id: &TabId) -> Option<String> {
+        let recorded = self.recorded.lock();
+        recorded
+            .extension_new_tab_page
+            .as_ref()
+            .and_then(|_| recorded.extension_new_tab_tabs.get(tab_id).cloned())
+    }
+
+    fn opened_new_tab_home(
+        &self,
+        tab_id: &TabId,
+        home: &ardia_state::new_tab_extensions::NewTabChoice,
+    ) {
+        if home.via == Some(ardia_state::new_tab_extensions::NewTabVia::Override)
+            && let Some(url) = &home.url
+        {
+            self.recorded
+                .lock()
+                .extension_new_tab_tabs
+                .insert(tab_id.clone(), url.clone());
         }
     }
 
@@ -1885,25 +2057,6 @@ impl UiHost for MockUiHost {
         })
     }
 
-    fn close_extension_popup(&self, window_id: WindowId) {
-        self.record(HostCall::CloseExtensionPopup(window_id.clone()));
-        if self.recorded.lock().popups.remove(&window_id).is_some() {
-            self.signal.emit(HostTopics::EXTENSIONS);
-        }
-    }
-
-    fn remove_extension(&self, window_id: WindowId, extension_id: String) {
-        self.record(HostCall::RemoveExtension {
-            window: window_id,
-            extension: extension_id.clone(),
-        });
-        self.recorded
-            .lock()
-            .extensions
-            .retain(|item| item.id != extension_id);
-        self.signal.emit(HostTopics::EXTENSIONS);
-    }
-
     fn casting(&self, _window_id: &WindowId) -> bool {
         self.recorded
             .lock()
@@ -1916,62 +2069,80 @@ impl UiHost for MockUiHost {
         self.recorded.lock().casts.get(tab_id).cloned()
     }
 
-    fn start_casting(&self, tab_id: TabId, device_id: String) {
-        let choice = {
-            let recorded = self.recorded.lock();
-            recorded.casts.get(&tab_id).and_then(|panel| {
-                panel
-                    .devices
-                    .iter()
-                    .find(|device| device.id == device_id)
-                    .map(|device| crate::host_data::cast_mode::click(device.modes, panel.screen))
-            })
-        };
-        match choice {
-            Some(crate::host_data::cast_mode::CastClick::Start(mode)) => {
-                self.record(HostCall::StartCasting {
+    fn cast_command(&self, command: CastCommand) {
+        match command {
+            CastCommand::Show(tab) => self.record(HostCall::Cast(tab)),
+            CastCommand::Start {
+                tab: tab_id,
+                device: device_id,
+            } => {
+                let choice = {
+                    let recorded = self.recorded.lock();
+                    recorded.casts.get(&tab_id).and_then(|panel| {
+                        panel
+                            .devices
+                            .iter()
+                            .find(|device| device.id == device_id)
+                            .map(|device| {
+                                crate::host_data::cast_mode::click(device.modes, panel.screen)
+                            })
+                    })
+                };
+                match choice {
+                    Some(crate::host_data::cast_mode::CastClick::Start(mode)) => {
+                        self.record(HostCall::StartCasting {
+                            tab: tab_id.clone(),
+                            device: device_id.clone(),
+                            mode,
+                        });
+                        self.change_cast(&tab_id, &device_id, |device| {
+                            device.state = CastDeviceState::Connected;
+                            device.route_id = format!("route-{}", device.id);
+                        });
+                    }
+                    Some(crate::host_data::cast_mode::CastClick::ShowScreenSource) => {
+                        self.cast_command(CastCommand::Source {
+                            tab: tab_id,
+                            screen: true,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            CastCommand::Source {
+                tab: tab_id,
+                screen,
+            } => {
+                self.record(HostCall::CastSource {
+                    tab: tab_id.clone(),
+                    screen,
+                });
+                let changed = self
+                    .recorded
+                    .lock()
+                    .casts
+                    .get_mut(&tab_id)
+                    .map(|panel| panel.screen = screen)
+                    .is_some();
+                if changed {
+                    self.signal.emit(HostTopics::CAST);
+                }
+            }
+            CastCommand::Stop {
+                tab: tab_id,
+                device: device_id,
+            } => {
+                self.record(HostCall::StopCasting {
                     tab: tab_id.clone(),
                     device: device_id.clone(),
-                    mode,
                 });
                 self.change_cast(&tab_id, &device_id, |device| {
-                    device.state = CastDeviceState::Connected;
-                    device.route_id = format!("route-{}", device.id);
+                    device.state = CastDeviceState::Available;
+                    device.route_id.clear();
                 });
             }
-            Some(crate::host_data::cast_mode::CastClick::ShowScreenSource) => {
-                self.set_cast_source(tab_id, true);
-            }
-            _ => {}
+            CastCommand::StopRoute(_) => {}
         }
-    }
-
-    fn set_cast_source(&self, tab_id: TabId, screen: bool) {
-        self.record(HostCall::CastSource {
-            tab: tab_id.clone(),
-            screen,
-        });
-        let changed = self
-            .recorded
-            .lock()
-            .casts
-            .get_mut(&tab_id)
-            .map(|panel| panel.screen = screen)
-            .is_some();
-        if changed {
-            self.signal.emit(HostTopics::CAST);
-        }
-    }
-
-    fn stop_casting(&self, tab_id: TabId, device_id: String) {
-        self.record(HostCall::StopCasting {
-            tab: tab_id.clone(),
-            device: device_id.clone(),
-        });
-        self.change_cast(&tab_id, &device_id, |device| {
-            device.state = CastDeviceState::Available;
-            device.route_id.clear();
-        });
     }
 
     fn import_progress(&self) -> Option<ImportProgress> {
@@ -1982,54 +2153,83 @@ impl UiHost for MockUiHost {
         self.recorded.lock().browsers.clone()
     }
 
-    fn refresh_import_browsers(&self) {
-        self.record(HostCall::RefreshImportBrowsers);
-    }
-
-    fn run_import(&self, plan: crate::host_data::ImportPlan) {
-        self.record(HostCall::RunImport(plan.clone()));
-        let stages = plan
-            .kinds
-            .iter()
-            .map(|key| ImportStage::new(key, key))
-            .collect();
-        let run = {
-            let mut recorded = self.recorded.lock();
-            recorded.imports += 1;
-            recorded.imports
-        };
-        let mut progress = ImportProgress::new(run, &plan.source_name, stages);
-        progress.preparing = plan.profiles.len().max(1);
-        if let Some(first) = progress.stages.first_mut() {
-            first.state = StageState::Running;
+    fn import_command(&self, command: ImportCommand) {
+        match command {
+            ImportCommand::Start { source, profile } => {
+                self.record(HostCall::Import {
+                    source: source.clone(),
+                    profile,
+                });
+                let (browser, data) = source.split_once(':').unwrap_or((source.as_str(), ""));
+                let stages = data
+                    .split(',')
+                    .filter(|key| !key.is_empty())
+                    .map(|key| ImportStage::new(key, key))
+                    .collect();
+                let run = {
+                    let mut recorded = self.recorded.lock();
+                    recorded.imports += 1;
+                    recorded.imports
+                };
+                let mut progress = ImportProgress::new(run, browser, stages);
+                if let Some(first) = progress.stages.first_mut() {
+                    first.state = StageState::Running;
+                }
+                self.set_import_progress(Some(progress));
+            }
+            ImportCommand::RefreshBrowsers => self.record(HostCall::RefreshImportBrowsers),
+            ImportCommand::Run(plan) => {
+                self.record(HostCall::RunImport((*plan).clone()));
+                let stages = plan
+                    .kinds
+                    .iter()
+                    .map(|key| ImportStage::new(key, key))
+                    .collect();
+                let run = {
+                    let mut recorded = self.recorded.lock();
+                    recorded.imports += 1;
+                    recorded.imports
+                };
+                let mut progress = ImportProgress::new(run, &plan.source_name, stages);
+                progress.preparing = plan.profiles.len().max(1);
+                if let Some(first) = progress.stages.first_mut() {
+                    first.state = StageState::Running;
+                }
+                self.set_import_progress(Some(progress));
+            }
+            ImportCommand::Cancel => self.record(HostCall::CancelImport),
+            ImportCommand::ForgetKeys => self.record(HostCall::ForgetImportKeys),
+            ImportCommand::OpenFullDiskAccess
+            | ImportCommand::OpenExtensionStorePages { .. }
+            | ImportCommand::NoteStorePagesOpened => {}
         }
-        self.set_import_progress(Some(progress));
-    }
-
-    fn cancel_import(&self) {
-        self.record(HostCall::CancelImport);
-    }
-
-    fn forget_import_keys(&self) {
-        self.record(HostCall::ForgetImportKeys);
     }
 
     fn sync_status(&self) -> SyncStatus {
         self.recorded.lock().sync.clone()
     }
 
-    fn refresh_sync_status(&self) {
-        self.record(HostCall::RefreshSync);
-    }
-
-    fn set_sync_type(&self, data_type: String, on: bool) {
-        self.record(HostCall::SyncType {
-            data_type: data_type.clone(),
-            on,
-        });
-        let mut status = self.recorded.lock().sync.clone();
-        status.data_types.insert(data_type, on);
-        self.set_sync_status(status);
+    fn sync_command(&self, command: crate::host::SyncCommand) {
+        use crate::host::SyncCommand;
+        match command {
+            SyncCommand::Refresh => self.record(HostCall::RefreshSync),
+            SyncCommand::SetType { data_type, on } => {
+                self.record(HostCall::SyncType {
+                    data_type: data_type.clone(),
+                    on,
+                });
+                let mut status = self.recorded.lock().sync.clone();
+                status.data_types.insert(data_type, on);
+                self.set_sync_status(status);
+            }
+            SyncCommand::SetOpenTabs(_) => {}
+            SyncCommand::SetProfile { profile, on } => {
+                self.record(HostCall::ProfileSynced(profile, on));
+            }
+            SyncCommand::SetProfileTabs { profile, on } => {
+                self.record(HostCall::ProfileTabsSynced(profile, on));
+            }
+        }
     }
 
     fn sync_action(&self, action: crate::sync_api::SyncAction) -> crate::sync_api::SyncReply {
@@ -2126,6 +2326,16 @@ impl UiHost for MockUiHost {
         let (answer, receiver) = futures::channel::oneshot::channel();
         let _ = answer.send(reply.unwrap_or_else(|| Ok(serde_json::json!({}))));
         receiver
+    }
+
+    fn confirm_attached(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+        question: Confirmation,
+    ) -> futures::channel::oneshot::Receiver<bool> {
+        let _ = (window, cx);
+        self.confirm_in_window(WindowId::new(crate::host::SETTINGS_WINDOW_ID), question)
     }
 
     fn confirm_in_window(
@@ -2297,20 +2507,8 @@ impl UiHost for MockUiHost {
         self.record(HostCall::ToggleReader(tab_id));
     }
 
-    fn toggle_page_engine(&self, tab_id: TabId) {
-        self.record(HostCall::TogglePageEngine(tab_id));
-    }
-
-    fn reset_page_engine(&self, tab_id: TabId) {
-        self.record(HostCall::ResetPageEngine(tab_id));
-    }
-
-    fn open_page_in(&self, tab_id: TabId, engine: ardia_state::model::PageEngine) {
-        self.record(HostCall::OpenPageIn(tab_id, engine));
-    }
-
-    fn set_engine_mode(&self, mode: ardia_state::settings::EngineMode) {
-        self.record(HostCall::SetEngineMode(mode));
+    fn page_engine_command(&self, command: PageEngineCommand) {
+        self.record(HostCall::PageEngine(command));
     }
 
     fn engine_mode_switching(&self) -> bool {
@@ -2323,6 +2521,14 @@ impl UiHost for MockUiHost {
 
     fn offers_engine_choice(&self) -> bool {
         self.recorded.lock().webkit
+    }
+
+    fn offers_calendar(&self) -> bool {
+        !self.recorded.lock().no_calendar_source
+    }
+
+    fn offers_global_shortcut(&self) -> bool {
+        !self.recorded.lock().no_global_shortcut
     }
 
     fn site_page(&self, tab_id: &TabId) -> Option<crate::site::SitePage> {
@@ -2420,14 +2626,6 @@ impl UiHost for MockUiHost {
     ) {
         self.record(HostCall::Sharing(on));
     }
-
-    fn set_profile_synced(&self, profile: ProfileId, on: bool) {
-        self.record(HostCall::ProfileSynced(profile, on));
-    }
-
-    fn set_profile_tabs_synced(&self, profile: ProfileId, on: bool) {
-        self.record(HostCall::ProfileTabsSynced(profile, on));
-    }
 }
 
 #[cfg(test)]
@@ -2435,32 +2633,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zoom_steps_walk_chrome_levels() {
+    fn zoom_steps_and_mock_host_updates() {
         assert_eq!(zoom_after(1.0, 1), 1.1);
         assert_eq!(zoom_after(1.0, -1), 0.9);
         assert_eq!(zoom_after(5.0, 1), 5.0);
         assert_eq!(zoom_after(0.25, -1), 0.25);
         assert_eq!(zoom_after(1.3, 0), 1.0);
-    }
-
-    #[test]
-    fn the_mock_host_records_engine_calls_and_updates_the_store() {
+        assert_eq!(zoom_after(zoom_after(2.0 / 3.0, 1), -1), 2.0 / 3.0);
+        assert_eq!(zoom_after(0.75, -1), 2.0 / 3.0);
         let host = MockUiHost::fresh();
         let window = host
             .open_window(WindowKind::Main, Some("https://example.com"))
             .expect("a window");
         let tab = host
             .store()
-            .read(|state| state.active_tab(window.as_str()).map(|t| t.id.clone()))
+            .read(|s| s.active_tab(window.as_str()).map(|t| t.id.clone()))
             .expect("a tab");
         host.zoom_step(tab.clone(), 1);
         host.set_muted(tab.clone(), true);
         host.find_in_page(tab.clone(), "ardia".into(), true);
         let state = host.store().snapshot();
         let shown = state.tab(tab.as_str()).expect("the tab");
-        assert_eq!(shown.zoom, 1.1);
-        assert!(shown.muted);
-        assert_eq!(shown.live.find.count, Some(3));
+        assert_eq!(
+            (shown.zoom, shown.muted, shown.live.find.count),
+            (1.1, true, Some(3))
+        );
         assert_eq!(host.calls().len(), 3);
         host.request_window_close(window.clone());
         assert!(host.store().snapshot().window(window.as_str()).is_none());

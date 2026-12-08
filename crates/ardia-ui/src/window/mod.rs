@@ -6,7 +6,9 @@ pub mod capture;
 pub mod chrome;
 pub mod command_home;
 pub mod commands;
+pub mod dock_rails;
 pub mod forget;
+pub mod fresh_tab;
 pub mod frozen_page;
 pub mod full_screen_restore;
 pub mod hover_hold;
@@ -28,6 +30,9 @@ mod snapshot_bar;
 pub mod swipe_overlay;
 pub mod swipe_tracker;
 pub mod switch_hold;
+pub mod viewport_devtools;
+pub mod viewport_focus;
+pub mod viewports;
 
 use std::collections::HashMap;
 
@@ -141,6 +146,14 @@ pub const fn chrome_background() -> WindowBackgroundAppearance {
         WindowBackgroundAppearance::LiquidGlass
     } else {
         WindowBackgroundAppearance::Opaque
+    }
+}
+
+pub const fn floating_kind() -> gpui::WindowKind {
+    if cfg!(target_os = "linux") {
+        gpui::WindowKind::Floating
+    } else {
+        gpui::WindowKind::Normal
     }
 }
 

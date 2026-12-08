@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """Our series on a Windows tree: the `chromium` lines of engine/patches/series that are for every platform or whose
-platforms include `mac` or `win` (Windows started from the Mac's set; `linux` lines are never applied, `linux,win`
-lines are; a `layer` line it would select, untagged or naming win, is refused unless it is a layer this script runs
-itself: engine/chromium and engine/ardiacore-desktop), then those of
-scripts/windows/engine/series-win (when it exists; its patches in scripts/windows/engine/patches,
-its `skip <patch>` lines leave a patch of engine/patches/series out, and its `take <patch>` lines apply a `linux` line
-of engine/patches/series at its own place in that series, as a `linux,win` line would once series.py reads platform
-sets), each applied strictly (git apply), else with patch's fuzz.
+platforms include `win` (a `layer` line it would select, untagged or naming win, is refused unless it is a layer this
+script runs itself: engine/chromium and engine/ardiacore-desktop), then the `chromium` lines of
+scripts/windows/engine/series-win (when it exists; its patches in scripts/windows/engine/patches, Windows only), each
+applied strictly (git apply), else with patch's fuzz.
 Apply stops at the first patch that fails (the rest are reported as not reached), so the patches in a tree are always the
 plan's first ones and a retry resumes in order. Each patch that goes in is written to .series-win-applied beside
 the tree (its place in the plan, name and sha256, with a copy in .series-win-applied.d) and never applied again: a later
@@ -14,14 +11,13 @@ patch on the same lines would hide it from a reverse check. Before patching, app
 the plan at the same place and with the same content, and refuses a tree an earlier plan patched (rewind reverses the
 recorded copies back to where the plans part). Of the layers, engine/chromium runs as is (its
 chrome/browser/ardia gets a Windows BUILD.gn made from the shared one (its shared sources less .mm and pip/, plus the
-portable files of its Mac block named in WINDOWS_FROM_MAC_BLOCK), the fixes in
-ardia-layer-win.patch that make its sources build on Windows, and the files under src/chrome/browser/ardia in place of
-the ones that are POSIX only), engine/ardiacore
+portable files of its Mac block named in WINDOWS_FROM_MAC_BLOCK), and the files under src/chrome/browser/ardia in place
+of the ones that are POSIX only), engine/ardiacore
 gives the hook headers the patches include and ac_launch_switches (its Mac signature check answers no),
 engine/ardiacore-desktop/src/ardia/desktop, the host layer Linux and Windows share, is copied to //ardia/desktop as is,
 the files //ardia/win's BUILD.gn and linux-hooks.gn name from engine/ardiacore-linux are copied to //ardia/linux (the
 WebUI shell of --ardia-shell=webui compiles the first as they are; linux-hooks.gn becomes //ardia/linux's BUILD.gn,
-the hook targets the taken patches depend on; with ARDIA_LINUX_COMPILE_PROBE=1 the whole Linux layer is copied and
+the hook targets the `linux,win` patches depend on; with ARDIA_LINUX_COMPILE_PROBE=1 the whole Linux layer is copied and
 linux-probe.gn's targets follow the hook targets for a compile probe, loaded only with the GN arg
 ardia_linux_compile_probe=true), and
 scripts/windows/engine/src/ardia/win (the app in the browser process, with the app's EngineApi.h and a generated table
@@ -43,10 +39,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 PATCHES = os.path.join(REPO, 'engine', 'patches')
 WIN_PATCHES = os.path.join(HERE, 'patches')
-HOOK_HEADERS = ['ardia/core/ac_hooks.h', 'ardia/core/ac_content_hooks.h', 'ardia/core/ac_host_visibility.h']
+HOOK_HEADERS = ['ardia/core/ac_hooks.h', 'ardia/core/ac_content_hooks.h', 'ardia/core/ac_host_visibility.h', 'ardia/core/ardia_page_snapshot.h']
 ARDIA_LAYER = os.path.join(REPO, 'engine/chromium/src/chrome/browser/ardia')
 LAUNCH_SWITCHES = 'ardia/core/ac_launch_switches'
-LAYER_PATCH = os.path.join(HERE, 'ardia-layer-win.patch')
 LAYER_OVERLAY = os.path.join(HERE, 'src', 'chrome', 'browser', 'ardia')
 LINUX_LAYER = os.path.join(REPO, 'engine', 'ardiacore-linux', 'src', 'ardia', 'linux')
 DESKTOP_LAYER = os.path.join(REPO, 'engine', 'ardiacore-desktop', 'src', 'ardia', 'desktop')
@@ -61,7 +56,7 @@ MAC_LAYER_LINE = re.compile(r'(\.mm"|"pip/|"ac_external_apps\.h")')
 LIST_ENTRY_LINE = re.compile(r'^\s*"[^"$\\]*",?\s*$')
 GN_PAIRS = {'(': ')', '[': ']', '{': '}'}
 ENGINES = ('mac', 'linux', 'win')
-WINDOWS_TAGS = ('all', 'mac', 'win')
+WINDOWS_TAGS = ('all', 'win')
 SERIES_TAGS = ('all',) + ENGINES
 WINDOWS_FROM_MAC_BLOCK = ('ac_reauth.cc',)
 GN_PLATFORMS = {'is_mac': False, 'is_linux': False, 'is_win': True}
@@ -105,13 +100,6 @@ def checkout_text(rel):
         return f.read()
 
 
-def chromium_lines(path, tags=WINDOWS_TAGS):
-    if not os.path.isfile(path):
-        return []
-    with open(path) as f:
-        return series_lines(f.read(), path, tags)
-
-
 def selector_tags(selector):
     if selector == 'all':
         return ('all',)
@@ -119,14 +107,17 @@ def selector_tags(selector):
     return tuple(names) if len(set(names)) == len(names) and all(name in ENGINES for name in names) else None
 
 
-def series_lines(text, path, tags=WINDOWS_TAGS, takes=()):
+def series_lines(text, path, tags=WINDOWS_TAGS):
     if text is None:
         return []
     out = []
     for n, raw in enumerate(io.StringIO(text), 1):
         fields = raw.split('#', 1)[0].split()
-        if not fields or fields[0] not in ('chromium', 'layer'):
+        if not fields:
             continue
+        if fields[0] not in ('chromium', 'layer'):
+            raise InputError(f'{where(path, n)}: expected a `chromium` or `layer` line; a platform set in '
+                             f'{SERIES_REL} selects what Windows applies: {raw.strip()}')
         if len(fields) not in (2, 3):
             raise InputError(f'{where(path, n)}: expected `{fields[0]} <name> [all|<platform>[,<platform>…]]`, platforms '
                              f'{", ".join(ENGINES)}: {raw.strip()}')
@@ -140,19 +131,8 @@ def series_lines(text, path, tags=WINDOWS_TAGS, takes=()):
                                  f'yet but {", ".join(WINDOWS_OWN_LAYERS)}: teach it to apply the layer, or select '
                                  'platforms without win')
             continue
-        if any(tag in tags for tag in line_tags) or fields[1] in takes:
+        if any(tag in tags for tag in line_tags):
             out.append(fields[1])
-    return out
-
-
-def shared_lines(text, path):
-    if text is None:
-        return {}
-    out = {}
-    for raw in io.StringIO(text):
-        fields = raw.split('#', 1)[0].split()
-        if len(fields) in (2, 3) and fields[0] == 'chromium':
-            out[fields[1]] = selector_tags(fields[2] if len(fields) == 3 else 'all') or ()
     return out
 
 
@@ -333,17 +313,13 @@ def write_if_changed(path, text):
 
 
 def prepare_layer(work):
-    patched_layer(work)
+    overlaid_layer(work)
     with open(os.path.join(work, 'BUILD.gn'), 'w', encoding='utf-8') as f:
         f.write(ardia_build_file())
 
 
-def patched_layer(work):
+def overlaid_layer(work):
     shutil.copytree(ARDIA_LAYER, work)
-    p = run(['patch', '-p1', '-F0', '-s', '--no-backup-if-mismatch', '-i', LAYER_PATCH], work)
-    if p.returncode:
-        raise InputError(f'{os.path.relpath(LAYER_PATCH, REPO)} does not apply to engine/chromium/src/chrome/browser/ardia '
-                         f'without fuzz: {(p.stdout + p.stderr).strip()[:600]}')
     for rel, path in files_under(LAYER_OVERLAY).items():
         shutil.copyfile(path, os.path.join(work, rel))
     return work
@@ -717,47 +693,8 @@ def win_layer(tree):
     print(f'ardia/win: {len(wanted) + len(generated)} files, {len(names)} engine calls, {copied} changed')
 
 
-def directive_names(text, directive):
-    if text is None:
-        return set()
-    return {l.split(None, 1)[1].strip() for l in (r.split('#', 1)[0].strip() for r in io.StringIO(text))
-            if l.startswith(directive + ' ')}
-
-
-def skip_names(text):
-    return directive_names(text, 'skip')
-
-
-def take_names(text):
-    return directive_names(text, 'take')
-
-
-def skipped():
-    return skip_names(checkout_text(SERIES_WIN_REL))
-
-
-def taken():
-    return take_names(checkout_text(SERIES_WIN_REL))
-
-
-def check_takes(series_text, series_win_text):
-    lines = shared_lines(series_text, checkout_path(SERIES_REL))
-    takes, skips = take_names(series_win_text), skip_names(series_win_text)
-    for name in sorted(takes):
-        tags = lines.get(name)
-        if tags is None:
-            raise InputError(f'{SERIES_WIN_REL}: `take {name}` names no `chromium` line of {SERIES_REL}')
-        if name in skips:
-            raise InputError(f'{SERIES_WIN_REL}: `{name}` is both taken and skipped')
-        if any(tag in WINDOWS_TAGS for tag in tags):
-            raise InputError(f'{SERIES_WIN_REL}: `take {name}` names a line Windows applies already')
-    return takes
-
-
 def plan_patches(read):
-    skips = skip_names(read(SERIES_WIN_REL))
-    takes = check_takes(read(SERIES_REL), read(SERIES_WIN_REL))
-    shared = [n for n in series_lines(read(SERIES_REL), checkout_path(SERIES_REL), takes=takes) if n not in skips]
+    shared = series_lines(read(SERIES_REL), checkout_path(SERIES_REL))
     own = series_lines(read(SERIES_WIN_REL), checkout_path(SERIES_WIN_REL))
     return [(n, f'engine/patches/{n}') for n in shared] + [(n, f'{WIN_PATCHES_REL}/{n}') for n in own]
 
@@ -910,11 +847,10 @@ def rewind(tree, plan):
 
 
 def apply_summary(rows):
-    skips = sum(1 for row in rows if row[1].startswith('skipped'))
     failed = sum(1 for row in rows if row[1] == 'FAILED')
     unreached = sum(1 for row in rows if row[1] == 'not reached')
-    planned = len(rows) - skips
-    summary = f'{planned - failed - unreached} of {planned} patches in, {skips} skipped'
+    planned = len(rows)
+    summary = f'{planned - failed - unreached} of {planned} patches in'
     if failed or unreached:
         summary += f', {failed} failed, {unreached} not reached'
     return summary
@@ -922,16 +858,11 @@ def apply_summary(rows):
 
 def cmd_apply(args):
     tree = os.environ['CHROMIUM_SRC']
-    rows = []
-    for name in sorted(skipped()):
-        rows.append((name, 'skipped (series-win)', classify(patch_files(os.path.join(PATCHES, name))), ''))
-        print(f'{"skipped":16} {name}', flush=True)
     try:
-        applied_rows, failed = apply_plan(tree, names())
+        rows, failed = apply_plan(tree, names())
     except InputError as error:
         print(error, file=sys.stderr)
         return 2
-    rows += applied_rows
     layers(tree)
     os.makedirs(os.path.dirname(args.report), exist_ok=True)
     with open(args.report, 'w') as f:

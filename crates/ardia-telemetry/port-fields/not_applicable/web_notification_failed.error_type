@@ -1,1 +1,0 @@
-The JS error type when the page script's notification shim threw while posting. GPUI posts notifications natively, so nothing throws; threw is always false and error_type absent, as in the old app when nothing threw.

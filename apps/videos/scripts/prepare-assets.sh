@@ -28,5 +28,5 @@ for name, keep in (("sun", disc), ("hills", ~disc)):
     Image.fromarray(layer).save(f"{out}/{name}.png")
 print(f"sun centre {cx / im.width:.4f} {cy / im.height:.4f} radius {radius / im.width:.4f} (fractions of the mark)")
 PY
-swift "$V/scripts/capture/cursor.swift" "$V/public/brand" > /dev/null
+swift "$V/scripts/cursor.swift" "$V/public/brand" > /dev/null
 echo "fonts and brand → $V/public"

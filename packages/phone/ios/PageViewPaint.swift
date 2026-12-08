@@ -23,6 +23,7 @@ extension PageView {
       var flatPlace: BlankPageRecovery.DrawnPlace?
       var navigation = page?.navigationGeneration ?? 0
       var recovery = BlankPageRecovery.Step.none
+      var remainingPauseSteps = 20
       for attempt in 0..<PageView.drawnProbeTries {
         if attempt > 0, !(await NextFramePresented.wait()) { return }
         guard !Task.isCancelled, let self, let probed = webView, let page else { return }
@@ -30,7 +31,27 @@ extension PageView {
           navigation = page.navigationGeneration
           flatProbes = 0
         }
-        guard self.probing(probed, of: page, navigation: navigation, since: generation) else { continue }
+        while !Task.isCancelled, self.shows(probed, since: generation) {
+          if PageView.isScrollActive(probed) {
+            flatProbes = 0
+            flatPlace = nil
+            try? await Task.sleep(for: .milliseconds(100))
+            continue
+          }
+          if PageView.isEditing(probed), remainingPauseSteps > 0 {
+            remainingPauseSteps -= 1
+            flatProbes = 0
+            flatPlace = nil
+            try? await Task.sleep(for: .milliseconds(100))
+            continue
+          }
+          break
+        }
+        guard !Task.isCancelled, self.probing(probed, of: page, navigation: navigation, since: generation) else { continue }
+        if PageView.isEditing(probed) {
+          self.drawnTask = nil
+          return
+        }
         let probe = WKSnapshotConfiguration()
         probe.afterScreenUpdates = true
         probe.snapshotWidth = NSNumber(value: PageView.drawnProbeWidth)
@@ -40,7 +61,11 @@ extension PageView {
         let flat = await PageSnapshots.isFlatAwayFromMain(image)
         guard !Task.isCancelled, self.probing(probed, of: page, navigation: navigation, since: generation) else { continue }
         if flat {
-          if page.isLoading { continue }
+          if page.isLoading || PageView.isScrollActive(probed) || PageView.isEditing(probed) {
+            flatProbes = 0
+            flatPlace = nil
+            continue
+          }
           guard BlankPageRecovery.DrawnPlace(document: navigation, offset: probed.scrollView.contentOffset) == place else {
             flatProbes = 0
             continue
@@ -99,6 +124,7 @@ extension PageView {
 
   @MainActor
   func recoverBlank(_ webView: WKWebView, of page: WebTab, step: BlankPageRecovery.Step) {
+    guard !PageView.isScrollActive(webView), !PageView.isEditing(webView) else { return }
     if PhoneTestBuild.isOn { NSLog("PAGELAB page blank after it drew before: %@", step == .rehost ? "hosting the web view again" : "reloading") }
     onPageEvent(["name": "blankRecovered", "step": step == .rehost ? "rehost" : "reload"])
     if step == .rehost, !page.isPrivate { PendingCounts.add(PendingCounts.pageBlanksRecovered) }

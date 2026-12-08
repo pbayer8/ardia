@@ -18,7 +18,7 @@ index ea3b62a023..67fa4b8dd9 100644
  #include "content/public/renderer/content_renderer_client.h"
  #include "content/public/renderer/render_frame.h"
  #include "content/public/renderer/render_thread.h"
-@@ -97,6 +99,51 @@ bool IsRunningInForcedAppMode() {
+@@ -98,6 +100,51 @@ bool IsRunningInForcedAppMode() {
        switches::kForceAppMode);
  }
  
@@ -70,7 +70,7 @@ index ea3b62a023..67fa4b8dd9 100644
  }  // namespace
  
  NetErrorHelper::NetErrorHelper(RenderFrame* render_frame)
-@@ -225,6 +272,13 @@ LocalizedError::PageState NetErrorHelper::GenerateLocalizedErrorPage(
+@@ -226,6 +273,13 @@ LocalizedError::PageState NetErrorHelper::GenerateLocalizedErrorPage(
          IsExtensionExtendedErrorCode(error.extended_reason()),
          &error_page_params_);
    }
@@ -84,7 +84,7 @@ index ea3b62a023..67fa4b8dd9 100644
    std::string template_html =
        ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(
            resource_id);
-@@ -251,6 +305,18 @@ LocalizedError::PageState NetErrorHelper::UpdateErrorPage(
+@@ -252,6 +306,18 @@ LocalizedError::PageState NetErrorHelper::UpdateErrorPage(
        IsExtensionExtendedErrorCode(error.extended_reason()),
        &error_page_params_);
  
@@ -133,7 +133,7 @@ diff --git a/content/browser/webui/web_ui_url_loader_factory.cc b/content/browse
 index caf5809c5e..98b6e1cb99 100644
 --- a/content/browser/webui/web_ui_url_loader_factory.cc
 +++ b/content/browser/webui/web_ui_url_loader_factory.cc
-@@ -329,7 +329,8 @@ class WebUIURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+@@ -380,7 +380,8 @@ class WebUIURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
      // does not trigger this path.
      if (request.url.scheme() == kChromeUIScheme &&
          (request.url.host() == kChromeUINetworkErrorHost ||
@@ -147,7 +147,7 @@ diff --git a/content/public/common/url_constants.h b/content/public/common/url_c
 index 75eb817c98..bbd6b1cdea 100644
 --- a/content/public/common/url_constants.h
 +++ b/content/public/common/url_constants.h
-@@ -37,6 +37,8 @@ inline constexpr char kChromeUIBlobInternalsHost[] = "blob-internals";
+@@ -38,6 +38,8 @@ inline constexpr char kChromeUIBlobInternalsHost[] = "blob-internals";
  inline constexpr char kChromeUIBrowserCrashHost[] =
      "inducebrowsercrashforrealz";
  inline constexpr char kChromeUIDinoHost[] = "dino";

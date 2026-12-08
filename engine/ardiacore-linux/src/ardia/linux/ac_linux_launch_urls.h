@@ -25,6 +25,7 @@ bool TakeLinuxLaunchUrls(const base::CommandLine& command_line, const std::vecto
 base::CommandLine LinuxLaunchWithoutUrls(const base::CommandLine& command_line);
 bool LinuxOpenUrlsPending();
 std::vector<std::string> TakeLinuxOpenUrls();
+bool TakeLinuxWindowRequest();
 
 }
 

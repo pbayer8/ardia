@@ -8,9 +8,10 @@ export type SearchEngine = {
   suggestUrl?: string;
   custom?: boolean;
   extension?: { id: string; name: string };
+  brandColor?: string;
 };
 
-export type CustomSearchEngine = { id: string; name: string; keyword: string; url: string };
+export type CustomSearchEngine = { id: string; name: string; keyword: string; url: string; brandColor?: string };
 
 export type ExtensionSearchEngine = {
   profile: string;
@@ -87,13 +88,96 @@ export const BUILT_IN_ENGINES: readonly SearchEngine[] = [
   },
 ];
 
-export const validSearchTemplate = (url: unknown): url is string => typeof url === "string" && /^https?:\/\/[^/?#\s]+/i.test(url) && url.includes("%s");
+const TEMPLATE_QUERY_PROBES = ["ardiaprobeone", "ardiaprobetwo"] as const;
+const QUERY_IN_ADDRESS = "Put %s after the site's address, in its path or query.";
+const FORBIDDEN_HOST_CHARACTER = /[\u0000-\u0020#%/:<>?@[\\\]^|\u007f]/;
+
+type TemplateSite = { scheme: string; host: string; port: number; userinfo: string };
+
+function validIpv6(text: string): boolean {
+  let address = text.toLowerCase();
+  const embedded = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(address);
+  if (embedded) {
+    if (embedded[2]!.split(".").some((part) => Number(part) > 255 || (part.length > 1 && part.startsWith("0")))) return false;
+    address = `${embedded[1]}0:0`;
+  }
+  const halves = address.split("::");
+  if (halves.length > 2) return false;
+  const groupsOf = (half: string) => (half === "" ? [] : half.split(":"));
+  const groups = halves.flatMap(groupsOf);
+  if (!groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return false;
+  return halves.length === 2 ? groups.length <= 7 : groups.length === 8;
+}
+
+function canonicalHost(raw: string): string | null {
+  if (raw.startsWith("[")) return raw.endsWith("]") && validIpv6(raw.slice(1, -1)) ? raw.toLowerCase() : null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  return decoded && !FORBIDDEN_HOST_CHARACTER.test(decoded) ? decoded.toLowerCase() : null;
+}
+
+function templateSite(url: string): TemplateSite | null {
+  const flat = url.replace(/[\t\n\r]/g, "");
+  const scheme = /^(https?):/i.exec(flat);
+  if (!scheme) return null;
+  const rest = flat.slice(scheme[0].length).replace(/^[/\\]+/, "");
+  const authorityEnd = rest.search(/[/\\?#]/);
+  const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
+  const at = authority.lastIndexOf("@");
+  const address = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(authority.slice(at + 1));
+  if (!address) return null;
+  const host = canonicalHost(address[1]!);
+  if (!host) return null;
+  const name = scheme[1]!.toLowerCase();
+  const port = address[2] ? Number(address[2]) : name === "https" ? 443 : 80;
+  if (port > 65535) return null;
+  return { scheme: name, host, port, userinfo: at < 0 ? "" : authority.slice(0, at) };
+}
+
+const sameSite = (a: TemplateSite, b: TemplateSite) => a.scheme === b.scheme && a.host === b.host && a.port === b.port && a.userinfo === b.userinfo;
+
+export function searchTemplateError(url: unknown): string | null {
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\s]/i.test(url)) return "Enter a URL that starts with http:// or https://.";
+  if (!url.includes("%s")) return "The URL must contain %s where the search terms go.";
+  const afterScheme = url.slice(url.indexOf("://") + 3);
+  const authorityEnd = afterScheme.search(/[/\\?#]/);
+  const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (authority.includes("%s")) return QUERY_IN_ADDRESS;
+  const [one, two] = TEMPLATE_QUERY_PROBES.map((probe) => templateSite(url.split("%s").join(probe)));
+  if (!one || !two) return "Enter a URL with a valid site address.";
+  return sameSite(one, two) ? null : QUERY_IN_ADDRESS;
+}
+
+export const validSearchTemplate = (url: unknown): url is string => searchTemplateError(url) === null;
+
+export function normalizeBrandColor(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const digits = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  if (!/^[0-9a-f]+$/i.test(digits)) return undefined;
+  if (digits.length === 3) {
+    return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`.toUpperCase();
+  }
+  if (digits.length === 6) return `#${digits.toUpperCase()}`;
+  return undefined;
+}
+
+export function validateBrandColor(raw: string | undefined): string | null {
+  if (raw === undefined || !raw.trim()) return null;
+  return normalizeBrandColor(raw) ? null : "Enter a hex colour like #D97757.";
+}
 
 export function customEngineFrom(raw: unknown): CustomSearchEngine | null {
   if (!raw || typeof raw !== "object") return null;
-  const { id, name, keyword, url } = raw as Record<string, unknown>;
+  const { id, name, keyword, url, brandColor } = raw as Record<string, unknown>;
   if (typeof id !== "string" || typeof name !== "string" || typeof keyword !== "string" || !validSearchTemplate(url)) return null;
-  return { id, name, keyword, url };
+  const normalized = normalizeBrandColor(brandColor);
+  return normalized ? { id, name, keyword, url, brandColor: normalized } : { id, name, keyword, url };
 }
 
 export const customEnginesFrom = (raw: unknown): CustomSearchEngine[] =>
@@ -139,7 +223,13 @@ export const suggestRequestUrl = (engine: SearchEngine, query: string) => {
   return url.length <= MAX_SUGGEST_URL ? url : null;
 };
 
-export const engineHost = (engine: Pick<SearchEngine, "url">) => hostOf(engine.url.replace(/%s/g, "q"));
+export function templateHost(template: string): string {
+  const probe = template.split("%s").join("q");
+  const site = templateSite(probe);
+  return site ? site.host.replace(/^www\./, "") : hostOf(probe);
+}
+
+export const engineHost = (engine: Pick<SearchEngine, "url">) => templateHost(engine.url);
 
 const NOT_QUERIES = new Set(["NAVIGATION", "PERSONALIZED_NAVIGATION", "CALCULATOR"]);
 const SITES = new Set(["NAVIGATION", "PERSONALIZED_NAVIGATION"]);
@@ -171,7 +261,7 @@ export function parseRemoteSuggestions(body: unknown): RemoteSuggestions {
 
 export const parseSuggestions = (body: unknown): string[] => parseRemoteSuggestions(body).queries;
 
-export type EngineInput = { name: string; keyword: string; url: string };
+export type EngineInput = { name: string; keyword: string; url: string; brandColor?: string };
 
 export function validateEngine(input: EngineInput, engines: readonly SearchEngine[], ignoreId?: string): string | null {
   const name = input.name.trim();
@@ -180,12 +270,16 @@ export function validateEngine(input: EngineInput, engines: readonly SearchEngin
   if (!name) return "Enter a name.";
   if (!keyword) return "Enter a shortcut.";
   if (/\s/.test(keyword)) return "The shortcut can't contain spaces.";
-  if (!/^https?:\/\/[^/?#\s]+/i.test(url)) return "Enter a URL that starts with http:// or https://.";
-  if (!url.includes("%s")) return "The URL must contain %s where the search terms go.";
+  const templateError = searchTemplateError(url);
+  if (templateError) return templateError;
+  const colorError = validateBrandColor(input.brandColor);
+  if (colorError) return colorError;
   if (engines.some((e) => e.id !== ignoreId && e.keyword.toLowerCase() === keyword)) return `“${keyword}” is already used by another search engine.`;
   return null;
 }
 
 export function makeCustomEngine(input: EngineInput, id: string): CustomSearchEngine {
-  return { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  const brandColor = normalizeBrandColor(input.brandColor);
+  const base: CustomSearchEngine = { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  return brandColor ? { ...base, brandColor } : base;
 }

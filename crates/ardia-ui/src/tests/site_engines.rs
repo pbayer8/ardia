@@ -85,19 +85,23 @@ fn site_controls_offer_the_engine_choice(cx: &mut TestAppContext) {
     );
     send(&browser, cx, Msg::Site(SiteMsg::OpenIn(tab.clone(), None)));
     let calls = browser.host.calls();
-    assert!(calls.contains(&HostCall::OpenPageIn(tab.clone(), PageEngine::Webkit)));
-    assert!(calls.contains(&HostCall::ResetPageEngine(tab.clone())));
+    assert!(calls.contains(&HostCall::PageEngine(
+        crate::host::PageEngineCommand::OpenIn {
+            tab: tab.clone(),
+            engine: PageEngine::Webkit,
+        }
+    )));
+    assert!(calls.contains(&HostCall::PageEngine(
+        crate::host::PageEngineCommand::Reset(tab.clone())
+    )));
     send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
     send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
     browser.click(cx, "site-more");
     assert!(browser.bounds(cx, "site-other-engine").is_some());
     browser.click(cx, "site-other-engine");
-    assert!(
-        browser
-            .host
-            .calls()
-            .contains(&HostCall::TogglePageEngine(tab.clone()))
-    );
+    assert!(browser.host.calls().contains(&HostCall::PageEngine(
+        crate::host::PageEngineCommand::Toggle(tab.clone())
+    )));
 }
 
 #[gpui::test]

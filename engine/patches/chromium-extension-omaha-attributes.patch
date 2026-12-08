@@ -1,6 +1,6 @@
 --- a/chrome/browser/extensions/BUILD.gn
 +++ b/chrome/browser/extensions/BUILD.gn
-@@ -396,6 +396,8 @@
+@@ -395,6 +395,8 @@
      "menu_manager_factory.h",
      "navigation_extension_enabler.cc",
      "navigation_extension_enabler.h",
@@ -22,7 +22,7 @@
  }  // namespace extensions
 --- a/chrome/browser/extensions/extension_service.cc
 +++ b/chrome/browser/extensions/extension_service.cc
-@@ -53,6 +53,7 @@
+@@ -51,6 +51,7 @@
  #include "chrome/browser/extensions/external_provider_manager.h"
  #include "chrome/browser/extensions/install_verifier_factory.h"
  #include "chrome/browser/extensions/installed_loader.h"
@@ -30,7 +30,7 @@
  #include "chrome/browser/extensions/profile_util.h"
  #include "chrome/browser/extensions/sync/extension_sync_service.h"
  #include "chrome/browser/extensions/updater/chrome_extension_downloader_factory.h"
-@@ -229,6 +230,9 @@
+@@ -227,6 +228,9 @@
        extension_telemetry_service_verdict_handler_(extension_prefs,
                                                     registry_,
                                                     extension_registrar_),
@@ -40,7 +40,7 @@
        force_installed_tracker_(registry_, profile_),
        force_installed_metrics_(registry_, profile_, &force_installed_tracker_),
        corrupted_extension_reinstaller_(
-@@ -508,6 +512,17 @@
+@@ -506,6 +510,17 @@
  }
  #endif
  
@@ -68,7 +68,7 @@
  #include "chrome/browser/extensions/safe_browsing_verdict_handler.h"
  #include "chrome/browser/policy/cloud/extension_install_policy_service.h"
  #include "chrome/browser/profiles/profile_manager_observer.h"
-@@ -171,6 +172,10 @@
+@@ -170,6 +171,10 @@
  
    void ToggleUBlockExtension();
  
@@ -79,7 +79,7 @@
    // Performs action based on verdicts received from the Extension Telemetry
    // server. Currently, these verdicts are limited to off-store extensions.
    void PerformActionBasedOnExtensionTelemetryServiceVerdicts(
-@@ -389,6 +394,8 @@
+@@ -385,6 +390,8 @@
    ExtensionTelemetryServiceVerdictHandler
        extension_telemetry_service_verdict_handler_;
  
@@ -121,7 +121,7 @@
  UpdateService::UpdateService(
 --- a/extensions/browser/extension_registrar.cc
 +++ b/extensions/browser/extension_registrar.cc
-@@ -909,27 +909,119 @@
+@@ -910,27 +910,119 @@
  
  void ExtensionRegistrar::OnBlocklistStateRemoved(
      const std::string& extension_id) {

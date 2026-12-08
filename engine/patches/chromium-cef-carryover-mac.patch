@@ -1,6 +1,6 @@
 --- a/ui/events/keycodes/keyboard_code_conversion_mac.mm
 +++ b/ui/events/keycodes/keyboard_code_conversion_mac.mm
-@@ -892,7 +892,7 @@
+@@ -894,7 +894,7 @@
        return DomKeyFromKeyCode(event.keyCode);
      }
      default:
@@ -22,7 +22,7 @@
    static constexpr View::FocusBehavior kDefaultFocusBehavior =
 --- a/components/remote_cocoa/app_shim/native_widget_mac_nswindow.mm
 +++ b/components/remote_cocoa/app_shim/native_widget_mac_nswindow.mm
-@@ -776,6 +776,12 @@
+@@ -803,6 +803,12 @@
      // window, swallow the event to prevent the web contents from processing it
      // (and potentially triggering new dialogs).
      if (is_blocked_by_modal && child_modal_window) {
@@ -37,7 +37,7 @@
        }
 --- a/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h
 +++ b/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h
-@@ -388,6 +388,10 @@
+@@ -401,6 +401,10 @@
  
   private:
    friend class views::test::BridgedNativeWidgetTestApi;

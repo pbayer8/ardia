@@ -80,11 +80,12 @@ fn device_row(c: &Chrome, tab: &TabId, device: &CastDevice) -> AnyElement {
         .py(px(space::XS))
         .when(!active, |this| this.hover(move |style| style.bg(hover)))
         .when(!active && !busy, |this| {
-            this.cursor_pointer()
-                .on_click(c.emit.click(Msg::StartCasting {
+            this.cursor_pointer().on_click(c.emit.click(Msg::Cast(
+                crate::host::CastCommand::Start {
                     tab: tab.clone(),
                     device: id.clone(),
-                }))
+                },
+            )))
         })
         .child(icon_tile(
             device_icon(device.kind),
@@ -133,10 +134,10 @@ fn device_row(c: &Chrome, tab: &TabId, device: &CastDevice) -> AnyElement {
                         p,
                         {
                             let emit = c.emit.clone();
-                            let msg = Msg::StopCasting {
+                            let msg = Msg::Cast(crate::host::CastCommand::Stop {
                                 tab: tab.clone(),
                                 device: id.clone(),
-                            };
+                            });
                             move |_, window, cx| emit.send(msg.clone(), window, cx)
                         },
                     )),

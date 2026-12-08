@@ -235,6 +235,7 @@ struct AnimationState {
     /// The re-render scheduled for the next step (see [`Animation::with_steps`])
     /// or capped frame (see [`Animation::with_max_fps`]), and when it is due.
     wake: Option<(Instant, Task<()>)>,
+    settled_oneshot: bool,
 }
 
 impl AnimationState {
@@ -429,15 +430,20 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 start: now,
                 animation_ix: 0,
                 wake: None,
+                settled_oneshot: false,
             });
             let (animation_ix, delta, done, next_step) = if cx.reduce_motion() {
                 let animation_ix = self.animations.len() - 1;
                 let delta = if self.animations[animation_ix].oneshot {
+                    state.animation_ix = animation_ix;
+                    state.settled_oneshot = true;
                     1.0
                 } else {
                     0.0
                 };
                 (animation_ix, delta, true, None)
+            } else if state.settled_oneshot && self.animations[self.animations.len() - 1].oneshot {
+                (self.animations.len() - 1, 1.0, true, None)
             } else {
                 // The chain can be shorter than on the render that handed off to this index.
                 state.animation_ix = state.animation_ix.min(self.animations.len() - 1);

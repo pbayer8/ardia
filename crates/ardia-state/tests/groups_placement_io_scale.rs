@@ -619,3 +619,307 @@ fn save_bookmarks_streams_byte_for_byte_identical_json() {
     .unwrap();
     assert!(!documents::save_bookmarks(&data, &trees).unwrap());
 }
+
+#[test]
+fn cycling_and_numbering_across_many_splits_deduplicates_split_rows() {
+    let mut w = World::new();
+    let win = w.open();
+    let initial = w.order(&win)[0].clone();
+
+    let tile = w.open_tab(&win, "https://tile.example/");
+    let tile_partner = w.open_tab(&win, "https://tile-partner.example/");
+    w.act(Action::SetPin {
+        tab: tile.clone(),
+        pin: Some(TabPin::TILE),
+    });
+    w.act(Action::SplitTabs {
+        tabs: vec![tile.clone(), tile_partner.clone()],
+        orientation: Orientation::Horizontal,
+    });
+
+    let pinned_left = w.open_tab(&win, "https://pinned-split-left.example/");
+    let pinned_right = w.open_tab(&win, "https://pinned-split-right.example/");
+    w.act(Action::SetPin {
+        tab: pinned_left.clone(),
+        pin: Some(TabPin::Row),
+    });
+    w.act(Action::SetPin {
+        tab: pinned_right.clone(),
+        pin: Some(TabPin::Row),
+    });
+    w.act(Action::SplitTabs {
+        tabs: vec![pinned_left.clone(), pinned_right],
+        orientation: Orientation::Horizontal,
+    });
+    w.act(Action::ActivateTab {
+        tab: pinned_left.clone(),
+    });
+
+    let split_count = 120;
+    let mut pairs: Vec<(TabId, TabId)> = Vec::with_capacity(split_count);
+    for i in 0..split_count {
+        let left = w.open_tab(&win, &format!("https://split-{i}-left.example/"));
+        let right = w.open_tab(&win, &format!("https://split-{i}-right.example/"));
+        w.act(Action::SplitTabs {
+            tabs: vec![left.clone(), right.clone()],
+            orientation: Orientation::Horizontal,
+        });
+        pairs.push((left, right));
+    }
+
+    for (i, (left, right)) in pairs.iter().enumerate() {
+        let preferred = if i % 2 == 0 { left } else { right };
+        w.act(Action::ActivateTab {
+            tab: preferred.clone(),
+        });
+    }
+
+    let group_tabs: Vec<TabId> = pairs[..4]
+        .iter()
+        .flat_map(|(l, r)| [l.clone(), r.clone()])
+        .collect();
+    w.act(Action::GroupTabs {
+        tabs: group_tabs,
+        name: "Split Group".into(),
+        pinned: false,
+    });
+
+    let mut expected = vec![tile.clone(), pinned_left, initial, tile_partner];
+    for (i, (left, right)) in pairs.iter().enumerate() {
+        expected.push(if i % 2 == 0 {
+            left.clone()
+        } else {
+            right.clone()
+        });
+    }
+
+    for (row_index, want) in expected.iter().enumerate() {
+        w.act(Action::SelectTabAt {
+            window: win.clone(),
+            index: Some(row_index),
+        });
+        assert_eq!(w.active(&win), *want);
+    }
+
+    w.act(Action::SelectTabAt {
+        window: win.clone(),
+        index: None,
+    });
+    assert_eq!(w.active(&win), *expected.last().unwrap());
+
+    w.act(Action::ActivateTab { tab: tile });
+    let mut visited = vec![w.active(&win)];
+    for _ in 1..expected.len() {
+        w.act(Action::CycleTab {
+            window: win.clone(),
+            delta: 1,
+        });
+        visited.push(w.active(&win));
+    }
+    assert_eq!(visited, expected);
+
+    w.act(Action::CycleTab {
+        window: win.clone(),
+        delta: 1,
+    });
+    assert_eq!(w.active(&win), expected[0]);
+
+    w.act(Action::CycleTab {
+        window: win.clone(),
+        delta: -1,
+    });
+    assert_eq!(w.active(&win), *expected.last().unwrap());
+}
+
+#[test]
+fn batch_pin_unload_and_park_match_about_aliases_and_hash_routes() {
+    let mut w = World::new();
+    let win = w.open();
+    let profile = ProfileId::default_profile();
+    let mut entries: Vec<HistoryEntry> = (0..10_000)
+        .map(|i| HistoryEntry {
+            url: format!("https://filler{i}.example/page"),
+            title: format!("Filler {i}"),
+            favicon: None,
+            visits: 1,
+            last_visit: T0 + i as i64,
+            visit_times: Vec::new(),
+        })
+        .collect();
+    entries.extend([
+        HistoryEntry {
+            url: "about:settings".into(),
+            title: "About Settings".into(),
+            favicon: Some("https://settings.example/f.ico".into()),
+            visits: 2,
+            last_visit: T0 + 20_000,
+            visit_times: Vec::new(),
+        },
+        HistoryEntry {
+            url: "https://spa.example/mail/#/inbox".into(),
+            title: "SPA Mail".into(),
+            favicon: Some("https://spa.example/f.ico".into()),
+            visits: 3,
+            last_visit: T0 + 20_001,
+            visit_times: Vec::new(),
+        },
+        HistoryEntry {
+            url: "https://bang.example/app#!/home".into(),
+            title: "Bang App".into(),
+            favicon: None,
+            visits: 1,
+            last_visit: T0 + 20_002,
+            visit_times: Vec::new(),
+        },
+        HistoryEntry {
+            url: "chrome://history/#/recent".into(),
+            title: "Chrome History".into(),
+            favicon: None,
+            visits: 1,
+            last_visit: T0 + 20_003,
+            visit_times: Vec::new(),
+        },
+    ]);
+    let engine_profile = w.state.engine_profile(&profile);
+    Arc::make_mut(&mut w.state.history)
+        .insert(engine_profile, Arc::new(History::from_entries(entries)));
+
+    let cases = [
+        ("ardia://settings", "About Settings"),
+        ("chrome://settings/", "About Settings"),
+        ("https://spa.example/mail", "SPA Mail"),
+        ("https://bang.example/app/", "Bang App"),
+        ("ardia://history", "Chrome History"),
+        ("https://missing-a.example/home", "Away"),
+        ("https://missing-b.example/home", "Away"),
+    ];
+    let mut pinned = Vec::new();
+    for (home, _) in cases {
+        let tab = w.open_tab(&win, home);
+        w.act(Action::SetPin {
+            tab: tab.clone(),
+            pin: Some(TabPin::Row),
+        });
+        w.act(Action::UpdatePage {
+            tab: tab.clone(),
+            update: PageUpdate {
+                url: Some("https://away.example/other".into()),
+                title: Some("Away".into()),
+                ..PageUpdate::default()
+            },
+        });
+        pinned.push(tab);
+    }
+
+    let backed =
+        ardia_state::persistence::pin_guard::pins_of(&w.state, std::slice::from_ref(&profile));
+    let backed_titles: Vec<&str> = backed[profile.as_str()]
+        .tabs
+        .iter()
+        .map(|t| t.snapshot.title.as_str())
+        .collect();
+    assert_eq!(
+        backed_titles,
+        cases.iter().map(|(_, title)| *title).collect::<Vec<_>>()
+    );
+
+    w.act(Action::CloseTabs {
+        tabs: pinned.clone(),
+        last_closes_window: false,
+    });
+    for (tab, (_, expected_title)) in pinned.iter().zip(cases) {
+        assert_eq!(w.state.tabs[tab].title, expected_title);
+    }
+
+    for tab in &pinned {
+        w.act(Action::UpdatePage {
+            tab: tab.clone(),
+            update: PageUpdate {
+                url: Some("https://away-again.example/other".into()),
+                title: Some("Away".into()),
+                ..PageUpdate::default()
+            },
+        });
+    }
+    w.act(Action::CloseWindow { window: win });
+    let parked = &w.state.persisted.parked_pins[&profile];
+    let parked_titles: Vec<&str> = parked
+        .tabs
+        .iter()
+        .map(|t| t.snapshot.title.as_str())
+        .collect();
+    assert_eq!(
+        parked_titles,
+        cases.iter().map(|(_, title)| *title).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn same_profile_cycle_forgetting_openers_stays_cosmetic() {
+    let mut w = World::new();
+    let win = w.open();
+    let a = w.open_tab(&win, "https://a.example/");
+    let c = w.open_tab(&win, "https://c.example/");
+    w.act(Action::ActivateTab { tab: a.clone() });
+    let b = w
+        .act(Action::NewTab {
+            window: win.clone(),
+            tab: NewTab {
+                url: Some("https://b.example/".into()),
+                opener: Some(a),
+                ..NewTab::default()
+            },
+        })
+        .tab
+        .unwrap();
+    assert_eq!(w.active(&win), b);
+    assert!(w.state.tabs[&b].opener_id.is_some());
+
+    let cycled = w.act(Action::CycleTab {
+        window: win.clone(),
+        delta: 1,
+    });
+    assert_eq!(w.active(&win), c);
+    assert!(w.state.tabs[&b].opener_id.is_none());
+    assert!(cycled.changes.persists_session());
+    assert!(cycled.changes.cosmetic_only);
+}
+
+#[test]
+fn unpin_and_adopt_parked_pins_preserve_section_order() {
+    let mut w = World::new();
+    let win = w.open();
+    let regular = w.order(&win)[0].clone();
+    let g1 = w.open_tab(&win, "https://pg1.example/");
+    let g2 = w.open_tab(&win, "https://pg2.example/");
+    w.act(Action::GroupTabs {
+        tabs: vec![g1, g2.clone()],
+        name: "Pinned Group".into(),
+        pinned: true,
+    });
+    let row_pin = w.open_tab(&win, "https://row-pin.example/");
+    w.act(Action::SetPin {
+        tab: row_pin.clone(),
+        pin: Some(TabPin::Row),
+    });
+
+    w.act(Action::PinTabs {
+        tabs: vec![row_pin.clone()],
+        pin: None,
+    });
+    let order = w.order(&win);
+    let pos = |id: &TabId| order.iter().position(|t| t == id).unwrap();
+    assert!(pos(&g2) < pos(&row_pin));
+    assert!(pos(&row_pin) < pos(&regular));
+
+    w.act(Action::CloseWindow { window: win });
+    let reopened = w.open();
+    let reopened_order = w.order(&reopened);
+    assert!(reopened_order.len() >= 3);
+    assert!(
+        w.state
+            .groups
+            .values()
+            .any(|g| g.window_id == reopened && g.pinned && g.tab_ids.len() == 2)
+    );
+}

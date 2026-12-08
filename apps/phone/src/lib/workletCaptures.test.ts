@@ -110,6 +110,36 @@ export function workletProblems(file: string): string[] {
   return problems;
 }
 
+type BabelPath = { node: any; key: unknown; scope: any; parentPath: BabelPath | null; isProgram: () => boolean; getFunctionParent: () => unknown; findParent: (test: (path: BabelPath) => boolean) => BabelPath | null };
+
+const topLevel = (path: BabelPath) => path.findParent((parent) => parent.parentPath?.isProgram() === true) ?? path;
+
+export function capturedBeforeDefined(file: string): string[] {
+  const babel = requireFromHere("@babel/core") as { parseSync: (code: string, options: object) => unknown; traverse: (ast: unknown, visitor: object) => void };
+  const ast = babel.parseSync(compiled(file), { babelrc: false, configFile: false, sourceType: "script" });
+  const where = file.slice(SRC.length + 1);
+  const problems: string[] = [];
+  babel.traverse(ast, {
+    CallExpression(call: BabelPath) {
+      const factory = call.node.callee;
+      const captured = call.node.arguments[0];
+      if (factory.type !== "FunctionExpression" || !factory.id?.name.endsWith("Factory") || captured?.type !== "ArrayExpression" || call.getFunctionParent()) return;
+      const runs = topLevel(call).key as number;
+      for (const element of captured.elements) {
+        if (element?.type !== "Identifier") continue;
+        const binding = call.scope.getBinding(element.name);
+        if (!binding || binding.kind === "hoisted" || binding.scope.block.type !== "Program") continue;
+        if ((topLevel(binding.path).key as number) >= runs) problems.push(`${where}: ${factory.id.name.replace(/Factory$/, "")} captures ${element.name} before the line that defines it`);
+      }
+    },
+  });
+  return problems;
+}
+
+test("a module's worklets capture only what is defined above them, since a worklet defined later is still undefined when the closure is taken", () => {
+  assert.deepEqual(files(SRC).flatMap(capturedBeforeDefined), []);
+});
+
 test("every worklet, as compiled, calls only worklets in its own file and across files, reads its closure only after unpacking it, and never touches React Native's JS-only modules", () => {
   const problems = files(SRC).flatMap(workletProblems);
   assert.deepEqual([...new Set(problems)], []);

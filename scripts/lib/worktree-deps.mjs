@@ -878,7 +878,7 @@ export function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === self) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(self)) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (error) {

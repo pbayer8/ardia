@@ -143,7 +143,13 @@ object PhonePages {
         return made
     }
 
-    private val hostVisibility = HostVisibility(shown = { shared?.hostStarted() }, hidden = { shared?.hostStopped() })
+    private val hostVisibility = HostVisibility(
+        shown = { shared?.hostStarted() },
+        hidden = { leaving ->
+            shared?.hostStopped()
+            if (leaving) pageSink?.invoke(mapOf("name" to "pages.hostHidden"))
+        },
+    )
 
     fun attach(activity: Activity) {
         host = WeakReference(activity)

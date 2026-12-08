@@ -404,8 +404,16 @@ fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(Str
             state.audio.get(&kind).copied().unwrap_or(false)
         });
     match id.strip_prefix(TAB_PREFIX) {
-        Some(shared) => host.share_tab_with(tab.clone(), TabId::from(shared), audio),
-        None => host.answer_display_request(tab.clone(), Some(id), audio),
+        Some(shared) => host.screen_share_command(crate::host::ScreenShareCommand::ShareTabWith {
+            tab: tab.clone(),
+            shared: TabId::from(shared),
+            audio,
+        }),
+        None => host.screen_share_command(crate::host::ScreenShareCommand::AnswerRequest {
+            tab: tab.clone(),
+            source: Some(id),
+            audio,
+        }),
     }
 }
 
@@ -434,7 +442,11 @@ pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
     };
     let next = match key {
         "escape" => {
-            host.answer_display_request(tab.clone(), None, false);
+            host.screen_share_command(crate::host::ScreenShareCommand::AnswerRequest {
+                tab: tab.clone(),
+                source: None,
+                audio: false,
+            });
             return true;
         }
         "enter" => {
@@ -585,7 +597,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                 div()
                     .text_size(px(TypeSize::Small.points()))
                     .text_color(p.text_secondary)
-                    .child("To share a window or your entire screen, turn on Ardia in System Settings › Privacy & Security › Screen Recording, then quit and reopen Ardia."),
+                    .child(crate::i18n::t("To share a window or your entire screen, turn on Ardia in System Settings › Privacy & Security › Screen Recording, then quit and reopen Ardia.")),
             )
             .child(
                 div()
@@ -598,9 +610,9 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                     .hover(|s| s.underline())
                     .on_click(move |_, _, _| {
                         ardia_telemetry::counts::count("share_picker_screen_recording_asked");
-                        host.request_screen_recording()
+                        host.screen_share_command(crate::host::ScreenShareCommand::RequestRecording)
                     })
-                    .child("Open System Settings"),
+                    .child(crate::i18n::t("Open System Settings")),
             )
             .into_any_element()
     } else if cards.is_empty() {
@@ -726,7 +738,13 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                     "Cancel",
                     p,
                     move |_, _, _| {
-                        cancel_host.answer_display_request(cancel_tab.clone(), None, false)
+                        cancel_host.screen_share_command(
+                            crate::host::ScreenShareCommand::AnswerRequest {
+                                tab: cancel_tab.clone(),
+                                source: None,
+                                audio: false,
+                            },
+                        )
                     },
                 )))
                 .child(
@@ -849,7 +867,9 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
         let tab = tab.clone();
         if is_shared {
             pill("share-stop", "Stop Sharing", p, move |_, _, _| {
-                host_ref.stop_sharing(capturer.clone())
+                host_ref.screen_share_command(crate::host::ScreenShareCommand::StopSharing(
+                    capturer.clone(),
+                ))
             })
         } else {
             pill_with(
@@ -857,7 +877,12 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                 "share-instead",
                 "Share This Tab Instead",
                 p,
-                move |_, _, _| host_ref.share_instead(capturer.clone(), tab.clone()),
+                move |_, _, _| {
+                    host_ref.screen_share_command(crate::host::ScreenShareCommand::ShareInstead {
+                        capturer: capturer.clone(),
+                        tab: tab.clone(),
+                    })
+                },
             )
         }
     };
@@ -904,7 +929,10 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
             )
             .child(action)
             .child(pill("share-dismiss", "Dismiss", p, move |_, _, _| {
-                dismiss_host.dismiss_share_bar(capturer.clone(), dismiss_tab.clone())
+                dismiss_host.screen_share_command(crate::host::ScreenShareCommand::DismissBar {
+                    capturer: capturer.clone(),
+                    tab: dismiss_tab.clone(),
+                })
             }))
             .into_any_element(),
     )

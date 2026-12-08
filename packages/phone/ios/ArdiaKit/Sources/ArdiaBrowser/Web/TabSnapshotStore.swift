@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -11,24 +12,52 @@ public final class TabSnapshotStore {
   public let directory: URL
   private let cache = NSCache<NSString, CGImage>()
   private var deletedTabIDs = Set<UUID>()
+  private var latestTickets: [UUID: Int] = [:]
+  private var nextTicketValue = 0
+  private let onAfterEncode: (@Sendable () async -> Void)?
 
-  public init(directory: URL = URL.cachesDirectory.appending(path: "TabSnapshots", directoryHint: .isDirectory)) {
+  public convenience init(directory: URL = URL.cachesDirectory.appending(path: "TabSnapshots", directoryHint: .isDirectory)) {
+    self.init(directory: directory, onAfterEncode: nil)
+  }
+
+  init(directory: URL, onAfterEncode: (@Sendable () async -> Void)? = nil) {
     self.directory = directory
+    self.onAfterEncode = onAfterEncode
     cache.countLimit = 40
   }
 
   public func fileName(for tabID: UUID) -> String { "\(tabID.uuidString).jpg" }
 
-  public func save(_ image: CGImage, scale: CGFloat, for tabID: UUID) async -> String? {
+  public func beginCapture(for tabID: UUID) -> Int {
+    nextTicketValue += 1
+    latestTickets[tabID] = nextTicketValue
+    return nextTicketValue
+  }
+
+  public func invalidateCapture(for tabID: UUID) {
+    nextTicketValue += 1
+    latestTickets[tabID] = nextTicketValue
+  }
+
+  public func isCurrentCapture(_ ticket: Int, for tabID: UUID) -> Bool {
+    !deletedTabIDs.contains(tabID) && latestTickets[tabID] == ticket
+  }
+
+  public func save(_ image: CGImage, scale: CGFloat, for tabID: UUID, ticket: Int? = nil) async -> String? {
     let name = fileName(for: tabID)
     let url = directory.appending(path: name)
     let directory = directory
-    guard let written = await Self.encode(image, to: url, in: directory) else { return nil }
-    guard !deletedTabIDs.contains(tabID) else {
-      try? FileManager.default.removeItem(at: url)
+    guard let staged = await Self.encodeTemporary(image, in: directory) else { return nil }
+    if let onAfterEncode { await onAfterEncode() }
+    guard !Task.isCancelled, !deletedTabIDs.contains(tabID), ticket == nil || latestTickets[tabID] == ticket else {
+      await Self.removeFile(staged.temporary)
       return nil
     }
-    cache.setObject(written, forKey: name as NSString)
+    guard Self.atomicRename(staged.temporary, to: url) else {
+      await Self.removeFile(staged.temporary)
+      return nil
+    }
+    cache.setObject(staged.image, forKey: name as NSString)
     return name
   }
 
@@ -48,6 +77,7 @@ public final class TabSnapshotStore {
 
   public func removeTabs(_ tabIDs: [UUID]) {
     deletedTabIDs.formUnion(tabIDs)
+    for tabID in tabIDs { latestTickets.removeValue(forKey: tabID) }
     remove(tabIDs.flatMap { [fileName(for: $0), "memory-\($0.uuidString)"] })
   }
 
@@ -58,8 +88,18 @@ public final class TabSnapshotStore {
     }
   }
 
+  private static func atomicRename(_ source: URL, to destination: URL) -> Bool {
+    source.withUnsafeFileSystemRepresentation { src in
+      guard let src else { return false }
+      return destination.withUnsafeFileSystemRepresentation { dst in
+        guard let dst else { return false }
+        return Darwin.rename(src, dst) == 0
+      }
+    }
+  }
+
   @concurrent
-  static func encode(_ image: CGImage, to url: URL, in directory: URL) async -> CGImage? {
+  static func encodeTemporary(_ image: CGImage, in directory: URL) async -> (image: CGImage, temporary: URL)? {
     let scaled = downscale(image, toWidth: pixelWidth) ?? image
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let temporary = directory.appending(path: ".\(UUID().uuidString).jpg")
@@ -69,17 +109,12 @@ public final class TabSnapshotStore {
       try? FileManager.default.removeItem(at: temporary)
       return nil
     }
-    do {
-      if FileManager.default.fileExists(atPath: url.path) {
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
-      } else {
-        try FileManager.default.moveItem(at: temporary, to: url)
-      }
-    } catch {
-      try? FileManager.default.removeItem(at: temporary)
-      return nil
-    }
-    return scaled
+    return (scaled, temporary)
+  }
+
+  @concurrent
+  static func removeFile(_ url: URL) async {
+    try? FileManager.default.removeItem(at: url)
   }
 
   @concurrent

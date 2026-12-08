@@ -150,6 +150,28 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         finish: impl FnOnce(EngineResult<Value>) -> EngineResult<R> + Send + 'static,
     ) -> Reply<R> {
         let prepared = self.on_owner().and_then(|_| self.require_ops()).and(target);
+        self.send_later(verb, prepared, finish)
+    }
+
+    fn later_on_any_engine<R: Send + 'static>(
+        &self,
+        verb: &str,
+        target: Target,
+        decode: impl FnOnce(Value) -> EngineResult<R> + Send + 'static,
+    ) -> Reply<R> {
+        let prepared = self
+            .on_owner()
+            .and_then(|_| self.require_host("run that engine operation"))
+            .and(target);
+        self.send_later(verb, prepared, |answer| answer.and_then(decode))
+    }
+
+    fn send_later<R: Send + 'static>(
+        &self,
+        verb: &str,
+        prepared: Target,
+        finish: impl FnOnce(EngineResult<Value>) -> EngineResult<R> + Send + 'static,
+    ) -> Reply<R> {
         let (payload, window) = match prepared {
             Ok(target) => target,
             Err(error) => return Reply::err(error),
@@ -318,14 +340,19 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         &self,
         profile: EngineProfileId,
         path: &str,
-    ) -> EngineResult<Option<String>> {
+    ) -> Reply<Option<String>> {
         let mut payload = op("loadComponentExtension");
         payload["path"] = json!(path);
-        let answer = self.now("profile.op", self.profile_target(profile, payload))?;
-        if answer.is_null() {
-            return Ok(None);
-        }
-        field("loadComponentExtension", &answer, "id")
+        self.later_on_any_engine(
+            "profile.op",
+            self.profile_target(profile, payload),
+            |answer| {
+                if answer.is_null() {
+                    return Ok(None);
+                }
+                field("loadComponentExtension", &answer, "id")
+            },
+        )
     }
 
     pub(super) fn sleep_idle_profile_op(
@@ -565,6 +592,21 @@ impl<T: DesktopTransport> DesktopEngine<T> {
     ) -> EngineResult<R> {
         let name = payload["op"].as_str().unwrap_or("tab.op").to_owned();
         typed(&name, self.now("tab.op", self.tab_target(tab, payload))?)
+    }
+
+    pub(super) fn extension_tab_query<R: DeserializeOwned>(
+        &self,
+        tab: EngineTabId,
+        method: &str,
+        mut args: Value,
+    ) -> EngineResult<R> {
+        if self.transport.speaks_v2() {
+            args["op"] = json!(method);
+            return self.tab_query(tab, args);
+        }
+        self.require_host("run an extension's toolbar action")?;
+        let (args, native) = self.tab_call(tab, method, args)?;
+        field(method, &self.sync("tab.call", args, native)?, "result")
     }
 
     pub(super) fn prompt_op<R: DeserializeOwned>(
@@ -847,6 +889,17 @@ mod tests {
         sink: Mutex<Option<Sink>>,
         close_also: Mutex<Option<String>>,
         stopped: std::sync::atomic::AtomicBool,
+        answers_later: Mutex<Vec<String>>,
+        held: Mutex<Vec<(Done, Value)>>,
+    }
+
+    impl Host {
+        fn answer_held(&self) {
+            let held = std::mem::take(&mut *self.held.lock());
+            for (done, answer) in held {
+                done(Ok(answer));
+            }
+        }
     }
 
     struct Fake(Arc<Host>);
@@ -892,6 +945,15 @@ mod tests {
                     "tab.create" => json!({ "tab": 7 }),
                     _ => json!({ "ok": true }),
                 });
+            if self
+                .0
+                .answers_later
+                .lock()
+                .contains(&format!("{verb} {op}"))
+            {
+                self.0.held.lock().push((done, answer));
+                return;
+            }
             match answer.get("error").and_then(Value::as_str) {
                 Some(message) => done(Err(host_reply_error(EngineError::Service {
                     service: verb.into(),
@@ -1033,6 +1095,105 @@ mod tests {
         assert!(s.engine.ask_before_leaving(s.tab).block().unwrap());
         assert_eq!(s.engine.profile_info(s.profile).unwrap().name, "Work");
         assert!(s.host.calls.lock().is_empty(), "nothing went to the host");
+    }
+
+    #[test]
+    fn a_v1_engine_is_asked_to_load_the_bundled_content_blocker() {
+        let s = setup(false);
+        answer(
+            &s.host,
+            "profile.op loadComponentExtension",
+            json!({ "id": "fajbdaomknpkicfjcpipdmcpoamdmilh" }),
+        );
+        let path = r"C:\Program Files\Ardia\Resources\Extensions\ublock";
+        assert_eq!(
+            s.engine
+                .load_component_extension(s.profile, path)
+                .block()
+                .unwrap()
+                .as_deref(),
+            Some("fajbdaomknpkicfjcpipdmcpoamdmilh")
+        );
+        assert_eq!(
+            last(&s.host),
+            (
+                "profile.op".into(),
+                json!({ "op": "loadComponentExtension", "path": path, "profile": "Work" }),
+                0
+            )
+        );
+        answer(
+            &s.host,
+            "profile.op loadComponentExtension",
+            json!({ "error": "unknown verb" }),
+        );
+        assert!(
+            s.engine
+                .load_component_extension(s.profile, path)
+                .block()
+                .is_err(),
+            "an engine that predates the op says so instead of loading nothing quietly"
+        );
+    }
+
+    #[test]
+    fn a_windows_engine_older_than_the_extension_tab_calls_answers_unsupported() {
+        let s = setup(false);
+        answer(&s.host, "tab.call ", json!({ "error": "unknown method" }));
+        let id = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
+        assert!(matches!(
+            s.engine.execute_extension_action(s.tab, id),
+            Err(EngineError::Unsupported(_))
+        ));
+        assert!(matches!(
+            s.engine.extension_action_states(s.tab, &[id.to_owned()]),
+            Err(EngineError::Unsupported(_))
+        ));
+        assert!(matches!(
+            s.engine.side_panel_url(s.tab, id),
+            Err(EngineError::Unsupported(_))
+        ));
+        let methods: Vec<_> = s
+            .host
+            .calls
+            .lock()
+            .iter()
+            .map(|(verb, args, _)| (verb.clone(), args["method"].clone()))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                ("tab.call".to_owned(), json!("executeExtensionAction")),
+                ("tab.call".to_owned(), json!("actionStates")),
+                ("tab.call".to_owned(), json!("sidePanelUrl")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cold_profile_answers_the_component_load_once_it_has_loaded() {
+        let s = setup(false);
+        answer(
+            &s.host,
+            "profile.op loadComponentExtension",
+            json!({ "id": "fajbdaomknpkicfjcpipdmcpoamdmilh" }),
+        );
+        s.host
+            .answers_later
+            .lock()
+            .push("profile.op loadComponentExtension".into());
+        let path = r"C:\Ardia\Resources\Extensions\ublock";
+        let mut reply = s.engine.load_component_extension(s.profile, path);
+        assert!(
+            reply.try_take().is_none(),
+            "the profile is still loading, so there is no answer yet"
+        );
+        s.host.answer_held();
+        assert_eq!(
+            reply.block().unwrap().as_deref(),
+            Some("fajbdaomknpkicfjcpipdmcpoamdmilh"),
+            "the answer that comes after the call returned still reaches the app"
+        );
     }
 
     #[test]

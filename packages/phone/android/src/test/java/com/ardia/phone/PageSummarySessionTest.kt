@@ -5,6 +5,7 @@ import android.os.Looper
 import com.ardia.browser.ReadableContent
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -19,16 +20,24 @@ import org.robolectric.annotation.Config
 class PageSummarySessionTest {
     private val context: Context = RuntimeEnvironment.getApplication()
 
-    private class Cloud(override val isConnected: Boolean) : PageSummaryCloud {
+    private class Cloud(override val isConnected: Boolean, val reply: String? = null) : PageSummaryCloud {
         var asked = 0
 
         override suspend fun stream(instructions: String, prompt: String, onText: (String) -> Unit): String {
             asked++
+            if (reply != null) {
+                onText(reply)
+                return "GPT-5"
+            }
             throw IllegalStateException("offline")
         }
     }
 
-    private class Local(val availability: OnDeviceWriter.Availability, val gate: CompletableDeferred<Unit>? = null) : PageSummaryLocal {
+    private class Local(
+        val availability: OnDeviceWriter.Availability,
+        val gate: CompletableDeferred<Unit>? = null,
+        val reply: String = "- Half a summary, then all of it",
+    ) : PageSummaryLocal {
         var asked = 0
 
         override suspend fun availability(): OnDeviceWriter.Availability = availability
@@ -39,7 +48,7 @@ class PageSummarySessionTest {
             asked++
             onText("- Half")
             gate?.await()
-            onText("- Half a summary, then all of it")
+            onText(reply)
         }
     }
 
@@ -59,17 +68,24 @@ class PageSummarySessionTest {
         PageSummaryChoice.enable(context, true)
     }
 
-    private fun session(provider: PageSummaryProvider, cloud: PageSummaryCloud, local: PageSummaryLocal): PageSummarySession {
+    private fun session(
+        provider: PageSummaryProvider,
+        cloud: PageSummaryCloud,
+        local: PageSummaryLocal,
+        isPrivate: Boolean = false,
+        read: suspend () -> ReadableContent = { extracted },
+    ): PageSummarySession {
         val revision = PageSummaryChoice.revision
         return PageSummarySession(
             trigger = PageSummarySession.Trigger.Pinch,
             pageId = "p1",
             document = 1L,
-            isPrivate = false,
+            isPrivate = isPrivate,
             title = "Story",
+            url = "https://example.com/story",
             provider = provider,
             writing = PageSummaryWriting(cloud, local),
-            read = { extracted },
+            read = read,
             isCurrent = { PageSummaryChoice.revision == revision },
         ).also { it.onSettled = { done -> settled += done } }
     }
@@ -115,5 +131,114 @@ class PageSummarySessionTest {
         assertEquals("- Half", made.text)
         assertTrue(made.phase is PageSummarySession.Phase.Writing)
         assertTrue(settled.isEmpty())
+    }
+
+    @Test
+    fun privateTabStaysOnDeviceUntilExplicitChatGPTOptInAndHidesButtonWhenUnreadableOrDisconnected() {
+        val cloud = Cloud(isConnected = true, reply = "- Cloud summary")
+        val local = Local(OnDeviceWriter.Availability.Available)
+        val made = session(PageSummaryProvider.ChatGPT, cloud, local, isPrivate = true)
+        made.start()
+        idle()
+        assertEquals(0, cloud.asked)
+        assertEquals(1, local.asked)
+        assertEquals(PageSummarySession.Phase.Done, made.phase)
+        assertTrue(made.canUseChatGPTOnPrivate)
+        assertEquals("This summary was written on your phone by Gemini Nano.", made.note)
+
+        made.useChatGPTOnPrivate()
+        idle()
+        assertEquals(1, cloud.asked)
+        assertEquals("- Cloud summary", made.text)
+        assertFalse(made.canUseChatGPTOnPrivate)
+
+        val disconnected = session(PageSummaryProvider.ChatGPT, Cloud(isConnected = false), Local(OnDeviceWriter.Availability.Available), isPrivate = true)
+        disconnected.start()
+        idle()
+        assertFalse(disconnected.canUseChatGPTOnPrivate)
+
+        val unreadable = session(PageSummaryProvider.ChatGPT, Cloud(isConnected = true), Local(OnDeviceWriter.Availability.Available), isPrivate = true, read = { throw IllegalStateException("blocked") })
+        unreadable.start()
+        idle()
+        assertFalse(unreadable.canUseChatGPTOnPrivate)
+    }
+
+    @Test
+    fun interruptedSummaryPreservesPartialTextAndRetriesCleanly() {
+        var shouldFail = true
+        val local = object : PageSummaryLocal {
+            override suspend fun availability(): OnDeviceWriter.Availability = OnDeviceWriter.Availability.Available
+            override suspend fun characterBudget(): Int = 4_000
+            override suspend fun stream(instructions: String, prompt: String, onText: (String) -> Unit) {
+                onText("- Partial summary")
+                if (shouldFail) throw IllegalStateException("drop")
+                onText("- Complete summary")
+            }
+        }
+        val made = session(PageSummaryProvider.OnDevice, Cloud(isConnected = false), local)
+        made.start()
+        idle()
+        assertTrue(made.phase is PageSummarySession.Phase.Interrupted)
+        assertEquals("- Partial summary", made.text)
+
+        shouldFail = false
+        made.retry()
+        idle()
+        assertEquals(PageSummarySession.Phase.Done, made.phase)
+        assertEquals("- Complete summary", made.text)
+    }
+
+    @Test
+    fun privateTabRetryingLocallyAfterACloudAttemptDoesNotClaimItStayedOnThisPhone() {
+        val cloud = Cloud(isConnected = true)
+        val local = Local(OnDeviceWriter.Availability.Available)
+        val made = session(PageSummaryProvider.ChatGPT, cloud, local, isPrivate = true)
+        made.start()
+        idle()
+        assertTrue(made.canUseChatGPTOnPrivate)
+        assertEquals("This summary was written on your phone by Gemini Nano.", made.note)
+
+        made.useChatGPTOnPrivate()
+        idle()
+        made.retry()
+        idle()
+        assertEquals(PageSummarySession.Phase.Done, made.phase)
+        assertFalse(made.note?.contains("stayed on this phone") == true)
+        assertFalse(made.note?.contains("didn’t leave the phone") == true)
+
+        made.cloudConnectivityChanged(false)
+        assertFalse(made.canUseChatGPTOnPrivate)
+        made.retry()
+        idle()
+        assertEquals(PageSummarySession.Phase.Done, made.phase)
+        assertFalse(made.note?.contains("didn’t leave the phone") == true)
+    }
+
+    @Test
+    fun privateTabOffersOneTapChatGPTOptInEvenWhenDefaultProviderIsOnDevice() {
+        val cloud = Cloud(isConnected = true, reply = "- Cloud summary")
+        val local = Local(OnDeviceWriter.Availability.Available)
+        val made = session(PageSummaryProvider.OnDevice, cloud, local, isPrivate = true)
+        made.start()
+        idle()
+        assertEquals(PageSummarySession.Phase.Done, made.phase)
+        assertEquals(0, cloud.asked)
+        assertTrue(made.canUseChatGPTOnPrivate)
+
+        made.useChatGPTOnPrivate()
+        idle()
+        assertEquals(1, cloud.asked)
+        assertEquals("- Cloud summary", made.text)
+        assertFalse(made.canUseChatGPTOnPrivate)
+    }
+
+    @Test
+    fun shareTextIncludesTitleCleanedSummaryAndSourceUrl() {
+        val local = Local(OnDeviceWriter.Availability.Available, reply = "- Point one [1]\n- Point two")
+        val made = session(PageSummaryProvider.OnDevice, Cloud(isConnected = false), local)
+        made.start()
+        idle()
+        assertEquals(PageSummarySession.Phase.Done, made.phase)
+        assertEquals("The quiet harbour\n\n• Point one\n• Point two\n\nhttps://example.com/story", made.shareText())
     }
 }

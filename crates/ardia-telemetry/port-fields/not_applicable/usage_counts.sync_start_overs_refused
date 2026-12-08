@@ -1,1 +1,0 @@
-The old app saved a start-over separately (syncFiles.ts); GPUI writes the reset as an entry inside the same journal commit (sync_engine commits.rs), so there is no separate save to refuse.

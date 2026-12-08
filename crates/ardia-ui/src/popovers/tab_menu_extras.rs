@@ -3,12 +3,9 @@ use ardia_state::settings::{Settings, SettingsPatch};
 use ardia_state::tabs::Tab;
 use ardia_state::{Action, BrowserState};
 use gpui::{Hsla, Rgba};
-use serde_json::{Map, Value};
 
 use crate::live::{CalendarCommand, CalendarView, DismissedNow, SystemCalendar, now_badge_event};
 use crate::msg::Msg;
-use crate::plugins::model::PluginMenuEntry;
-use crate::plugins::when::{WhenContext, when_holds};
 use crate::popovers::context_menu::{MenuEntry, MenuItem};
 use crate::settings::automations::calendar::ALERT_LEADS;
 use crate::settings::rows::Pane;
@@ -22,7 +19,6 @@ pub struct TabExtras {
     pub pip_open: bool,
     pub page_unread: bool,
     pub calendar: Vec<MenuEntry>,
-    pub plugins: Vec<MenuEntry>,
 }
 
 pub fn pip_entries(tab: &Tab, open: bool) -> Vec<MenuEntry> {
@@ -278,100 +274,4 @@ pub fn calendar_entries(
     };
     out.push(calendar_menu(settings, calendar));
     out
-}
-
-pub fn when_context(state: &BrowserState, window: &str, tab: &Tab, active: bool) -> WhenContext {
-    let scheme = ardia_state::omnibox::url::scheme_of(&tab.url)
-        .map(|s| s.trim_end_matches(':').to_ascii_lowercase())
-        .unwrap_or_default();
-    WhenContext {
-        url_host: site_host(&tab.url),
-        url_scheme: scheme,
-        is_pinned: tab.pin.is_some(),
-        is_in_group: state.group_of(tab.id.as_str()).is_some(),
-        is_split: state.split_of(tab.id.as_str()).is_some(),
-        is_active: active,
-        tab_count: state.view_tabs(window, None).len(),
-    }
-}
-
-pub fn plugin_entries(
-    slot: &str,
-    entries: &[PluginMenuEntry],
-    when: &WhenContext,
-    data: &Map<String, Value>,
-) -> Vec<MenuEntry> {
-    let mut out = Vec::new();
-    let mut plugins: Vec<&str> = Vec::new();
-    for entry in entries {
-        if !plugins.contains(&entry.plugin.as_str()) {
-            plugins.push(&entry.plugin);
-        }
-    }
-    for plugin in plugins {
-        let mine: Vec<&PluginMenuEntry> = entries.iter().filter(|e| e.plugin == plugin).collect();
-        let items: Vec<MenuEntry> = mine
-            .iter()
-            .filter(|e| {
-                when_holds(e.when.as_deref(), when) && when_holds(e.command_when.as_deref(), when)
-            })
-            .map(|e| {
-                let mut item = MenuItem::new(
-                    format!("plugin-menu:{slot}/{}/{}", e.plugin, e.command),
-                    e.title.clone(),
-                )
-                .msg(Msg::PluginMenu {
-                    plugin: e.plugin.clone(),
-                    command: e.command.clone(),
-                    context: menu_context(slot, data),
-                });
-                if let Some(icon) = e.icon.as_deref().filter(|i| !i.is_empty()) {
-                    item.symbol = Some(icon.to_owned().into());
-                }
-                item.entry()
-            })
-            .collect();
-        if items.len() > PLUGIN_SUBMENU_AFTER {
-            let first = mine[0];
-            let mut sub = MenuEntry::submenu(
-                format!("plugin-menu:{slot}/{plugin}"),
-                first.plugin_title.clone(),
-                None,
-                items,
-            );
-            if let MenuEntry::Submenu(s) = &mut sub {
-                s.symbol = Some(
-                    first
-                        .plugin_icon
-                        .clone()
-                        .filter(|i| !i.is_empty())
-                        .unwrap_or_else(|| "puzzlepiece".to_owned())
-                        .into(),
-                );
-            }
-            out.push(sub);
-        } else {
-            out.extend(items);
-        }
-    }
-    out
-}
-
-fn menu_context(slot: &str, data: &Map<String, Value>) -> Map<String, Value> {
-    let mut context = Map::new();
-    context.insert("from".into(), Value::String("menu".into()));
-    context.insert("slot".into(), Value::String(slot.to_owned()));
-    for (key, value) in data {
-        context.insert(key.clone(), value.clone());
-    }
-    context
-}
-
-pub fn tab_context_data(window: &str, tab: &Tab) -> Map<String, Value> {
-    let mut data = Map::new();
-    data.insert("url".into(), Value::String(tab.url.clone()));
-    data.insert("title".into(), Value::String(tab.display_title()));
-    data.insert("tabId".into(), Value::String(tab.id.to_string()));
-    data.insert("windowId".into(), Value::String(window.to_owned()));
-    data
 }

@@ -1,10 +1,12 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+mod freeze;
 mod hist;
 mod names;
 mod record;
 pub mod report;
 mod runloop;
+mod sampler;
 pub mod strict;
 pub mod trace;
 
@@ -15,6 +17,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
+pub use freeze::{
+    Frame, Image, MAX_FRAMES, RAW_FIELDS as FREEZE_RAW_FIELDS, Stack, set_app_active,
+};
 pub use hist::{BUCKETS, Histogram, Snapshot, bucket_of, bucket_range};
 pub use names::{FrameMetric, FrameSlot, InputKind, Span, field_name};
 pub use record::{
@@ -126,6 +131,7 @@ pub fn start(mode: Mode, data_dir: Option<&Path>) -> bool {
         log::info!(target: "ardia::strict", "strict mode on: main-thread blocking, frames over {} ms and allocation-heavy frames are logged (ARDIA_STRICT=0 silences)", strict::FRAME_LIMIT_US / 1_000);
     }
     let watching = runloop::install();
+    let sampling = watching && sampler::start();
     let _ = report_wake();
     let spawned = std::thread::Builder::new()
         .name("ardia-profile".into())
@@ -134,9 +140,10 @@ pub fn start(mode: Mode, data_dir: Option<&Path>) -> bool {
         log::warn!("profiling can't report: {problem}");
     }
     log::info!(
-        "profiling {} (main-thread stalls {}{})",
+        "profiling {} (main-thread stalls {}{}{})",
         mode.name(),
         if watching { "watched" } else { "not watched" },
+        if sampling { ", freezes sampled" } else { "" },
         crate::trace_path()
             .map(|p| format!(", trace at {}", p.display()))
             .unwrap_or_default()
@@ -288,145 +295,36 @@ fn send_telemetry(telemetry: &mut report::Telemetry, now: Instant, interval: Dur
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use FrameMetric as FM;
+    use FrameSlot as FS;
+    use InputKind as IK;
+    use Span as S;
+    use serde_json::json;
     use std::sync::Mutex;
 
     pub(crate) static GLOBALS: Mutex<()> = Mutex::new(());
 
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
-        GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+    fn setup() -> std::sync::MutexGuard<'static, ()> {
+        let guard = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        record::reset_for_tests();
+        guard
     }
 
-    #[test]
-    fn a_window_kind_reads_its_frame_counts_and_a_slide_takes_their_difference() {
-        let _lock = lock();
-        record::reset_for_tests();
-        let before = frame_counts(FrameSlot::Main);
-        record::SLOTS[FrameSlot::Main as usize]
-            .frames
-            .fetch_add(24, std::sync::atomic::Ordering::Relaxed);
-        record::SLOTS[FrameSlot::Main as usize]
-            .late
-            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
-        record::SLOTS[FrameSlot::Main as usize]
-            .dropped
-            .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
-        let slide = frame_counts(FrameSlot::Main).since(before);
-        assert_eq!((slide.frames, slide.late, slide.dropped), (24, 2, 3));
-        assert_eq!(
-            before.since(frame_counts(FrameSlot::Main)),
-            FrameCounts::default()
-        );
-        record::reset_for_tests();
-    }
-
-    #[test]
-    fn each_window_reads_only_the_frames_it_drew() {
-        let _lock = lock();
-        record::reset_for_tests();
-        let sliding = 9_001;
-        let other = 9_002;
-        let before = window_frame_counts(sliding);
-        let mut sliding_frames = WindowFrames::new(FrameSlot::Main, sliding);
-        let mut other_frames = WindowFrames::new(FrameSlot::Main, other);
-        let start = Instant::now();
-        for index in 0..5 {
-            let at = start + Duration::from_millis(17 * index);
-            sliding_frames.presented(&drawn(at, [1, 1, 1], 1));
-        }
-        for index in 0..7 {
-            let at = start + Duration::from_millis(17 * index);
-            other_frames.presented(&drawn(at, [1, 1, 1], 1));
-        }
-        assert_eq!(window_frame_counts(sliding).since(before).frames, 5);
-        assert_eq!(window_frame_counts(other).frames, 7);
-        assert_eq!(window_frame_counts(9_003), FrameCounts::default());
-        record::reset_for_tests();
-    }
-
-    #[test]
-    fn a_slide_reports_its_windows_frames_unless_the_window_was_displaced_meanwhile() {
-        let _lock = lock();
-        record::reset_for_tests();
-        let window = 9_100;
-        let start = Instant::now();
-        let mut frames = WindowFrames::new(FrameSlot::Main, window);
-        frames.presented(&drawn(start, [1, 1, 1], 1));
-        let kept = window_frame_mark(window);
-        for index in 1..4 {
-            frames.presented(&drawn(
-                start + Duration::from_millis(17 * index),
-                [1, 1, 1],
-                1,
-            ));
-        }
-        assert_eq!(window_frames_since(kept).map(|c| c.frames), Some(3));
-        let displaced = window_frame_mark(window);
-        for other in 0..32 {
-            WindowFrames::new(FrameSlot::Main, 9_200 + other).presented(&drawn(
-                start + Duration::from_millis(80),
-                [1, 1, 1],
-                1,
-            ));
-        }
-        frames.presented(&drawn(start + Duration::from_millis(100), [1, 1, 1], 1));
-        assert_eq!(window_frames_since(displaced), None);
-        assert_eq!(window_frames_since(window_frame_mark(9_999)), None);
-        record::reset_for_tests();
-    }
-
-    #[test]
-    fn a_frame_drawn_before_the_period_began_is_not_counted_for_its_window() {
-        let _lock = lock();
-        record::reset_for_tests();
-        let window = 9_004;
-        let mut frames = WindowFrames::new(FrameSlot::Main, window);
-        let drawn_before = Instant::now();
-        record::period_began_at(now_ns() + 1);
-        frames.presented(&drawn(drawn_before, [1, 1, 1], 1));
-        assert_eq!(window_frame_counts(window).frames, 0);
-        frames.presented(&drawn(
-            Instant::now() + Duration::from_millis(5),
-            [1, 1, 1],
-            1,
-        ));
-        assert_eq!(window_frame_counts(window).frames, 1);
-        record::reset_for_tests();
-    }
-
-    #[test]
-    fn modes_come_from_the_environment() {
-        assert_eq!(Mode::from_env(None), Mode::On);
-        assert_eq!(Mode::from_env(Some("0")), Mode::On);
-        assert_eq!(Mode::from_env(Some("1")), Mode::Summary);
-        assert_eq!(Mode::from_env(Some("trace")), Mode::Trace);
-    }
-
-    #[test]
-    fn spans_land_in_their_histogram_and_track_the_current_span() {
-        let _guard = lock();
+    fn reset_main() {
         record::reset_for_tests();
         mark_main_thread();
-        {
-            let _outer = span(Span::OmniboxQuery);
-            assert_eq!(current_span(), Some(Span::OmniboxQuery));
-            {
-                let _inner = span(Span::FaviconDecode);
-                assert_eq!(current_span(), Some(Span::FaviconDecode));
-            }
-            assert_eq!(current_span(), Some(Span::OmniboxQuery));
-        }
-        assert_eq!(current_span(), None);
-        record(Span::EngineReply, Duration::from_millis(3));
-        let totals = report::totals();
-        assert_eq!(totals.spans[Span::OmniboxQuery as usize].count, 1);
-        assert_eq!(totals.spans[Span::FaviconDecode as usize].count, 1);
-        let reply = totals.spans[Span::EngineReply as usize];
-        assert_eq!(reply.count, 1);
-        assert_eq!(reply.max_us, 3_000);
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn us(n: u64) -> Duration {
+        Duration::from_micros(n)
     }
 
     pub(crate) fn drawn(start: Instant, phases_ms: [u64; 3], handoff_ms: u64) -> PresentedFrame {
-        let [layout, prepaint, paint] = phases_ms.map(Duration::from_millis);
+        let [layout, prepaint, paint] = phases_ms.map(ms);
         let draw_end = start + layout + prepaint + paint;
         PresentedFrame {
             draw_start: start,
@@ -435,993 +333,784 @@ pub(crate) mod tests {
             prepaint,
             paint,
             draw_end,
-            submitted_at: draw_end + Duration::from_millis(handoff_ms),
+            submitted_at: draw_end + ms(handoff_ms),
             target_presented_at: None,
         }
     }
 
-    fn frame(slot: FrameSlot, window: u64, start: Instant, phases_ms: [u64; 3]) -> Instant {
-        let drawn = drawn(start, phases_ms, 0);
-        record::record_frame(slot, window, &drawn, 0);
-        drawn.submitted_at
+    fn unit(start: Instant) -> PresentedFrame {
+        drawn(start, [1, 1, 1], 1)
     }
 
-    #[test]
-    fn frames_split_into_phases_and_count_late_and_dropped_frames() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let mut window = WindowFrames::new(FrameSlot::Settings, 9);
-        let mut at = Instant::now();
-        for _ in 0..5 {
-            window.presented(&drawn(at, [2, 1, 1], 1));
-            at += Duration::from_micros(FRAME_BUDGET_US);
-        }
-        at += Duration::from_micros(FRAME_BUDGET_US);
-        window.presented(&drawn(at, [20, 1, 1], 1));
-        let totals = report::totals();
-        let index = FrameSlot::Settings as usize;
-        assert_eq!(totals.frame_counts[index], [6, 1, 2]);
-        let layout = totals.frames[index][FrameMetric::Layout as usize];
-        assert_eq!(layout.count, 6);
-        assert_eq!(layout.max_us, 20_000);
-        let metric = |metric: FrameMetric| totals.frames[index][metric as usize];
-        assert_eq!(metric(FrameMetric::Draw).max_us, 22_000);
-        assert_eq!(metric(FrameMetric::Handoff).max_us, 1_000);
-        assert_eq!(metric(FrameMetric::Frame).max_us, 23_000);
-        assert_eq!(totals.frame_counts[FrameSlot::Main as usize], [0, 0, 0]);
+    fn frame(slot: FS, window: u64, start: Instant, phases_ms: [u64; 3]) -> Instant {
+        let f = drawn(start, phases_ms, 0);
+        record::record_frame(slot, window, &f, 0);
+        f.submitted_at
     }
 
-    #[test]
-    fn a_frame_with_a_target_is_late_only_when_handed_off_after_it() {
-        let start = Instant::now();
-        let mut early = drawn(start, [10, 5, 5], 2);
-        early.target_presented_at = Some(start + Duration::from_millis(25));
-        assert!(!early.late(), "22 ms of work still made a 25 ms target");
-        let mut missed = drawn(start, [1, 1, 1], 1);
-        missed.target_presented_at = Some(start + Duration::from_millis(2));
-        assert!(missed.late(), "4 ms of work missed a 2 ms target");
-        assert!(
-            drawn(start, [10, 5, 1], 1).late(),
-            "no target: the 16.7 ms budget"
-        );
-        assert!(!drawn(start, [10, 4, 1], 1).late());
-    }
-
-    #[test]
-    fn the_phases_run_back_to_back_from_the_layout_start() {
-        let start = Instant::now();
-        let mut frame = drawn(start, [3, 4, 5], 2);
-        frame.draw_start = start - Duration::from_millis(1);
-        assert_eq!(frame.prepaint_start(), start + Duration::from_millis(3));
-        assert_eq!(frame.paint_start(), start + Duration::from_millis(7));
-        assert_eq!(frame.draw(), Duration::from_millis(13));
-        assert_eq!(frame.handoff(), Duration::from_millis(2));
-        assert_eq!(frame.total(), Duration::from_millis(15));
-    }
-
-    fn targeted(target: Instant) -> PresentedFrame {
-        let mut frame = drawn(target - Duration::from_millis(6), [1, 1, 1], 0);
-        frame.target_presented_at = Some(target);
-        frame
-    }
-
-    #[test]
-    fn dropped_frames_are_counted_against_the_display_refresh_the_targets_show() {
-        let refresh = Duration::from_micros(8_333);
-        let mut pacer = FramePacer::default();
-        let mut target = Instant::now() + Duration::from_secs(1);
-        let mut dropped = 0;
-        for _ in 0..6 {
-            dropped += pacer.dropped(&targeted(target));
-            target += refresh;
-        }
-        assert_eq!(dropped, 0);
-        assert_eq!(pacer.refresh_us(), Some(8_333));
-        target += refresh * 2;
-        assert_eq!(
-            pacer.dropped(&targeted(target)),
-            2,
-            "three refreshes since the last target at 120 Hz is two missed"
-        );
-        target += Duration::from_millis(400);
-        assert_eq!(
-            pacer.dropped(&targeted(target)),
-            0,
-            "an idle gap isn't a drop"
-        );
-        let mut slow = FramePacer::default();
-        let mut target = Instant::now() + Duration::from_secs(1);
-        for _ in 0..12 {
-            assert_eq!(
-                slow.dropped(&targeted(target)),
-                0,
-                "a steady 60 Hz display drops nothing"
-            );
-            target += Duration::from_micros(16_667);
-        }
-    }
-
-    #[test]
-    fn input_latency_lands_per_window_and_kind_with_bands_and_late_counts() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let event_time = Instant::now();
-        let sample = |kind, ms, late| InputLatency {
+    fn input_at(kind: IK, event_time: Instant, dur_ms: u64, late: Option<bool>) -> InputLatency {
+        InputLatency {
             kind,
             event_time,
-            presented_time: event_time + Duration::from_millis(ms),
+            presented_time: event_time + ms(dur_ms),
             late,
-        };
-        let window = WindowFrames::new(FrameSlot::Main, 4);
-        window.input_latency(&sample(InputKind::Scroll, 12, Some(false)));
-        window.input_latency(&sample(InputKind::Scroll, 40, Some(true)));
-        window.input_latency(&sample(InputKind::Momentum, 20, None));
-        record_input_latency(
-            FrameSlot::Little,
-            &sample(InputKind::Magnify, 150, Some(true)),
+        }
+    }
+
+    fn sc(span: S) -> u64 {
+        report::totals().spans[span as usize].count
+    }
+
+    fn input_to_frame(slot: FS) -> u64 {
+        report::totals().frames[slot as usize][FM::InputToFrame as usize].count
+    }
+
+    fn busy(dur_ms: u64, body: impl FnOnce()) {
+        let start = now_ns();
+        record::main_busy_began(start);
+        body();
+        record::main_busy_ended(start + dur_ms * 1_000_000);
+    }
+
+    fn tick_empty(t: &mut report::Telemetry, epoch: Option<&str>, at: Instant) {
+        assert!(t.tick(epoch, at, TELEMETRY_INTERVAL).is_empty());
+    }
+
+    fn assert_omnibox_stall() -> Hang {
+        mark_main_thread();
+        busy(450, || {
+            record(S::SessionSave, ms(30));
+            record(S::OmniboxQuery, ms(300));
+        });
+        let hangs = recent_hangs();
+        assert_eq!((hangs.len(), hangs[0].culprit), (1, "omnibox.query"));
+        hangs[0]
+    }
+
+    type Captured = Vec<(&'static str, Map<String, Value>, String)>;
+
+    fn capture_telemetry(epoch: Option<&'static str>) -> Arc<Mutex<Captured>> {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        set_telemetry(
+            Arc::new(move || epoch.map(str::to_owned)),
+            Arc::new(move |n, f, e| seen.lock().unwrap().push((n, f, e.to_owned()))),
         );
-        let totals = report::totals();
-        let scroll = &totals.inputs[FrameSlot::Main as usize][InputKind::Scroll as usize];
-        assert_eq!(scroll.latency.count, 2);
-        assert_eq!(scroll.latency.max_us, 40_000);
-        assert_eq!(scroll.late, 1);
-        assert_eq!(scroll.bands, [1, 0, 1, 0, 0]);
-        let momentum = &totals.inputs[FrameSlot::Main as usize][InputKind::Momentum as usize];
-        assert_eq!((momentum.latency.count, momentum.late), (1, 0));
-        assert_eq!(momentum.bands, [0, 1, 0, 0, 0]);
-        let magnify = &totals.inputs[FrameSlot::Little as usize][InputKind::Magnify as usize];
-        assert_eq!(magnify.bands, [0, 0, 0, 0, 1]);
-        assert_eq!(
-            totals.inputs[FrameSlot::Settings as usize][InputKind::Scroll as usize]
-                .latency
-                .count,
-            0
-        );
-        assert_eq!(latency_band(16_666), 0);
-        assert_eq!(latency_band(16_667), 1);
-        assert_eq!(latency_band(100_000), 4);
+        sent
+    }
+
+    fn check_fields(map: &Map<String, Value>, want: Value) {
+        for (k, v) in want.as_object().unwrap() {
+            assert_eq!(map.get(k), Some(v), "{k}");
+        }
+    }
+
+    fn with_frozen(f: impl FnOnce(record::FrozenClock)) {
+        record::reset_for_tests();
+        f(record::freeze_clock(1_000_000));
+    }
+
+    fn frozen_rotation<T>(
+        before_fn: impl FnOnce(Instant) -> T,
+        after_fn: impl FnOnce(T, Instant, Instant),
+    ) -> Map<String, Value> {
+        record::reset_for_tests();
+        let clock = record::freeze_clock(1_000_000);
+        let started = clock.now();
+        let mut t = report::Telemetry::new(started);
+        tick_empty(&mut t, Some("a"), started);
+        let state = before_fn(started);
+        let changed = started + TELEMETRY_INTERVAL;
+        tick_empty(&mut t, Some("b"), changed);
+        let after = clock.advance(ms(1));
+        record::period_began_at(record::ns_at(started) + 1);
+        after_fn(state, started, after);
+        t.tick(Some("b"), changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL)
+            .into_iter()
+            .find_map(|(n, m)| (n == "perf_gpui").then_some(m))
+            .expect("perf")
+    }
+
+    fn run_reporter_until(
+        started: Instant,
+        interval: Duration,
+        trigger: impl FnOnce(),
+        done: impl Fn() -> bool,
+    ) {
+        let handle = std::thread::spawn(move || run_report_loop(Mode::On, started, interval));
+        trigger();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !done() {
+            std::thread::sleep(ms(10));
+        }
+        STOPPING.store(true, Ordering::Release);
+        wake_reporter();
+        handle.join().expect("report loop exits");
+        reset_telemetry_for_tests();
     }
 
     #[test]
-    fn a_window_open_is_timed_to_its_first_frame() {
-        let _guard = lock();
+    fn window_frame_counts_slides_and_period_filtering() {
+        let _lock = setup();
+        let before = frame_counts(FS::Main);
+        let slot = &record::SLOTS[FS::Main as usize];
+        slot.frames.fetch_add(24, Ordering::Relaxed);
+        slot.late.fetch_add(2, Ordering::Relaxed);
+        slot.dropped.fetch_add(3, Ordering::Relaxed);
+        let slide = frame_counts(FS::Main).since(before);
+        assert_eq!((slide.frames, slide.late, slide.dropped), (24, 2, 3));
+        assert_eq!(before.since(frame_counts(FS::Main)), FrameCounts::default());
+
         record::reset_for_tests();
-        let opening = window_opening(FrameSlot::Settings);
-        std::thread::sleep(Duration::from_millis(5));
-        opening.opened(77);
-        frame(FrameSlot::Settings, 12, Instant::now(), [1, 1, 1]);
+        let start = Instant::now();
+        let before = window_frame_counts(9_001);
+        let present_n = |w: u64, range: std::ops::Range<u64>| {
+            let mut wf = WindowFrames::new(FS::Main, w);
+            for i in range {
+                wf.presented(&unit(start + ms(17 * i)));
+            }
+            wf
+        };
+        present_n(9_001, 0..5);
+        present_n(9_002, 0..7);
+        assert_eq!(window_frame_counts(9_001).since(before).frames, 5);
+        assert_eq!(window_frame_counts(9_002).frames, 7);
+        assert_eq!(window_frame_counts(9_003), FrameCounts::default());
+
+        record::reset_for_tests();
+        let mut frames = present_n(9_100, 0..1);
+        let kept = window_frame_mark(9_100);
+        for i in 1..4 {
+            frames.presented(&unit(start + ms(17 * i)));
+        }
+        assert_eq!(window_frames_since(kept).map(|c| c.frames), Some(3));
+        let displaced = window_frame_mark(9_100);
+        for w in 0..32 {
+            WindowFrames::new(FS::Main, 9_200 + w).presented(&unit(start + ms(80)));
+        }
+        frames.presented(&unit(start + ms(100)));
+        assert_eq!(window_frames_since(displaced), None);
+        assert_eq!(window_frames_since(window_frame_mark(9_999)), None);
+
+        record::reset_for_tests();
+        let mut frames = WindowFrames::new(FS::Main, 9_004);
+        let drawn_before = Instant::now();
+        record::period_began_at(now_ns() + 1);
+        frames.presented(&unit(drawn_before));
+        assert_eq!(window_frame_counts(9_004).frames, 0);
+        frames.presented(&unit(Instant::now() + ms(5)));
+        assert_eq!(window_frame_counts(9_004).frames, 1);
+    }
+
+    #[test]
+    fn modes_frame_phases_lateness_pacer_and_memory_budget() {
+        let modes = [
+            (None, Mode::On),
+            (Some("0"), Mode::On),
+            (Some("1"), Mode::Summary),
+            (Some("trace"), Mode::Trace),
+        ];
+        for (raw, want) in modes {
+            assert_eq!(Mode::from_env(raw), want);
+        }
+
+        let start = Instant::now();
+        let late_cases = [
+            ([10, 5, 5], 2, Some(25), false),
+            ([1, 1, 1], 1, Some(2), true),
+            ([10, 5, 1], 1, None, true),
+            ([10, 4, 1], 1, None, false),
+        ];
+        for (phases, handoff, target_ms, want_late) in late_cases {
+            let mut f = drawn(start, phases, handoff);
+            f.target_presented_at = target_ms.map(|t| start + ms(t));
+            assert_eq!(f.late(), want_late);
+        }
+
+        let mut f = drawn(start, [3, 4, 5], 2);
+        f.draw_start = start - ms(1);
         assert_eq!(
-            report::totals().spans[Span::FirstFrameSettings as usize].count,
-            0,
-            "another window's frame doesn't end the wait"
+            (f.prepaint_start(), f.paint_start()),
+            (start + ms(3), start + ms(7))
         );
-        frame(FrameSlot::Settings, 77, Instant::now(), [1, 1, 1]);
-        frame(FrameSlot::Settings, 77, Instant::now(), [1, 1, 1]);
+        assert_eq!((f.draw(), f.handoff(), f.total()), (ms(13), ms(2), ms(15)));
+
+        let targeted = |target: Instant| {
+            let mut f = drawn(target - ms(6), [1, 1, 1], 0);
+            f.target_presented_at = Some(target);
+            f
+        };
+        let (refresh, mut pacer, mut target) = (
+            us(8_333),
+            FramePacer::default(),
+            Instant::now() + Duration::from_secs(1),
+        );
+        for _ in 0..6 {
+            assert_eq!(pacer.dropped(&targeted(target)), 0);
+            target += refresh;
+        }
+        assert_eq!(pacer.refresh_us(), Some(8_333));
+        target += refresh * 2;
+        assert_eq!(pacer.dropped(&targeted(target)), 2);
+        target += ms(400);
+        assert_eq!(pacer.dropped(&targeted(target)), 0);
+
+        let (mut slow, mut target) = (
+            FramePacer::default(),
+            Instant::now() + Duration::from_secs(1),
+        );
+        for _ in 0..12 {
+            assert_eq!(slow.dropped(&targeted(target)), 0);
+            target += us(16_667);
+        }
+
+        assert!(static_bytes() < 64 * 1024, "{}", static_bytes());
+        assert!(trace::CAPACITY * std::mem::size_of::<trace::Event>() < 1024 * 1024);
+    }
+
+    #[test]
+    fn spans_frames_window_open_and_input_latency_recording() {
+        let _guard = setup();
+        mark_main_thread();
+        {
+            let _outer = span(S::OmniboxQuery);
+            assert_eq!(current_span(), Some(S::OmniboxQuery));
+            {
+                let _inner = span(S::FaviconDecode);
+                assert_eq!(current_span(), Some(S::FaviconDecode));
+            }
+            assert_eq!(current_span(), Some(S::OmniboxQuery));
+        }
+        assert_eq!(current_span(), None);
+        record(S::EngineReply, ms(3));
+        let reply = report::totals().spans[S::EngineReply as usize];
+        assert_eq!([S::OmniboxQuery, S::FaviconDecode].map(sc), [1, 1]);
+        assert_eq!((reply.count, reply.max_us), (1, 3_000));
+
+        record::reset_for_tests();
+        let (mut win, mut at) = (WindowFrames::new(FS::Settings, 9), Instant::now());
+        for _ in 0..5 {
+            win.presented(&drawn(at, [2, 1, 1], 1));
+            at += us(FRAME_BUDGET_US);
+        }
+        win.presented(&drawn(at + us(FRAME_BUDGET_US), [20, 1, 1], 1));
         let totals = report::totals();
-        assert_eq!(totals.spans[Span::OpenSettingsWindow as usize].count, 1);
-        let first = totals.spans[Span::FirstFrameSettings as usize];
-        assert_eq!(first.count, 1);
+        assert_eq!(totals.frame_counts[FS::Settings as usize], [6, 1, 2]);
+        assert_eq!(totals.frame_counts[FS::Main as usize], [0, 0, 0]);
+        let m = |metric: FM| totals.frames[FS::Settings as usize][metric as usize];
+        assert_eq!((m(FM::Layout).count, m(FM::Layout).max_us), (6, 20_000));
+        assert_eq!(
+            [FM::Draw, FM::Handoff, FM::Frame].map(|k| m(k).max_us),
+            [22_000, 1_000, 23_000]
+        );
+
+        record::reset_for_tests();
+        let (t0, win) = (Instant::now(), WindowFrames::new(FS::Main, 4));
+        win.input_latency(&input_at(IK::Scroll, t0, 12, Some(false)));
+        win.input_latency(&input_at(IK::Scroll, t0, 40, Some(true)));
+        win.input_latency(&input_at(IK::Momentum, t0, 20, None));
+        record_input_latency(FS::Little, &input_at(IK::Magnify, t0, 150, Some(true)));
+        let totals = report::totals();
+        let inp = |s: FS, k: IK| &totals.inputs[s as usize][k as usize];
+        let scroll = inp(FS::Main, IK::Scroll);
+        assert_eq!(
+            (scroll.latency.count, scroll.latency.max_us, scroll.late),
+            (2, 40_000, 1)
+        );
+        assert_eq!(scroll.bands, [1, 0, 1, 0, 0]);
+        let mom = inp(FS::Main, IK::Momentum);
+        assert_eq!(
+            (mom.latency.count, mom.late, mom.bands),
+            (1, 0, [0, 1, 0, 0, 0])
+        );
+        assert_eq!(inp(FS::Little, IK::Magnify).bands, [0, 0, 0, 0, 1]);
+        assert_eq!(inp(FS::Settings, IK::Scroll).latency.count, 0);
+        assert_eq!([16_666, 16_667, 100_000].map(latency_band), [0, 1, 4]);
+
+        record::reset_for_tests();
+        let opening = window_opening(FS::Settings);
+        std::thread::sleep(ms(5));
+        opening.opened(77);
+        frame(FS::Settings, 12, Instant::now(), [1, 1, 1]);
+        assert_eq!(sc(S::FirstFrameSettings), 0);
+        frame(FS::Settings, 77, Instant::now(), [1, 1, 1]);
+        frame(FS::Settings, 77, Instant::now(), [1, 1, 1]);
+        let first = report::totals().spans[S::FirstFrameSettings as usize];
+        assert_eq!((sc(S::OpenSettingsWindow), first.count), (1, 1));
         assert!(first.max_us >= 5_000);
     }
 
     #[test]
-    fn a_long_main_thread_turn_is_a_stall_named_after_its_slowest_span() {
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
-        let t0 = now_ns();
-        record::main_busy_began(t0);
-        record(Span::SessionSave, Duration::from_millis(30));
-        record(Span::OmniboxQuery, Duration::from_millis(300));
-        record::main_busy_ended(t0 + 450_000_000);
-        let hangs = recent_hangs();
-        assert_eq!(hangs.len(), 1);
-        assert_eq!(hangs[0].culprit, "omnibox.query");
-        assert!(hangs[0].us >= 450_000);
-        let totals = report::totals();
-        assert_eq!(totals.stalls, [1, 0, 0, 0, 0, 0]);
-        let t1 = now_ns();
-        record::main_busy_began(t1);
-        record::main_busy_ended(t1 + 1_000_000);
-        assert_eq!(recent_hangs().len(), 1, "a short turn isn't a stall");
-        let t2 = now_ns();
-        record::main_busy_began(t2);
-        keystroke_began();
-        keystroke_handled(Some("workspace::NewTab"));
-        record::main_busy_ended(t2 + 2_500_000_000);
+    fn pending_input_stays_isolated_across_windows_and_slot_collisions() {
+        let _guard = setup();
+        for other in [2, 17] {
+            with_frozen(|clock| {
+                let at = clock.now();
+                frame(FS::Main, 1, at, [1, 1, 1]);
+                frame(FS::Main, other, at, [1, 1, 1]);
+                note_window_input(1);
+                frame(FS::Main, other, clock.advance(ms(2)), [1, 1, 1]);
+                assert_eq!(input_to_frame(FS::Main), 0, "other={other}");
+                frame(FS::Main, 1, clock.advance(ms(2)), [1, 1, 1]);
+                assert_eq!(input_to_frame(FS::Main), 1, "other={other}");
+            });
+        }
+    }
+
+    #[test]
+    fn main_thread_stalls_freezes_culprits_and_nested_spans() {
+        let _guard = setup();
+        let hang = assert_omnibox_stall();
+        assert!(hang.us >= 450_000);
+        assert_eq!(report::totals().stalls, [1, 0, 0, 0, 0, 0]);
+        busy(1, || ());
+        assert_eq!(recent_hangs().len(), 1);
+        busy(2_500, || {
+            keystroke_began();
+            keystroke_handled(Some("workspace::NewTab"));
+        });
         assert_eq!(report::totals().stalls, [1, 0, 0, 1, 0, 0]);
         assert_eq!(actions()[0].name, "workspace::NewTab");
-    }
 
-    #[test]
-    fn a_freeze_reports_how_long_input_waited_and_the_journey_in_flight() {
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
-        input_waited(Duration::from_millis(900));
+        reset_main();
+        input_waited(ms(900));
         set_action_in_flight(|| "switchTab");
-        record::main_busy_began(now_ns());
-        input_waited(Duration::from_millis(120));
-        input_waited(Duration::from_millis(380));
-        input_waited(Duration::from_millis(40));
-        record::main_busy_ended(now_ns() + 600_000_000);
+        busy(600, || {
+            for wait in [120, 380, 40] {
+                input_waited(ms(wait));
+            }
+        });
         let hang = recent_hangs()[0];
-        assert_eq!(hang.input_wait_us, 380_000);
-        assert_eq!(hang.action_in_flight, "switchTab");
-        let fields = report::freeze_event(&hang, Duration::from_secs(60));
-        assert_eq!(fields["input_wait_ms"], 380);
-        assert_eq!(fields["action_in_flight"], "switchTab");
-        record::main_busy_began(now_ns());
-        record::main_busy_ended(now_ns() + 700_000_000);
-        let quiet = recent_hangs()[0];
         assert_eq!(
-            quiet.input_wait_us, 0,
-            "each turn starts with no input waiting"
+            (hang.input_wait_us, hang.action_in_flight),
+            (380_000, "switchTab")
         );
-        let off_main = std::thread::spawn(|| input_waited(Duration::from_millis(500)));
-        off_main.join().unwrap();
-        record::main_busy_began(now_ns());
-        record::main_busy_ended(now_ns() + 800_000_000);
+        let freeze = report::freeze_event(&hang, Duration::from_secs(60));
+        check_fields(
+            &freeze,
+            json!({ "input_wait_ms": 380, "action_in_flight": "switchTab" }),
+        );
+        busy(700, || ());
+        assert_eq!(recent_hangs()[0].input_wait_us, 0);
+        std::thread::spawn(|| input_waited(ms(500))).join().unwrap();
+        busy(800, || ());
         assert_eq!(recent_hangs()[0].input_wait_us, 0);
         record::reset_for_tests();
-        record::main_busy_began(now_ns());
-        record::main_busy_ended(now_ns() + 500_000_000);
+        busy(500, || ());
         assert_eq!(recent_hangs()[0].action_in_flight, "none");
-    }
 
-    #[test]
-    fn async_reply_wait_never_claims_a_main_thread_freeze_and_activities_have_no_dots() {
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
-        record::main_busy_began(now_ns());
-        record(Span::EngineReply, Duration::from_millis(700));
-        record(Span::WebkitReply, Duration::from_millis(650));
-        record_latency_since(
-            Span::SettingsQuery,
-            Instant::now()
-                .checked_sub(Duration::from_millis(600))
-                .unwrap_or_else(Instant::now),
-        );
-        record(Span::SessionSave, Duration::from_millis(300));
-        record::main_busy_ended(now_ns() + 500_000_000);
+        reset_main();
+        busy(500, || {
+            record(S::EngineReply, ms(700));
+            record(S::WebkitReply, ms(650));
+            let past = Instant::now()
+                .checked_sub(ms(600))
+                .unwrap_or_else(Instant::now);
+            record_latency_since(S::SettingsQuery, past);
+            record(S::SessionSave, ms(300));
+        });
         let hang = recent_hangs()[0];
         assert_eq!(hang.culprit, "session.save");
-        assert!(report::totals().spans[Span::SettingsQuery as usize].count >= 1);
-        let fields = report::freeze_event(&hang, Duration::from_secs(60));
-        assert_eq!(fields["activity"], "session_save");
-        for span in Span::ALL {
-            let emitted = names::field_name(span.name());
-            assert!(!emitted.contains('.'), "{emitted} still has a dot");
+        assert!(sc(S::SettingsQuery) >= 1);
+        assert_eq!(
+            report::freeze_event(&hang, Duration::from_secs(60))["activity"],
+            "session_save"
+        );
+        let all_names = S::ALL
+            .iter()
+            .map(|s| s.name())
+            .chain(FS::ALL.iter().map(|s| s.trace_name(FM::Frame)));
+        for name in all_names {
+            assert!(!names::field_name(name).contains('.'), "{name}");
         }
-        for slot in FrameSlot::ALL {
-            let emitted = names::field_name(slot.trace_name(FrameMetric::Frame));
-            assert!(!emitted.contains('.'), "{emitted} still has a dot");
-        }
-    }
 
-    #[test]
-    fn a_slow_main_thread_span_is_a_stall_even_when_nested_run_loops_split_its_turn() {
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
+        reset_main();
         {
-            let _open = span(Span::OpenSettingsWindow);
+            let _open = span(S::OpenSettingsWindow);
             {
-                let _inner = span(Span::SettingsQuery);
-                std::thread::sleep(Duration::from_millis(260));
+                let _inner = span(S::SettingsQuery);
+                std::thread::sleep(ms(260));
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(ms(5));
         }
         let hangs = recent_hangs();
-        assert_eq!(
-            hangs.len(),
-            1,
-            "the outer span covers the inner one: one stall"
-        );
-        assert_eq!(hangs[0].culprit, "settings.query");
+        assert_eq!((hangs.len(), hangs[0].culprit), (1, "settings.query"));
         record::main_busy_began(hangs[0].at_ns + 1);
         record::main_busy_ended(hangs[0].at_ns + 400_000_000);
-        assert_eq!(
-            recent_hangs().len(),
-            1,
-            "the turn holding it isn't counted again"
-        );
-        let off_main = std::thread::spawn(|| {
-            let _span = span(Span::SyncCycle);
-            std::thread::sleep(Duration::from_millis(260));
+        assert_eq!(recent_hangs().len(), 1);
+        std::thread::spawn(|| {
+            let _s = span(S::SyncCycle);
+            std::thread::sleep(ms(260));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(recent_hangs().len(), 1);
+    }
+
+    #[test]
+    fn work_begun_on_or_crossing_period_boundary_stays_out_of_new_period() {
+        let _guard = setup();
+        with_frozen(|_| {
+            mark_main_thread();
+            let crossing = span(S::SessionSave);
+            record::period_began_at(crossing.began_ns());
+            drop(crossing);
+            drop(span(S::SettingsQuery));
+            assert_eq!((sc(S::SessionSave), sc(S::SettingsQuery)), (0, 1));
         });
-        off_main.join().unwrap();
-        assert_eq!(
-            recent_hangs().len(),
-            1,
-            "background work isn't a main-thread stall"
-        );
-    }
 
-    #[test]
-    fn nothing_is_submitted_while_sharing_is_off() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let started = Instant::now();
-        let mut telemetry = report::Telemetry::new(started);
-        record(Span::OmniboxQuery, Duration::from_millis(4));
-        record::note_stall(now_ns(), 900_000, "sync.cycle");
-        let later = started + Duration::from_secs(7_200);
-        assert!(telemetry.tick(None, started, TELEMETRY_INTERVAL).is_empty());
-        assert!(telemetry.tick(None, later, TELEMETRY_INTERVAL).is_empty());
-        let sent = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let seen = sent.clone();
-        set_telemetry(
-            Arc::new(|| None),
-            Arc::new(move |name, _, _| seen.lock().unwrap().push(name)),
-        );
-        record::note_stall(now_ns(), 900_000, "sync.cycle");
-        assert_eq!(send_telemetry(&mut telemetry, later, Duration::ZERO), 0);
-        assert!(sent.lock().unwrap().is_empty());
-        let on_at = later + Duration::from_secs(1);
-        assert!(
-            telemetry
-                .tick(Some("a"), on_at, TELEMETRY_INTERVAL)
-                .is_empty(),
-            "turning sharing on sends nothing from before, it starts a baseline"
-        );
-        record::period_began_at(now_ns().saturating_sub(10_000_000));
-        record(Span::OmniboxQuery, Duration::from_millis(6));
-        record::note_stall(record::ns_at(on_at) + 1, 500_000, "omnibox.query");
-        let events = telemetry.tick(Some("a"), on_at + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
-        let names: Vec<&str> = events.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["app_freeze", "perf_gpui", "perf_omnibox"]);
-        let freeze = &events[0].1;
-        assert_eq!(freeze["freeze_duration"], "400ms_1s");
-        assert_eq!(freeze["activity"], "omnibox_query");
-        let omnibox = &events[2].1;
-        assert_eq!(omnibox["samples"], 1);
-        assert_eq!(omnibox["max_ms"], 6.0);
-        let perf = &events[1].1;
-        assert_eq!(perf["main_stall_500ms_1s"], 1);
-        assert_eq!(perf["main_stall_250_500ms"], 0);
-        assert!(perf.get("omnibox_query_count").is_none());
-        assert!(telemetry.tick(None, on_at, TELEMETRY_INTERVAL).is_empty());
-        *TELEMETRY.lock().unwrap() = None;
-    }
+        with_frozen(|_| {
+            keystroke_began();
+            record::period_began_at(record::keystroke_began_ns());
+            keystroke_handled(Some("workspace::NewTab"));
+            assert_eq!(sc(S::KeyAction), 0);
+            keystroke_began();
+            keystroke_handled(Some("workspace::NewTab"));
+            assert_eq!(sc(S::KeyAction), 1);
+        });
 
-    #[test]
-    fn pending_input_belongs_to_the_window_it_happened_in() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let clock = record::freeze_clock(1_000_000);
-        let at = clock.now();
-        frame(FrameSlot::Main, 1, at, [1, 1, 1]);
-        frame(FrameSlot::Main, 2, at, [1, 1, 1]);
-        note_window_input(1);
-        frame(
-            FrameSlot::Main,
-            2,
-            clock.advance(Duration::from_millis(2)),
-            [1, 1, 1],
-        );
-        let input = |totals: &report::Totals| {
-            totals.frames[FrameSlot::Main as usize][FrameMetric::InputToFrame as usize].count
-        };
-        assert_eq!(
-            input(&report::totals()),
-            0,
-            "another window's frame doesn't answer this window's input"
-        );
-        frame(
-            FrameSlot::Main,
-            1,
-            clock.advance(Duration::from_millis(2)),
-            [1, 1, 1],
-        );
-        assert_eq!(input(&report::totals()), 1);
-    }
+        with_frozen(|clock| {
+            let opening = window_opening(FS::Settings);
+            record::period_began_at(opening.began_ns());
+            opening.opened(77);
+            frame(FS::Settings, 77, clock.now(), [1, 1, 1]);
+            assert_eq!(
+                [S::OpenSettingsWindow, S::FirstFrameSettings].map(sc),
+                [0, 0]
+            );
+        });
 
-    #[test]
-    fn windows_whose_ids_share_a_slot_keep_their_own_pending_input() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let clock = record::freeze_clock(1_000_000);
-        let at = clock.now();
-        frame(FrameSlot::Main, 1, at, [1, 1, 1]);
-        frame(FrameSlot::Main, 17, at, [1, 1, 1]);
-        note_window_input(1);
-        frame(
-            FrameSlot::Main,
-            17,
-            clock.advance(Duration::from_millis(2)),
-            [1, 1, 1],
-        );
-        let input = |totals: &report::Totals| {
-            totals.frames[FrameSlot::Main as usize][FrameMetric::InputToFrame as usize].count
-        };
-        assert_eq!(input(&report::totals()), 0);
-        frame(
-            FrameSlot::Main,
-            1,
-            clock.advance(Duration::from_millis(2)),
-            [1, 1, 1],
-        );
-        assert_eq!(
-            input(&report::totals()),
-            1,
-            "window 17's frame left window 1's input pending"
-        );
-    }
+        with_frozen(|clock| {
+            note_input(FS::Main, 5);
+            record::period_began_at(record::pending_input_ns(5));
+            frame(FS::Main, 5, clock.now(), [1, 1, 1]);
+            assert_eq!(input_to_frame(FS::Main), 0);
+            let at = clock.advance(ms(5));
+            note_input(FS::Main, 5);
+            frame(FS::Main, 5, at, [1, 1, 1]);
+            assert_eq!(input_to_frame(FS::Main), 1);
+            let at = clock.advance(ms(5));
+            note_input(FS::Main, 5);
+            record::period_began_at(now_ns());
+            note_input(FS::Main, 5);
+            frame(FS::Main, 5, at, [1, 1, 1]);
+            assert_eq!(input_to_frame(FS::Main), 2);
+        });
 
-    #[test]
-    fn a_span_that_began_before_a_period_change_is_not_counted_in_the_new_period() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let started = Instant::now();
-        let mut telemetry = report::Telemetry::new(started);
-        assert!(
-            telemetry
-                .tick(Some("a"), started, TELEMETRY_INTERVAL)
-                .is_empty()
-        );
-        let crossing = span(Span::SessionSave);
-        let changed = started + TELEMETRY_INTERVAL;
-        assert!(
-            telemetry
-                .tick(Some("b"), changed, TELEMETRY_INTERVAL)
-                .is_empty()
-        );
-        drop(crossing);
-        drop(span(Span::SettingsQuery));
-        let events = telemetry.tick(Some("b"), changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
-        let (_, perf) = events
-            .iter()
-            .find(|(name, _)| *name == "perf_gpui")
-            .expect("perf");
-        assert_eq!(perf["settings_query_count"], 1);
-        assert!(
-            perf.get("session_save_count").is_none(),
-            "a span that started under the earlier period landed in the new one"
-        );
-    }
+        for (raced, expect_recent) in [(false, 1), (true, 0)] {
+            reset_main();
+            let since = if raced {
+                record::main_busy_began_while_a_period_begins()
+            } else {
+                let s = now_ns();
+                record::main_busy_began(s);
+                record::period_began_at(s);
+                s
+            };
+            record::main_busy_ended(since + 450_000_000);
+            assert_eq!((sc(S::MainBusy), report::totals().stalls), (0, [0; 6]));
+            assert!(record::take_queued_hangs().is_empty());
+            if expect_recent > 0 {
+                assert_eq!(recent_hangs().len(), expect_recent);
+            }
+        }
 
-    fn span_count(span: Span) -> u64 {
-        report::totals().spans[span as usize].count
-    }
-
-    #[test]
-    fn a_span_begun_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let _clock = record::freeze_clock(1_000_000);
-        mark_main_thread();
-        let crossing = span(Span::SessionSave);
-        record::period_began_at(crossing.began_ns());
-        drop(crossing);
-        drop(span(Span::SettingsQuery));
-        assert_eq!(span_count(Span::SessionSave), 0);
-        assert_eq!(
-            span_count(Span::SettingsQuery),
-            1,
-            "a span begun after it counts"
-        );
-    }
-
-    #[test]
-    fn a_keystroke_begun_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let _clock = record::freeze_clock(1_000_000);
-        keystroke_began();
-        record::period_began_at(record::keystroke_began_ns());
-        keystroke_handled(Some("workspace::NewTab"));
-        assert_eq!(span_count(Span::KeyAction), 0);
-        keystroke_began();
-        keystroke_handled(Some("workspace::NewTab"));
-        assert_eq!(span_count(Span::KeyAction), 1);
-    }
-
-    #[test]
-    fn a_window_open_begun_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let clock = record::freeze_clock(1_000_000);
-        let opening = window_opening(FrameSlot::Settings);
-        record::period_began_at(opening.began_ns());
-        opening.opened(77);
-        frame(FrameSlot::Settings, 77, clock.now(), [1, 1, 1]);
-        assert_eq!(span_count(Span::OpenSettingsWindow), 0, "window open");
-        assert_eq!(span_count(Span::FirstFrameSettings), 0, "first frame");
-    }
-
-    #[test]
-    fn input_noted_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let clock = record::freeze_clock(1_000_000);
-        let input_to_frame = || {
-            report::totals().frames[FrameSlot::Main as usize][FrameMetric::InputToFrame as usize]
-                .count
-        };
-        note_input(FrameSlot::Main, 5);
-        record::period_began_at(record::pending_input_ns(5));
-        frame(FrameSlot::Main, 5, clock.now(), [1, 1, 1]);
-        assert_eq!(input_to_frame(), 0);
-        let at = clock.advance(Duration::from_millis(5));
-        note_input(FrameSlot::Main, 5);
-        frame(FrameSlot::Main, 5, at, [1, 1, 1]);
-        assert_eq!(input_to_frame(), 1);
-        let at = clock.advance(Duration::from_millis(5));
-        note_input(FrameSlot::Main, 5);
-        record::period_began_at(now_ns());
-        note_input(FrameSlot::Main, 5);
-        frame(FrameSlot::Main, 5, at, [1, 1, 1]);
-        assert_eq!(
-            input_to_frame(),
-            2,
-            "input still pending from the earlier period doesn't hide the first one in this period"
-        );
-    }
-
-    #[test]
-    fn a_main_thread_turn_begun_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
-        let busy_since = now_ns();
-        record::main_busy_began(busy_since);
-        record::period_began_at(busy_since);
-        record::main_busy_ended(busy_since + 450_000_000);
-        assert_eq!(span_count(Span::MainBusy), 0, "main-thread turn");
-        assert_eq!(report::totals().stalls, [0; 6], "its stall");
-        assert!(
-            record::take_queued_hangs().is_empty(),
-            "its freeze event belongs to the earlier period"
-        );
-        assert_eq!(recent_hangs().len(), 1, "the stall is still a recent hang");
-    }
-
-    #[test]
-    fn a_main_thread_turn_whose_clock_reading_races_a_period_change_stays_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
-        let busy_since = record::main_busy_began_while_a_period_begins();
-        record::main_busy_ended(busy_since + 450_000_000);
-        assert_eq!(span_count(Span::MainBusy), 0, "main-thread turn");
-        assert_eq!(report::totals().stalls, [0; 6], "its stall");
-        assert!(record::take_queued_hangs().is_empty());
-    }
-
-    #[test]
-    fn a_slow_span_whose_stall_callback_crosses_a_period_change_stays_out_of_the_new_period() {
         fn rotate_period() -> &'static str {
             record::begin_period(|| ());
             "rotate"
         }
-
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
+        reset_main();
         set_action_in_flight(rotate_period);
-        let slow = span(Span::SessionSave);
-        slow.end_after(Duration::from_millis(450));
-        assert_eq!(span_count(Span::SessionSave), 0, "slow span");
-        assert!(
-            record::take_queued_hangs().is_empty(),
-            "freeze event after rotation belongs to the earlier period"
-        );
-        assert_eq!(recent_hangs().len(), 1, "the stall is still a recent hang");
+        span(S::SessionSave).end_after(ms(450));
+        assert_eq!(sc(S::SessionSave), 0);
+        assert!(record::take_queued_hangs().is_empty());
+        assert_eq!(recent_hangs().len(), 1);
     }
 
     #[test]
-    fn native_input_first_frames_and_stalls_that_began_before_a_period_change_stay_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let clock = record::freeze_clock(1_000_000);
-        let started = clock.now();
+    fn telemetry_consent_gating_and_period_rotation() {
+        let _guard = setup();
+        let started = Instant::now();
         let mut telemetry = report::Telemetry::new(started);
-        assert!(
-            telemetry
-                .tick(Some("a"), started, TELEMETRY_INTERVAL)
-                .is_empty()
+        record(S::OmniboxQuery, ms(4));
+        record::note_stall(now_ns(), 900_000, "sync.cycle");
+        let later = started + Duration::from_secs(7_200);
+        tick_empty(&mut telemetry, None, started);
+        tick_empty(&mut telemetry, None, later);
+
+        let sent = capture_telemetry(None);
+        record::note_stall(now_ns(), 900_000, "sync.cycle");
+        assert_eq!(send_telemetry(&mut telemetry, later, Duration::ZERO), 0);
+        assert!(sent.lock().unwrap().is_empty());
+
+        let on_at = later + Duration::from_secs(1);
+        tick_empty(&mut telemetry, Some("a"), on_at);
+        record::period_began_at(now_ns().saturating_sub(10_000_000));
+        record(S::OmniboxQuery, ms(6));
+        record::note_stall(record::ns_at(on_at) + 1, 500_000, "omnibox.query");
+        let events = telemetry.tick(Some("a"), on_at + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
+        let names: Vec<_> = events.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["app_freeze", "perf_gpui", "perf_omnibox"]);
+        check_fields(
+            &events[0].1,
+            json!({ "freeze_duration": "400ms_1s", "activity": "omnibox_query" }),
         );
-        let opening = window_opening(FrameSlot::Main);
-        let before = clock.now();
+        check_fields(
+            &events[1].1,
+            json!({ "main_stall_500ms_1s": 1, "main_stall_250_500ms": 0 }),
+        );
+        check_fields(&events[2].1, json!({ "samples": 1, "max_ms": 6.0 }));
+        assert!(events[1].1.get("omnibox_query_count").is_none());
+        tick_empty(&mut telemetry, None, on_at);
+        *TELEMETRY.lock().unwrap() = None;
+
+        record::reset_for_tests();
+        let started = Instant::now();
+        let mut t = report::Telemetry::new(started);
+        tick_empty(&mut t, Some("a"), started);
+        let crossing = span(S::SessionSave);
         let changed = started + TELEMETRY_INTERVAL;
-        assert!(
-            telemetry
-                .tick(Some("b"), changed, TELEMETRY_INTERVAL)
-                .is_empty()
-        );
-        let after = clock.advance(Duration::from_millis(1));
-        record::period_began_at(record::ns_at(before) + 1);
-        opening.opened(41);
-        record_input_latency(
-            FrameSlot::Main,
-            &InputLatency {
-                kind: InputKind::Scroll,
-                event_time: before,
-                presented_time: after,
-                late: Some(true),
-            },
-        );
-        record::record_frame(FrameSlot::Main, 41, &drawn(after, [1, 1, 1], 1), 0);
-        record::note_stall(record::ns_at(before), 900_000, "sync.cycle");
-        record::main_busy_began(record::ns_at(before));
-        record::main_busy_ended(now_ns());
-        drop(span(Span::SettingsQuery));
-        let events = telemetry.tick(Some("b"), changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
+        tick_empty(&mut t, Some("b"), changed);
+        drop(crossing);
+        drop(span(S::SettingsQuery));
+        let events = t.tick(Some("b"), changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
         let (_, perf) = events
             .iter()
-            .find(|(name, _)| *name == "perf_gpui")
+            .find(|(n, _)| *n == "perf_gpui")
             .expect("perf");
-        assert!(perf.get("input_main_scroll_count").is_none());
-        assert!(perf.get("input_main_scroll_late").is_none());
-        assert!(!perf.keys().any(|key| key.contains("first_frame")));
-        assert!(perf.get("main_busy_count").is_none());
+        assert_eq!(perf["settings_query_count"], 1);
+        assert!(perf.get("session_save_count").is_none());
+
+        let perf = frozen_rotation(
+            |_| window_opening(FS::Main),
+            |opening, before, after| {
+                opening.opened(41);
+                let lat = InputLatency {
+                    kind: IK::Scroll,
+                    event_time: before,
+                    presented_time: after,
+                    late: Some(true),
+                };
+                record_input_latency(FS::Main, &lat);
+                record::record_frame(FS::Main, 41, &unit(after), 0);
+                record::note_stall(record::ns_at(before), 900_000, "sync.cycle");
+                record::main_busy_began(record::ns_at(before));
+                record::main_busy_ended(now_ns());
+                drop(span(S::SettingsQuery));
+            },
+        );
+        for k in [
+            "input_main_scroll_count",
+            "input_main_scroll_late",
+            "main_busy_count",
+        ] {
+            assert!(perf.get(k).is_none(), "{k}");
+        }
+        assert!(!perf.keys().any(|k| k.contains("first_frame")));
         for name in record::STALL_NAMES {
             assert_eq!(perf[&format!("main_stall_{name}")], 0, "{name}");
         }
         assert_eq!(perf["main_stall_longest_ms"], 0);
-    }
 
-    #[test]
-    fn a_frame_drawn_before_a_period_change_and_presented_after_stays_out_of_it() {
-        let _guard = lock();
-        record::reset_for_tests();
-        let clock = record::freeze_clock(1_000_000);
-        let started = clock.now();
-        let mut telemetry = report::Telemetry::new(started);
-        assert!(
-            telemetry
-                .tick(Some("a"), started, TELEMETRY_INTERVAL)
-                .is_empty()
+        let perf = frozen_rotation(
+            |_| (),
+            |_, before, _| {
+                WindowFrames::new(FS::Main, 43).presented(&drawn(before, [30, 1, 1], 40));
+            },
         );
-        let before = clock.now();
-        let changed = started + TELEMETRY_INTERVAL;
-        assert!(
-            telemetry
-                .tick(Some("b"), changed, TELEMETRY_INTERVAL)
-                .is_empty()
-        );
-        clock.advance(Duration::from_millis(1));
-        record::period_began_at(record::ns_at(before) + 1);
-        let mut window = WindowFrames::new(FrameSlot::Main, 43);
-        window.presented(&drawn(before, [30, 1, 1], 40));
-        let events = telemetry.tick(Some("b"), changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
-        let (_, perf) = events
-            .iter()
-            .find(|(name, _)| *name == "perf_gpui")
-            .expect("perf");
-        assert!(
-            !perf.keys().any(|key| key.starts_with("frame_main")),
-            "a frame begun under the earlier period landed in the new one: {perf:?}"
-        );
-    }
+        assert!(!perf.keys().any(|k| k.starts_with("frame_main")));
 
-    #[test]
-    fn a_period_change_between_ticks_starts_a_new_baseline() {
-        let _guard = lock();
         record::reset_for_tests();
         let started = Instant::now();
-        let mut telemetry = report::Telemetry::new(started);
-        assert!(
-            telemetry
-                .tick(Some("a"), started, TELEMETRY_INTERVAL)
-                .is_empty()
-        );
-        record(Span::SettingsQuery, Duration::from_millis(12));
+        let mut t = report::Telemetry::new(started);
+        tick_empty(&mut t, Some("a"), started);
+        record(S::SettingsQuery, ms(12));
         record::note_stall(record::ns_at(started) + 1, 900_000, "sync.cycle");
         let changed = started + TELEMETRY_INTERVAL;
-        assert!(
-            telemetry
-                .tick(Some("b"), changed, TELEMETRY_INTERVAL)
-                .is_empty(),
-            "nothing gathered under the earlier period is sent under the new one"
-        );
-        drop(span(Span::SessionSave));
+        tick_empty(&mut t, Some("b"), changed);
+        drop(span(S::SessionSave));
         record::note_stall(record::ns_at(changed) + 1, 300_000, "session.save");
-        let sent = Arc::new(Mutex::new(
-            Vec::<(&'static str, Map<String, Value>, String)>::new(),
-        ));
-        let seen = sent.clone();
-        set_telemetry(
-            Arc::new(|| Some("b".to_owned())),
-            Arc::new(move |name, fields, epoch| {
-                seen.lock().unwrap().push((name, fields, epoch.to_owned()))
-            }),
-        );
+        let sent = capture_telemetry(Some("b"));
         assert_eq!(
-            send_telemetry(
-                &mut telemetry,
-                changed + TELEMETRY_INTERVAL,
-                TELEMETRY_INTERVAL
-            ),
+            send_telemetry(&mut t, changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL),
             1
         );
         let sent = sent.lock().unwrap();
         let (name, perf, epoch) = &sent[0];
         assert_eq!((*name, epoch.as_str()), ("perf_gpui", "b"));
         assert!(perf.get("settings_query_count").is_none());
-        assert_eq!(perf["session_save_count"], 1);
-        assert_eq!(perf["main_stall_250_500ms"], 1);
-        assert_eq!(perf["main_stall_500ms_1s"], 0);
-        assert_eq!(perf["main_stall_longest_ms"], 300);
+        let want = json!({
+            "session_save_count": 1,
+            "main_stall_250_500ms": 1,
+            "main_stall_500ms_1s": 0,
+            "main_stall_longest_ms": 300
+        });
+        check_fields(perf, want);
         *TELEMETRY.lock().unwrap() = None;
     }
 
     #[test]
-    fn telemetry_carries_numbers_and_known_names_only() {
-        let _guard = lock();
-        record::reset_for_tests();
+    fn telemetry_fields_snapshot_shape_and_summary_text() {
+        let _guard = setup();
         let before = report::totals();
-        record(Span::SettingsQuery, Duration::from_millis(12));
-        frame(FrameSlot::Main, 3, Instant::now(), [3, 2, 1]);
-        let event_time = Instant::now();
-        for ms in [9, 21, 120] {
+        record(S::SettingsQuery, ms(12));
+        frame(FS::Main, 3, Instant::now(), [3, 2, 1]);
+        let t0 = Instant::now();
+        for dur in [9, 21, 120] {
             record_input_latency(
-                FrameSlot::Settings,
-                &InputLatency {
-                    kind: InputKind::Momentum,
-                    event_time,
-                    presented_time: event_time + Duration::from_millis(ms),
-                    late: Some(ms > 100),
-                },
+                FS::Settings,
+                &input_at(IK::Momentum, t0, dur, Some(dur > 100)),
             );
         }
-        let after = report::totals();
-        let fields = report::perf_event(&before, &after, TELEMETRY_INTERVAL);
-        assert_eq!(fields["input_settings_momentum_count"], 3);
-        assert_eq!(fields["input_settings_momentum_late"], 1);
-        assert_eq!(fields["input_settings_momentum_under_17ms"], 1);
-        assert_eq!(fields["input_settings_momentum_17_33ms"], 1);
-        assert_eq!(fields["input_settings_momentum_over_100ms"], 1);
+        let fields = report::perf_event(&before, &report::totals(), TELEMETRY_INTERVAL);
+        check_fields(
+            &fields,
+            json!({
+                "input_settings_momentum_count": 3,
+                "input_settings_momentum_late": 1,
+                "input_settings_momentum_under_17ms": 1,
+                "input_settings_momentum_17_33ms": 1,
+                "input_settings_momentum_over_100ms": 1,
+                "frame_main_draw_count": 1,
+                "frame_main_draw_max_ms": 6.0,
+                "settings_query_count": 1,
+                "settings_query_max_ms": 12.0,
+                "frame_main_frames": 1,
+                "frame_main_layout_max_ms": 3.0,
+                "interval_s": 3_600
+            }),
+        );
         assert!(fields.get("input_settings_momentum_p50_ms").is_none());
         assert!(fields.get("input_main_scroll_count").is_none());
-        assert_eq!(fields["frame_main_draw_count"], 1);
-        assert_eq!(fields["frame_main_draw_max_ms"], 6.0);
-        assert_eq!(fields["settings_query_count"], 1);
-        assert_eq!(fields["settings_query_max_ms"], 12.0);
-        assert_eq!(fields["frame_main_frames"], 1);
-        assert_eq!(fields["frame_main_layout_max_ms"], 3.0);
-        assert_eq!(fields["interval_s"], 3_600);
-        for (key, value) in &fields {
-            assert!(value.is_number(), "{key} is a number");
-            assert!(
-                key.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            );
+        for (k, v) in &fields {
+            let ok = v.is_number()
+                && k.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            assert!(ok, "{k}");
         }
-    }
 
-    #[test]
-    fn the_snapshot_has_a_stable_shape() {
-        let _guard = lock();
         record::reset_for_tests();
-        record(Span::ControlRequest, Duration::from_millis(2));
-        let snapshot = snapshot_json();
-        for key in [
-            "enabled",
-            "mode",
-            "spans",
-            "frames",
-            "main_thread",
-            "hangs",
-            "actions",
-            "trace",
-            "memory_bytes",
-            "strict",
-            "input_latency",
-        ] {
-            assert!(snapshot.get(key).is_some(), "{key}");
+        record(S::ControlRequest, ms(2));
+        let snap = snapshot_json();
+        let top_keys = "enabled mode spans frames main_thread hangs actions trace memory_bytes strict input_latency";
+        for k in top_keys.split_whitespace() {
+            assert!(snap.get(k).is_some(), "{k}");
         }
-        assert_eq!(snapshot["spans"].as_object().unwrap().len(), Span::COUNT);
-        assert_eq!(snapshot["spans"]["control.request"]["count"], 1);
-        for field in [
-            "count", "mean_ms", "p50_ms", "p90_ms", "p99_ms", "max_ms", "total_ms",
-        ] {
-            assert!(
-                snapshot["spans"]["omnibox.query"][field].is_number(),
-                "{field}"
-            );
+        assert_eq!(snap["spans"].as_object().unwrap().len(), S::COUNT);
+        assert_eq!(snap["spans"]["control.request"]["count"], 1);
+        for f in "count mean_ms p50_ms p90_ms p99_ms max_ms total_ms".split_whitespace() {
+            assert!(snap["spans"]["omnibox.query"][f].is_number(), "{f}");
         }
-        assert_eq!(
-            snapshot["frames"].as_object().unwrap().len(),
-            FrameSlot::COUNT
-        );
-        assert!(snapshot["frames"]["settings"]["input_to_frame"]["p99_ms"].is_number());
-        assert!(snapshot["frames"]["main"]["handoff"]["p99_ms"].is_number());
-        for slot in FrameSlot::ALL {
-            for kind in InputKind::ALL {
-                let entry = &snapshot["input_latency"][slot.name()][kind.name()];
-                assert!(
-                    entry["p99_ms"].is_number(),
-                    "{}.{}",
-                    slot.name(),
-                    kind.name()
-                );
-                assert!(entry["late"].is_u64());
+        assert_eq!(snap["frames"].as_object().unwrap().len(), FS::COUNT);
+        assert!(snap["frames"]["settings"]["input_to_frame"]["p99_ms"].is_number());
+        assert!(snap["frames"]["main"]["handoff"]["p99_ms"].is_number());
+        for slot in FS::ALL {
+            for kind in IK::ALL {
+                let entry = &snap["input_latency"][slot.name()][kind.name()];
+                assert!(entry["p99_ms"].is_number() && entry["late"].is_u64());
             }
         }
-        assert!(snapshot["main_thread"]["stalls"]["over_10s"].is_number());
-    }
+        assert!(snap["main_thread"]["stalls"]["over_10s"].is_number());
 
-    #[test]
-    fn profiling_memory_stays_far_under_a_megabyte() {
-        assert!(static_bytes() < 64 * 1024, "{}", static_bytes());
-        let ring = trace::CAPACITY * std::mem::size_of::<trace::Event>();
-        assert!(ring < 1024 * 1024, "{ring}");
-    }
-
-    #[test]
-    fn the_summary_names_the_slow_parts() {
-        let _guard = lock();
         record::reset_for_tests();
         let before = report::totals();
-        record(Span::SessionRestore, Duration::from_millis(80));
-        frame(FrameSlot::Settings, 5, Instant::now(), [30, 2, 1]);
-        let event_time = Instant::now();
+        record(S::SessionRestore, ms(80));
+        frame(FS::Settings, 5, Instant::now(), [30, 2, 1]);
         record_input_latency(
-            FrameSlot::Main,
-            &InputLatency {
-                kind: InputKind::Scroll,
-                event_time,
-                presented_time: event_time + Duration::from_millis(25),
-                late: Some(true),
-            },
+            FS::Main,
+            &input_at(IK::Scroll, Instant::now(), 25, Some(true)),
         );
         let text = report::summary_text(Some(&before), &report::totals(), 5);
-        assert!(text.contains("frames settings: 1 drawn, 1 late"), "{text}");
-        assert!(text.contains("input to present main scroll"), "{text}");
-        assert!(text.contains("1 late"), "{text}");
-        assert!(text.contains("session.restore"), "{text}");
+        let expected = [
+            "frames settings: 1 drawn, 1 late",
+            "input to present main scroll",
+            "1 late",
+            "session.restore",
+        ];
+        for needle in expected {
+            assert!(text.contains(needle), "{needle} missing from {text}");
+        }
     }
 
     #[test]
-    fn reset_for_tests_clears_culprit_and_other_leaked_globals() {
-        let _guard = lock();
-        record::reset_for_tests();
+    fn reset_for_tests_clears_leaked_globals_and_culprits() {
+        let _guard = setup();
         mark_main_thread();
         record::main_busy_began(now_ns());
-        let slow = span(Span::SessionSave);
-        slow.end_after(Duration::from_millis(450));
+        span(S::SessionSave).end_after(ms(450));
         keystroke_began();
         keystroke_handled(Some("leaked::Action"));
         keystroke_began();
-        let leaked_open = window_opening(FrameSlot::Main);
-        leaked_open.opened(99);
-        std::mem::forget(span(Span::SyncCycle));
+        window_opening(FS::Main).opened(99);
+        std::mem::forget(span(S::SyncCycle));
         assert!(record::has_culprit());
 
         record::reset_for_tests();
-
-        assert!(!record::has_culprit());
-        assert_eq!(current_span(), None);
-        assert_eq!(main_busy_for(), None);
-        assert!(actions().is_empty());
-        assert!(!record::on_main());
+        assert!(!record::has_culprit() && !record::on_main() && actions().is_empty());
+        assert_eq!((current_span(), main_busy_for()), (None, None));
         keystroke_handled(Some("after::Reset"));
-        assert_eq!(report::totals().spans[Span::KeyAction as usize].count, 0);
-        frame(FrameSlot::Main, 99, Instant::now(), [1, 1, 1]);
-        assert_eq!(
-            report::totals().spans[Span::FirstFrameMain as usize].count,
-            0
-        );
+        frame(FS::Main, 99, Instant::now(), [1, 1, 1]);
+        assert_eq!((sc(S::KeyAction), sc(S::FirstFrameMain)), (0, 0));
+        assert_omnibox_stall();
 
-        mark_main_thread();
-        record::main_busy_began(now_ns());
-        record(Span::SessionSave, Duration::from_millis(30));
-        record(Span::OmniboxQuery, Duration::from_millis(300));
-        record::main_busy_ended(now_ns() + 450_000_000);
-        let hangs = recent_hangs();
-        assert_eq!(hangs.len(), 1);
-        assert_eq!(hangs[0].culprit, "omnibox.query");
-    }
-
-    #[test]
-    fn a_slow_span_before_reset_never_leaks_its_culprit_into_the_next_turn() {
-        let _guard = lock();
-        record::reset_for_tests();
-        mark_main_thread();
-        let slow = span(Span::SessionSave);
-        slow.end_after(Duration::from_millis(450));
+        reset_main();
+        span(S::SessionSave).end_after(ms(450));
         assert!(record::has_culprit());
-
         record::reset_for_tests();
         assert!(!record::has_culprit());
-        mark_main_thread();
-        record::main_busy_began(now_ns());
-        record(Span::SessionSave, Duration::from_millis(30));
-        record(Span::OmniboxQuery, Duration::from_millis(300));
-        record::main_busy_ended(now_ns() + 450_000_000);
-        let hangs = recent_hangs();
-        assert_eq!(hangs.len(), 1);
-        assert_eq!(hangs[0].culprit, "omnibox.query");
+        assert_omnibox_stall();
     }
 
     #[test]
-    fn mid_interval_wakeups_do_not_starve_periodic_perf_telemetry() {
-        let _guard = lock();
+    fn report_loop_wakeups_and_delayed_consent() {
+        let _guard = setup();
         reset_telemetry_for_tests();
-        record::reset_for_tests();
-        let first_perf: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let seen = Arc::clone(&first_perf);
-        set_telemetry(
-            Arc::new(|| Some("epoch-1".into())),
-            Arc::new(move |name, _, _| {
-                if name == report::PERF_EVENT
-                    && let Ok(mut first) = seen.lock()
-                {
-                    first.get_or_insert_with(Instant::now);
-                }
-            }),
-        );
+        let wire_perf = |epoch: &'static str, slot: &Arc<Mutex<Option<Instant>>>| {
+            let seen = Arc::clone(slot);
+            set_telemetry(
+                Arc::new(move || Some(epoch.into())),
+                Arc::new(move |name, _, _| {
+                    if name == report::PERF_EVENT
+                        && let Ok(mut first) = seen.lock()
+                    {
+                        first.get_or_insert_with(Instant::now);
+                    }
+                }),
+            );
+        };
+
+        let first_perf: Arc<Mutex<Option<Instant>>> = Arc::default();
+        wire_perf("epoch-1", &first_perf);
         let started = Instant::now();
-        let interval = Duration::from_secs(1);
-        let handle = std::thread::spawn(move || {
-            run_report_loop(Mode::On, started, interval);
-        });
-        std::thread::sleep(Duration::from_millis(800));
-        wake_reporter();
-        let deadline = started + Duration::from_secs(5);
-        while Instant::now() < deadline && first_perf.lock().is_ok_and(|first| first.is_none()) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        STOPPING.store(true, Ordering::Release);
-        wake_reporter();
-        handle.join().expect("report loop exits");
-        reset_telemetry_for_tests();
-        let first = first_perf
-            .lock()
-            .ok()
-            .and_then(|first| *first)
-            .expect("a perf summary was sent");
-        assert!(
-            first.saturating_duration_since(started) < Duration::from_millis(1_600),
-            "a wake 0.8 s into a 1 s interval pushed the summary to {:?}; it must stay on the baseline deadline",
-            first.saturating_duration_since(started)
+        run_reporter_until(
+            started,
+            Duration::from_secs(1),
+            || {
+                std::thread::sleep(ms(800));
+                wake_reporter();
+            },
+            || first_perf.lock().is_ok_and(|f| f.is_some()),
         );
-    }
+        let first = first_perf.lock().unwrap().expect("perf summary");
+        assert!(first.saturating_duration_since(started) < ms(1_600));
 
-    #[test]
-    fn wake_reporter_before_wait_wakes_immediately_and_parks_when_consent_off() {
-        let _guard = lock();
-        reset_telemetry_for_tests();
-        record::reset_for_tests();
         wake_reporter();
         let before = Instant::now();
         assert!(wait_report_wake(Some(Duration::from_secs(5))));
-        assert!(
-            before.elapsed() < Duration::from_secs(1),
-            "pending wake_reporter must return immediately from wait_report_wake"
-        );
+        assert!(before.elapsed() < Duration::from_secs(1));
 
-        let perf_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&perf_events);
-        let started = Instant::now();
-        let interval = Duration::from_millis(60);
-        let handle = std::thread::spawn(move || {
-            run_report_loop(Mode::On, started, interval);
-        });
-        std::thread::sleep(Duration::from_millis(30));
-        set_telemetry(
-            Arc::new(|| Some("epoch-late".into())),
-            Arc::new(move |name, _, _| {
-                if name == report::PERF_EVENT {
-                    counter.fetch_add(1, Ordering::AcqRel);
-                }
-            }),
+        let late_perf: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let slot = Arc::clone(&late_perf);
+        run_reporter_until(
+            Instant::now(),
+            ms(60),
+            || {
+                std::thread::sleep(ms(30));
+                wire_perf("epoch-late", &slot);
+            },
+            || late_perf.lock().is_ok_and(|f| f.is_some()),
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && perf_events.load(Ordering::Acquire) == 0 {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        STOPPING.store(true, Ordering::Release);
-        wake_reporter();
-        handle.join().expect("report loop exits");
-        reset_telemetry_for_tests();
-        assert!(
-            perf_events.load(Ordering::Acquire) >= 1,
-            "set_telemetry must wake parked Mode::On loop and start emitting telemetry"
-        );
+        assert!(late_perf.lock().unwrap().is_some());
     }
 }
 
@@ -1429,46 +1118,45 @@ pub(crate) mod tests {
 mod overhead {
     use super::*;
 
+    fn bench(rounds: u32, mut f: impl FnMut(u32)) -> f64 {
+        let start = Instant::now();
+        for n in 0..rounds {
+            f(n);
+        }
+        start.elapsed().as_nanos() as f64 / f64::from(rounds)
+    }
+
     #[test]
     #[ignore = "@mantrakp04 until 2027-02-28: opt-in timing measurement, cargo test --release -p ardia-profile -- --ignored --nocapture, #4901"]
     fn per_frame_and_per_span_cost() {
         let _guard = tests::GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         mark_main_thread();
         const ROUNDS: u32 = 2_000_000;
-        let clock = Instant::now();
-        for _ in 0..ROUNDS {
+        let clock_ns = bench(ROUNDS, |_| {
             std::hint::black_box(Instant::now());
-        }
-        let clock_ns = clock.elapsed().as_nanos() as f64 / f64::from(ROUNDS);
-        let spans = Instant::now();
-        for _ in 0..ROUNDS {
-            let guard = span(std::hint::black_box(Span::OmniboxQuery));
-            drop(guard);
-        }
-        let span_ns = spans.elapsed().as_nanos() as f64 / f64::from(ROUNDS);
-        let mut windows: Vec<WindowFrames> = (1..=3)
-            .map(|window| WindowFrames::new(FrameSlot::Main, window))
+        });
+        let span_ns = bench(ROUNDS, |_| {
+            drop(span(std::hint::black_box(Span::OmniboxQuery)));
+        });
+        let mut windows: Vec<_> = (1..=3)
+            .map(|w| WindowFrames::new(FrameSlot::Main, w))
             .collect();
-        let frames = Instant::now();
-        for n in 0..ROUNDS {
+        let frame_ns = bench(ROUNDS, |n| {
             let draw_start = Instant::now();
-            let draw_end = Instant::now();
             let frame = PresentedFrame {
                 draw_start,
                 layout_start: draw_start,
                 layout: Duration::from_micros(400),
                 prepaint: Duration::from_micros(300),
                 paint: Duration::from_micros(200),
-                draw_end,
+                draw_end: Instant::now(),
                 submitted_at: Instant::now(),
                 target_presented_at: Some(draw_start + Duration::from_micros(8_333)),
             };
             windows[std::hint::black_box(n as usize % 3)].presented(&frame);
-        }
-        let frame_ns = frames.elapsed().as_nanos() as f64 / f64::from(ROUNDS);
+        });
         let event_time = Instant::now();
-        let inputs = Instant::now();
-        for n in 0..ROUNDS {
+        let input_ns = bench(ROUNDS, |n| {
             record_input_latency(
                 FrameSlot::Main,
                 &InputLatency {
@@ -1478,8 +1166,7 @@ mod overhead {
                     late: Some(n % 7 == 0),
                 },
             );
-        }
-        let input_ns = inputs.elapsed().as_nanos() as f64 / f64::from(ROUNDS);
+        });
         println!("input latency sample {input_ns:.1} ns");
         println!(
             "Instant::now {clock_ns:.1} ns, span {span_ns:.1} ns, frame bookkeeping {frame_ns:.1} ns ({:.4}% of a 16.67 ms frame), static memory {} bytes",

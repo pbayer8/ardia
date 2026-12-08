@@ -30,7 +30,7 @@ window is unchanged. The hook is null outside the Linux host.
    if (!ui::OzonePlatform::GetInstance()
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -448,6 +448,18 @@
+@@ -452,6 +452,18 @@
                                           const gfx::Point& location) = nullptr;
  void (*g_ardia_linux_minimum_size)(const BrowserWindowInterface*,
                                     gfx::Size* minimum) = nullptr;
@@ -49,7 +49,7 @@ window is unchanged. The hook is null outside the Linux host.
  
  namespace {
  
-@@ -4727,11 +4739,17 @@
+@@ -4778,11 +4790,17 @@
  }
  
  bool BrowserView::ShouldShowWindowTitle() const {

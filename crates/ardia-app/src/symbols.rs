@@ -17,11 +17,219 @@ struct SymbolKey {
     rgba: u32,
 }
 
-const CACHE_LIMIT: usize = 512;
+const CACHE_LIMIT: usize = 1024;
+const CACHE_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 
-fn cache() -> &'static Mutex<HashMap<SymbolKey, Option<Arc<Image>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<SymbolKey, Option<Arc<Image>>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct CacheEntry {
+    key: SymbolKey,
+    value: Option<Arc<Image>>,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct SymbolCache {
+    index: HashMap<SymbolKey, usize>,
+    nodes: Vec<Option<CacheEntry>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum SymbolHit {
+    Miss,
+    Hit(Option<Arc<Image>>),
+}
+
+impl SymbolCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn entry_bytes(key: &SymbolKey, value: &Option<Arc<Image>>) -> usize {
+        key.name
+            .len()
+            .saturating_add(value.as_ref().map_or(0, |image| image.bytes().len()))
+    }
+
+    fn get(&mut self, key: &SymbolKey) -> SymbolHit {
+        let Some(&slot) = self.index.get(key) else {
+            return SymbolHit::Miss;
+        };
+        self.move_to_front(slot);
+        match self.nodes[slot].as_ref() {
+            Some(entry) => SymbolHit::Hit(entry.value.clone()),
+            None => SymbolHit::Miss,
+        }
+    }
+
+    fn insert(&mut self, key: SymbolKey, value: Option<Arc<Image>>) {
+        let bytes = Self::entry_bytes(&key, &value);
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            if let Some(slot) = self.index.remove(&key) {
+                self.remove_slot(slot);
+            }
+            return;
+        }
+        if let Some(&slot) = self.index.get(&key) {
+            if let Some(entry) = self.nodes[slot].as_mut() {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes) + bytes;
+                entry.value = value;
+                entry.bytes = bytes;
+            }
+            self.move_to_front(slot);
+            while self.total_bytes > self.max_bytes && self.index.len() > 1 {
+                if !self.evict_lru() {
+                    break;
+                }
+            }
+            return;
+        }
+        while self.index.len() >= self.max_entries
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                self.nodes[slot] = Some(CacheEntry {
+                    key: key.clone(),
+                    value,
+                    bytes,
+                    prev: None,
+                    next: None,
+                });
+                slot
+            }
+            None => {
+                let slot = self.nodes.len();
+                self.nodes.push(Some(CacheEntry {
+                    key: key.clone(),
+                    value,
+                    bytes,
+                    prev: None,
+                    next: None,
+                }));
+                slot
+            }
+        };
+        self.index.insert(key, slot);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.push_front(slot);
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(entry) = self.nodes[slot].as_mut() {
+            entry.prev = None;
+            entry.next = old_head;
+        }
+        match old_head {
+            Some(head) => {
+                if let Some(head_entry) = self.nodes[head].as_mut() {
+                    head_entry.prev = Some(slot);
+                }
+            }
+            None => {
+                self.tail = Some(slot);
+            }
+        }
+        self.head = Some(slot);
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let Some(entry) = self.nodes[slot].as_mut() else {
+            return;
+        };
+        let prev = entry.prev.take();
+        let next = entry.next.take();
+        match prev {
+            Some(prev_slot) => {
+                if let Some(prev_entry) = self.nodes[prev_slot].as_mut() {
+                    prev_entry.next = next;
+                }
+            }
+            None => {
+                self.head = next;
+            }
+        }
+        match next {
+            Some(next_slot) => {
+                if let Some(next_entry) = self.nodes[next_slot].as_mut() {
+                    next_entry.prev = prev;
+                }
+            }
+            None => {
+                self.tail = prev;
+            }
+        }
+    }
+
+    fn move_to_front(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        self.unlink(slot);
+        self.push_front(slot);
+    }
+
+    fn remove_slot(&mut self, slot: usize) {
+        self.unlink(slot);
+        if let Some(removed) = self.nodes[slot].take() {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            self.free.push(slot);
+        }
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(slot) = self.tail else {
+            return false;
+        };
+        self.unlink(slot);
+        if let Some(removed) = self.nodes[slot].take() {
+            self.index.remove(&removed.key);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            self.free.push(slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &SymbolKey) -> bool {
+        self.index.contains_key(key)
+    }
+}
+
+fn cache() -> &'static Mutex<SymbolCache> {
+    static CACHE: OnceLock<Mutex<SymbolCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SymbolCache::new(CACHE_LIMIT, CACHE_BYTE_LIMIT)))
 }
 
 fn tenths(value: f32) -> u32 {
@@ -39,16 +247,12 @@ pub fn symbol_image(request: SymbolRequest<'_>) -> Option<Arc<Image>> {
         weight: request.weight,
         rgba: request.rgba,
     };
-    if let Some(found) = cache().lock().get(&key) {
-        return found.clone();
+    if let SymbolHit::Hit(found) = cache().lock().get(&key) {
+        return found;
     }
     let rendered =
         render(&request).map(|png| Arc::new(Image::from_bytes(gpui::ImageFormat::Png, png)));
-    let mut cache = cache().lock();
-    if cache.len() >= CACHE_LIMIT {
-        cache.clear();
-    }
-    cache.insert(key, rendered.clone());
+    cache().lock().insert(key, rendered.clone());
     rendered
 }
 
@@ -683,5 +887,74 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    fn test_key(id: usize) -> SymbolKey {
+        SymbolKey {
+            name: format!("sym.{id}"),
+            point_tenths: 120,
+            box_tenths: 240,
+            weight: SymbolWeight::Medium,
+            rgba: 0xffff_ffff,
+        }
+    }
+
+    fn fake_image(size: usize) -> Option<Arc<Image>> {
+        Some(Arc::new(Image::from_bytes(
+            gpui::ImageFormat::Png,
+            vec![0u8; size],
+        )))
+    }
+
+    #[test]
+    fn lru_cache_evicts_only_the_oldest_entry_without_clearing_hot_items() {
+        let mut cache = SymbolCache::new(4, 1024 * 1024);
+        for i in 0..4 {
+            cache.insert(test_key(i), fake_image(100));
+        }
+        assert_eq!(cache.len(), 4);
+        assert!(matches!(cache.get(&test_key(0)), SymbolHit::Hit(_)));
+        cache.insert(test_key(4), fake_image(100));
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains(&test_key(0)), "touched entry stays hot");
+        assert!(
+            !cache.contains(&test_key(1)),
+            "least-recently-used entry is evicted"
+        );
+        assert!(cache.contains(&test_key(2)));
+        assert!(cache.contains(&test_key(3)));
+        assert!(cache.contains(&test_key(4)));
+    }
+
+    #[test]
+    fn lru_cache_enforces_byte_budget_and_skips_oversized_entries() {
+        let mut cache = SymbolCache::new(1024, 300);
+        for i in 0..3 {
+            cache.insert(test_key(i), fake_image(80));
+        }
+        assert_eq!(cache.len(), 3);
+        assert!(cache.total_bytes() <= 300);
+
+        cache.insert(test_key(3), fake_image(180));
+        assert!(cache.total_bytes() <= 300);
+        assert!(cache.contains(&test_key(3)));
+        assert!(cache.contains(&test_key(2)));
+        assert!(!cache.contains(&test_key(0)));
+        assert!(!cache.contains(&test_key(1)));
+
+        let before_bytes = cache.total_bytes();
+        let before_len = cache.len();
+        cache.insert(test_key(99), fake_image(500));
+        assert!(!cache.contains(&test_key(99)));
+        assert_eq!(cache.len(), before_len);
+        assert_eq!(cache.total_bytes(), before_bytes);
+
+        cache.insert(test_key(3), fake_image(40));
+        assert_eq!(cache.len(), before_len);
+        assert!(cache.total_bytes() < before_bytes);
+
+        cache.insert(test_key(100), None);
+        assert_eq!(cache.get(&test_key(100)), SymbolHit::Hit(None));
+        assert!(cache.total_bytes() <= 300);
     }
 }

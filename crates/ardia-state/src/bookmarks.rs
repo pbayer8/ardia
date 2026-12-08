@@ -9,6 +9,7 @@ use serde_json::Value;
 pub const BAR_ROOT: &str = "bar";
 pub const OTHER_ROOT: &str = "other";
 pub const MAX_BOOKMARK_DEPTH: usize = 64;
+pub const UNTITLED_FOLDER: &str = "Untitled Folder";
 pub const LEGACY_BOOKMARK_SEED: &str = "netnyahoo-bookmark:";
 
 pub fn is_bookmark_uuid(id: &str) -> bool {
@@ -121,6 +122,14 @@ impl BookmarkNode {
 
     pub fn title(&self) -> &str {
         match self {
+            BookmarkNode::Url { title, .. } | BookmarkNode::Folder { title, .. } => title,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            BookmarkNode::Url { title, url, .. } if title.trim().is_empty() => url,
+            BookmarkNode::Folder { title, .. } if title.trim().is_empty() => UNTITLED_FOLDER,
             BookmarkNode::Url { title, .. } | BookmarkNode::Folder { title, .. } => title,
         }
     }
@@ -635,7 +644,7 @@ impl BookmarkTree {
                 ..
             } => Some(PageRow {
                 url,
-                title,
+                title: title.trim(),
                 favicon: favicon.as_deref(),
                 visits: 0,
                 last_visit: 0,
@@ -1072,6 +1081,33 @@ mod tests {
         assert!(t.find_url("javascript:alert(1)").is_none());
         t.rename("a", "Renamed").unwrap();
         assert_eq!(t.get("a").unwrap().title(), "Renamed");
+    }
+
+    #[test]
+    fn untitled_nodes_keep_a_readable_label() {
+        let mut t = BookmarkTree::new("", 1);
+        let ids = IdGen::with_launch("label-check");
+        let bar = t.bar();
+        let link = t
+            .add_url(&ids, &bar, None, "  ", "https://solo.example/", 0)
+            .unwrap();
+        let folder = t.add_folder(&ids, &bar, None, "", 0).unwrap();
+        let named = t
+            .add_url(&ids, &bar, None, "Named", "https://named.example/", 0)
+            .unwrap();
+        assert_eq!(
+            t.get(link.as_str()).unwrap().label(),
+            "https://solo.example/"
+        );
+        assert_eq!(t.get(folder.as_str()).unwrap().label(), UNTITLED_FOLDER);
+        assert_eq!(t.get(named.as_str()).unwrap().label(), "Named");
+        let row = t
+            .rows()
+            .find(|row| row.url == "https://solo.example/")
+            .unwrap();
+        assert_eq!(row.title, "");
+        t.rename(named.as_str(), "").unwrap();
+        assert_eq!(t.get(named.as_str()).unwrap().title(), "");
     }
 
     #[test]

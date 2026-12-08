@@ -22,7 +22,6 @@ pub mod pinch;
 pub mod pixel_snap;
 pub mod pop_up_menu;
 pub mod presence;
-pub mod scroll_bar;
 pub mod shapes;
 pub mod sheets;
 pub mod site_icons;

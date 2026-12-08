@@ -12,6 +12,7 @@ export type {
   PinnedTile,
   ReceivedTab,
   RemoteTab,
+  SendState,
   SyncAttention,
   SyncedDevice,
   SyncedHistoryItem,

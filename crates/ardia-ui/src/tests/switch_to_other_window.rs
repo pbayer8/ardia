@@ -60,6 +60,7 @@ fn switch_to_tab_in_another_window_brings_that_window_forward(cx: &mut TestAppCo
     let (other, x) = other_window_with(&browser, cx, "https://x.example/");
     let blank = bar_into_blank(&browser, cx);
     browser.typed(cx, "x.example");
+    browser.keys(cx, "down");
     browser.keys(cx, "enter");
     let state = browser.state();
     assert_eq!(
@@ -92,6 +93,7 @@ fn switch_to_tab_in_the_same_window_raises_nothing(cx: &mut TestAppContext) {
     let here = browser.new_tab(cx, "https://here.example/");
     bar_into_blank(&browser, cx);
     browser.typed(cx, "here.example");
+    browser.keys(cx, "down");
     browser.keys(cx, "enter");
     assert_eq!(browser.active(), here);
     assert_eq!(browser.state().focus_order.first(), Some(&browser.window));

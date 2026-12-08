@@ -28,6 +28,7 @@
 
 extern bool (*g_ardia_external_protocol_dialog)(const GURL& url,
                                                 content::WebContents* web_contents,
+                                                bool has_user_gesture,
                                                 const std::optional<url::Origin>& initiating_origin,
                                                 content::WeakDocumentPtr initiator_document,
                                                 const std::u16string& program_name);
@@ -157,8 +158,9 @@ void Present(Ask ask, std::string app) {
   PageEvent(contents, "externalApp", base::Value(std::move(request)));
 }
 
-bool AskHost(const GURL& url, content::WebContents* contents, const std::optional<url::Origin>& initiating_origin,
-             content::WeakDocumentPtr initiator_document, const std::u16string& program_name) {
+bool AskHost(const GURL& url, content::WebContents* contents, bool has_user_gesture,
+             const std::optional<url::Origin>& initiating_origin, content::WeakDocumentPtr initiator_document,
+             const std::u16string& program_name) {
   if (!contents || !TabFor(contents).window) return false;
   Ask ask{url, contents->GetWeakPtr(), initiating_origin, initiator_document};
   if (!InitiatorActive(ask)) return true;

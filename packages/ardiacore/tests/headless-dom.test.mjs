@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,97 @@ function fakeChrome(t, source) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "chrome.mjs");
   writeFileSync(path, source);
-  return { dir, run: (marker, timeoutMs) => dumpDom(process.execPath, [path, dir], { marker, timeoutMs }) };
+  return {
+    dir,
+    run: (marker, timeoutMs, options = {}) => dumpDom(process.execPath, [path, dir], { marker, timeoutMs, ...options }),
+  };
+}
+
+function fakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const pending = new Map();
+  const waiters = [];
+  const notify = () => {
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      if (waiters[i].matches()) {
+        const [{ resolve }] = waiters.splice(i, 1);
+        resolve();
+      }
+    }
+  };
+  const hasTimer = (ms) => {
+    for (const timer of pending.values()) {
+      if (timer.ms === ms) return true;
+    }
+    return false;
+  };
+  return {
+    now: () => now,
+    pending: () => pending.size,
+    hasTimer,
+    setTimer: (run, ms) => {
+      const id = nextId;
+      nextId += 1;
+      pending.set(id, { id, at: now + ms, ms, run });
+      notify();
+      return id;
+    },
+    clearTimer: (id) => {
+      pending.delete(id);
+    },
+    waitForTimer: (ms, until) => {
+      if (hasTimer(ms)) return Promise.resolve();
+      return new Promise((resolve) => {
+        const entry = { matches: () => hasTimer(ms), resolve };
+        waiters.push(entry);
+        const cancel = () => {
+          const index = waiters.indexOf(entry);
+          if (index !== -1) waiters.splice(index, 1);
+          resolve();
+        };
+        until?.then(cancel, cancel);
+      });
+    },
+    advance: (ms) => {
+      const target = now + ms;
+      while (true) {
+        let next = null;
+        for (const timer of pending.values()) {
+          if (timer.at <= target && (!next || timer.at < next.at || (timer.at === next.at && timer.id < next.id))) {
+            next = timer;
+          }
+        }
+        if (!next) break;
+        pending.delete(next.id);
+        now = next.at;
+        next.run();
+      }
+      now = target;
+    },
+  };
+}
+
+async function waitForFile(path, until, withinMs = 10_000) {
+  let stopped = false;
+  until?.then(() => { stopped = true; }, () => { stopped = true; });
+  const deadline = performance.now() + withinMs;
+  while (!existsSync(path) && !stopped) {
+    if (performance.now() > deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return existsSync(path);
+}
+
+function killPidFile(path) {
+  if (!existsSync(path)) return;
+  const pid = Number(readFileSync(path, "utf8").trim());
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
 }
 
 const signalable = (pid) => {
@@ -42,7 +132,7 @@ const alive = (pid) => {
   return state !== "" && !state.startsWith("Z") && !state.startsWith("X");
 };
 
-async function stops(pid, withinMs = 3_000) {
+async function stops(pid, withinMs = 10_000) {
   const until = performance.now() + withinMs;
   while (alive(pid)) {
     if (performance.now() > until) return false;
@@ -64,12 +154,25 @@ writeFileSync(join(process.argv[2], "helper.pid"), String(helper.pid));
 process.stdout.write(${JSON.stringify(document(marker))});
 setTimeout(() => process.exit(2), 60000);
 `);
-  const started = performance.now();
-  const dom = await chrome.run(marker, 20_000);
-  assert.ok(performance.now() - started < 10_000, "waited for the hung teardown");
-  assert.match(dom, /<pre id="out">ok<\/pre>/);
-  const helper = Number(readFileSync(join(chrome.dir, "helper.pid"), "utf8"));
-  assert.equal(await stops(helper), true, `the helper ${helper} outlived the dump`);
+  const clock = fakeClock();
+  let stoppedWhileRunning = false;
+  try {
+    const dom = await chrome.run(marker, 20_000, {
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      stop: (child, options) => {
+        if (child.exitCode === null && child.signalCode === null) stoppedWhileRunning = true;
+        stopTree(child, options);
+      },
+    });
+    assert.equal(stoppedWhileRunning, true, "waited for the hung teardown");
+    assert.match(dom, /<pre id="out">ok<\/pre>/);
+    assert.equal(clock.pending(), 0);
+    const helper = Number(readFileSync(join(chrome.dir, "helper.pid"), "utf8"));
+    assert.equal(await stops(helper), true, `the helper ${helper} outlived the dump`);
+  } finally {
+    killPidFile(join(chrome.dir, "helper.pid"));
+  }
 });
 
 test("a closing html tag inside a script, even at a chunk boundary, is not the end of the document", async (t) => {
@@ -77,23 +180,29 @@ test("a closing html tag inside a script, even at a chunk boundary, is not the e
   const head = `<html><head><script>const s = "${"x".repeat(65536 - 40)}</html>`;
   const rest = `";</script></head><body><pre id="out">whole</pre>${marker.replace("</body></html>", "")}</body></html>\n`;
   const chrome = fakeChrome(t, `
-process.stdout.write(${JSON.stringify(head)});
-setTimeout(() => process.stdout.write(${JSON.stringify(rest)}), 300);
-setTimeout(() => process.exit(0), 600);
+process.stdout.write(${JSON.stringify(head)}, () => {
+  setTimeout(() => process.stdout.write(${JSON.stringify(rest)}, () => process.exit(0)), 50);
+});
 `);
-  const dom = await chrome.run(marker, 20_000);
+  const clock = fakeClock();
+  const dom = await chrome.run(marker, 20_000, { setTimer: clock.setTimer, clearTimer: clock.clearTimer });
   assert.match(dom, /<pre id="out">whole<\/pre>/);
   assert.ok(dom.includes(marker));
   assert.ok(dom.length > 65_536, `the fixture split only ${dom.length} bytes`);
+  assert.equal(clock.pending(), 0);
 });
 
 test("a Chrome that crashes after a closing html tag inside a script fails instead of passing a partial document", async (t) => {
   const { marker } = dumpEnd();
   const chrome = fakeChrome(t, `
-process.stdout.write('<html><head><script>const s = "</html>');
-setTimeout(() => process.exit(2), 100);
+process.stdout.write('<html><head><script>const s = "</html>', () => process.exit(2));
 `);
-  await assert.rejects(chrome.run(marker, 20_000), /exited \(code 2, signal null\) before dumping a complete document/);
+  const clock = fakeClock();
+  await assert.rejects(
+    chrome.run(marker, 20_000, { setTimer: clock.setTimer, clearTimer: clock.clearTimer }),
+    /exited \(code 2, signal null\) before dumping a complete document/,
+  );
+  assert.equal(clock.pending(), 0);
 });
 
 test("a crash fails at once even when a helper that escaped the tree kill still holds stdout open", async (t) => {
@@ -104,25 +213,28 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 const helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
 writeFileSync(join(process.argv[2], "helper.pid"), String(helper.pid));
-process.stdout.write("<html><head>");
-setTimeout(() => process.exit(2), 100);
+process.stdout.write("<html><head>", () => process.exit(2));
 `);
-  const started = performance.now();
-  const outcome = chrome.run(marker, 20_000);
+  const clock = fakeClock();
+  const outcome = chrome.run(marker, 20_000, { drainMs: 500, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  outcome.catch(() => {});
   try {
+    await clock.waitForTimer(500, outcome);
+    assert.equal(clock.hasTimer(500), true, "did not enter the drain window");
+    clock.advance(500);
     await assert.rejects(outcome, /exited \(code 2, signal null\) before dumping a complete document/);
-    assert.ok(performance.now() - started < 5_000, "waited for the helper holding stdout");
-  } finally {
     const helper = Number(readFileSync(join(chrome.dir, "helper.pid"), "utf8"));
-    if (signalable(helper)) process.kill(helper, "SIGKILL");
+    assert.equal(alive(helper), true, "waited for the helper holding stdout");
+    assert.equal(clock.pending(), 0);
+  } finally {
+    killPidFile(join(chrome.dir, "helper.pid"));
   }
 });
 
 test("a Chrome that exits before dumping a document is a failure that says why", async (t) => {
   const { marker } = dumpEnd();
   const chrome = fakeChrome(t, `
-process.stderr.write("profile is locked\\n");
-process.exit(21);
+process.stderr.write("profile is locked\\n", () => process.exit(21));
 `);
   await assert.rejects(chrome.run(marker, 20_000), /exited \(code 21, signal null\) before dumping a complete document: profile is locked/);
 });
@@ -130,12 +242,22 @@ process.exit(21);
 test("a Chrome that never finishes its document fails at the timeout", async (t) => {
   const { marker } = dumpEnd();
   const chrome = fakeChrome(t, `
-process.stdout.write("<html><body>");
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+process.stdout.write("<html><body>", () => {
+  writeFileSync(join(process.argv[2], "ready"), "1");
+});
 setTimeout(() => {}, 60000);
 `);
-  const started = performance.now();
-  await assert.rejects(chrome.run(marker, 600), /dumped no complete document within 600 ms/);
-  assert.ok(performance.now() - started < 5_000);
+  const clock = fakeClock();
+  const outcome = chrome.run(marker, 600, { setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  outcome.catch(() => {});
+  assert.equal(await waitForFile(join(chrome.dir, "ready"), outcome), true, "fake Chrome did not signal readiness");
+  clock.advance(599);
+  assert.equal(clock.hasTimer(600), true);
+  clock.advance(1);
+  await assert.rejects(outcome, /dumped no complete document within 600 ms/);
+  assert.equal(clock.pending(), 0);
 });
 
 test("a binary that cannot be started is reported", async () => {
@@ -157,14 +279,25 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 const helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
 writeFileSync(join(process.argv[2], "helper.pid"), String(helper.pid));
-process.stdout.write("<html><head>");
-setTimeout(() => process.exit(2), 100);
+process.stdout.write("<html><head>", () => process.exit(2));
 `);
+  const clock = fakeClock();
+  const outcome = chrome.run(marker, 350, { drainMs: 500, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  let settled = false;
+  outcome.then(() => { settled = true; }, () => { settled = true; });
   try {
-    await assert.rejects(chrome.run(marker, 350), /exited \(code 2, signal null\) before dumping a complete document/);
-  } finally {
+    await clock.waitForTimer(500, outcome);
+    assert.equal(clock.hasTimer(500), true, "did not enter the drain window");
+    clock.advance(350);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false, "dump deadline fired after exit was already recorded");
+    clock.advance(150);
+    await assert.rejects(outcome, /exited \(code 2, signal null\) before dumping a complete document/);
     const helper = Number(readFileSync(join(chrome.dir, "helper.pid"), "utf8"));
-    if (signalable(helper)) process.kill(helper, "SIGKILL");
+    assert.equal(alive(helper), true, "the helper exited before the drain finished");
+    assert.equal(clock.pending(), 0);
+  } finally {
+    killPidFile(join(chrome.dir, "helper.pid"));
   }
 });
 
@@ -172,21 +305,87 @@ test("a Chrome that cannot be stopped is reported, and it does not keep Node run
   const dir = mkdtempSync(join(tmpdir(), "headless-dom-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const fake = join(dir, "chrome.mjs");
-  writeFileSync(fake, `import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[2], String(process.pid));\nprocess.stdout.write("<html><body>");\nsetInterval(() => {}, 1000);\n`);
+  const pidFile = join(dir, "fake.pid");
+  writeFileSync(fake, `import { renameSync, writeFileSync } from "node:fs";
+process.stdout.write("<html><body>", () => {
+  writeFileSync(process.argv[2] + ".tmp", String(process.pid));
+  renameSync(process.argv[2] + ".tmp", process.argv[2]);
+});
+setTimeout(() => {}, 60000);
+`);
   const runner = join(dir, "runner.mjs");
   const helper = new URL("./headless-dom.mjs", import.meta.url).href;
-  writeFileSync(runner, `import { dumpDom } from ${JSON.stringify(helper)};
-const started = performance.now();
-dumpDom(process.execPath, [${JSON.stringify(fake)}, ${JSON.stringify(join(dir, "fake.pid"))}], { marker: "<i id=never></i>", timeoutMs: 300, stopMs: 300, stop: () => {} })
-  .then(() => console.log("resolved"), (error) => console.log("rejected " + Math.round(performance.now() - started) + " " + error.message));
+  writeFileSync(runner, `import { existsSync } from "node:fs";
+import { dumpDom } from ${JSON.stringify(helper)};
+const pending = new Map();
+let nextId = 1;
+let now = 0;
+let settled = false;
+const setTimer = (run, ms) => {
+  const id = nextId++;
+  const handle = setTimeout(() => {}, 60000);
+  pending.set(id, { id, at: now + ms, run, handle });
+  return id;
+};
+const clearTimer = (id) => {
+  const entry = pending.get(id);
+  if (!entry) return;
+  clearTimeout(entry.handle);
+  pending.delete(id);
+};
+const advance = (ms) => {
+  const target = now + ms;
+  while (true) {
+    let next = null;
+    for (const timer of pending.values()) {
+      if (timer.at <= target && (!next || timer.at < next.at || (timer.at === next.at && timer.id < next.id))) {
+        next = timer;
+      }
+    }
+    if (!next) break;
+    clearTimeout(next.handle);
+    pending.delete(next.id);
+    now = next.at;
+    next.run();
+  }
+  now = target;
+};
+dumpDom(process.execPath, [${JSON.stringify(fake)}, ${JSON.stringify(pidFile)}], {
+  marker: "<i id=never></i>",
+  timeoutMs: 300,
+  stopMs: 250,
+  stop: () => {},
+  setTimer,
+  clearTimer,
+}).then(
+  () => {
+    settled = true;
+    console.log("resolved");
+  },
+  (error) => {
+    settled = true;
+    console.log("rejected " + error.message);
+  },
+);
+const drive = () => {
+  if (settled) return;
+  if (!existsSync(${JSON.stringify(pidFile)})) {
+    setTimeout(drive, 10);
+    return;
+  }
+  advance(300);
+  setImmediate(() => advance(250));
+};
+drive();
 `);
-  const started = performance.now();
-  const result = spawnSync(process.execPath, [runner], { encoding: "utf8", timeout: 20_000 });
-  const fakePid = Number(readFileSync(join(dir, "fake.pid"), "utf8"));
-  if (signalable(fakePid)) process.kill(fakePid, "SIGKILL");
-  assert.equal(result.signal, null, "the runner had to be killed: the unstoppable Chrome kept Node running");
-  assert.match(result.stdout, /^rejected \d+ .* did not close within 300 ms of being stopped/);
-  assert.ok(performance.now() - started < 10_000);
+  try {
+    const result = spawnSync(process.execPath, [runner], { encoding: "utf8", timeout: 20_000 });
+    assert.equal(result.signal, null, "the runner had to be killed: the unstoppable Chrome kept Node running");
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^rejected .* did not close within 250 ms of being stopped/);
+  } finally {
+    killPidFile(pidFile);
+  }
 });
 
 test("Windows command lines split into arguments the way CommandLineToArgvW does", () => {

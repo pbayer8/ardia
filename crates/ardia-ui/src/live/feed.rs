@@ -215,8 +215,19 @@ pub fn folder_data(live: &LiveState, f: &LiveFolder, paused_minutes: Option<i64>
     }
 }
 
-pub fn command(window: &WindowId, command: LiveCommand) -> Option<Msg> {
+pub fn command(
+    window: &WindowId,
+    live: Option<&ardia_state::live::LiveState>,
+    command: LiveCommand,
+) -> Option<Msg> {
     Some(match command {
+        LiveCommand::FixError { folder } => {
+            if let Some(live) = live {
+                crate::live::github_fix_error_msg(window, live, &folder)
+            } else {
+                Msg::SettingsAt(Pane::Automations)
+            }
+        }
         LiveCommand::ToggleFolder { folder, collapsed } => {
             Msg::Live(StateCommand::SetCollapsed { folder, collapsed })
         }
@@ -224,7 +235,6 @@ pub fn command(window: &WindowId, command: LiveCommand) -> Option<Msg> {
             folder,
             manual: true,
         }),
-        LiveCommand::FixError { .. } => Msg::SettingsAt(Pane::Automations),
         LiveCommand::ShowAll { folder, section } => Msg::Live(StateCommand::ShowAllIn {
             folder,
             section: section.key().to_owned(),
@@ -294,7 +304,8 @@ pub fn sink_for(window: &WindowId, emit: &crate::msg::Emit) -> LiveSink {
     let window = window.clone();
     let emit = emit.clone();
     Rc::new(move |cmd, w, cx| {
-        if let Some(msg) = command(&window, cmd) {
+        let live = PUBLISHED.with(|cell| cell.borrow().clone());
+        if let Some(msg) = command(&window, live.as_deref(), cmd) {
             emit.send(msg, w, cx);
         }
     })
@@ -349,12 +360,13 @@ mod tests {
         assert_eq!(folder(&f).name, "Pull Requests");
         let w = WindowId::new("w");
         assert!(matches!(
-            command(&w, LiveCommand::Refresh { folder: id.clone() }),
+            command(&w, None, LiveCommand::Refresh { folder: id.clone() }),
             Some(Msg::Live(StateCommand::Refresh { manual: true, .. }))
         ));
         assert!(
             command(
                 &w,
+                None,
                 LiveCommand::FolderMenu {
                     folder: id,
                     at: gpui::point(gpui::px(0.), gpui::px(0.))

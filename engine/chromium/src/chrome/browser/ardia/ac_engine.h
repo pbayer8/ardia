@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 
+#include "base/files/file_path.h"
 #include "base/memory/raw_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/supports_user_data.h"
@@ -52,6 +53,22 @@ class WebContents;
 }
 
 namespace ardia {
+
+inline base::FilePath PathFromUTF8(std::string_view utf8) {
+#if BUILDFLAG(IS_WIN)
+  return base::FilePath::FromUTF8Unsafe(utf8);
+#else
+  return base::FilePath(utf8);
+#endif
+}
+
+inline std::string PathToUTF8(const base::FilePath& path) {
+#if BUILDFLAG(IS_WIN)
+  return path.AsUTF8Unsafe();
+#else
+  return path.value();
+#endif
+}
 
 bool UsesBrowserOwnedPrivateProfileLifetime(const Profile* profile);
 

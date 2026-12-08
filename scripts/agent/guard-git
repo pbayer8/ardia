@@ -20,6 +20,35 @@ else:
     except Exception:
         sys.exit(0)
 
+
+def agent_guards_enabled(directories):
+    if os.environ.get("ARDIA_AGENT_GUARDS") == "1":
+        return True
+    places = []
+    for directory in directories:
+        while isinstance(directory, str) and directory and not os.path.isdir(directory):
+            parent = os.path.dirname(directory)
+            directory = None if parent == directory else parent
+        if isinstance(directory, str) and directory and ["-C", directory] not in places:
+            places.append(["-C", directory])
+    launched_for = os.environ.get("ARDIA_GUARD_COMMON_DIR")
+    if launched_for:
+        places.append(["--git-dir", launched_for])
+    for place in places or [[]]:
+        try:
+            setting = subprocess.run(
+                ["git", *place, "config", "--bool", "--get", "ardia.agentGuards"], capture_output=True, text=True, timeout=10
+            )
+        except Exception:
+            continue
+        if setting.returncode == 0 and setting.stdout.strip() == "true":
+            return True
+    return False
+
+
+if PRE_PUSH and not agent_guards_enabled([cwd]):
+    sys.exit(0)
+
 HOME = os.path.expanduser("~")
 ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 OPERATORS = ("&&", "||", ";;", ";", "|&", "|", "&", "\n")
@@ -369,6 +398,18 @@ def nearest_existing(directory):
             return None
         directory = parent
     return directory
+
+
+def hook_directories():
+    try:
+        commands = git_commands(command)
+    except Exception:
+        return []
+    return [directory for _, _, directories in commands for directory in directories] + sorted(VISITED_DIRECTORIES)
+
+
+if not PRE_PUSH and not CHANGE_BASE and not agent_guards_enabled([cwd, *hook_directories()]):
+    sys.exit(0)
 
 
 def absolute_git_path(directory, flag):

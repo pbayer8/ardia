@@ -276,7 +276,8 @@ and a folder or link with nothing else around it still counts. Rust:
   reference to 0, a surrogate or past U+10FFFF stays as text: Swift and Windows decode 0 to NUL and Windows makes lone
   surrogates, Swift reads `&#+65;`, and Linux takes at most 8 digits.
 - trims Unicode whitespace from titles after decoding, like Swift (Windows also trims U+FEFF; Linux trims ASCII
-  only), and a blank title takes the URL. URLs are trimmed the same way; Linux trims them of ASCII whitespace, and Swift
+  only), and a blank link title stays empty so a favicon-only bookmark survives an export and import (Swift and Linux
+  give a blank link title the URL). URLs are trimmed the same way; Linux trims them of ASCII whitespace, and Swift
   and Windows keep their whitespace, literal or decoded. A link needs a non-empty `HREF`; `place:` queries in any case
   are skipped like Linux's lowercase check. Every other scheme, bookmarklets included, is kept; scheme policy stays
   with `import:bookmarks`.

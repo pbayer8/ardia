@@ -8,7 +8,7 @@ import Testing
     let kit = Kit()
     await kit.pass(Kit.view([("https://shop.example:8443", "ada", "pw"), ("https://shop.example.", "dot", "pw2")]))
     let pick = try #require(kit.pick("https://shop.example:8443", "ada"))
-    func origin(_ page: String) -> String? { RequestedOrigin.of([RequestIdentifier(identifier: page, isURL: true)]) }
+    func origin(_ page: String) -> String? { RequestedOrigin.canonical(page) }
     let requested = try #require(origin("https://shop.example:8443/login"))
     #expect(await kit.fill(pick, request: requested).0 == .filled)
     #expect(LoginsFill.complete(pick, requestOrigin: requested, context: NSObject(), store: kit.store, files: kit.files, lock: kit.lock, expectedContent: "different-folder") { _, _ in

@@ -4,7 +4,7 @@ import { holdsBack, noteFileHealth } from "./fileHealth.ts";
 import { baseKeysWith, baseWritesUnder, dropBase, dropRecord, putBase, putRecord, visible } from "./scopeKeys.ts";
 export * from "./scopeKeys.ts";
 import { covered, isApplied, markApplied, raiseApplied } from "./applied.ts";
-import { awaitsRecovery, cancelIfRaced, countReapplied, failedTargets, finishBatch, settleOwedRetirements, startApplying, takeReapplied, writeAhead, type WriteAhead } from "./applyBatches.ts";
+import { awaitsRecovery, cancelIfRaced, countReapplied, failedTargets, finishWriteAhead, settleOwedRetirements, startApplying, takeReapplied, writeAhead, type WriteAhead } from "./applyBatches.ts";
 import { recoverBatches } from "./applyRecovery.ts";
 import { ingestOrder, parseSyncFile } from "./syncFile.ts";
 import { queueOutgoing, settleDurable, settleWhenDurable, utf8Size } from "./outgoing.ts";
@@ -307,11 +307,11 @@ export async function compact(state: ScopeState, transport: Transport, scope: st
   }
   await flush(state, transport, scope, device, now, options);
   const records: Record<string, SyncRecord> = {};
-  const dropped: string[] = [];
+  const dropped: Array<[string, string]> = [];
   const tombstoneTTL = Object.keys(state.extra).length ? 2 * o.tombstoneTTL : o.tombstoneTTL;
   for (const [key, record] of Object.entries(state.records)) {
     const drop = record.v === null ? now - hlcWall(record.h) > tombstoneTTL : o.expired(key, record.v, now);
-    if (drop) dropped.push(key);
+    if (drop) dropped.push([key, record.h]);
     else putOwn(records, key, record);
   }
   const vv = { ...state.vv };
@@ -319,8 +319,8 @@ export async function compact(state: ScopeState, transport: Transport, scope: st
   const payload = JSON.stringify(file);
   if (state.skippedOversized && Object.keys(state.skippedOversized).length) return false;
   if (options.maxPayloadBytes !== undefined && utf8Size(payload) > options.maxPayloadBytes) return false;
-  for (const key of dropped) dropRecord(state, key);
   const id = await transport.write(scope, payload);
+  for (const [key, h] of dropped) if (own(state.records, key)?.h === h) dropRecord(state, key);
   state.files[id] = { d: device, k: "snapshot", vv, at: now, b: payload.length };
   state.snapshotAt = now;
   await prune(state, transport, scope, retiredBy(Object.entries(state.files), id, vv, now, o.pruneGrace, "logsAndSnapshots"));
@@ -377,7 +377,7 @@ export async function syncScope(args: {
     journalFailed ||= !!ahead?.failed;
     heldApply ||= !!ahead?.failed;
     const applied = !heldApply && !rebaseWaits && !cancelled && (await applyAdapter(state, adapter, keys, now(), 2 * (options?.tombstoneTTL ?? DEFAULTS.tombstoneTTL), applyHeld, deferred));
-    finishBatch(ahead?.batch ?? null, applied, options);
+    finishWriteAhead(ahead, applied, keys, deferred, options);
     if (applied && !deferred.size && !held) noteRebased(state, adapter);
     heldApply ||= applyHeld();
     if (!applied) for (const key of keys) if (key.startsWith(adapter.prefix)) unapplied.push(key);

@@ -2,7 +2,8 @@
 builds of one binary signed differently print the same lines and a different binary doesn't:
   - the header and every load command but LC_CODE_SIGNATURE, with __LINKEDIT's vmsize and filesize zeroed (the
     signature's size moves them);
-  - every segment's bytes, __TEXT after the load commands and __LINKEDIT only up to where the signature begins.
+  - every segment's bytes, __TEXT after the load commands and __LINKEDIT only up to where the signature begins,
+    without its trailing zero bytes (codesign pads an unsigned binary's __LINKEDIT to 16 bytes before the signature).
 Every range is checked against the slice, sizeofcmds and each command's own cmdsize before it is read. A universal
 file's arch table must hold each slice whole, aligned, apart from the others and with its header's CPU type and full
 subtype (capability bits included), which go into the digest.
@@ -112,7 +113,10 @@ def slice_digest(data, offset, size):
             end = signature_at
         need(start <= end, f"segment {name} is empty past its header")
         digest.update(name.encode())
-        digest.update(data[offset + start:offset + end])
+        contents = data[offset + start:offset + end]
+        if name == "__LINKEDIT":
+            contents = contents.rstrip(b"\0")
+        digest.update(contents)
     return f"{cputype}:{cpusubtype} {digest.hexdigest()}"
 
 

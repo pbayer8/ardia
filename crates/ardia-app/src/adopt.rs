@@ -44,7 +44,6 @@ pub const PENDING_FIELDS: &[&str] = &[
     FOREIGN_REFUSALS,
     crate::webui_import::IMPORTS,
     crate::webui_import::IMPORT_FAILURES,
-    crate::webui_import::RECOVERIES,
 ];
 pub const MAX_PENDING: u64 = 10_000;
 pub const MAX_ASKS: usize = 32;
@@ -516,7 +515,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn real_dir(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn real_dir(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.file_type().is_dir()),
         Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -524,7 +523,7 @@ fn real_dir(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn regular_file(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn regular_file(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.file_type().is_file()),
         Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -539,7 +538,7 @@ fn not_regular(path: &Path) -> std::io::Error {
     )
 }
 
-fn open_regular(root: &Path, relative: &str) -> std::io::Result<(std::fs::File, u64)> {
+pub(crate) fn open_regular(root: &Path, relative: &str) -> std::io::Result<(std::fs::File, u64)> {
     let parts: Vec<&str> = relative.split('/').collect();
     let mut at = root.to_path_buf();
     for part in &parts[..parts.len() - 1] {
@@ -571,7 +570,7 @@ fn open_regular(root: &Path, relative: &str) -> std::io::Result<(std::fs::File, 
     Ok((file, meta.len()))
 }
 
-fn read_regular(root: &Path, relative: &str) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_regular(root: &Path, relative: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let (file, declared) = open_regular(root, relative)?;
     let mut bytes = Vec::new();
@@ -758,13 +757,13 @@ fn source_listing(
         .collect()
 }
 
-fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
     options.open(path)
 }
@@ -820,7 +819,7 @@ fn copy_into(
     Ok((listed, manifest_sha))
 }
 
-fn backups_folder(data_dir: &Path) -> std::io::Result<(PathBuf, bool)> {
+pub(crate) fn backups_folder(data_dir: &Path) -> std::io::Result<(PathBuf, bool)> {
     let backups = data_dir.join(BACKUPS_DIR);
     match std::fs::symlink_metadata(&backups) {
         Ok(meta) if meta.file_type().is_dir() => Ok((backups, false)),
@@ -1036,7 +1035,7 @@ fn write_marker(
     fs.fsync_dir(data_dir)
 }
 
-fn now_ms() -> u128 {
+pub(crate) fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
@@ -1987,27 +1986,53 @@ fn alert(_: &str, _: &str) {}
 mod tests {
     use super::*;
     use crate::sync_engine::store::durable::RealFs;
+    use serde_json::{Value, json};
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
-    fn folder_with(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+    struct Temp(tempfile::TempDir);
+
+    impl Temp {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+    }
+
+    impl std::ops::Deref for Temp {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl AsRef<Path> for Temp {
+        fn as_ref(&self) -> &Path {
+            self
+        }
+    }
+
+    fn put(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
+        let path = path.as_ref();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn text(path: impl AsRef<Path>) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn folder_with(files: &[(&str, &str)]) -> Temp {
+        let dir = Temp::new();
         for (name, body) in files {
-            let path = dir.path().join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
+            put(dir.join(name), body);
         }
         dir
     }
 
-    fn adopt_now(dir: &Path) -> Result<Adopted, String> {
-        match prepare(dir, true) {
-            Prepared::Needed(adoption) => adoption
-                .take(&RealFs, dir)
-                .map_err(|problem| problem.to_string()),
-            other => Err(format!("{other:?}")),
-        }
-    }
-
-    fn react_native_folder() -> tempfile::TempDir {
+    fn react_native_folder() -> Temp {
         folder_with(&[
             ("session.json", "{\"version\":11}"),
             ("sync-state.nns", "state"),
@@ -2021,820 +2046,111 @@ mod tests {
         ])
     }
 
-    #[test]
-    fn a_react_native_folder_is_copied_once_with_the_engine_preferences() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, files, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        assert_eq!(files, 7);
-        assert_eq!(
-            std::fs::read_to_string(backup.join("session.json")).unwrap(),
-            "{\"version\":11}"
-        );
-        assert!(backup.join("sync-state.nns").is_file());
-        assert!(backup.join("Chromium/Local State").is_file());
-        assert!(backup.join("Chromium/Default/Secure Preferences").is_file());
-        assert!(backup.join("Chromium/Profile p-1/Preferences").is_file());
-        assert!(!backup.join("Chromium/Default/Cookies").exists());
-        assert!(!backup.join("ardia.lock").exists());
-        let marker: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join(ADOPTED_FILE)).unwrap()).unwrap();
-        assert_eq!(dir.path().join(marker["backup"].as_str().unwrap()), backup);
-        let _ = std::fs::remove_file(dir.path().join(ENGINE_LOCK));
-        assert_eq!(prepare(dir.path(), true), Prepared::AlreadyAdopted);
-        let kept = std::fs::read_dir(dir.path().join(BACKUPS_DIR))
-            .unwrap()
-            .count();
-        assert_eq!(kept, 1);
-    }
-
-    #[test]
-    fn a_marker_whose_backup_is_gone_is_not_trusted() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        std::fs::remove_dir_all(&backup).unwrap();
-        let _ = std::fs::remove_file(dir.path().join(ENGINE_LOCK));
-        assert!(!adopted(dir.path()));
-        assert!(adopt_now(dir.path()).is_ok());
-    }
-
-    #[test]
-    fn a_marker_pointing_outside_the_backups_is_not_trusted() {
-        let dir = folder_with(&[
-            ("session.json", "{}"),
-            (ADOPTED_FILE, "{\"backup\":\"../elsewhere\"}"),
-        ]);
-        assert!(!adopted(dir.path()));
-    }
-
-    #[test]
-    fn the_react_native_files_are_left_as_they_were() {
-        let dir = react_native_folder();
-        adopt_now(dir.path()).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("session.json")).unwrap(),
-            "{\"version\":11}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("Chromium/Default/Preferences")).unwrap(),
-            "{\"a\":1}"
-        );
-    }
-
-    #[test]
-    fn a_folder_with_only_session_backups_is_adopted() {
-        let dir = folder_with(&[("session-backup-2.json", "{}"), ("plugins.json", "{}")]);
-        assert!(matches!(
-            adopt_now(dir.path()),
-            Ok(Adopted { files: 2, .. })
-        ));
-    }
-
-    #[test]
-    fn a_backup_that_cant_be_written_stops_the_start_and_writes_no_marker() {
-        let dir = folder_with(&[
-            ("session.json", "{}"),
-            (BACKUPS_DIR, "a file, not a folder"),
-        ]);
-        assert!(adopt_now(dir.path()).is_err());
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        assert!(!adopted(dir.path()));
-    }
-
-    #[test]
-    fn a_partial_backup_from_a_killed_start_is_replaced() {
-        let dir = react_native_folder();
-        let leftover = dir.path().join(BACKUPS_DIR).join(".partial-react-native-7");
-        let older = dir.path().join(BACKUPS_DIR).join(".partial-react-native-3");
-        for half in [&leftover, &older] {
-            std::fs::create_dir_all(half).unwrap();
-            std::fs::write(half.join("session.json"), "half").unwrap();
+    fn adopt_now(dir: &Path) -> Result<Adopted, String> {
+        match prepare(dir, true) {
+            Prepared::Needed(adoption) => adoption.take(&RealFs, dir).map_err(|p| p.to_string()),
+            other => Err(format!("{other:?}")),
         }
-        let adopted = Adoption::at(7).take(&RealFs, dir.path()).unwrap();
-        assert!(!adopted.reused);
-        assert!(!older.exists() && !leftover.exists());
-        assert_eq!(
-            std::fs::read_to_string(adopted.backup.join("session.json")).unwrap(),
-            "{\"version\":11}"
-        );
-        assert!(super::adopted(dir.path()));
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn an_interrupted_backup_that_still_matches_the_documents_is_kept_not_copied_again() {
+    fn adopted_dir() -> (Temp, Adopted) {
         let dir = react_native_folder();
-        let first = Adoption::at(5).take(&RealFs, dir.path()).unwrap();
-        std::fs::remove_file(dir.path().join(ADOPTED_FILE)).unwrap();
-        let partial = dir
-            .path()
-            .join(BACKUPS_DIR)
-            .join(format!("{PARTIAL_PREFIX}react-native-5"));
-        std::fs::rename(&first.backup, &partial).unwrap();
-        let inode = |path: &Path| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(path.join("session.json")).unwrap().ino()
+        let taken = adopt_now(&dir).unwrap();
+        (dir, taken)
+    }
+
+    fn need(dir: &Path, cache: Option<&Path>) -> Adoption {
+        let res = match cache {
+            Some(c) => decide_with(
+                dir,
+                true,
+                Startup {
+                    cache: Some(c.to_path_buf()),
+                },
+            ),
+            None => decide(dir, true),
         };
-        let before = inode(&partial);
-        let again = Adoption::at(9).take(&RealFs, dir.path()).unwrap();
-        assert!(again.reused, "the killed start's whole copy is kept");
-        assert_eq!(again.backup, first.backup);
-        assert_eq!(inode(&again.backup), before, "renamed, not copied");
-        assert!(super::adopted(dir.path()));
-        std::fs::remove_file(dir.path().join(ADOPTED_FILE)).unwrap();
-        let kept = Adoption::at(11).take(&RealFs, dir.path()).unwrap();
-        assert!(
-            kept.reused,
-            "a finished backup without its marker is kept too"
-        );
-        assert_eq!(kept.backup, first.backup);
-    }
-
-    #[test]
-    fn an_interrupted_backup_that_no_longer_matches_is_replaced() {
-        let dir = react_native_folder();
-        let first = Adoption::at(5).take(&RealFs, dir.path()).unwrap();
-        std::fs::remove_file(dir.path().join(ADOPTED_FILE)).unwrap();
-        std::fs::write(dir.path().join("session.json"), "{\"version\":12}").unwrap();
-        let again = Adoption::at(9).take(&RealFs, dir.path()).unwrap();
-        assert!(!again.reused);
-        assert_ne!(again.backup, first.backup);
-        assert_eq!(
-            std::fs::read_to_string(again.backup.join("session.json")).unwrap(),
-            "{\"version\":12}"
-        );
-    }
-
-    #[test]
-    fn scratch_and_fresh_folders_get_no_copy() {
-        let scratch = folder_with(&[("session.json", "{}")]);
-        assert_eq!(prepare(scratch.path(), false), Prepared::Scratch);
-        assert!(!scratch.path().join(ADOPTED_FILE).exists());
-        let fresh = folder_with(&[]);
-        assert_eq!(prepare(fresh.path(), true), Prepared::Fresh);
-        assert!(!fresh.path().join(BACKUPS_DIR).exists());
-    }
-
-    #[test]
-    fn the_engine_lock_names_its_host_and_pid() {
-        assert_eq!(
-            lock_owner("studio.local-4242"),
-            Some(("studio.local".into(), 4242))
-        );
-        assert_eq!(lock_owner("host-0"), None);
-        assert_eq!(lock_owner("-12"), None);
-        assert_eq!(lock_owner("nohyphen"), None);
-    }
-
-    #[test]
-    fn only_ardia_executables_hold_the_lock() {
-        assert!(is_app_executable(Path::new(
-            "/Applications/Ardia.app/Contents/MacOS/Ardia"
-        )));
-        assert!(is_app_executable(Path::new(
-            "/tmp/x/Ardia.app/Contents/MacOS/ardia"
-        )));
-        assert!(!is_app_executable(Path::new("/bin/sleep")));
-        assert!(!is_app_executable(Path::new("/bin/zsh")));
-    }
-
-    #[test]
-    fn a_start_writes_nothing_into_the_engine_folder() {
-        let fresh = folder_with(&[]);
-        assert_eq!(prepare(fresh.path(), true), Prepared::Fresh);
-        assert!(!fresh.path().join(ENGINE_DIR).exists());
-        let kept = react_native_folder();
-        adopt_now(kept.path()).unwrap();
-        assert!(std::fs::symlink_metadata(kept.path().join(ENGINE_LOCK)).is_err());
-        let names: Vec<String> = std::fs::read_dir(kept.path().join(ENGINE_DIR))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        let mut names = names;
-        names.sort();
-        assert_eq!(names, ["Default", "Local State", "Profile p-1"]);
-    }
-
-    #[test]
-    fn a_marker_must_match_its_manifest_and_file_count() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, files, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        assert!(adopted(dir.path()));
-        let marker_path = dir.path().join(ADOPTED_FILE);
-        let marker: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
-        let mut fewer = marker.clone();
-        fewer["files"] = serde_json::json!(files - 1);
-        std::fs::write(&marker_path, serde_json::to_vec(&fewer).unwrap()).unwrap();
-        assert!(
-            !adopted(dir.path()),
-            "a marker counting other files than the manifest"
-        );
-        std::fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
-        assert!(adopted(dir.path()));
-        let manifest = backup.join(MANIFEST_FILE);
-        let mut listed: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-        let first = listed["files"][0].clone();
-        listed["files"].as_array_mut().unwrap().pop();
-        listed["files"].as_array_mut().unwrap().push(first);
-        std::fs::write(&manifest, serde_json::to_vec(&listed).unwrap()).unwrap();
-        assert!(
-            !backup_is_whole(&backup),
-            "a manifest listing one file twice"
-        );
-        assert!(
-            !adopted(dir.path()),
-            "a manifest that isn't the one the marker hashed"
-        );
-        let mut no_manifest = marker;
-        no_manifest
-            .as_object_mut()
-            .unwrap()
-            .remove("manifestSha256");
-        std::fs::write(&marker_path, serde_json::to_vec(&no_manifest).unwrap()).unwrap();
-        assert!(!adopted(dir.path()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_unreadable_engine_folder_stops_the_backup() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = react_native_folder();
-        let engine = dir.path().join(ENGINE_DIR);
-        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let taken = adopt_now(dir.path());
-        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(taken.is_err(), "{taken:?}");
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-    }
-
-    #[test]
-    fn the_engine_gate_is_only_for_scratch_instances() {
-        let named = |name: &str| (name == TEST_ENGINE_GATE_ENV).then(|| "/tmp/gate".to_owned());
-        assert_eq!(
-            test_engine_gate(true, &named),
-            Some(PathBuf::from("/tmp/gate"))
-        );
-        assert_eq!(test_engine_gate(false, &named), None);
-        assert_eq!(test_engine_gate(true, &|_| None), None);
-        assert_eq!(test_engine_gate(true, &|_| Some(String::new())), None);
-    }
-
-    #[test]
-    fn a_backup_missing_a_file_or_with_a_changed_one_is_not_trusted() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        assert!(backup_is_whole(&backup));
-        std::fs::remove_file(backup.join("session.json")).unwrap();
-        assert!(!adopted(dir.path()));
-        assert!(adopt_now(dir.path()).is_ok());
-        let Some(newest) = std::fs::read_dir(dir.path().join(BACKUPS_DIR))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| backup_is_whole(path))
-            .max()
-        else {
-            panic!("no whole backup");
-        };
-        std::fs::write(newest.join("Chromium/Default/Preferences"), "{\"a\":2}").unwrap();
-        assert!(!backup_is_whole(&newest));
-        std::fs::write(newest.join("Chromium/Default/Preferences"), "{\"a\":1}").unwrap();
-        assert!(backup_is_whole(&newest));
-        std::fs::write(newest.join(MANIFEST_FILE), "{\"version\":2,\"files\":[{\"path\":\"../session.json\",\"size\":1,\"sha256\":\"x\"}]}").unwrap();
-        assert!(!backup_is_whole(&newest));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_lock_held_by_a_process_that_isnt_ardia_is_stale() {
-        let dir = folder_with(&[("session.json", "{}")]);
-        std::fs::create_dir_all(dir.path().join(ENGINE_DIR)).unwrap();
-        let host = this_host().unwrap();
-        let mut other = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        std::os::unix::fs::symlink(
-            format!("{host}-{}", other.id()),
-            dir.path().join(ENGINE_LOCK),
-        )
-        .unwrap();
-        assert!(adopt_now(dir.path()).is_ok());
-        other.kill().unwrap();
-        other.wait().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_live_ardia_process_holding_the_lock_stops_the_start() {
-        let dir = folder_with(&[("session.json", "{}")]);
-        std::fs::create_dir_all(dir.path().join(ENGINE_DIR)).unwrap();
-        let fake = tempfile::tempdir().unwrap();
-        let executable = fake.path().join("Ardia");
-        let copied = std::process::Command::new("cp")
-            .arg("/bin/sleep")
-            .arg(&executable)
-            .status()
-            .unwrap();
-        assert!(copied.success(), "copying sleep as Ardia: {copied}");
-        let mut other =
-            crate::spawn::spawn(std::process::Command::new(&executable).arg("30")).unwrap();
-        let exec_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !executable_of(other.id()).is_some_and(|path| is_app_executable(&path)) {
-            assert!(
-                std::time::Instant::now() < exec_deadline,
-                "the copied sleep never ran as Ardia: {:?}",
-                executable_of(other.id())
-            );
-            std::thread::yield_now();
-        }
-        let host = this_host().unwrap();
-        std::os::unix::fs::symlink(
-            format!("{host}-{}", other.id()),
-            dir.path().join(ENGINE_LOCK),
-        )
-        .unwrap();
-        assert_eq!(
-            prepare(dir.path(), true),
-            Prepared::OtherAppRunning { pid: other.id() }
-        );
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        other.kill().unwrap();
-        other.wait().unwrap();
-        assert!(adopt_now(dir.path()).is_ok());
-    }
-
-    #[test]
-    fn deciding_writes_nothing_until_the_folder_is_owned() {
-        let dir = react_native_folder();
-        let before: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name())
-            .collect();
-        let Prepared::Needed(adoption) = prepare(dir.path(), true) else {
+        let Prepared::Needed(adoption) = res else {
             panic!("no adoption needed");
         };
-        let after: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name())
-            .collect();
-        assert_eq!(
-            before.len(),
-            after.len(),
-            "no Backups, no marker before ownership"
-        );
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        let taken = adoption.take(&RealFs, dir.path()).unwrap();
-        assert!(!taken.reused);
-        assert!(adopted(dir.path()));
-        assert_eq!(prepare(dir.path(), true), Prepared::AlreadyAdopted);
+        adoption
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_backups_folder_is_refused_before_anything_is_cleaned_or_written() {
-        let dir = react_native_folder();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let precious = elsewhere.path().join(".partial-react-native-1");
-        std::fs::create_dir_all(&precious).unwrap();
-        std::fs::write(precious.join("keep.txt"), "mine").unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join(BACKUPS_DIR)).unwrap();
-        let taken = adopt_now(dir.path());
-        assert!(taken.is_err(), "{taken:?}");
-        assert!(
-            precious.join("keep.txt").exists(),
-            "nothing behind the link was cleaned"
-        );
-        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1);
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
+    fn take_dir(dir: &Path) -> Result<Adopted, Refusal> {
+        need(dir, None).take(&RealFs, dir)
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn the_marker_is_staged_in_a_file_of_its_own_not_through_a_planted_link() {
-        let dir = react_native_folder();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let target = elsewhere.path().join("target");
-        std::fs::write(&target, "untouched").unwrap();
-        std::os::unix::fs::symlink(&target, dir.path().join(format!(".{ADOPTED_FILE}.partial")))
-            .unwrap();
-        adopt_now(dir.path()).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
-        assert!(adopted(dir.path()));
+    fn adopt_at(dir: &Path, at: u128) -> Adopted {
+        Adoption::at(at).take(&RealFs, dir).unwrap()
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_fifo_in_a_backup_fails_its_check_instead_of_blocking_it() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        let fifo = backup.join("session.json");
-        std::fs::remove_file(&fifo).unwrap();
-        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let (sender, answer) = std::sync::mpsc::channel();
-        let checked = backup;
-        std::thread::spawn(move || {
-            let _ = sender.send(backup_is_whole(&checked));
-        });
-        let whole = answer
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the check blocked on a FIFO");
-        assert!(!whole);
+    fn take_lim(
+        dir: &Path,
+        fs: &dyn Durable,
+        document: u64,
+        total: u64,
+    ) -> Result<Adopted, Refusal> {
+        need(dir, None).take_within(fs, dir, Limits { document, total })
     }
 
-    #[test]
-    fn scratch_instances_adopt_only_when_a_test_asks() {
-        let asked = |name: &str| (name == TEST_ADOPT_ENV).then(|| "1".to_owned());
-        assert!(adopts(false, false, &|_| None));
-        assert!(!adopts(true, true, &|_| None));
-        assert!(adopts(true, true, &asked));
-        assert!(
-            !adopts(true, false, &asked),
-            "a release copy never honours it"
-        );
-        assert!(!adopts(true, true, &|name| (name == TEST_ADOPT_ENV)
-            .then(|| "0".to_owned())));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_backup_file_swapped_for_a_link_is_not_trusted() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        let preferences = backup.join("Chromium/Default/Preferences");
-        let elsewhere = tempfile::tempdir().unwrap();
-        let outside = elsewhere.path().join("Preferences");
-        std::fs::copy(&preferences, &outside).unwrap();
-        std::fs::remove_file(&preferences).unwrap();
-        std::os::unix::fs::symlink(&outside, &preferences).unwrap();
-        assert!(
-            !backup_is_whole(&backup),
-            "a linked file with the same bytes"
-        );
-        assert!(!adopted(dir.path()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_backup_folder_swapped_for_a_link_is_not_trusted() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        let elsewhere = tempfile::tempdir().unwrap();
-        let moved = elsewhere.path().join("copy");
-        std::fs::rename(&backup, &moved).unwrap();
-        std::os::unix::fs::symlink(&moved, &backup).unwrap();
-        assert!(!adopted(dir.path()), "the whole backup behind a link");
-        std::fs::remove_file(&backup).unwrap();
-        std::fs::create_dir(&backup).unwrap();
-        std::fs::rename(moved.join(MANIFEST_FILE), backup.join(MANIFEST_FILE)).unwrap();
-        std::os::unix::fs::symlink(moved.join("Chromium"), backup.join("Chromium")).unwrap();
-        for name in ["session.json", "sync-state.nns", "plugins.json"] {
-            std::fs::rename(moved.join(name), backup.join(name)).unwrap();
+    fn too_large(path: PathBuf, size: u64, limit: u64, whole_copy: bool) -> Reason {
+        Reason::TooLarge {
+            path,
+            size,
+            limit,
+            whole_copy,
         }
-        assert!(
-            !backup_is_whole(&backup),
-            "a folder inside the backup behind a link"
-        );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_engine_file_is_not_copied_through_its_link() {
-        let dir = react_native_folder();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let outside = elsewhere.path().join("secret");
-        std::fs::write(&outside, "not the profile's").unwrap();
-        let preferences = dir.path().join("Chromium/Profile p-1/Preferences");
-        std::fs::remove_file(&preferences).unwrap();
-        std::os::unix::fs::symlink(&outside, &preferences).unwrap();
-        let Ok(Adopted { backup, files, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        assert_eq!(files, 6);
-        assert!(!backup.join("Chromium/Profile p-1/Preferences").exists());
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn an_engine_file_whose_metadata_cant_be_read_stops_the_backup() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = react_native_folder();
-        let profile = dir.path().join("Chromium/Default");
-        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let taken = adopt_now(dir.path());
-        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(
-            taken.is_err(),
-            "an unreadable profile isn't an empty one: {taken:?}"
-        );
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
+    fn write_json(path: &Path, val: &Value) {
+        fs::write(path, serde_json::to_vec(val).unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn the_engine_lock_must_be_this_processs_in_the_folder_this_app_opens() {
-        let dir = folder_with(&[("session.json", "{}")]);
-        let engine = dir.path().join(ENGINE_DIR);
-        std::fs::create_dir_all(&engine).unwrap();
-        assert!(
-            holds_engine_lock(dir.path(), &engine).is_err(),
-            "no lock yet"
-        );
-        let host = this_host().unwrap();
-        std::os::unix::fs::symlink(
-            format!("{host}-{}", std::process::id()),
-            dir.path().join(ENGINE_LOCK),
-        )
-        .unwrap();
-        assert_eq!(holds_engine_lock(dir.path(), &engine), Ok(()));
-        let elsewhere = tempfile::tempdir().unwrap();
-        let other = holds_engine_lock(dir.path(), elsewhere.path());
-        assert!(
-            other
-                .as_ref()
-                .is_err_and(|why| why.contains("the engine took")),
-            "a lock of ours, but Chromium took another folder: {other:?}"
-        );
-        std::fs::remove_file(dir.path().join(ENGINE_LOCK)).unwrap();
-        std::os::unix::fs::symlink(format!("{host}-1"), dir.path().join(ENGINE_LOCK)).unwrap();
-        assert!(
-            holds_engine_lock(dir.path(), &engine).is_err(),
-            "another pid's lock"
-        );
-    }
-
-    #[test]
-    fn a_session_made_after_the_early_check_is_still_adopted() {
-        let dir = folder_with(&[("plugins.json", "{}")]);
-        assert_eq!(other_app_holding(dir.path()), None);
-        assert_eq!(
-            decide(dir.path(), true),
-            Prepared::Fresh,
-            "no session at the early check"
-        );
-        std::fs::write(dir.path().join("session.json"), "{\"version\":11}").unwrap();
-        assert!(
-            matches!(decide(dir.path(), true), Prepared::Needed(_)),
-            "deciding again at acquisition sees the session the React Native app made meanwhile"
-        );
-    }
-
-    #[test]
-    fn oversized_or_overlong_backups_are_bounded() {
-        let dir = react_native_folder();
-        let Ok(Adopted { backup, .. }) = adopt_now(dir.path()) else {
-            panic!("not adopted");
-        };
-        let manifest = backup.join(MANIFEST_FILE);
-        let mut listed: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-        let first = listed["files"][0].clone();
-        let many: Vec<serde_json::Value> = (0..=MAX_ENTRIES).map(|_| first.clone()).collect();
-        listed["files"] = serde_json::Value::Array(many);
-        std::fs::write(&manifest, serde_json::to_vec(&listed).unwrap()).unwrap();
-        assert!(
-            !backup_is_whole(&backup),
-            "more entries than a backup holds"
-        );
-        let big = vec![b' '; (MAX_SMALL_DOC + 10) as usize];
-        std::fs::write(&manifest, big).unwrap();
-        assert!(
-            !backup_is_whole(&backup),
-            "a manifest over the size cap isn't read whole"
-        );
-        let (size, _) =
-            digest_regular(dir.path(), "session.json", &mut Budget::new(LIMITS)).unwrap();
-        assert_eq!(size, "{\"version\":11}".len() as u64);
-    }
-
-    #[test]
-    fn only_the_newest_few_interrupted_backups_are_looked_at() {
-        let dir = react_native_folder();
-        let backups = dir.path().join(BACKUPS_DIR);
-        std::fs::create_dir_all(&backups).unwrap();
-        for n in 0..(MAX_CANDIDATES + 5) {
-            std::fs::create_dir_all(backups.join(format!("{PARTIAL_PREFIX}react-native-{n:04}")))
-                .unwrap();
-        }
-        let sources = kept_sources(dir.path()).unwrap();
-        let now = source_listing(dir.path(), &sources, LIMITS).unwrap();
-        assert_eq!(reusable(&backups, &now).unwrap(), None);
-    }
-
-    #[test]
-    fn a_scan_stops_at_its_limit_with_an_error() {
-        let dir = folder_with(&[
-            ("a.json", "{}"),
-            ("b.json", "{}"),
-            ("c.json", "{}"),
-            ("d.json", "{}"),
-        ]);
-        let seen: Vec<std::io::Result<std::fs::DirEntry>> =
-            scan_up_to(dir.path(), 3).unwrap().collect();
-        assert_eq!(seen.len(), 4, "three entries, then one error, then nothing");
-        assert!(seen[3].is_err());
-        assert_eq!(scan_up_to(dir.path(), 10).unwrap().count(), 4);
-    }
-
-    #[test]
-    fn a_manifest_a_start_couldnt_read_back_is_never_published() {
-        let dir = folder_with(&[("session.json", "{}")]);
-        let long = "x".repeat(200);
-        for n in 0..4000 {
-            std::fs::write(dir.path().join(format!("{long}-{n:04}.json")), "{}").unwrap();
-        }
-        let taken = adopt_now(dir.path());
-        assert!(
-            taken
-                .as_ref()
-                .is_err_and(|why| why.contains("over what a start reads back")),
-            "{taken:?}"
-        );
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        assert!(!adopted(dir.path()));
-    }
-
-    fn read_dir_names(dir: &Path) -> Vec<String> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect()
-    }
-
-    fn backups_kept(dir: &Path) -> usize {
-        std::fs::read_dir(dir.join(BACKUPS_DIR)).map_or(0, |entries| entries.count())
-    }
-
-    #[test]
-    fn a_session_past_where_the_scan_stops_is_still_found() {
-        let dir = folder_with(&[("session.json", "{\"version\":11}")]);
-        let mut made = 0;
-        let at = loop {
-            std::fs::write(dir.path().join(format!("junk-{made:03}.txt")), "").unwrap();
-            made += 1;
-            let names = read_dir_names(dir.path());
-            let at = names
-                .iter()
-                .position(|name| name == "session.json")
-                .unwrap();
-            if at > 0 {
-                break at;
-            }
-        };
-        assert!(
-            !scan_up_to(dir.path(), at)
-                .unwrap()
-                .filter_map(|entry| entry.ok())
-                .any(|entry| entry.file_name() == "session.json"),
-            "the scan stops before it reaches session.json"
-        );
-        assert!(holds_a_session_within(dir.path(), at).unwrap());
-        std::fs::rename(
-            dir.path().join("session.json"),
-            dir.path().join("session-backup-1.json"),
-        )
-        .unwrap();
-        let unsure = holds_a_session_within(dir.path(), 0);
-        assert!(
-            unsure
-                .as_ref()
-                .is_err_and(|problem| matches!(reason_of(problem), Some(Reason::TooMany { .. }))),
-            "a scan cut short is an incomplete answer, not a fresh folder: {unsure:?}"
-        );
-    }
-
-    #[test]
-    fn a_folder_over_the_scan_limit_is_never_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        for n in 0..=MAX_SCAN {
-            std::fs::File::create(dir.path().join(format!("junk-{n:05}"))).unwrap();
-        }
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("a folder too big to scan was taken for a fresh one");
-        };
-        let refused = adoption.take(&RealFs, dir.path());
-        assert!(
-            refused.as_ref().is_err_and(|refusal| matches!(
-                &refusal.reason,
-                Reason::TooMany { folder, limit } if folder == dir.path() && *limit == MAX_SCAN
-            )),
-            "{refused:?}"
-        );
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        std::fs::write(dir.path().join("session.json"), "{\"version\":11}").unwrap();
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("the session wasn't found");
-        };
-        let refused = adoption.take(&RealFs, dir.path());
-        assert!(
-            refused
-                .as_ref()
-                .is_err_and(|refusal| matches!(refusal.reason, Reason::TooMany { .. })),
-            "a backup that couldn't list every document refuses the start: {refused:?}"
-        );
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        assert!(!adopted(dir.path()));
-    }
-
-    #[test]
-    fn a_missing_data_folder_is_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(decide(&dir.path().join("absent"), true), Prepared::Fresh);
-    }
-
-    #[test]
-    fn an_oversized_document_is_refused_before_it_is_read() {
-        let dir = react_native_folder();
+    fn grow_sync_state(dir: &Path) {
         crate::sparse_files::grow(
-            &std::fs::File::create(dir.path().join("sync-state.nns")).unwrap(),
+            &fs::File::create(dir.join("sync-state.nns")).unwrap(),
             1 << 40,
         )
         .unwrap();
-        let started = std::time::Instant::now();
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let refused = adoption.take(&RealFs, dir.path());
-        assert!(
-            refused.as_ref().is_err_and(|refusal| refusal.reason
-                == Reason::TooLarge {
-                    path: dir.path().join("sync-state.nns"),
-                    size: 1 << 40,
-                    limit: MAX_DOCUMENT,
-                    whole_copy: false,
-                }),
-            "{refused:?}"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
-            "a terabyte was read before it was refused"
-        );
-        assert_eq!(backups_kept(dir.path()), 0);
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
     }
 
-    #[test]
-    fn a_copy_over_its_total_is_refused() {
-        let dir = react_native_folder();
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let limits = Limits {
-            document: 1024,
-            total: 40,
-        };
-        let refused = adoption.take_within(&RealFs, dir.path(), limits);
-        assert!(
-            refused.as_ref().is_err_and(|refusal| matches!(
-                refusal.reason,
-                Reason::TooLarge {
-                    whole_copy: true,
-                    limit: 40,
-                    ..
-                }
-            )),
-            "{refused:?}"
-        );
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        let roomy = Limits {
-            document: 1024,
-            total: 4096,
-        };
-        assert!(
-            Adoption::at(3)
-                .take_within(&RealFs, dir.path(), roomy)
-                .is_ok()
-        );
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
-    struct GrowsOnFirstFsync {
-        grows: PathBuf,
-        done: std::sync::atomic::AtomicBool,
+    fn assert_clean(dir: &Path) {
+        assert!(!dir.join(ADOPTED_FILE).exists() && !dir.join(BACKUPS_DIR).exists());
     }
 
-    impl Durable for GrowsOnFirstFsync {
+    fn listing(dir: &Path) -> Vec<Listed> {
+        source_listing(dir, &kept_sources(dir).unwrap(), LIMITS).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn with_mode<R>(path: &Path, mode: u32, f: impl FnOnce() -> R) -> R {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let out = f();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        out
+    }
+
+    #[derive(Default)]
+    struct FaultFs {
+        grow_on_fsync: Option<(PathBuf, AtomicBool)>,
+        fail_dir_sync: Option<PathBuf>,
+    }
+
+    impl Durable for FaultFs {
         fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
             RealFs.read(path)
         }
@@ -2851,11 +2167,13 @@ mod tests {
             RealFs.write_tmp(path, bytes)
         }
         fn fsync(&self, path: &Path) -> std::io::Result<()> {
-            if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some((target, done)) = &self.grow_on_fsync
+                && !done.swap(true, Ordering::SeqCst)
+            {
                 use std::io::Write;
-                std::fs::OpenOptions::new()
+                fs::OpenOptions::new()
                     .append(true)
-                    .open(&self.grows)?
+                    .open(target)?
                     .write_all(&[b'x'; 64])?;
             }
             RealFs.fsync(path)
@@ -2864,114 +2182,7 @@ mod tests {
             RealFs.rename(from, to)
         }
         fn fsync_dir(&self, dir: &Path) -> std::io::Result<()> {
-            RealFs.fsync_dir(dir)
-        }
-        fn remove(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.remove(path)
-        }
-        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.remove_dir_all(path)
-        }
-        fn lock(&self, path: &Path) -> std::io::Result<Box<dyn Send + Sync>> {
-            RealFs.lock(path)
-        }
-        fn ubiquitous(&self, dir: &Path) -> bool {
-            RealFs.ubiquitous(dir)
-        }
-    }
-
-    #[test]
-    fn a_document_that_grows_after_it_was_listed_is_refused_at_the_copy() {
-        let dir = react_native_folder();
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let fs = GrowsOnFirstFsync {
-            grows: dir.path().join("sync-state.nns"),
-            done: std::sync::atomic::AtomicBool::new(false),
-        };
-        let limits = Limits {
-            document: 32,
-            total: 4096,
-        };
-        let refused = adoption.take_within(&fs, dir.path(), limits);
-        assert!(
-            refused.as_ref().is_err_and(|refusal| refusal.reason
-                == Reason::TooLarge {
-                    path: dir.path().join("sync-state.nns"),
-                    size: 69,
-                    limit: 32,
-                    whole_copy: false,
-                }
-                && refusal.cleanup.is_none()),
-            "{refused:?}"
-        );
-        assert!(
-            !dir.path().join(BACKUPS_DIR).exists(),
-            "the partial copy and the Backups folder this start made are removed"
-        );
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-    }
-
-    #[test]
-    fn a_stream_stops_at_its_allowance_when_the_file_grows_after_it_was_measured() {
-        use std::io::Write;
-        let dir = folder_with(&[("sync-state.nns", "state")]);
-        let (file, declared) = open_regular(dir.path(), "sync-state.nns").unwrap();
-        assert_eq!(declared, 5);
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(dir.path().join("sync-state.nns"))
-            .unwrap()
-            .write_all(&[b'x'; 100])
-            .unwrap();
-        let mut budget = Budget::new(Limits {
-            document: 16,
-            total: 1024,
-        });
-        let mut sink = Vec::new();
-        let streamed = budget.stream_open(
-            file,
-            declared,
-            &dir.path().join("sync-state.nns"),
-            &mut sink,
-        );
-        assert!(streamed.is_err_and(|problem| reason_of(&problem)
-            == Some(Reason::Grew {
-                path: dir.path().join("sync-state.nns"),
-                limit: 16,
-            })));
-        assert_eq!(sink.len(), 16, "nothing past the limit is read");
-    }
-
-    struct FailsDirSync {
-        dir: PathBuf,
-    }
-
-    impl Durable for FailsDirSync {
-        fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-            RealFs.read(path)
-        }
-        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
-            RealFs.list(dir)
-        }
-        fn exists(&self, path: &Path) -> bool {
-            RealFs.exists(path)
-        }
-        fn create_dir(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.create_dir(path)
-        }
-        fn write_tmp(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-            RealFs.write_tmp(path, bytes)
-        }
-        fn fsync(&self, path: &Path) -> std::io::Result<()> {
-            RealFs.fsync(path)
-        }
-        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-            RealFs.rename(from, to)
-        }
-        fn fsync_dir(&self, dir: &Path) -> std::io::Result<()> {
-            if dir == self.dir {
+            if self.fail_dir_sync.as_deref() == Some(dir) {
                 return Err(std::io::Error::other("injected"));
             }
             RealFs.fsync_dir(dir)
@@ -2990,183 +2201,55 @@ mod tests {
         }
     }
 
-    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
-        let mut found = Vec::new();
+    fn walk(dir: &Path, skip_adoption: bool) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(at) = stack.pop() {
-            for entry in std::fs::read_dir(&at).unwrap() {
+            for entry in fs::read_dir(&at).unwrap() {
                 let path = entry.unwrap().path();
-                let relative = path
+                let rel = path
                     .strip_prefix(dir)
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                if relative == BACKUPS_DIR || relative == ADOPTED_FILE {
+                if skip_adoption && (rel == BACKUPS_DIR || rel == ADOPTED_FILE) {
                     continue;
                 }
                 if path.is_dir() {
-                    stack.push(path);
-                } else {
-                    let size = std::fs::symlink_metadata(&path).unwrap().len();
-                    let body = if size > 1 << 20 {
-                        size.to_le_bytes().to_vec()
-                    } else {
-                        std::fs::read(&path).unwrap_or_default()
-                    };
-                    found.push((relative, body));
+                    stack.push(path.clone());
                 }
+                out.push((rel, path));
             }
         }
-        found.sort();
-        found
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
-    #[test]
-    fn a_marker_whose_final_sync_failed_is_removed_with_the_backup_it_names() {
-        let dir = react_native_folder();
-        let before = snapshot(dir.path());
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let fs = FailsDirSync {
-            dir: dir.path().to_path_buf(),
-        };
-        let refused = adoption.take(&fs, dir.path());
-        let Err(refusal) = refused else {
-            panic!("the marker's sync failed but the start went on");
-        };
-        assert!(matches!(refusal.reason, Reason::NotSaved { .. }));
-        assert!(
-            refusal
-                .cleanup
-                .as_deref()
-                .is_some_and(|cleanup| cleanup.contains("syncing")),
-            "the cleanup's own sync failure is reported: {refusal:?}"
-        );
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        assert_eq!(snapshot(dir.path()), before);
-        assert!(matches!(decide(dir.path(), true), Prepared::Needed(_)));
-    }
-
-    #[test]
-    fn a_backups_sync_failure_after_the_copy_is_named_leaves_nothing_behind() {
-        let dir = react_native_folder();
-        let before = snapshot(dir.path());
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let fs = FailsDirSync {
-            dir: dir.path().join(BACKUPS_DIR),
-        };
-        let refused = adoption.take(&fs, dir.path());
-        assert!(
-            refused
-                .as_ref()
-                .is_err_and(|refusal| refusal.cleanup.is_none()),
-            "{refused:?}"
-        );
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        assert_eq!(snapshot(dir.path()), before);
-    }
-
-    #[test]
-    fn a_failed_start_keeps_the_backups_that_were_already_there() {
-        let dir = react_native_folder();
-        let older = dir.path().join(BACKUPS_DIR).join("react-native-1");
-        std::fs::create_dir_all(&older).unwrap();
-        std::fs::write(older.join("note.txt"), "an older copy").unwrap();
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let fs = GrowsOnFirstFsync {
-            grows: dir.path().join("sync-state.nns"),
-            done: std::sync::atomic::AtomicBool::new(false),
-        };
-        let limits = Limits {
-            document: 32,
-            total: 4096,
-        };
-        assert!(adoption.take_within(&fs, dir.path(), limits).is_err());
-        assert_eq!(
-            read_dir_names(&dir.path().join(BACKUPS_DIR)),
-            ["react-native-1"]
-        );
-        assert_eq!(
-            std::fs::read_to_string(older.join("note.txt")).unwrap(),
-            "an older copy"
-        );
-    }
-
-    #[test]
-    fn candidates_whose_listing_differs_are_never_hashed() {
-        let dir = react_native_folder();
-        let first = Adoption::at(5).take(&RealFs, dir.path()).unwrap();
-        std::fs::remove_file(dir.path().join(ADOPTED_FILE)).unwrap();
-        let backups = dir.path().join(BACKUPS_DIR);
-        for n in 0..MAX_CANDIDATES {
-            copy_tree(
-                &first.backup,
-                &backups.join(format!("{PARTIAL_PREFIX}react-native-9{n}")),
-            );
-        }
-        std::fs::write(dir.path().join("session.json"), "{\"version\":12}").unwrap();
-        let sources = kept_sources(dir.path()).unwrap();
-        let now = source_listing(dir.path(), &sources, LIMITS).unwrap();
-        let mut budget = Budget::new(LIMITS);
-        assert_eq!(reusable_within(&backups, &now, &mut budget).unwrap(), None);
-        assert_eq!(
-            budget.used, 0,
-            "no payload was read for a listing that differs"
-        );
-    }
-
-    #[test]
-    fn candidate_checks_share_one_read_budget() {
-        let dir = react_native_folder();
-        let first = Adoption::at(5).take(&RealFs, dir.path()).unwrap();
-        std::fs::remove_file(dir.path().join(ADOPTED_FILE)).unwrap();
-        let backups = dir.path().join(BACKUPS_DIR);
-        let one_copy: u64 = first_listing(&first.backup)
-            .iter()
-            .map(|file| file.size)
-            .sum();
-        for n in 0..MAX_CANDIDATES {
-            let candidate = backups.join(format!("{PARTIAL_PREFIX}react-native-9{n}"));
-            copy_tree(&first.backup, &candidate);
-            std::fs::write(candidate.join("sync-state.nns"), "STATE").unwrap();
-        }
-        std::fs::write(first.backup.join("sync-state.nns"), "STATE").unwrap();
-        let sources = kept_sources(dir.path()).unwrap();
-        let now = source_listing(dir.path(), &sources, LIMITS).unwrap();
-        let mut budget = Budget::new(Limits {
-            document: 1024,
-            total: one_copy * 2,
-        });
-        assert_eq!(reusable_within(&backups, &now, &mut budget).unwrap(), None);
-        assert!(
-            budget.used <= one_copy * 2,
-            "{} bytes read across {} candidates whose payload doesn't match",
-            budget.used,
-            MAX_CANDIDATES + 1
-        );
-        assert!(budget.used > 0);
-    }
-
-    fn first_listing(backup: &Path) -> Vec<Listed> {
-        read_manifest(backup).unwrap().0
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        walk(dir, true)
+            .into_iter()
+            .filter(|(_, p)| !p.is_dir())
+            .map(|(rel, p)| {
+                let size = fs::symlink_metadata(&p).unwrap().len();
+                let body = if size > 1 << 20 {
+                    size.to_le_bytes().to_vec()
+                } else {
+                    fs::read(&p).unwrap_or_default()
+                };
+                (rel, body)
+            })
+            .collect()
     }
 
     fn copy_tree(from: &Path, to: &Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for entry in std::fs::read_dir(from).unwrap() {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
             let target = to.join(entry.file_name());
             if entry.file_type().unwrap().is_dir() {
                 copy_tree(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), target).unwrap();
+                fs::copy(entry.path(), target).unwrap();
             }
         }
     }
@@ -3193,54 +2276,43 @@ mod tests {
         }
     }
 
-    fn sharing_on(dir: &Path, epoch: &str) {
-        std::fs::write(
-            dir.join("telemetry.json"),
-            serde_json::json!({
-                "version": 2,
-                "sharing": true,
-                "installId": "11111111-2222-4333-8444-555555555555",
-                "decidedAt": 1,
-                "askDoneAt": 1,
-                "epoch": epoch
-            })
-            .to_string(),
-        )
-        .unwrap();
+    fn write_telemetry(dir: &Path, epoch: &str, sharing: bool, watch: Option<(i64, i64)>) {
+        let mut doc = json!({ "version": 2, "sharing": sharing, "epoch": epoch });
+        let o = doc.as_object_mut().unwrap();
+        if sharing {
+            o.insert(
+                "installId".into(),
+                json!("11111111-2222-4333-8444-555555555555"),
+            );
+            o.insert("decidedAt".into(), json!(1));
+            o.insert("askDoneAt".into(), json!(1));
+        }
+        if let Some((s, u)) = watch {
+            for (k, v) in [
+                ("watchReport", json!("FB-1")),
+                ("watchStartedAt", json!(s)),
+                ("watchUntil", json!(u)),
+                ("sharingUntil", json!(u)),
+                ("watchCountedMs", json!(0)),
+                ("watchCheckedAt", json!(s)),
+            ] {
+                o.insert(k.into(), v);
+            }
+        }
+        put(dir.join("telemetry.json"), doc.to_string());
     }
 
-    fn oversized_folder() -> tempfile::TempDir {
+    fn oversized_folder() -> Temp {
         let dir = react_native_folder();
-        crate::sparse_files::grow(
-            &std::fs::File::create(dir.path().join("sync-state.nns")).unwrap(),
-            1 << 40,
-        )
-        .unwrap();
-        sharing_on(dir.path(), "e1");
+        grow_sync_state(&dir);
+        write_telemetry(&dir, "e1", true, None);
         dir
     }
 
-    fn needed(dir: &Path, cache: &Path) -> Adoption {
-        let startup = Startup {
-            cache: Some(cache.to_path_buf()),
-        };
-        let Prepared::Needed(adoption) = decide_with(dir, true, startup) else {
-            panic!("no adoption needed");
-        };
-        adoption
-    }
-
-    fn refused_folder() -> (tempfile::TempDir, Refusal) {
+    fn refused_folder() -> (Temp, Refusal) {
         let dir = oversized_folder();
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let refusal = adoption.take(&RealFs, dir.path()).unwrap_err();
+        let refusal = take_dir(&dir).unwrap_err();
         (dir, refusal)
-    }
-
-    fn counts_in(cache: &Path, dir: &Path) -> PendingCounts {
-        PendingCounts::under(cache, dir).expect("sharing is on")
     }
 
     fn start_with(
@@ -3249,28 +2321,7 @@ mod tests {
         host: Option<&mut dyn RefusalHost>,
     ) -> Result<Option<Adopted>, Refusal> {
         let pending = PendingCounts::under(cache, dir);
-        take_or_ask(needed(dir, cache), &RealFs, dir, host, pending.as_ref())
-    }
-
-    fn every_file(dir: &Path) -> Vec<String> {
-        let mut found = Vec::new();
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(at) = stack.pop() {
-            for entry in std::fs::read_dir(&at).unwrap() {
-                let path = entry.unwrap().path();
-                found.push(
-                    path.strip_prefix(dir)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                if path.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-        found.sort();
-        found
+        take_or_ask(need(dir, Some(cache)), &RealFs, dir, host, pending.as_ref())
     }
 
     type Heard = std::rc::Rc<std::cell::RefCell<Vec<(Answer, bool)>>>;
@@ -3281,20 +2332,639 @@ mod tests {
         let recorded = heard.clone();
         cx.update(|cx| {
             ask_in_window(cx, refusal, None, move |answer, _, cx| {
-                let dialog_readable = cx
+                let readable = cx
                     .windows()
                     .into_iter()
-                    .filter_map(|window| window.downcast::<ardia_ui::alert::AlertView>())
-                    .all(|window| window.read_with(cx, |view, _| view.answered()).is_ok());
-                recorded.borrow_mut().push((answer, dialog_readable));
+                    .filter_map(|w| w.downcast::<ardia_ui::alert::AlertView>())
+                    .all(|w| w.read_with(cx, |v, _| v.answered()).is_ok());
+                recorded.borrow_mut().push((answer, readable));
             })
         });
         cx.run_until_parked();
         let window = cx
             .update(|cx| cx.windows().into_iter().next())
             .expect("the dialog opened");
-        let visual = gpui::VisualTestContext::from_window(window, cx);
-        (heard, visual)
+        (heard, gpui::VisualTestContext::from_window(window, cx))
+    }
+
+    fn quit_mode(cx: &mut gpui::TestAppContext) -> gpui::QuitMode {
+        cx.update(|cx| cx.quit_mode())
+    }
+
+    fn expect_heard(heard: &Heard, visual: &mut gpui::VisualTestContext, answer: Answer) {
+        visual.run_until_parked();
+        assert_eq!(*heard.borrow(), vec![(answer, true)]);
+    }
+
+    #[test]
+    fn react_native_adoption_and_folder_state_decisions() {
+        let (d, Adopted { backup, files, .. }) = adopted_dir();
+        assert_eq!(
+            (files, text(backup.join("session.json")).as_str()),
+            (7, "{\"version\":11}")
+        );
+        for copied in [
+            "sync-state.nns",
+            "Chromium/Local State",
+            "Chromium/Default/Secure Preferences",
+            "Chromium/Profile p-1/Preferences",
+        ] {
+            assert!(backup.join(copied).is_file(), "{copied}");
+        }
+        for skipped in ["Chromium/Default/Cookies", "ardia.lock"] {
+            assert!(!backup.join(skipped).exists(), "{skipped}");
+        }
+        let marker = read_json(&d.join(ADOPTED_FILE));
+        assert_eq!(d.join(marker["backup"].as_str().unwrap()), backup);
+        assert!(fs::symlink_metadata(d.join(ENGINE_LOCK)).is_err());
+        assert_eq!(prepare(&d, true), Prepared::AlreadyAdopted);
+        assert_eq!(fs::read_dir(d.join(BACKUPS_DIR)).unwrap().count(), 1);
+        assert_eq!(text(d.join("session.json")), "{\"version\":11}");
+        assert_eq!(text(d.join("Chromium/Default/Preferences")), "{\"a\":1}");
+        assert_eq!(
+            sorted_names(&d.join(ENGINE_DIR)),
+            ["Default", "Local State", "Profile p-1"]
+        );
+
+        let scratch = folder_with(&[("session.json", "{}")]);
+        assert_eq!(prepare(&scratch, false), Prepared::Scratch);
+        assert!(!scratch.join(ADOPTED_FILE).exists());
+
+        let f = folder_with(&[]);
+        assert_eq!(prepare(&f, true), Prepared::Fresh);
+        assert!(!f.join(BACKUPS_DIR).exists() && !f.join(ENGINE_DIR).exists());
+        assert_eq!(decide(&f.join("absent"), true), Prepared::Fresh);
+
+        let backups_only = folder_with(&[("session-backup-2.json", "{}"), ("plugins.json", "{}")]);
+        assert!(matches!(
+            adopt_now(&backups_only),
+            Ok(Adopted { files: 2, .. })
+        ));
+
+        let b = folder_with(&[("session.json", "{}"), (BACKUPS_DIR, "a file")]);
+        assert!(adopt_now(&b).is_err() && !b.join(ADOPTED_FILE).exists() && !adopted(&b));
+
+        let l = folder_with(&[("plugins.json", "{}")]);
+        assert_eq!(
+            (other_app_holding(&l), decide(&l, true)),
+            (None, Prepared::Fresh)
+        );
+        put(l.join("session.json"), "{\"version\":11}");
+        assert!(matches!(decide(&l, true), Prepared::Needed(_)));
+
+        let d = react_native_folder();
+        let before = sorted_names(&d);
+        let Prepared::Needed(adoption) = prepare(&d, true) else {
+            panic!("no adoption needed");
+        };
+        assert_eq!(sorted_names(&d), before);
+        assert!(!d.join(BACKUPS_DIR).exists());
+        let taken = adoption.take(&RealFs, &d).unwrap();
+        assert!(!taken.reused && adopted(&d) && prepare(&d, true) == Prepared::AlreadyAdopted);
+    }
+
+    #[test]
+    fn untrusted_markers_corrupted_partial_and_interrupted_backups() {
+        let outside = folder_with(&[
+            ("session.json", "{}"),
+            (ADOPTED_FILE, "{\"backup\":\"../elsewhere\"}"),
+        ]);
+        assert!(!adopted(&outside));
+
+        let (d, Adopted { backup, files, .. }) = adopted_dir();
+        assert!(adopted(&d));
+        let marker_path = d.join(ADOPTED_FILE);
+        let marker = read_json(&marker_path);
+
+        let mut fewer = marker.clone();
+        fewer["files"] = json!(files - 1);
+        write_json(&marker_path, &fewer);
+        assert!(!adopted(&d));
+        write_json(&marker_path, &marker);
+        assert!(adopted(&d));
+
+        let manifest = backup.join(MANIFEST_FILE);
+        let mut listed = read_json(&manifest);
+        let first = listed["files"][0].clone();
+        let arr = listed["files"].as_array_mut().unwrap();
+        arr.pop();
+        arr.push(first);
+        write_json(&manifest, &listed);
+        assert!(!backup_is_whole(&backup) && !adopted(&d));
+
+        let mut no_manifest = marker;
+        no_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("manifestSha256");
+        write_json(&marker_path, &no_manifest);
+        assert!(!adopted(&d));
+
+        let (d, Adopted { backup, .. }) = adopted_dir();
+        fs::remove_dir_all(&backup).unwrap();
+        let _ = fs::remove_file(d.join(ENGINE_LOCK));
+        assert!(!adopted(&d));
+        let Adopted { backup, .. } = adopt_now(&d).unwrap();
+        assert!(backup_is_whole(&backup));
+
+        fs::remove_file(backup.join("session.json")).unwrap();
+        assert!(!adopted(&d) && adopt_now(&d).is_ok());
+        let newest = fs::read_dir(d.join(BACKUPS_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| backup_is_whole(p))
+            .max()
+            .expect("no whole backup");
+        let prefs = newest.join("Chromium/Default/Preferences");
+        put(&prefs, "{\"a\":2}");
+        assert!(!backup_is_whole(&newest));
+        put(&prefs, "{\"a\":1}");
+        assert!(backup_is_whole(&newest));
+        put(
+            newest.join(MANIFEST_FILE),
+            "{\"version\":2,\"files\":[{\"path\":\"../session.json\",\"size\":1,\"sha256\":\"x\"}]}",
+        );
+        assert!(!backup_is_whole(&newest));
+
+        let d = react_native_folder();
+        let leftover = d.join(BACKUPS_DIR).join(".partial-react-native-7");
+        let older = d.join(BACKUPS_DIR).join(".partial-react-native-3");
+        for half in [&leftover, &older] {
+            put(half.join("session.json"), "half");
+        }
+        let taken = adopt_at(&d, 7);
+        assert!(!taken.reused && !older.exists() && !leftover.exists() && adopted(&d));
+        assert_eq!(text(taken.backup.join("session.json")), "{\"version\":11}");
+
+        let d = react_native_folder();
+        let first = adopt_at(&d, 5);
+        fs::remove_file(d.join(ADOPTED_FILE)).unwrap();
+        put(d.join("session.json"), "{\"version\":12}");
+        let again = adopt_at(&d, 9);
+        assert!(!again.reused && again.backup != first.backup);
+        assert_eq!(text(again.backup.join("session.json")), "{\"version\":12}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let d = react_native_folder();
+            let first = adopt_at(&d, 5);
+            fs::remove_file(d.join(ADOPTED_FILE)).unwrap();
+            let partial = d
+                .join(BACKUPS_DIR)
+                .join(format!("{PARTIAL_PREFIX}react-native-5"));
+            fs::rename(&first.backup, &partial).unwrap();
+            let inode = |p: &Path| fs::metadata(p.join("session.json")).unwrap().ino();
+            let before = inode(&partial);
+            let again = adopt_at(&d, 9);
+            assert!(again.reused && again.backup == first.backup && inode(&again.backup) == before);
+            assert!(adopted(&d));
+            fs::remove_file(d.join(ADOPTED_FILE)).unwrap();
+            let kept = adopt_at(&d, 11);
+            assert!(kept.reused && kept.backup == first.backup);
+        }
+    }
+
+    #[test]
+    fn lock_owner_executable_and_test_hook_predicates() {
+        for (raw, expected) in [
+            ("studio.local-4242", Some(("studio.local".into(), 4242))),
+            ("host-0", None),
+            ("-12", None),
+            ("nohyphen", None),
+        ] {
+            assert_eq!(lock_owner(raw), expected, "{raw}");
+        }
+        for (path, expected) in [
+            ("/Applications/Ardia.app/Contents/MacOS/Ardia", true),
+            ("/tmp/x/Ardia.app/Contents/MacOS/ardia", true),
+            ("/bin/sleep", false),
+            ("/bin/zsh", false),
+            ("/usr/lib/ardia/ardia", true),
+            ("/usr/lib/ardia/chrome", false),
+            ("/opt/google/chrome/chrome", false),
+        ] {
+            assert_eq!(is_app_executable(Path::new(path)), expected, "{path}");
+        }
+
+        let env = |k: &'static str, v: &'static str| move |n: &str| (n == k).then(|| v.to_owned());
+        let gate = env(TEST_ENGINE_GATE_ENV, "/tmp/gate");
+        assert_eq!(
+            test_engine_gate(true, &gate),
+            Some(PathBuf::from("/tmp/gate"))
+        );
+        assert_eq!(test_engine_gate(false, &gate), None);
+        assert_eq!(test_engine_gate(true, &|_| None), None);
+        assert_eq!(test_engine_gate(true, &|_| Some(String::new())), None);
+
+        let a1 = env(TEST_ADOPT_ENV, "1");
+        let a0 = env(TEST_ADOPT_ENV, "0");
+        assert!(adopts(false, false, &|_| None) && !adopts(true, true, &|_| None));
+        assert!(adopts(true, true, &a1) && !adopts(true, false, &a1) && !adopts(true, true, &a0));
+
+        let cont = env(TEST_REFUSAL_ANSWER_ENV, "continue");
+        for (val, expected) in [
+            ("continue", Some(Choice::ContinueWithoutBackup)),
+            ("quit", Some(Choice::Quit)),
+            ("maybe", None),
+        ] {
+            assert_eq!(
+                test_refusal_answer(true, &env(TEST_REFUSAL_ANSWER_ENV, val)),
+                expected
+            );
+        }
+        assert_eq!(test_refusal_answer(false, &cont), None);
+        assert_eq!(test_refusal_answer(true, &|_| None), None);
+        assert_eq!(test_refusal_answer_in(false, true, &cont), None);
+        assert!(crate::cli::test_hooks_allowed_for(
+            true,
+            false,
+            Some(crate::cli::DEV_BUNDLE_ID)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_permissions_locks_symlinks_and_fifos() {
+        for sub in [ENGINE_DIR, "Chromium/Default"] {
+            let d = react_native_folder();
+            let taken = with_mode(&d.join(sub), 0o000, || adopt_now(&d));
+            assert!(taken.is_err() && !d.join(ADOPTED_FILE).exists());
+        }
+
+        let host = this_host().unwrap();
+        let link_lock = |d: &Path, t: &str| symlink(t, d.join(ENGINE_LOCK)).unwrap();
+        let replace_with_link = |target: &Path, link: &Path| {
+            fs::remove_file(link).unwrap();
+            symlink(target, link).unwrap();
+        };
+        let session_dir = || {
+            let dir = folder_with(&[("session.json", "{}")]);
+            fs::create_dir_all(dir.join(ENGINE_DIR)).unwrap();
+            dir
+        };
+
+        let d = session_dir();
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        link_lock(&d, &format!("{host}-{}", other.id()));
+        assert!(adopt_now(&d).is_ok());
+        let _ = (other.kill(), other.wait());
+
+        let d = session_dir();
+        let fake = Temp::new();
+        let exe = fake.join("Ardia");
+        assert!(
+            std::process::Command::new("cp")
+                .args(["/bin/sleep", exe.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut ardia = crate::spawn::spawn(std::process::Command::new(&exe).arg("30")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !executable_of(ardia.id()).is_some_and(|p| is_app_executable(&p)) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        link_lock(&d, &format!("{host}-{}", ardia.id()));
+        assert_eq!(
+            prepare(&d, true),
+            Prepared::OtherAppRunning { pid: ardia.id() }
+        );
+        assert_clean(&d);
+        let _ = (ardia.kill(), ardia.wait());
+        assert!(adopt_now(&d).is_ok());
+
+        let d = session_dir();
+        let engine = d.join(ENGINE_DIR);
+        assert!(holds_engine_lock(&d, &engine).is_err());
+        link_lock(&d, &format!("{host}-{}", std::process::id()));
+        assert_eq!(holds_engine_lock(&d, &engine), Ok(()));
+        let e = Temp::new();
+        assert!(
+            holds_engine_lock(&d, &e)
+                .unwrap_err()
+                .contains("the engine took")
+        );
+        fs::remove_file(d.join(ENGINE_LOCK)).unwrap();
+        link_lock(&d, &format!("{host}-1"));
+        assert!(holds_engine_lock(&d, &engine).is_err());
+
+        let d = react_native_folder();
+        let precious = e.join(".partial-react-native-1");
+        put(precious.join("keep.txt"), "mine");
+        symlink(&e, d.join(BACKUPS_DIR)).unwrap();
+        assert!(adopt_now(&d).is_err() && precious.join("keep.txt").exists());
+        assert_eq!(fs::read_dir(&e).unwrap().count(), 1);
+        assert!(!d.join(ADOPTED_FILE).exists());
+
+        let d = react_native_folder();
+        let target = e.join("target");
+        put(&target, "untouched");
+        symlink(&target, d.join(format!(".{ADOPTED_FILE}.partial"))).unwrap();
+        adopt_now(&d).unwrap();
+        assert_eq!(text(&target), "untouched");
+        assert!(adopted(&d));
+
+        let (_d, Adopted { backup, .. }) = adopted_dir();
+        let fifo = backup.join("session.json");
+        fs::remove_file(&fifo).unwrap();
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backup_is_whole(&backup));
+        });
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).expect("FIFO"));
+
+        let (d, Adopted { backup, .. }) = adopted_dir();
+        let prefs = backup.join("Chromium/Default/Preferences");
+        let outside = e.join("Preferences");
+        fs::copy(&prefs, &outside).unwrap();
+        replace_with_link(&outside, &prefs);
+        assert!(!backup_is_whole(&backup) && !adopted(&d));
+
+        let (d, Adopted { backup, .. }) = adopted_dir();
+        let moved = e.join("copy");
+        fs::rename(&backup, &moved).unwrap();
+        symlink(&moved, &backup).unwrap();
+        assert!(!adopted(&d));
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        symlink(moved.join("Chromium"), backup.join("Chromium")).unwrap();
+        for name in [
+            MANIFEST_FILE,
+            "session.json",
+            "sync-state.nns",
+            "plugins.json",
+        ] {
+            fs::rename(moved.join(name), backup.join(name)).unwrap();
+        }
+        assert!(!backup_is_whole(&backup));
+
+        let d = react_native_folder();
+        let secret = e.join("secret");
+        put(&secret, "not the profile's");
+        replace_with_link(&secret, &d.join("Chromium/Profile p-1/Preferences"));
+        let Adopted { backup, files, .. } = adopt_now(&d).unwrap();
+        assert_eq!(files, 6);
+        assert!(!backup.join("Chromium/Profile p-1/Preferences").exists());
+
+        let not_a_folder = e.join("profile");
+        put(&not_a_folder, "a file");
+        let err = Made::default().undo(&RealFs, &not_a_folder).unwrap_err();
+        assert!(err.contains(&format!(
+            "looking for {}",
+            not_a_folder.join(BACKUPS_DIR).display()
+        )));
+    }
+
+    #[test]
+    fn backup_manifest_scan_and_partial_limits_are_enforced() {
+        let (d, Adopted { backup, .. }) = adopted_dir();
+        let manifest = backup.join(MANIFEST_FILE);
+        let mut listed = read_json(&manifest);
+        let first = listed["files"][0].clone();
+        listed["files"] = Value::Array((0..=MAX_ENTRIES).map(|_| first.clone()).collect());
+        write_json(&manifest, &listed);
+        assert!(!backup_is_whole(&backup));
+        put(&manifest, vec![b' '; (MAX_SMALL_DOC + 10) as usize]);
+        assert!(!backup_is_whole(&backup));
+        let (size, _) = digest_regular(&d, "session.json", &mut Budget::new(LIMITS)).unwrap();
+        assert_eq!(size, "{\"version\":11}".len() as u64);
+
+        let d = react_native_folder();
+        let backups = d.join(BACKUPS_DIR);
+        for n in 0..(MAX_CANDIDATES + 5) {
+            fs::create_dir_all(backups.join(format!("{PARTIAL_PREFIX}react-native-{n:04}")))
+                .unwrap();
+        }
+        assert_eq!(reusable(&backups, &listing(&d)).unwrap(), None);
+
+        let d = folder_with(&[
+            ("a.json", "{}"),
+            ("b.json", "{}"),
+            ("c.json", "{}"),
+            ("d.json", "{}"),
+        ]);
+        let seen: Vec<_> = scan_up_to(&d, 3).unwrap().collect();
+        assert!(seen.len() == 4 && seen[3].is_err());
+        assert_eq!(scan_up_to(&d, 10).unwrap().count(), 4);
+
+        let d = Temp::new();
+        for n in 0..4 {
+            fs::create_dir(d.join(format!("{PARTIAL_PREFIX}react-native-{n}"))).unwrap();
+        }
+        let err = clear_partials_within(&d, 2).unwrap_err();
+        assert!(err.contains("after 2 entries") && err.contains("weren't checked"));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+
+        let d = folder_with(&[("session.json", "{}")]);
+        let long = "x".repeat(200);
+        for n in 0..4000 {
+            fs::write(d.join(format!("{long}-{n:04}.json")), "{}").unwrap();
+        }
+        assert!(
+            adopt_now(&d)
+                .unwrap_err()
+                .contains("over what a start reads back")
+        );
+        assert!(!d.join(ADOPTED_FILE).exists() && !adopted(&d));
+
+        let d = folder_with(&[("session.json", "{\"version\":11}")]);
+        let mut made = 0;
+        let at = loop {
+            fs::write(d.join(format!("junk-{made:03}.txt")), "").unwrap();
+            made += 1;
+            let at = fs::read_dir(&d)
+                .unwrap()
+                .position(|e| e.unwrap().file_name() == "session.json")
+                .unwrap();
+            if at > 0 {
+                break at;
+            }
+        };
+        assert!(
+            !scan_up_to(&d, at)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name() == "session.json")
+        );
+        assert!(holds_a_session_within(&d, at).unwrap());
+        fs::rename(d.join("session.json"), d.join("session-backup-1.json")).unwrap();
+        let err = holds_a_session_within(&d, 0).unwrap_err();
+        assert!(matches!(reason_of(&err), Some(Reason::TooMany { .. })));
+
+        let d = Temp::new();
+        for n in 0..=MAX_SCAN {
+            fs::File::create(d.join(format!("junk-{n:05}"))).unwrap();
+        }
+        assert_eq!(
+            take_dir(&d).unwrap_err().reason,
+            Reason::TooMany {
+                folder: d.to_path_buf(),
+                limit: MAX_SCAN
+            }
+        );
+        assert_clean(&d);
+        put(d.join("session.json"), "{\"version\":11}");
+        assert!(matches!(
+            take_dir(&d).unwrap_err().reason,
+            Reason::TooMany { .. }
+        ));
+        assert!(!d.join(BACKUPS_DIR).exists() && !adopted(&d));
+    }
+
+    #[test]
+    fn size_growth_dir_sync_and_candidate_budgets() {
+        let lim = |document, total| Limits { document, total };
+        let run_grow = |dir: &Path| {
+            let fs_fault = FaultFs {
+                grow_on_fsync: Some((dir.join("sync-state.nns"), AtomicBool::new(false))),
+                fail_dir_sync: None,
+            };
+            take_lim(dir, &fs_fault, 32, 4096)
+        };
+
+        let d = react_native_folder();
+        grow_sync_state(&d);
+        let started = Instant::now();
+        assert_eq!(
+            take_dir(&d).unwrap_err().reason,
+            too_large(d.join("sync-state.nns"), 1 << 40, MAX_DOCUMENT, false)
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            fs::read_dir(d.join(BACKUPS_DIR)).map_or(0, |e| e.count()),
+            0
+        );
+        assert!(!d.join(ADOPTED_FILE).exists());
+
+        let d = react_native_folder();
+        let err = take_lim(&d, &RealFs, 1024, 40).unwrap_err();
+        assert!(matches!(
+            err.reason,
+            Reason::TooLarge {
+                whole_copy: true,
+                limit: 40,
+                ..
+            }
+        ));
+        assert_clean(&d);
+        assert!(
+            Adoption::at(3)
+                .take_within(&RealFs, &d, lim(1024, 4096))
+                .is_ok()
+        );
+
+        let d = react_native_folder();
+        let err = run_grow(&d).unwrap_err();
+        assert_eq!(
+            err.reason,
+            too_large(d.join("sync-state.nns"), 69, 32, false)
+        );
+        assert!(err.cleanup.is_none());
+        assert_clean(&d);
+
+        let d = react_native_folder();
+        let older = d.join(BACKUPS_DIR).join("react-native-1");
+        put(older.join("note.txt"), "an older copy");
+        assert!(run_grow(&d).is_err());
+        assert_eq!(sorted_names(&d.join(BACKUPS_DIR)), ["react-native-1"]);
+        assert_eq!(text(older.join("note.txt")), "an older copy");
+
+        use std::io::Write;
+        let d = folder_with(&[("sync-state.nns", "state")]);
+        let target = d.join("sync-state.nns");
+        let (file, declared) = open_regular(&d, "sync-state.nns").unwrap();
+        assert_eq!(declared, 5);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&target)
+            .unwrap()
+            .write_all(&[b'x'; 100])
+            .unwrap();
+        let mut budget = Budget::new(lim(16, 1024));
+        let mut sink = Vec::new();
+        let err = budget
+            .stream_open(file, declared, &target, &mut sink)
+            .unwrap_err();
+        assert_eq!(
+            reason_of(&err),
+            Some(Reason::Grew {
+                path: target,
+                limit: 16
+            })
+        );
+        assert_eq!((sink.len(), budget.used, budget.allowance()), (16, 17, 16));
+
+        for fail_root in [true, false] {
+            let d = react_native_folder();
+            let before = snapshot(&d);
+            let fs_fault = FaultFs {
+                fail_dir_sync: Some(if fail_root {
+                    d.to_path_buf()
+                } else {
+                    d.join(BACKUPS_DIR)
+                }),
+                ..FaultFs::default()
+            };
+            let refusal = need(&d, None).take(&fs_fault, &d).unwrap_err();
+            if fail_root {
+                assert!(matches!(refusal.reason, Reason::NotSaved { .. }));
+                assert!(
+                    refusal
+                        .cleanup
+                        .as_deref()
+                        .is_some_and(|c| c.contains("syncing"))
+                );
+                assert!(matches!(decide(&d, true), Prepared::Needed(_)));
+            } else {
+                assert!(refusal.cleanup.is_none());
+            }
+            assert_clean(&d);
+            assert_eq!(snapshot(&d), before);
+        }
+
+        for mutate_copy in [false, true] {
+            let d = react_native_folder();
+            let first = adopt_at(&d, 5);
+            fs::remove_file(d.join(ADOPTED_FILE)).unwrap();
+            let backups = d.join(BACKUPS_DIR);
+            for n in 0..MAX_CANDIDATES {
+                let cand = backups.join(format!("{PARTIAL_PREFIX}react-native-9{n}"));
+                copy_tree(&first.backup, &cand);
+                if mutate_copy {
+                    put(cand.join("sync-state.nns"), "STATE");
+                }
+            }
+            let one_copy: u64 = read_manifest(&first.backup)
+                .unwrap()
+                .0
+                .iter()
+                .map(|f| f.size)
+                .sum();
+            let mut budget = if mutate_copy {
+                put(first.backup.join("sync-state.nns"), "STATE");
+                Budget::new(lim(1024, one_copy * 2))
+            } else {
+                put(d.join("session.json"), "{\"version\":12}");
+                Budget::new(LIMITS)
+            };
+            assert_eq!(
+                reusable_within(&backups, &listing(&d), &mut budget).unwrap(),
+                None
+            );
+            assert!(if mutate_copy {
+                budget.used > 0 && budget.used <= one_copy * 2
+            } else {
+                budget.used == 0
+            });
+        }
     }
 
     #[gpui::test]
@@ -3305,80 +2975,60 @@ mod tests {
             visual.simulate_keystrokes("space");
         }
         visual.run_until_parked();
-        assert!(heard.borrow().is_empty(), "Copy Details keeps asking");
+        assert!(heard.borrow().is_empty());
         visual.simulate_keystrokes("space");
-        visual.run_until_parked();
-        assert_eq!(*heard.borrow(), vec![(Answer::Quit, true)]);
+        expect_heard(&heard, &mut visual, Answer::Quit);
     }
 
     #[gpui::test]
     fn the_drawn_dialog_continues_and_closes(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_quit_mode(gpui::QuitMode::LastWindowClosed));
         let (heard, mut visual) = ask_drawn(cx);
-        assert_eq!(
-            cx.update(|cx| cx.quit_mode()),
-            gpui::QuitMode::Explicit,
-            "closing the dialog can't end the app"
-        );
+        assert_eq!(quit_mode(cx), gpui::QuitMode::Explicit);
         visual.simulate_keystrokes("tab space");
-        visual.run_until_parked();
-        assert_eq!(*heard.borrow(), vec![(Answer::ContinueWithoutBackup, true)]);
-        assert!(cx.update(|cx| cx.windows().is_empty()), "the dialog closed");
-        assert_eq!(
-            cx.update(|cx| cx.quit_mode()),
-            gpui::QuitMode::LastWindowClosed,
-            "the app's own quit policy is back once answered"
-        );
+        expect_heard(&heard, &mut visual, Answer::ContinueWithoutBackup);
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+        assert_eq!(quit_mode(cx), gpui::QuitMode::LastWindowClosed);
     }
 
     #[gpui::test]
     fn the_quit_mode_holds_until_a_closed_dialog_is_gone(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_quit_mode(gpui::QuitMode::LastWindowClosed));
         let (heard, mut visual) = ask_drawn(cx);
-        assert!(
-            visual.simulate_close(),
-            "the close button closes the dialog"
-        );
-        visual.run_until_parked();
-        assert_eq!(*heard.borrow(), vec![(Answer::Quit, true)]);
-        assert_eq!(
-            cx.update(|cx| cx.quit_mode()),
-            gpui::QuitMode::Explicit,
-            "answered from the close button, the dialog is still there"
-        );
+        assert!(visual.simulate_close());
+        expect_heard(&heard, &mut visual, Answer::Quit);
+        assert_eq!(quit_mode(cx), gpui::QuitMode::Explicit);
         visual.update(|window, _| window.remove_window());
         visual.run_until_parked();
-        assert_eq!(
-            cx.update(|cx| cx.quit_mode()),
-            gpui::QuitMode::LastWindowClosed
-        );
+        assert_eq!(quit_mode(cx), gpui::QuitMode::LastWindowClosed);
     }
 
     #[gpui::test]
     fn a_dialog_removed_without_an_answer_quits(cx: &mut gpui::TestAppContext) {
         let (heard, mut visual) = ask_drawn(cx);
         visual.update(|window, _| window.remove_window());
-        visual.run_until_parked();
-        assert_eq!(*heard.borrow(), vec![(Answer::Quit, true)]);
+        expect_heard(&heard, &mut visual, Answer::Quit);
     }
 
     #[test]
-    fn the_drawn_dialog_keeps_the_mac_choices_copy_and_keys() {
+    fn dialog_copy_refusal_choices_early_partial_cleanup_and_hidden_start() {
         use ardia_ui::primitives::controls::ButtonKind;
-        let (_dir, refusal) = refused_folder();
+        let (dir, refusal) = refused_folder();
         let dialog = refusal_dialog(&refusal);
         let spec = refusal_alert(&dialog);
+        let p = spec.paragraphs();
+        let paras: Vec<&str> = p.iter().map(AsRef::as_ref).collect();
+        assert_eq!(dialog.title, SKIP_TITLE);
         assert_eq!(spec.title.as_ref(), SKIP_TITLE);
         assert_eq!(spec.detail.as_ref(), dialog.detail);
-        let paragraphs = spec.paragraphs();
-        assert_eq!(paragraphs.len(), 3);
-        assert_eq!(paragraphs[0].as_ref(), refusal.reason.plain());
-        assert_eq!(paragraphs[1].as_ref(), SKIP_DETAIL);
-        assert_eq!(paragraphs[2].as_ref(), SKIP_WARNING);
-        let buttons: Vec<(&str, ButtonKind)> = spec
+        assert_eq!(
+            paras,
+            [refusal.reason.plain().as_str(), SKIP_DETAIL, SKIP_WARNING]
+        );
+        let buttons: Vec<_> = spec
             .buttons
             .iter()
-            .map(|button| (button.label.as_ref(), button.kind))
+            .map(|b| (b.label.as_ref(), b.kind))
             .collect();
         assert_eq!(
             buttons,
@@ -3388,27 +3038,18 @@ mod tests {
                 (COPY_BUTTON, ButtonKind::Plain),
             ]
         );
-        assert_eq!((spec.default, spec.cancel), (0, 0), "Enter and Escape quit");
+        assert_eq!((spec.default, spec.cancel), (0, 0));
         assert_eq!(
             start_failure_line(SKIP_TITLE, SKIP_DETAIL),
             format!("{SKIP_TITLE}\n\n{SKIP_DETAIL}")
         );
-    }
-
-    #[test]
-    fn the_dialog_names_the_reason_and_the_file_in_plain_words() {
-        let (dir, refusal) = refused_folder();
-        let dialog = refusal_dialog(&refusal);
-        assert_eq!(dialog.title, SKIP_TITLE);
+        assert!(dialog.detail.starts_with(&format!(
+            "\u{201C}{}\u{201D} is 1099.5 GB, larger than the 250 MB Ardia can copy from one file.",
+            dir.join("sync-state.nns").display()
+        )));
         assert!(
-            dialog.detail.starts_with(&format!(
-                "\u{201C}{}\u{201D} is 1099.5 GB, larger than the 250 MB Ardia can copy from one file.",
-                dir.path().join("sync-state.nns").display()
-            )),
-            "{}",
-            dialog.detail
+            dialog.detail.ends_with(SKIP_WARNING) && !dialog.detail.to_lowercase().contains("mac")
         );
-        assert!(dialog.detail.ends_with(SKIP_WARNING));
         assert_eq!(
             dialog.buttons,
             [
@@ -3417,456 +3058,210 @@ mod tests {
                 (COPY_BUTTON, Choice::CopyDetails),
             ]
         );
-        let many = Reason::TooMany {
-            folder: PathBuf::from("/x/Chromium"),
-            limit: MAX_SCAN,
-        };
-        assert_eq!(
-            many.plain(),
-            "\u{201C}/x/Chromium\u{201D} holds more than 16384 items, too many for Ardia to look through."
-        );
-        let unreadable = Reason::Unreadable {
-            path: PathBuf::from("/x/session.json"),
-            problem: "Permission denied".into(),
-        };
-        assert_eq!(
-            unreadable.plain(),
-            "Ardia couldn't read \u{201C}/x/session.json\u{201D}: Permission denied."
-        );
-        let whole = Reason::TooLarge {
-            path: PathBuf::from("/x/a.json"),
-            size: 5,
-            limit: MAX_BACKUP,
-            whole_copy: true,
-        };
-        assert_eq!(
-            whole.plain(),
-            "Your tabs and settings take up more than the 1 GB Ardia can copy. It reached that limit at \u{201C}/x/a.json\u{201D}."
-        );
-        assert!(!dialog.detail.to_lowercase().contains("mac"));
-    }
+        let reasons = [
+            (
+                Reason::TooMany {
+                    folder: "/x/Chromium".into(),
+                    limit: MAX_SCAN,
+                },
+                "\u{201C}/x/Chromium\u{201D} holds more than 16384 items, too many for Ardia to look through.",
+            ),
+            (
+                Reason::Unreadable {
+                    path: "/x/session.json".into(),
+                    problem: "Permission denied".into(),
+                },
+                "Ardia couldn't read \u{201C}/x/session.json\u{201D}: Permission denied.",
+            ),
+            (
+                too_large("/x/a.json".into(), 5, MAX_BACKUP, true),
+                "Your tabs and settings take up more than the 1 GB Ardia can copy. It reached that limit at \u{201C}/x/a.json\u{201D}.",
+            ),
+        ];
+        for (reason, expected) in reasons {
+            assert_eq!(reason.plain(), expected);
+        }
 
-    #[test]
-    fn quit_refuses_and_leaves_the_profile_as_it_was() {
-        let dir = oversized_folder();
-        let before = snapshot(dir.path());
-        let cache = tempfile::tempdir().unwrap();
-        let mut host = FakeHost {
-            answers: vec![Choice::Quit],
-            ..FakeHost::default()
+        let run_host = |answers: &[Choice]| {
+            let (d, c) = (oversized_folder(), Temp::new());
+            let mut host = FakeHost {
+                answers: answers.to_vec(),
+                ..FakeHost::default()
+            };
+            let before = (snapshot(&d), walk(&d, false));
+            let res = start_with(&d, &c, Some(&mut host));
+            (d, c, host, before, res)
         };
-        let started = start_with(dir.path(), cache.path(), Some(&mut host));
-        let Err(refusal) = started else {
-            panic!("Quit started anyway: {started:?}");
-        };
-        assert_eq!(refuse_without_backup(&refusal), 4);
-        assert_eq!(host.asked.len(), 1);
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        assert!(!dir.path().join(BACKUPS_DIR).exists());
-        assert_eq!(snapshot(dir.path()), before);
-        let counts = take_pending(&pending_path(cache.path(), dir.path()), Some("e1"));
-        assert_eq!(counts[ADOPTION_FAILURES], 1);
-        assert_eq!(counts[INCOMPLETE_READS], 1);
+
+        let (d, c, host, (before, _), res) = run_host(&[Choice::Quit]);
+        assert_eq!(
+            (refuse_without_backup(&res.unwrap_err()), host.asked.len()),
+            (4, 1)
+        );
+        assert_clean(&d);
+        assert_eq!(snapshot(&d), before);
+        let counts = take_pending(&pending_path(&c, &d), Some("e1"));
+        assert!(counts[ADOPTION_FAILURES] == 1 && counts[INCOMPLETE_READS] == 1);
         assert!(counts.get(SKIPPED_BACKUPS).is_none());
-    }
 
-    #[test]
-    fn continue_starts_this_time_without_a_backup_and_persists_no_skip() {
-        let dir = oversized_folder();
-        let before = snapshot(dir.path());
-        let files_before = every_file(dir.path());
-        let cache = tempfile::tempdir().unwrap();
-        let mut host = FakeHost {
-            answers: vec![Choice::ContinueWithoutBackup],
-            ..FakeHost::default()
-        };
-        let started = start_with(dir.path(), cache.path(), Some(&mut host));
-        assert!(
-            matches!(started, Ok(None)),
-            "Continue goes on in this start, with no backup: {started:?}"
-        );
-        assert_eq!(snapshot(dir.path()), before);
+        let (d, c, _, before, res) = run_host(&[Choice::ContinueWithoutBackup]);
+        assert!(matches!(res, Ok(None)));
+        assert_eq!((snapshot(&d), walk(&d, false)), before);
+        let pending = pending_path(&c, &d);
+        let cache_files: Vec<_> = walk(&c, false).into_iter().map(|(r, _)| r).collect();
         assert_eq!(
-            every_file(dir.path()),
-            files_before,
-            "no marker, no Backups, no skip record in the profile"
+            cache_files,
+            [pending.file_name().unwrap().to_string_lossy().into_owned()]
         );
-        assert_eq!(
-            every_file(cache.path()),
-            [pending_path(cache.path(), dir.path())
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()],
-            "only the counts wait in the cache folder"
-        );
-        assert_eq!(
-            take_pending(&pending_path(cache.path(), dir.path()), Some("e1"))[SKIPPED_BACKUPS],
-            1
-        );
-        assert!(
-            matches!(decide(dir.path(), true), Prepared::Needed(_)),
-            "the next start asks again"
-        );
+        assert_eq!(take_pending(&pending, Some("e1"))[SKIPPED_BACKUPS], 1);
+        assert!(matches!(decide(&d, true), Prepared::Needed(_)));
         let mut next = FakeHost::default();
-        assert!(start_with(dir.path(), cache.path(), Some(&mut next)).is_err());
-        assert_eq!(next.asked.len(), 1, "and it is asked again");
-    }
+        assert!(start_with(&d, &c, Some(&mut next)).is_err() && next.asked.len() == 1);
 
-    #[test]
-    fn copy_details_copies_the_reason_and_asks_again() {
-        let dir = oversized_folder();
-        let cache = tempfile::tempdir().unwrap();
-        let mut host = FakeHost {
-            answers: vec![Choice::CopyDetails, Choice::Quit],
-            ..FakeHost::default()
-        };
-        assert!(start_with(dir.path(), cache.path(), Some(&mut host)).is_err());
-        assert_eq!(host.asked.len(), 2);
-        assert_eq!(host.copied.len(), 1);
+        let (d, _, host, _, res) = run_host(&[Choice::CopyDetails, Choice::Quit]);
+        assert!(res.is_err() && host.asked.len() == 2 && host.copied.len() == 1);
         let copied = &host.copied[0];
-        assert!(copied.contains("Kind: document_too_large"), "{copied}");
-        assert!(copied.contains(&format!("Data folder: {}", dir.path().display())));
-        assert!(copied.contains("sync-state.nns"));
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-    }
+        assert!(
+            copied.contains("Kind: document_too_large")
+                && copied.contains(&format!("Data folder: {}", d.display()))
+                && copied.contains("sync-state.nns")
+                && !d.join(ADOPTED_FILE).exists()
+        );
 
-    #[test]
-    fn a_hidden_start_never_asks_and_refuses() {
-        let dir = oversized_folder();
-        let cache = tempfile::tempdir().unwrap();
-        let started = start_with(dir.path(), cache.path(), None);
-        assert!(started.is_err(), "{started:?}");
-        assert!(!dir.path().join(ADOPTED_FILE).exists());
-        std::fs::remove_file(dir.path().join("telemetry.json")).unwrap();
-        let hidden = crate::cli::parse(
+        let (d, c) = (oversized_folder(), Temp::new());
+        assert!(start_with(&d, &c, None).is_err() && !d.join(ADOPTED_FILE).exists());
+        fs::remove_file(d.join("telemetry.json")).unwrap();
+        let crate::cli::CliOutcome::Run(config) = crate::cli::parse(
             [
                 "ardia".into(),
                 "--data-dir".into(),
-                dir.path().as_os_str().to_owned(),
+                d.as_os_str().to_owned(),
                 "--background".into(),
             ],
             &|_| None,
-        );
-        let crate::cli::CliOutcome::Run(config) = hidden else {
+        ) else {
             panic!("no launch config");
         };
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let refused = crate::boot::take_adoption(adoption, &config);
-        assert!(
-            refused
-                .as_ref()
-                .is_err_and(|refusal| refusal.data_dir == dir.path()
-                    && refusal.reason.kind() == "document_too_large"),
-            "a hidden start refuses, and take_adoption carries the refusal itself: {refused:?}"
+        let err = crate::boot::take_adoption(need(&d, None), &config).unwrap_err();
+        assert_eq!(
+            (err.data_dir.as_path(), err.reason.kind()),
+            (d.0.path(), "document_too_large")
         );
-    }
 
-    #[test]
-    fn only_a_test_build_on_a_scratch_folder_answers_for_the_person() {
-        let asked = |answer: &'static str| {
-            move |name: &str| (name == TEST_REFUSAL_ANSWER_ENV).then(|| answer.to_owned())
-        };
-        assert_eq!(
-            test_refusal_answer(true, &asked("continue")),
-            Some(Choice::ContinueWithoutBackup)
-        );
-        assert_eq!(
-            test_refusal_answer(true, &asked("quit")),
-            Some(Choice::Quit)
-        );
-        assert_eq!(test_refusal_answer(true, &asked("maybe")), None);
-        assert_eq!(test_refusal_answer(false, &asked("continue")), None);
-        assert_eq!(test_refusal_answer(true, &|_| None), None);
-        assert_eq!(
-            test_refusal_answer_in(false, true, &asked("continue")),
-            None,
-            "a build without the test-build feature never honours it, whatever its bundle id"
-        );
-        assert!(
-            crate::cli::test_hooks_allowed_for(true, false, Some(crate::cli::DEV_BUNDLE_ID)),
-            "a signed dev copy on a scratch folder has test hooks, so the feature is what keeps it out"
-        );
-    }
-
-    #[test]
-    fn an_early_refusal_clears_every_partial_it_can_and_reports_the_rest() {
-        let dir = react_native_folder();
-        let backups = dir.path().join(BACKUPS_DIR);
+        let d = react_native_folder();
+        let backups = d.join(BACKUPS_DIR);
         let stuck = backups.join(format!("{PARTIAL_PREFIX}react-native-1"));
         let loose = backups.join(format!("{PARTIAL_PREFIX}react-native-2"));
         let kept = backups.join("react-native-0");
         for folder in [&stuck, &loose, &kept] {
-            std::fs::create_dir_all(folder).unwrap();
-            std::fs::write(folder.join("session.json"), "half").unwrap();
+            put(folder.join("session.json"), "half");
         }
-        crate::sparse_files::grow(
-            &std::fs::File::create(dir.path().join("sync-state.nns")).unwrap(),
-            1 << 40,
-        )
-        .unwrap();
+        grow_sync_state(&d);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
-        }
-        let Prepared::Needed(adoption) = decide(dir.path(), true) else {
-            panic!("no adoption needed");
-        };
-        let refused = adoption.take(&RealFs, dir.path());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let Err(refusal) = refused else {
-            panic!("an oversized folder was adopted");
-        };
-        assert!(matches!(refusal.reason, Reason::TooLarge { .. }));
-        assert!(!loose.exists(), "a partial that could go went");
-        assert!(kept.exists(), "a finished copy stays");
+        let refusal = with_mode(&stuck, 0o500, || take_dir(&d)).unwrap_err();
+        #[cfg(not(unix))]
+        let refusal = take_dir(&d).unwrap_err();
+        assert!(
+            matches!(refusal.reason, Reason::TooLarge { .. }) && !loose.exists() && kept.exists()
+        );
         #[cfg(unix)]
         assert!(
             refusal
                 .cleanup
                 .as_deref()
-                .is_some_and(|cleanup| cleanup.contains("react-native-1")),
-            "the partial that couldn't go is reported: {refusal:?}"
+                .is_some_and(|c| c.contains("react-native-1"))
         );
     }
 
     #[test]
-    fn a_partial_scan_cut_short_says_what_it_left_unchecked() {
-        let dir = tempfile::tempdir().unwrap();
-        for n in 0..4 {
-            std::fs::create_dir(dir.path().join(format!("{PARTIAL_PREFIX}react-native-{n}")))
-                .unwrap();
-        }
-        let cleared = clear_partials_within(dir.path(), 2);
+    fn start_counts_and_sharing_consent_rules() {
+        let pair = |ep: Option<&str>| {
+            let (d, c) = (react_native_folder(), Temp::new());
+            if let Some(ep) = ep {
+                write_telemetry(&d, ep, true, None);
+            }
+            (d, c)
+        };
+
+        let (d, c) = pair(Some("period-a"));
+        assert!(need(&d, Some(&c)).take(&RealFs, &d).is_ok());
+        let counts = take_pending(&pending_path(&c, &d), Some("period-a"));
+        assert!(counts[ADOPTIONS] == 1 && counts.get(REUSES).is_none());
+
+        let (d, c) = pair(Some("e1"));
+        let pending = PendingCounts::under(&c, &d).unwrap();
+        let take = |ep| take_pending(&pending.path, ep);
+        assert!(pending.path.starts_with(&c) && pending.path != pending_path(&c, &d.join("other")));
         assert!(
-            cleared
-                .as_ref()
-                .is_err_and(|problem| problem.contains("after 2 entries")
-                    && problem.contains("weren't checked")),
-            "{cleared:?}"
+            pending.record(INCOMPLETE_READS).unwrap() && pending.record(INCOMPLETE_READS).unwrap()
         );
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_backups_folder_that_cant_be_looked_up_is_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let not_a_folder = dir.path().join("profile");
-        std::fs::write(&not_a_folder, "a file where the profile should be").unwrap();
-        let undone = Made::default().undo(&RealFs, &not_a_folder);
         assert!(
-            undone
-                .as_ref()
-                .is_err_and(|problem| problem.contains(&format!(
-                    "looking for {}",
-                    not_a_folder.join(BACKUPS_DIR).display()
-                ))),
-            "{undone:?}"
+            pending.record(ADOPTION_FAILURES).unwrap() && pending.record("made_up_field").is_err()
         );
-    }
+        assert!(take(None).is_empty() && pending.path.exists());
+        let counts = take(Some("e1"));
+        assert!(counts[INCOMPLETE_READS] == 2 && counts[ADOPTION_FAILURES] == 1);
+        assert!(!pending.path.exists() && take(Some("e1")).is_empty());
 
-    #[test]
-    fn every_byte_read_is_charged_even_when_the_read_fails() {
-        use std::io::Write;
-        let dir = folder_with(&[("sync-state.nns", "state")]);
-        let (file, declared) = open_regular(dir.path(), "sync-state.nns").unwrap();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(dir.path().join("sync-state.nns"))
-            .unwrap()
-            .write_all(&[b'x'; 100])
-            .unwrap();
-        let mut budget = Budget::new(Limits {
-            document: 16,
-            total: 1024,
-        });
-        let mut sink = Vec::new();
-        assert!(
-            budget
-                .stream_open(
-                    file,
-                    declared,
-                    &dir.path().join("sync-state.nns"),
-                    &mut sink
-                )
-                .is_err()
-        );
-        assert_eq!(
-            budget.used, 17,
-            "the 16 bytes read and the byte that showed it grew"
-        );
-        assert_eq!(budget.allowance(), 16);
-    }
-
-    #[test]
-    fn a_successful_adoption_is_counted_for_the_next_send() {
-        let dir = react_native_folder();
-        sharing_on(dir.path(), "period-a");
-        let cache = tempfile::tempdir().unwrap();
-        assert!(
-            needed(dir.path(), cache.path())
-                .take(&RealFs, dir.path())
-                .is_ok()
-        );
-        let counts = take_pending(&pending_path(cache.path(), dir.path()), Some("period-a"));
-        assert_eq!(counts[ADOPTIONS], 1);
-        assert!(counts.get(REUSES).is_none());
-    }
-
-    #[test]
-    fn start_counts_wait_outside_the_profile_until_a_start_may_send_them() {
-        let dir = react_native_folder();
-        sharing_on(dir.path(), "e1");
-        let cache = tempfile::tempdir().unwrap();
-        let pending = counts_in(cache.path(), dir.path());
-        assert!(pending.path.starts_with(cache.path()));
-        assert_ne!(
-            pending.path,
-            pending_path(cache.path(), &dir.path().join("other"))
-        );
         assert!(pending.record(INCOMPLETE_READS).unwrap());
+        assert!(take(Some("e2")).is_empty() && !pending.path.exists());
+
         assert!(pending.record(INCOMPLETE_READS).unwrap());
-        assert!(pending.record(ADOPTION_FAILURES).unwrap());
-        assert!(pending.record("made_up_field").is_err());
-        assert!(take_pending(&pending.path, None).is_empty());
+        write_telemetry(&d, "e2", true, None);
         assert!(
-            pending.path.exists(),
-            "a take without consent, like the drop when the period opens, keeps them"
+            PendingCounts::under(&c, &d)
+                .unwrap()
+                .record(ADOPTION_FAILURES)
+                .unwrap()
         );
-        let counts = take_pending(&pending.path, Some("e1"));
-        assert_eq!(counts[INCOMPLETE_READS], 2);
-        assert_eq!(counts[ADOPTION_FAILURES], 1);
-        assert!(!pending.path.exists(), "sent once");
-        assert!(take_pending(&pending.path, Some("e1")).is_empty());
-        assert!(pending.record(INCOMPLETE_READS).unwrap());
-        assert!(take_pending(&pending.path, Some("e2")).is_empty());
-        assert!(
-            !pending.path.exists(),
-            "counts from another sharing period are dropped, never sent"
-        );
-        assert!(pending.record(INCOMPLETE_READS).unwrap());
-        sharing_on(dir.path(), "e2");
-        let later = counts_in(cache.path(), dir.path());
-        assert!(later.record(ADOPTION_FAILURES).unwrap());
-        let counts = take_pending(&pending.path, Some("e2"));
-        assert_eq!(counts.len(), 1, "a new period starts its own counts");
-        assert_eq!(counts[ADOPTION_FAILURES], 1);
-        let write = |version: u64| {
-            std::fs::write(
+        let counts = take(Some("e2"));
+        assert!(counts.len() == 1 && counts[ADOPTION_FAILURES] == 1);
+
+        for (ver, expected) in [
+            (PENDING_VERSION + 1, None),
+            (PENDING_VERSION, Some(MAX_PENDING)),
+        ] {
+            write_json(
                 &pending.path,
-                serde_json::to_vec(&serde_json::json!({
-                    "version": version,
-                    "epoch": "e1",
-                    "counts": { INCOMPLETE_READS: 1u64 << 40, "page_url": 3 }
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        };
-        write(PENDING_VERSION + 1);
-        assert!(
-            take_pending(&pending.path, Some("e1")).is_empty(),
-            "another schema version isn't read"
-        );
-        write(PENDING_VERSION);
-        let counts = take_pending(&pending.path, Some("e1"));
-        assert_eq!(counts.len(), 1);
-        assert_eq!(counts[INCOMPLETE_READS], MAX_PENDING);
-    }
+                &json!({ "version": ver, "epoch": "e1", "counts": { INCOMPLETE_READS: 1u64 << 40, "page_url": 3 } }),
+            );
+            let counts = take(Some("e1"));
+            assert_eq!(
+                (
+                    counts.get(INCOMPLETE_READS).and_then(Value::as_u64),
+                    counts.len(),
+                ),
+                (expected, usize::from(expected.is_some()))
+            );
+        }
 
-    #[test]
-    fn a_count_is_kept_only_if_sharing_is_still_on_in_the_same_period_when_it_is_written() {
-        let dir = react_native_folder();
-        let cache = tempfile::tempdir().unwrap();
-        sharing_on(dir.path(), "e1");
-        let pending = counts_in(cache.path(), dir.path());
-        std::fs::write(
-            dir.path().join("telemetry.json"),
-            serde_json::json!({"version": 2, "sharing": false, "epoch": "e1"}).to_string(),
-        )
-        .unwrap();
-        assert!(
-            !pending.record(ADOPTION_FAILURES).unwrap(),
-            "sharing turned off"
-        );
-        sharing_on(dir.path(), "e2");
-        assert!(!pending.record(ADOPTION_FAILURES).unwrap(), "a new period");
+        let (d, c) = pair(None);
+        assert_eq!(sharing_epoch(&d), None);
+        write_telemetry(&d, "e1", true, None);
+        let before = snapshot(&d);
+        assert_eq!(sharing_epoch(&d).as_deref(), Some("e1"));
+        assert_eq!(snapshot(&d), before);
+        let pending = PendingCounts::under(&c, &d).unwrap();
+
         let now = now_ms() as i64;
-        let ending = serde_json::json!({
-            "version": 2,
-            "sharing": true,
-            "installId": "11111111-2222-4333-8444-555555555555",
-            "decidedAt": 1,
-            "askDoneAt": 1,
-            "epoch": "e1",
-            "watchReport": "FB-1",
-            "watchStartedAt": now - 2_000,
-            "watchUntil": now - 1,
-            "sharingUntil": now - 1,
-            "watchCountedMs": 0,
-            "watchCheckedAt": now - 2_000
-        });
-        std::fs::write(dir.path().join("telemetry.json"), ending.to_string()).unwrap();
-        assert!(
-            !pending.record(ADOPTION_FAILURES).unwrap(),
-            "a report's sharing days ended between the snapshot and the write"
-        );
+        for (epoch, on, watch, ep_out) in [
+            ("e1", false, None, None),
+            ("e2", true, None, Some("e2")),
+            ("e1", true, Some((now - 2_000, now - 1)), None),
+            ("period-w", true, Some((1_000, 2_000)), None),
+            (
+                "period-w",
+                true,
+                Some((now - 1_000, now + 86_400_000)),
+                Some("period-w"),
+            ),
+        ] {
+            write_telemetry(&d, epoch, on, watch);
+            assert!(!pending.record(ADOPTION_FAILURES).unwrap());
+            assert_eq!(sharing_epoch(&d).as_deref(), ep_out);
+        }
         assert!(!pending.path.exists());
-        sharing_on(dir.path(), "e1");
+        write_telemetry(&d, "e1", true, None);
         assert!(pending.record(ADOPTION_FAILURES).unwrap());
-    }
-
-    #[test]
-    fn counts_are_kept_only_while_sharing_and_the_profile_is_only_read() {
-        let dir = react_native_folder();
-        assert_eq!(sharing_epoch(dir.path()), None, "no choice saved yet");
-        sharing_on(dir.path(), "period-a");
-        let before = snapshot(dir.path());
-        assert_eq!(sharing_epoch(dir.path()).as_deref(), Some("period-a"));
-        assert_eq!(snapshot(dir.path()), before);
-        let now = now_ms() as i64;
-        let temporary = |until: i64, started: i64| {
-            serde_json::json!({
-                "version": 2,
-                "sharing": true,
-                "installId": "11111111-2222-4333-8444-555555555555",
-                "decidedAt": 1,
-                "askDoneAt": 1,
-                "epoch": "period-w",
-                "watchReport": "FB-1",
-                "watchStartedAt": started,
-                "watchUntil": until,
-                "sharingUntil": until,
-                "watchCountedMs": 0,
-                "watchCheckedAt": started
-            })
-            .to_string()
-        };
-        std::fs::write(dir.path().join("telemetry.json"), temporary(2_000, 1_000)).unwrap();
-        assert_eq!(
-            sharing_epoch(dir.path()),
-            None,
-            "sharing that was on only for a report's days that have ended"
-        );
-        std::fs::write(
-            dir.path().join("telemetry.json"),
-            temporary(now + 86_400_000, now - 1_000),
-        )
-        .unwrap();
-        assert_eq!(sharing_epoch(dir.path()).as_deref(), Some("period-w"));
-        std::fs::write(
-            dir.path().join("telemetry.json"),
-            serde_json::json!({"version": 2, "sharing": false, "epoch": "period-a"}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(sharing_epoch(dir.path()), None);
     }
 }

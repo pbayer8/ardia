@@ -41,7 +41,7 @@ fn fixture() -> (tempfile::TempDir, DataDir, ProfileId) {
             .unwrap();
     }
     let profile = state.windows[&window].profile_id.clone();
-    dir.write_private_atomic(
+    dir.write_atomic(
         SESSION,
         &serde_json::to_vec(&state.to_session_value()).unwrap(),
     )
@@ -55,7 +55,7 @@ fn edit_journal(dir: &DataDir, profile: &ProfileId, edit: impl FnOnce(&mut Value
     let file = name(profile);
     let mut json = serde_json::from_slice(&dir.read(&file, MAX_BYTES).unwrap().unwrap()).unwrap();
     edit(&mut json);
-    dir.write_private_atomic(&file, &serde_json::to_vec(&json).unwrap())
+    dir.write_atomic(&file, &serde_json::to_vec(&json).unwrap())
         .unwrap();
 }
 
@@ -172,7 +172,7 @@ fn a_saved_close_blocks_continuity_even_if_the_recovered_session_contains_the_ta
         "kind":"tab", "id":"closed-fixture", "tab":tab.snapshot(), "tabId":id,
         "windowId":tab.window_id, "index":0, "group":null, "closedAt":95
     }]);
-    dir.write_private_atomic(SESSION, &serde_json::to_vec(&session).unwrap())
+    dir.write_atomic(SESSION, &serde_json::to_vec(&session).unwrap())
         .unwrap();
     let (recovered, _, _) = load_state(&dir, LoadOptions::default(), 250);
     assert!(recovered.tabs.contains_key(&id));

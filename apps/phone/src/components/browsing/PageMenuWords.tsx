@@ -25,7 +25,6 @@ import {
   setBlockersOn,
   shareCurrentPage,
   shareOffersPrint,
-  shareOverPageMenu,
   showFind,
   showReader,
   resetZoom,
@@ -82,9 +81,9 @@ function MenuScroll({ scrollRef, showing, ...props }: ScrollViewProps & { scroll
 
 export type MenuEdges = { top: number; bottom: number };
 
-type PageMenuWordsProps = { tabId: string; model: MenuModel; onTranslate: () => void; systemSheet?: boolean; scrollRef?: RefObject<ScrollViewInstance | null>; onContentHeight?: (height: number) => void; showing?: number; edges?: MenuEdges };
+type PageMenuWordsProps = { tabId: string; model: MenuModel; onTranslate: () => void; scrollRef?: RefObject<ScrollViewInstance | null>; onContentHeight?: (height: number) => void; showing?: number; edges?: MenuEdges };
 
-export function PageMenuWords({ tabId, model, onTranslate, systemSheet = false, scrollRef, onContentHeight, showing, edges }: PageMenuWordsProps) {
+export function PageMenuWords({ tabId, model, onTranslate, scrollRef, onContentHeight, showing, edges }: PageMenuWordsProps) {
   const large = useAccessibilityText();
   const devices = useSendTargets(tabId);
   const offersSummary = usePageSummariesEnabled() && canSummarizePages();
@@ -94,7 +93,7 @@ export function PageMenuWords({ tabId, model, onTranslate, systemSheet = false, 
     { icon: "docPlaintext", label: "Reader", enabled: model.tiles, onPress: showReader },
     { icon: "textMagnifyingglass", label: "Find on Page", enabled: model.find, onPress: showFind },
     { icon: iconRoles.copyLink, label: actionWords.copyLink, enabled: model.tiles, onPress: copyCurrentLink },
-    { icon: iconRoles.share, label: actionWords.share, enabled: model.tiles, onPress: systemSheet ? shareOverPageMenu : shareCurrentPage },
+    { icon: iconRoles.share, label: actionWords.share, enabled: model.tiles, onPress: shareCurrentPage },
   ];
   const { columns, measure } = useActionColumns(actions.map((action) => action.label));
   const square = columns === actions.length;
@@ -325,14 +324,15 @@ function NavigationBar({ tabId, model, large, topRadius }: { tabId: string; mode
   const feedback = useTitleFeedback();
   const shown = feedback ?? address;
   const titleButton = (
-    <AddressButton testID="pageMenuTitle" label={shown} hint="Edits the search" onPress={editPageQuery} pressKind="text" style={large ? styles.titleBelow : styles.title} lineHeight={font.subheadline.lineHeight} lines={large ? pageMenuCards.addressLinesBelow : pageMenuCards.addressLines}>
+    <AddressButton testID="pageMenuTitle" label={shown} hint="Edits the search" onPress={editPageQuery} pressKind="text" style={large ? styles.titleBelow : styles.title} lineHeight={feedback ? font.body.lineHeight : font.subheadline.lineHeight} lines={feedback ? pageMenuCards.feedbackLines : large ? pageMenuCards.addressLinesBelow : pageMenuCards.addressLines}>
       <LayoutAnimationConfig skipEntering>
         <Animated.Text
           key={shown}
           entering={TITLE_IN}
           exiting={TITLE_OUT}
           style={[feedback ? font.body : font.subheadline, large && !feedback ? styles.leading : styles.centered, feedback ? styles.feedback : null, { color: feedback ? theme.spaceAccentInk : theme.label }]}
-          numberOfLines={feedback ? pageMenuCards.feedbackLines : undefined}
+          numberOfLines={feedback ? pageMenuCards.feedbackLines : pageMenuCards.addressLines}
+          ellipsizeMode="tail"
         >
           {shown}
         </Animated.Text>

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { launchSheetClosesSearch, manyTabTitle, sampleToast } from "./launchRules.ts";
+import { launchSheetClosesSearch, manyTabTitle, sampleToast, whenStarted } from "./launchRules.ts";
 
 test("ArdiaToast's sample names give Compose's sample toasts, and an unknown name gives none", () => {
   assert.deepEqual(sampleToast("copied"), { title: "Copied Link", icon: "link" });
@@ -25,4 +25,19 @@ test("a launch sheet or Settings closes the search panel first, as a link does, 
   assert.equal(launchSheetClosesSearch({ ...none, opensSettings: true }), true);
   assert.equal(launchSheetClosesSearch({ ...none, settingsPage: "sync" }), true);
   assert.equal(launchSheetClosesSearch({ ...none, openSheet: "nothing" }), false);
+});
+
+test("the app is ready at once when nothing holds the start, and only after a held start finishes", async () => {
+  let ready = 0;
+  whenStarted(undefined, () => ready++);
+  whenStarted(null, () => ready++);
+  assert.equal(ready, 2);
+  let finish: () => void = () => undefined;
+  whenStarted(new Promise<void>((resolve) => (finish = resolve)), () => ready++);
+  await Promise.resolve();
+  assert.equal(ready, 2);
+  finish();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ready, 3);
 });

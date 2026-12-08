@@ -3,7 +3,7 @@ Backport https://chromium.googlesource.com/chromium/src/+/998a3a35d72973ec86b288
 diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/content/browser/renderer_host/render_widget_host_view_mac.mm
 --- a/content/browser/renderer_host/render_widget_host_view_mac.mm
 +++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
-@@ -1828,8 +1828,9 @@
+@@ -1842,8 +1842,9 @@
        host()->LostFocus();
      }
    }
@@ -17,7 +17,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/cont
 diff --git a/content/browser/renderer_host/render_widget_host_view_mac_unittest.mm b/content/browser/renderer_host/render_widget_host_view_mac_unittest.mm
 --- a/content/browser/renderer_host/render_widget_host_view_mac_unittest.mm
 +++ b/content/browser/renderer_host/render_widget_host_view_mac_unittest.mm
-@@ -2350,6 +2350,27 @@
+@@ -2344,6 +2344,27 @@
    EXPECT_FALSE(ui::ScopedPasswordInputEnabler::IsPasswordInputEnabled());
  }
 

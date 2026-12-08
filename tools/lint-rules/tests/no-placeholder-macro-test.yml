@@ -1,0 +1,10 @@
+id: no-placeholder-macro
+valid:
+  - "fn real() -> i32 { 42 }"
+  - "#[cfg(test)]\nmod tests {\n    #[test]\n    fn check() { dbg!(1); }\n}"
+invalid:
+  - "fn stub() { todo!(); }"
+  - "fn stub() { todo!{}; }"
+  - "fn stub() { std::todo![]; }"
+  - "fn stub() { unimplemented!(\"later\"); }"
+  - "fn trace(x: i32) -> i32 { std::dbg!(x) }"

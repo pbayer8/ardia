@@ -1,1 +1,0 @@
-Windows and Linux only: counts the sync folder's Move… button, which the old app showed only where PLATFORM_FEATURES.movesSyncFolder is true (false on Mac, apps/browser/src/lib/platformFeatures.ts).

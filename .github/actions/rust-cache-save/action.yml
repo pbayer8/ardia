@@ -1,12 +1,14 @@
 name: Save Rust cache
-description: Records unchanged source timestamps, prunes transient artifacts, and saves the Cargo cache under a PR-scoped or main key.
+description: When rust-env decided this run saves, records unchanged source timestamps, prunes transient artifacts, and saves the Cargo cache under a PR-scoped key, a daily main key on GitHub-hosted runners or a per-commit main key on Blacksmith.
 inputs:
   key_prefix:
     required: true
-  cache_hit:
+  lock:
     required: true
-  matched_key:
-    default: ""
+  save:
+    required: true
+  main_scope:
+    required: true
   cache_path:
     default: |
       ~/.cargo/registry/index
@@ -17,29 +19,33 @@ inputs:
     default: "true"
   times_file:
     default: "target/gpui-source-times.json"
+  crates:
+    default: ""
 runs:
   using: composite
   steps:
     - name: Prune transient Cargo artifacts
-      if: ${{ inputs.cache_hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(inputs.matched_key, format('{0}-', inputs.key_prefix)))) }}
+      if: inputs.save == 'true'
       shell: bash
       run: |
-        for dir in target packages/plugin-broker/target; do
+        for dir in target; do
           [ -d "$dir" ] || continue
-          find "$dir" -maxdepth 4 -type d -name incremental -exec rm -rf {} + 2>/dev/null || true
-          find "$dir" -type f -name '*.pdb' -delete 2>/dev/null || true
+          find "$dir" -maxdepth 4 -type d \( -name incremental -o -name doc -o -name '*.dSYM' \) -prune -exec rm -rf {} + 2>/dev/null || true
+          find "$dir" -type f \( -name '*.pdb' -o -name '*.ilk' -o -name '*.exp' \) -delete 2>/dev/null || true
         done
+        du -sh target 2>/dev/null || true
     - name: Record cached source timestamps
-      if: ${{ inputs.record_times == 'true' && inputs.cache_hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(inputs.matched_key, format('{0}-', inputs.key_prefix)))) }}
+      if: inputs.save == 'true' && inputs.record_times == 'true'
       shell: bash
       env:
         TIMES_FILE: ${{ inputs.times_file }}
+        SCOPED_CRATES: ${{ inputs.crates }}
       run: |
         python_cmd=python3
         if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
-        "$python_cmd" -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" "$TIMES_FILE"
-    - if: ${{ inputs.cache_hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(inputs.matched_key, format('{0}-', inputs.key_prefix)))) }}
+        "$python_cmd" -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" "$TIMES_FILE" --crates "$SCOPED_CRATES"
+    - if: inputs.save == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ${{ inputs.cache_path }}
-        key: ${{ inputs.key_prefix }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('main-{0}', github.sha) }}
+        key: ${{ inputs.key_prefix }}-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, inputs.lock) || inputs.main_scope }}

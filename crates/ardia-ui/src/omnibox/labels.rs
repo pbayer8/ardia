@@ -21,14 +21,17 @@ pub fn suggestion_labels(s: &Suggestion) -> (String, Option<String>) {
             tab_id: Some(_),
             ..
         } => {
-            let shown = if title.is_empty() {
+            let shown = if title.trim().is_empty() {
                 display_url(url)
             } else {
                 title.clone()
             };
-            (clip_row_text(&shown), Some("Switch to Tab".to_owned()))
+            (
+                clip_row_text(&shown),
+                Some(crate::i18n::t("Switch to Tab").to_owned()),
+            )
         }
-        Suggestion::Page { url, title, .. } if title.is_empty() => {
+        Suggestion::Page { url, title, .. } if title.trim().is_empty() => {
             (clip_row_text(&display_url(url)), None)
         }
         Suggestion::Page { url, title, .. } => {
@@ -39,19 +42,25 @@ pub fn suggestion_labels(s: &Suggestion) -> (String, Option<String>) {
             engine,
             bang: true,
             ..
-        } => (clip_row_text(&format!("Search {engine} for {query}")), None),
+        } => (
+            clip_row_text(&crate::i18n::tf(
+                "Search {engine} for {query}",
+                &[("engine", engine.as_str()), ("query", query.as_str())],
+            )),
+            None,
+        ),
         Suggestion::Search { query, .. } => (clip_row_text(query), None),
         Suggestion::Calc {
             expression, value, ..
         } => (clip_row_text(value), Some(clip_row_text(expression))),
-        Suggestion::Action { title, .. } => (clip_row_text(title), None),
+        Suggestion::Action { title, .. } => (clip_row_text(crate::i18n::tr(title)), None),
         Suggestion::Extension { title, open, .. } => (
             clip_row_text(title),
             Some(
-                match open {
+                crate::i18n::t(match open {
                     ExtensionOpen::Action => "Open Extension",
                     ExtensionOpen::Options => "Extension Options",
-                }
+                })
                 .to_owned(),
             ),
         ),
@@ -80,8 +89,8 @@ pub fn suggestion_labels(s: &Suggestion) -> (String, Option<String>) {
 pub fn destination_label(s: Option<&Suggestion>) -> String {
     match s {
         Some(Suggestion::Search { engine, .. }) => engine.clone(),
-        Some(Suggestion::Calc { .. }) => "Copy".to_owned(),
-        _ => "Go".to_owned(),
+        Some(Suggestion::Calc { .. }) => crate::i18n::t("Copy").to_owned(),
+        _ => crate::i18n::t("Go").to_owned(),
     }
 }
 
@@ -142,6 +151,14 @@ mod tests {
         assert_eq!(
             suggestion_labels(&page("", None, true)),
             ("github.com/ardia".into(), None)
+        );
+        assert_eq!(
+            suggestion_labels(&page(" \t ", None, false)),
+            ("github.com/ardia".into(), None)
+        );
+        assert_eq!(
+            suggestion_labels(&page("   ", Some("t1"), false)),
+            ("github.com/ardia".into(), Some("Switch to Tab".into()))
         );
         let bang = Suggestion::Search {
             query: "cats".into(),

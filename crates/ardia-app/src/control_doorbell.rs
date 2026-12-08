@@ -12,6 +12,10 @@ use crate::control_peer::{ControlPeer, HALF_HOUR_SECONDS, PeerToken, Policy, Ver
 use crate::coordinator::{AppCoordinator, ShellEffect};
 
 pub const ASK_SECONDS: f64 = 60.0;
+#[cfg(target_os = "linux")]
+const LAUNCH_ONLY_ADMISSIONS: &str = "control_launch_only_admissions";
+#[cfg(target_os = "linux")]
+const LINUX_PEER_REFUSALS: &str = "control_linux_peer_refusals";
 pub const MAX_WAITING: usize = 8;
 pub const QUIET_AFTER_REFUSAL: f64 = 30.0;
 pub const TICK: Duration = Duration::from_secs(1);
@@ -107,6 +111,7 @@ pub fn prompt_text(text: &str, limit: usize) -> String {
     let kept: Vec<char> = text
         .chars()
         .filter(|c| !CONTROLS.iter().any(|(lo, hi)| (lo..=hi).contains(&c)))
+        .take(limit.saturating_add(1))
         .collect();
     if kept.len() > limit {
         let mut cut: String = kept[..limit.saturating_sub(1)].iter().collect();
@@ -804,14 +809,20 @@ impl AppCoordinator {
         }
         let peers = gate.peers.lock().clone();
         let Some((peer, token)) = peers.identify(stream.as_raw_fd()) else {
+            #[cfg(target_os = "linux")]
+            ardia_telemetry::counts::count(LINUX_PEER_REFUSALS);
             return Err(None);
         };
         #[cfg(target_os = "linux")]
         if token.belongs_to_current_user()
-            && peer.path.as_ref().is_some_and(|path| {
-                policy.own_code.as_ref().and_then(|own| own.path.as_ref()) == Some(path)
+            && peer.path.as_deref().is_some_and(|path| {
+                policy.own_code.as_ref().and_then(|own| own.path.as_deref()) == Some(path)
+                    || policy.own_executable.as_deref().is_some_and(|own| {
+                        crate::control_peer::launched_from_own_install(own, path)
+                    })
             })
         {
+            ardia_telemetry::counts::count(LAUNCH_ONLY_ADMISSIONS);
             return self.register_live(
                 &gate,
                 connection,
@@ -834,7 +845,11 @@ impl AppCoordinator {
             Verdict::Ardia | Verdict::SameUser => {
                 return self.register_live(&gate, connection, instance, stream);
             }
-            _ if !self.program_control_on() => return Err(Some(Outcome::Off)),
+            _ if !self.program_control_on() => {
+                #[cfg(target_os = "linux")]
+                ardia_telemetry::counts::count(LINUX_PEER_REFUSALS);
+                return Err(Some(Outcome::Off));
+            }
             Verdict::Approved(key) => {
                 let until = approvals
                     .iter()
@@ -2654,10 +2669,54 @@ mod tests {
                 .expect("a launch link opens"),
                 serde_json::json!({"opened": true})
             );
+            assert_eq!(
+                app.answer_control_from(
+                    40,
+                    "open_urls",
+                    &serde_json::json!({"urls": ["https://b.test", "https://a.test"]})
+                )
+                .expect("a launch's links open as one batch"),
+                serde_json::json!({"opened": 2})
+            );
+            assert!(app.control_admits(40, "open_window").is_ok());
             for method in ["status", "subscribe", "quit"] {
                 assert!(app.control_admits(40, method).is_err(), "{method}");
             }
             assert_eq!(app.claim_control_token_scope(40), None);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_linux_launch_after_an_update_replaced_the_running_browser_still_hands_off_links() {
+        let me = std::fs::read_link("/proc/self/exe")
+            .expect("own executable")
+            .into_os_string()
+            .into_string()
+            .expect("utf-8 path");
+        let folder = std::path::Path::new(&me)
+            .parent()
+            .expect("folder")
+            .display()
+            .to_string();
+        for (own, admitted) in [
+            (format!("{me} (deleted)"), true),
+            (format!("{folder}/chrome (deleted)"), false),
+            ("/usr/lib/ardia/ardia (deleted)".to_owned(), false),
+        ] {
+            let (app, _) = coordinator_with_control(false);
+            app.set_control_policy(Policy {
+                own_code: Some(crate::control_peer::ControlPeer::unknown(1)),
+                own_executable: Some(own.clone()),
+                ..Policy::default()
+            });
+            let (stream, _peer) = Stream::pair().expect("pair");
+            let grant = app.admit_control_peer(40, &stream, &AtomicBool::new(false));
+            assert_eq!(
+                grant.as_ref().is_ok_and(|grant| grant.launch_only),
+                admitted,
+                "{own}"
+            );
         }
     }
 

@@ -70,6 +70,38 @@ every copy on Stable sees only stable items. A copy on Nightly allows `nightly` 
   `apps/site/src/data/release.json`), so the link never 404s while a newer release waits for the site. Nightly has one fixed link, `https://ardia.dev/nightly` (`infra/site/nginx.conf`),
   which redirects to the `nightly` prerelease's `Ardia-Nightly.dmg`; each nightly re-uploads that asset, so the site
   never redeploys for a nightly.
+- **Intel Macs (`x86_64`).** A separate app, never a universal one (that would nearly double every Apple Silicon
+  download), built with `ARDIA_ARCH=x86_64` on the `mac-x64` engine (`packages/ardiacore/prebuilt-engines-mac-x64.tsv`):
+  `release.sh` writes `dist/<version>-x86_64` with `Ardia-<version>-x86_64.dmg`/`.zip`/`-symbols.tar.xz`/`-uuids.txt`,
+  deltas named `Ardia<build>-<from>-x86_64.delta`, and its own feed `appcast-x86_64.xml` (the app's `SUFeedURL` is
+  `https://ardia.dev/appcast-x86_64.xml`; Sparkle 2.9.6's `hardwareRequirements` can't hide Intel items from Apple
+  Silicon, so one feed can't serve both). `ARDIA_ARCH=x86_64 publish.sh <version>` runs after the Apple Silicon publish:
+  it adds those assets to `v<version>`, merges onto the newest stable release that carries `appcast-x86_64.xml` (the
+  first Intel release starts the feed), puts the feed on the latest stable release like `appcast.xml`, and uploads
+  `Ardia-Nightly-x86_64.dmg` behind `https://ardia.dev/nightly-intel`. It never touches the Apple Silicon assets, the
+  tap, Linux or Windows. Before it uploads anything it checks that `ardia.dev/appcast-x86_64.xml` (and
+  `/nightly-intel` for a nightly) redirect to GitHub, and a retry skips assets `v<version>` already has with the same
+  SHA-256 (a different one stops it). An Intel stable whose `v<version>` is no longer the latest release stops before
+  uploading. An Apple Silicon stable carries the latest release's `appcast-x86_64.xml` into its own assets, so Intel
+  copies keep their feed as it becomes latest, as long as that feed downloads and reads as a whole appcast. When it
+  doesn't, `publish.sh` warns ("doesn't carry over") and still publishes Apple Silicon, and
+  `https://ardia.dev/appcast-x86_64.xml` 404s until the feed is back. To restore it, find the newest published, merged
+  `appcast-x86_64.xml` that still reads as a whole appcast: download it from the newest stable release that carries
+  one (`gh release download <tag> -R ardia-browser/ardia -p appcast-x86_64.xml`), check it with
+  `node scripts/release/feed-check.mjs appcast-x86_64.xml <version>`, and go back a release if it fails. Then upload
+  it to the new latest release with `gh release upload v<version> -R ardia-browser/ardia --clobber appcast-x86_64.xml`.
+  When the only usable copy predates later Intel publishes, restoring it leaves their updates out of the feed: the
+  next Intel publish merges onto it, but builds that only those missing items listed are gone from it. Never use
+  the `intel-release` artifact: `intel-sign` makes it before `intel-publish` merges the live feed, so it lacks the
+  updates published since. An
+  Intel publish never falls back to an older stable's feed on its own: when the latest release has no
+  `appcast-x86_64.xml` but an older stable does, it stops until the feed is restored there, or until
+  `PUBLISH_FEED_FROM=<that tag>` says the older feed really is the newest. When none of the newest
+  `FEED_SEARCH_LIMIT` (40) stables carries it, it stops unless `PUBLISH_NEW_FEED=1`. `symbolicate-crash.sh` searches both
+  architectures' UUID sidecars. In the Release workflow `intel-build`/`intel-sign` run beside `build`/`sign` and
+  `intel-publish` after `publish`; a commit without a `mac-x64` engine ships for Apple Silicon only, and an Intel
+  failure never blocks it. The launch check runs the Intel app under Rosetta 2 on the Apple Silicon runner, or, without
+  Rosetta, checks the executable's `x86_64` slice instead (`SKIP` in the log).
 - **Proof.** `.claude/skills/release/scripts/channel-test.sh dist/<stable>/export/Ardia.app` runs that build's own
   Sparkle against local feeds made by `generate_appcast`: on stable it isn't offered a nightly, and with a newer
   nightly in the feed it takes the stable; on nightly it takes the nightly, a newer stable, and the newest of both. It
@@ -258,7 +290,10 @@ stays up. That's GPL-3.0 §6(d) for the GPL parts (uBlock Origin today), and it'
 5. Deploy the site so `/release-notes` shows the new version (for a nightly too: the updated app opens its entry on its first launch):
    `pnpm -C apps/site run deploy` builds `apps/site` with `SITE_URL=https://ardia.dev` and ships it
    (`infra/site/hexclave.deploy.ts`). For a stable, run `.claude/skills/release/scripts/site-version.mjs <version>`
-   first so the download buttons and the README point at the new DMG. The owner has authorized releases to go all the way
+   first so the download buttons and the README point at the new DMG. A stable with an Intel build gets its
+   `Ardia-<version>-x86_64.dmg` from the Release workflow's `intel-publish` job, after `publish`: run
+   `site-version.mjs` once that job has finished, or again if it ran earlier, or the Intel download stays on the
+   previous version. The owner has authorized releases to go all the way
    through, so an agent cutting a release deploys too; a site deploy outside a release needs the owner's OK.
 
 Before publishing, run the smoke test: `.claude/skills/release/scripts/smoke.sh <version> <previous> [--rc]` (the
@@ -289,14 +324,21 @@ The Linux package ships on the same GitHub release. The Release workflow's `linu
   The `.deb` is installed and purged in Debian 13 and Ubuntu 24.04 containers first; one that fails is left out and
   the rest ships ([linux-ci.md](../../scripts/linux/linux-ci.md) › Linux releases).
 - `Ardia-<version>-linux-x64.rpm` and its `.sha256`: the same build as an RPM package for dnf and zypper (setuid
-  sandbox helper, polkit policy without the self-update action, AppArmor profile, `Requires` from rpm's generator),
-  installed, upgraded and removed in Fedora 43, AlmaLinux 9 and openSUSE Tumbleweed containers first; one that fails to build,
-  fails the smoke gate or fails to install is left out and the rest ships.
+  sandbox helper, polkit policy without the self-update action, AppArmor profile, `Requires` from rpm's generator,
+  `/etc/yum.repos.d/ardia.repo` and `/etc/zypp/repos.d/ardia.repo`), installed, upgraded and removed in Fedora 43,
+  AlmaLinux 9 and openSUSE Tumbleweed containers first, then signed by the `linux-rpm-sign` job
+  (`LINUX_RPM_GPG_PRIVATE_KEY`); one that fails to build, fails the smoke gate, fails to install or isn't signed is left
+  out and the rest ships.
+- On a stable release, `ardia-rpm-repodata-repomd.xml`, its `.asc` and the `ardia-rpm-repodata-<hash>-*.xml.gz` it
+  lists: the signed dnf and zypper repository of that `.rpm`, which `https://ardia.dev/rpm/stable/` redirects to
+  through `releases/latest`. A stable without a signed `.rpm` gets the previous stable's copied over, so installs keep
+  that release on offer.
 - `Ardia-<version>-linux-x64.flatpak` and its `.sha256`: the single-file Flatpak bundle of `dev.ardia.Ardia`, built
   from that tarball on Flathub's runtime and Chromium base app and installed and run in Ubuntu 24.04 and Fedora 43
   containers first; one that fails to build or install is left out. `scripts/linux/linux_formats.py flathub
   --version <version> --sha256 <tarball sha256> --out <folder>` writes the manifest that points Flathub at the
-  published tarball.
+  published tarball; once Ardia is on Flathub, Flathub's bot opens the update pull request for each stable release
+  itself (`scripts/linux/flathub.md`).
 - `ardia-bin-<version>.src.tar.gz` and its `.sha256`: the Arch PKGBUILD and `.SRCINFO` pinned to that tarball, for
   `makepkg -si` without the AUR.
 
@@ -420,7 +462,10 @@ feed, so it can pass while the real run would stop.
 `APPCAST_DELTAS` changes it, the repository variable of the same name in CI, and 0 turns deltas off with a warning). A
 stable builds deltas from earlier stables only, since stable copies only ever run a stable; a nightly from the newest
 releases of either channel, since nightly copies run both. It downloads each from its GitHub release within one time
-budget (`APPCAST_DELTA_FETCH_SECONDS`, 30 min: up to 3 attempts per zip, each given only what's left of it), each into
+budget (`APPCAST_DELTA_FETCH_SECONDS`, 30 min: up to 3 attempts per zip, each given only what's left of it and started
+only with at least `APPCAST_DELTA_FETCH_MIN_SECONDS` (30, 1 or more) left; a failed attempt pauses
+`APPCAST_DELTA_FETCH_PAUSE_SECONDS` (5) before the next only while at least the minimum plus the pause remain; all three
+are whole decimal seconds, at most a day), each into
 its own folder, and keeps it only if its length matches the appcast's and the appcast's EdDSA signature (strict base64
 of 64 bytes, or the zip is skipped unread) verifies with the exported app's own `SUPublicEDKey` (`ed25519.swift`). A zip
 named like the new one, or one already staged, is skipped; without the app's key nothing is downloaded. It then builds
@@ -602,8 +647,7 @@ Use the same tested commit for the dry run and release. Locally, run `scripts/re
 **What changes in the pipeline.** Only the build phase: `scripts/release/gpui-archive.sh` builds the port with
 `build-gpui-macos.sh --release` against the prebuilt engine of the *port's* engine key (with `ARDIA_RELEASE_VERSION`
 set, so `--version`, diagnostics and plugin compatibility report the release version), and lays the result out as
-an `Ardia.xcarchive`, the layout the sign phase takes. It renames the executable to `Ardia` and the plugin host to
-`ArdiaPluginHost`, adds Sparkle 2.9.6 (pinned SHA-256), stamps the version, build, channel, `ArdiaMacApp=gpui` and
+an `Ardia.xcarchive`, the layout the sign phase takes. It renames the executable to `Ardia`, adds Sparkle 2.9.6 (pinned SHA-256), stamps the version, build, channel, `ArdiaMacApp=gpui` and
 `ArdiaGpuiCommit`, and copies the update and app keys (`SUFeedURL`, `SUPublicEDKey`, the `SU*` defaults,
 `ACReleaseNotesURL`, the feedback keys, the calendar usage string, `CFBundleLocalizations`) from
 `crates/ardia-app/resources/release/Info.plist`. It writes `dSYMs/Ardia.app.dSYM` (cargo's packed debug info, renamed) and

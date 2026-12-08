@@ -83,7 +83,7 @@ Includes CEF's chrome_autofill_bubble_3796, folded in when CEF left the tree.
  }
  #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
  
-@@ -241,8 +257,12 @@
+@@ -243,8 +259,12 @@
    CHECK(!bubble_view());
    CHECK(show_bubble_view_callback_);
  
@@ -98,7 +98,7 @@ Includes CEF's chrome_autofill_bubble_3796, folded in when CEF left the tree.
  
    CHECK(bubble_view());
  }
-@@ -311,10 +331,12 @@
+@@ -313,10 +333,12 @@
  }
  
  void AddressBubblesController::MaybeShowIOSDektopAddressPromo() {
@@ -115,7 +115,7 @@ Includes CEF's chrome_autofill_bubble_3796, folded in when CEF left the tree.
  
    // Verify if user is eligible for iOS promo, and attempt showing if they are.
    ios_promos_utils::VerifyIOSPromoEligibility(
-@@ -339,7 +361,12 @@
+@@ -341,7 +363,12 @@
    HideBubble(/*initiated_by_bubble_manager=*/false);
  
    // Open the bubble with the sign in promo.
@@ -131,7 +131,7 @@ Includes CEF's chrome_autofill_bubble_3796, folded in when CEF left the tree.
    UpdatePageActionIcon();
 --- a/chrome/browser/ui/autofill/payments/save_card_bubble_controller_impl.cc
 +++ b/chrome/browser/ui/autofill/payments/save_card_bubble_controller_impl.cc
-@@ -829,7 +829,9 @@ SaveCardBubbleControllerImpl::GetAutofillBubbleHandler() {
+@@ -899,7 +899,9 @@ SaveCardBubbleControllerImpl::GetAutofillBubbleHandler() {
      return nullptr;
    }
    BrowserWindowInterface* browser = tab->GetBrowserWindowInterface();
@@ -142,7 +142,7 @@ Includes CEF's chrome_autofill_bubble_3796, folded in when CEF left the tree.
    return AutofillBubbleHandler::Get(browser->GetUnownedUserDataHost());
  }
  
-@@ -839,7 +841,9 @@ void SaveCardBubbleControllerImpl::DoShowBubble() {
+@@ -909,7 +911,9 @@ void SaveCardBubbleControllerImpl::DoShowBubble() {
    }
  
    AutofillBubbleHandler* autofill_bubble_handler = GetAutofillBubbleHandler();

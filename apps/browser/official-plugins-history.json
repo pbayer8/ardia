@@ -11,7 +11,14 @@
       { "release": "v0.2.49", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
       { "release": "v0.2.50-nightly.1", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
       { "release": "v0.2.50-nightly.2", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
-      { "release": "v0.2.50-nightly.3", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" }
+      { "release": "v0.2.50-nightly.3", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
+      { "release": "v0.2.50-nightly.4", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
+      { "release": "v0.2.50-nightly.5", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
+      { "release": "v0.2.50", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
+      { "release": "v0.2.51-nightly.1", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
+      { "release": "v0.2.51-nightly.2", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
+      { "release": "v0.2.51-nightly.3", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" },
+      { "release": "v0.2.51-nightly.4", "version": "0.7.0", "artifact": "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9" }
     ]
   }
 }

@@ -5,7 +5,8 @@
 #   scripts/benchmarks/desktop/quick-gate.sh <candidate: Ardia.app, .dmg or .zip> [options]
 #     --previous <version>   the control nightly (default: the newest published nightly that isn't the candidate)
 #     --control <app>        use this app as the control instead of downloading one
-#     --out <dir>            work folder (default: $HOME/ardia-scratch/quick-gate-<candidate version>)
+#     --out <dir>            work folder (default: $HOME/ardia-scratch/qg-<candidate version, -nightly. as n>); its
+#                            deepest control socket path must fit macOS's 103-byte Unix socket limit
 #     --port <n>             DevTools port for the instances (default 9387)
 #
 # Rows: launch → window shown with its content, tab switch → shown, idle wakeups/s at 1 tab (browser process),
@@ -13,6 +14,7 @@
 # or the candidate is worse in both rounds by more than the control's own round-to-round spread (gate-verdict.mjs).
 # Both copies are signed ad hoc (scratch launches use the mock keychain), so it runs over ssh with a locked keychain.
 # Exit: 0 pass, 1 a row fails, 2 a round is invalid, 10 no candidate or control, 12 prepare, 13 and 14 the rounds,
+# 15 no verdict or it couldn't be saved, 64 usage or an --out too deep for the control socket,
 # 75 the perflab lock stayed busy (GATE_LOCK_WAIT seconds, default 1800).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -35,7 +37,10 @@ if [ -z "${QUICK_GATE_LOCKED:-}" ]; then
   exec "$root/scripts/agent/locked" perflab --wait "${GATE_LOCK_WAIT:-1800}" -- env QUICK_GATE_LOCKED=1 "$0" "$candidate" \
     ${previous:+--previous "$previous"} ${control:+--control "$control"} ${out:+--out "$out"} --port "$port"
 fi
-info() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null; }
+info() {
+  local value
+  value="$(/usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null)" && printf '%s\n' "$value"
+}
 die() { echo "quick-gate: $*" >&2; exit "${code:-10}"; }
 unpack() {
   local from="$1" into="$2"
@@ -61,11 +66,15 @@ unpack() {
   xattr -cr "$app"
   echo "$app"
 }
-version="$(info "$candidate" CFBundleShortVersionString 2>/dev/null || true)"
-work_name="${version:-$(basename "$candidate" | sed 's/\.[a-z]*$//')}"
-out="${out:-$HOME/ardia-scratch/quick-gate-$work_name}"
+version=""
+[[ "$candidate" == *.app ]] && [ -d "$candidate" ] && version="$(info "$candidate" CFBundleShortVersionString || true)"
+work_name="${version:-$(basename "$candidate" | sed -E 's/\.(app|dmg|zip)$//; s/^[Aa][Rr][Dd][Ii][Aa]-//')}"
+out="${out:-$HOME/ardia-scratch/qg-${work_name//-nightly./n}}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd -P)"
+deepest_socket="$out/round2/candidate/data/launch-9/ArdiaControl.sock"
+[ "$(printf %s "$deepest_socket" | LC_ALL=C wc -c)" -le 103 ] ||
+  code=64 die "--out $out is too deep: $deepest_socket would pass macOS's 103-byte Unix socket path limit, so the bench could never reach the app; pass a shorter --out"
 cand_app="$(unpack "$candidate" "$out/candidate")" || exit 10
 version="$(info "$cand_app" CFBundleShortVersionString)"
 if [ -n "$control" ]; then
@@ -100,7 +109,11 @@ for r in 1 2; do
   echo "quick-gate: round $r done"
   rounds+=("$dir")
 done
-node "$here/gate-verdict.mjs" --quick --control control --candidate candidate --json "$out/verdict.json" "${rounds[@]}" | tee "$out/verdict.md"
-status=${PIPESTATUS[0]}
+verdict="$(node "$here/gate-verdict.mjs" --quick --control control --candidate candidate --json "$out/verdict.json" "${rounds[@]}")"
+status=$?
 "$root/scripts/agent/unregister-builds" >/dev/null 2>&1 || true
+printf '%s\n' "$verdict"
+grep -q '^gate: ' <<<"$verdict" || code=15 die "gate-verdict.mjs printed no verdict (exit $status)"
+rm -f "$out/verdict.md"
+printf '%s\n' "$verdict" > "$out/verdict.md" || code=15 die "couldn't save the verdict to $out/verdict.md"
 exit "$status"

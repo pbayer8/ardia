@@ -31,7 +31,8 @@ pub fn attached_macos_application() -> gpui::Application {
 
 #[cfg(target_os = "windows")]
 pub use gpui_windows::{
-    MSG as WindowsMessage, pre_translate_message as windows_pre_translate_message,
+    MSG as WindowsMessage, key_down_keystroke as windows_key_down_keystroke,
+    pre_translate_message as windows_pre_translate_message,
 };
 
 #[cfg(target_os = "windows")]
@@ -46,7 +47,17 @@ pub fn attached_windows_application(
     any(target_os = "linux", target_os = "freebsd"),
     not(target_env = "ohos")
 ))]
-pub use gpui_linux::{ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch};
+pub use gpui_linux::{
+    ATTACHED_NEEDS_X11, FdInterest, HostLoop, HostWatch, HostWaylandDisplay, NativeViewFrame,
+    NativeViewNotice,
+};
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos"),
+    feature = "wayland"
+))]
+pub use gpui_linux::{WaylandShellSurfaces, wayland_shell_surfaces};
 
 #[cfg(all(
     any(target_os = "linux", target_os = "freebsd"),

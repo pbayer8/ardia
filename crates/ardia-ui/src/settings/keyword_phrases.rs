@@ -4,6 +4,10 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         &["default", "set as default", "links"],
     ),
     (
+        "general.language",
+        &["locale", "interface language", "chinese", "english", "中文"],
+    ),
+    (
         "general.openAtLogin",
         &["startup", "launch", "login items", "boot"],
     ),
@@ -347,6 +351,18 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "kagi",
             "ecosia",
             "default search engine",
+        ],
+    ),
+    (
+        "profiles.siteSearch",
+        &[
+            "site search",
+            "tab to search",
+            "shortcut",
+            "custom site",
+            "keyword",
+            "host",
+            "brand color",
         ],
     ),
     (
@@ -1157,7 +1173,10 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "classic",
         ],
     ),
-    ("appearance.appIcon", &["dock icon", "logo"]),
+    (
+        "appearance.appIcon",
+        &["dock icon", "taskbar icon", "window icon", "logo"],
+    ),
     (
         "appearance.windowButtons",
         &[
@@ -1209,6 +1228,22 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "display",
             "monitor",
             "density",
+            "accessibility",
+            "low vision",
+        ],
+    ),
+    (
+        "appearance.defaultPageZoom",
+        &[
+            "page zoom",
+            "default zoom",
+            "zoom level",
+            "web page size",
+            "page size",
+            "text size",
+            "bigger",
+            "smaller",
+            "larger",
             "accessibility",
             "low vision",
         ],
@@ -1757,14 +1792,11 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         "advanced.chromeSettings",
         &[
             "chrome://settings",
-            "zoom",
-            "page zoom",
             "font",
             "font size",
             "fonts",
             "accessibility",
             "languages",
-            "default zoom",
             "chrome settings",
         ],
     ),
@@ -1889,6 +1921,8 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "osn+",
             "osnplus",
             "anghami",
+            "u-next",
+            "unext",
             "open streaming sites in webkit",
         ],
     ),

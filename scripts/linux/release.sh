@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-usage='usage: scripts/linux/release.sh <version> [--engine exact|nearest|<dir>] [--app-lib <path>] [--plugin-host <path>] [--plugin-launcher <path>] [--ubo-dir <dir>] [--update-verify <path>] [--out <dir>] [--update-key <pem>] [--allow-dirty] [--skip-smoke]
+usage='usage: scripts/linux/release.sh <version> [--engine exact|nearest|<dir>] [--app-lib <path>] [--ubo-dir <dir>] [--update-verify <path>] [--out <dir>] [--update-key <pem>] [--allow-dirty] [--skip-smoke]
 
 Builds the Linux x64 GPUI release of Ardia <version> (a -nightly.<n> version is
 a nightly), the Linux counterpart of scripts/release.sh: it fetches the engine,
 builds libardia_app.so from crates/ardia-app-host with ARDIA_RELEASE_VERSION,
-optionally bundles ardia-plugin-host when present, builds the static
-ardia-plugin-launcher that runs desktop plugins, fetches the pinned ardia CLI,
+fetches the pinned ardia CLI,
 builds lib/ardia/ardia-update-verify (scripts/linux/update-verify.sh), prepares
 uBlock Origin via crates/ardia-app/resources/ubo.sh, packages
 Ardia-<version>-linux-x64.tar.xz with lib/ardia/VERSION and the CLI, and the
 same build as Ardia-<version>-linux-x64.deb and .AppImage and, from the
-tarball, Ardia-<version>-linux-x64.rpm and the Flatpak bundle
+tarball, Ardia-<version>-linux-x64.rpm (unsigned: scripts/linux/rpm/sign-release.sh
+signs it and writes its dnf and zypper repository) and the Flatpak bundle
 Ardia-<version>-linux-x64.flatpak (dev.ardia.Ardia), writes
 ardia-bin-<version>.src.tar.gz (the Arch PKGBUILD and .SRCINFO pinned to that
 tarball), the .sha256 files and provenance.txt, runs scripts/linux/smoke-gpui.mjs
@@ -23,8 +23,6 @@ manifest Ardia-<version>-linux-update.txt (scripts/linux/sign-update.mjs).
                        nearest earlier one (only that fallback is a test build)
   --engine DIR         an engine dir or Chromium out dir, read only
   --app-lib FILE       prebuilt libardia_app_host.so (default: build crates/ardia-app-host)
-  --plugin-host FILE   prebuilt ardia-plugin-host (default: build when present)
-  --plugin-launcher FILE prebuilt static ardia-plugin-launcher (default: build it)
   --ubo-dir DIR        prepared uBlock Origin directory (default: scripts/linux/fetch-ubo.sh)
   --update-verify FILE prebuilt ardia-update-verify (default: scripts/linux/update-verify.sh)
   --out DIR            where the assets go (default dist/<version>/linux)
@@ -80,8 +78,6 @@ trap cleanup_linux_release EXIT
 version=""
 engine_mode=exact
 app_lib=""
-plugin_host=""
-plugin_launcher=""
 ubo_dir=""
 update_verify=""
 out=""
@@ -93,8 +89,6 @@ while [ $# -gt 0 ]; do
     -h|--help) echo "$usage"; exit 0 ;;
     --engine) [ $# -ge 2 ] || die "--engine needs exact, nearest or a directory"; engine_mode=$2; shift 2 ;;
     --app-lib) [ $# -ge 2 ] || die "--app-lib needs a file"; app_lib=$2; shift 2 ;;
-    --plugin-host) [ $# -ge 2 ] || die "--plugin-host needs a file"; plugin_host=$2; shift 2 ;;
-    --plugin-launcher) [ $# -ge 2 ] || die "--plugin-launcher needs a file"; plugin_launcher=$2; shift 2 ;;
     --ubo-dir) [ $# -ge 2 ] || die "--ubo-dir needs a directory"; ubo_dir=$2; shift 2 ;;
     --update-verify) [ $# -ge 2 ] || die "--update-verify needs a file"; update_verify=$2; shift 2 ;;
     --out) [ $# -ge 2 ] || die "--out needs a directory"; out=$2; shift 2 ;;
@@ -113,14 +107,6 @@ fi
 if [ -n "$app_lib" ]; then
   [ -f "$app_lib" ] || die "no app library at $app_lib"
   app_lib=$(cd "$(dirname "$app_lib")" && pwd -P)/$(basename "$app_lib")
-fi
-if [ -n "$plugin_host" ]; then
-  [ -x "$plugin_host" ] || die "no executable plugin host at $plugin_host"
-  plugin_host=$(cd "$(dirname "$plugin_host")" && pwd -P)/$(basename "$plugin_host")
-fi
-if [ -n "$plugin_launcher" ]; then
-  [ -x "$plugin_launcher" ] || die "no executable plugin launcher at $plugin_launcher"
-  plugin_launcher=$(cd "$(dirname "$plugin_launcher")" && pwd -P)/$(basename "$plugin_launcher")
 fi
 if [ -n "$ubo_dir" ]; then
   [ -d "$ubo_dir" ] || die "no uBlock Origin directory at $ubo_dir"
@@ -142,7 +128,7 @@ project_version=$(app_version)
 notes="apps/site/src/content/release-notes/$version.md"
 [ -f "$notes" ] || die "no release notes: write $notes first"
 
-release_inputs=(version.env crates third_party/gpui Cargo.toml Cargo.lock packages/core-rs packages/plugin-broker engine scripts/linux
+release_inputs=(version.env crates third_party/gpui Cargo.toml Cargo.lock packages/core-rs engine scripts/linux
   apps/cli/install.sh apps/browser/official-plugins.json scripts/release/official-plugins.py)
 dirty=$(git status --porcelain -- "${release_inputs[@]}") || die "git status failed, so the release inputs can't be shown to be committed"
 if [ -n "$dirty" ]; then
@@ -166,6 +152,7 @@ release_output_entry() {
     ardia-bin-*.src.tar.gz|ardia-bin-*.src.tar.gz.sha256) return 0 ;;
     ardia-cli-*-linux-x64.tar.gz|ardia-cli-*-linux-x64.tar.gz.sha256) return 0 ;;
     Ardia-*-linux-update.txt|Ardia-*-linux-update.txt.sig) return 0 ;;
+    ardia-rpm-repodata-*) return 0 ;;
   esac
   return 1
 }
@@ -233,23 +220,6 @@ if [ -z "$app_lib" ]; then
   [ -f "$app_lib" ] || die "the build left no $app_lib"
 fi
 
-if [ -z "$plugin_host" ] && [ -f "$root/packages/plugin-broker/crates/host/Cargo.toml" ]; then
-  echo "==> Plugin host (packages/plugin-broker)"
-  if candidate=$(scripts/linux/build-gpui.sh plugin-host 2>"$out/plugin-host-build.log"); then
-    if [ -x "$candidate" ]; then plugin_host="$candidate"; fi
-  else
-    tail -20 "$out/plugin-host-build.log" >&2
-    warn "building ardia-plugin-host failed ($out/plugin-host-build.log): packaging without it"
-  fi
-fi
-
-if [ -z "$plugin_launcher" ]; then
-  echo "==> Plugin launcher (packages/plugin-broker)"
-  plugin_launcher=$(scripts/linux/build-gpui.sh plugin-launcher 2>"$out/plugin-launcher-build.log") \
-    || { tail -20 "$out/plugin-launcher-build.log" >&2; die "building ardia-plugin-launcher failed ($out/plugin-launcher-build.log)"; }
-  [ -x "$plugin_launcher" ] || die "the build left no $plugin_launcher"
-fi
-
 echo "==> ardia command (pinned in apps/browser/official-plugins.json)"
 python3 -I scripts/release/official-plugins.py ${OFFICIAL_PLUGINS_FROM:+--from "$OFFICIAL_PLUGINS_FROM"} linux-cli "$version" "$out/$cli_name" \
   || die "the pinned ardia command couldn't be fetched and verified"
@@ -274,14 +244,10 @@ package_args=(
   --version "$version"
   --cli "$out/$cli_name"
   --update-verify "$update_verify"
-  --plugin-launcher "$plugin_launcher"
   --destination "$out/$package_name"
   --deb "$out/$deb_name"
   --appimage "$out/$appimage_name"
 )
-if [ -n "$plugin_host" ]; then
-  package_args+=(--plugin-host "$plugin_host")
-fi
 python3 scripts/linux/package.py "${package_args[@]}" >/dev/null
 rpm_dropped=""
 drop_rpm() {
@@ -356,10 +322,6 @@ write_provenance() {
     echo "engine source commit ${engine_commit:-unknown}"
     echo "chromium ${chromium_version:-unknown}"
     echo "app lib $(sha256sum "$app_lib" | cut -d' ' -f1)  libardia_app.so"
-    if [ -n "$plugin_host" ]; then
-      echo "plugin host $(sha256sum "$plugin_host" | cut -d' ' -f1)  ardia-plugin-host"
-    fi
-    echo "plugin launcher $(sha256sum "$plugin_launcher" | cut -d' ' -f1)  ardia-plugin-launcher"
     echo "package $(cut -d' ' -f1 "$out/$package_name.sha256")  $package_name"
     echo "deb $(cut -d' ' -f1 "$out/$deb_name.sha256")  $deb_name"
     if [ -z "$rpm_dropped" ]; then
@@ -431,7 +393,9 @@ echo
 [ -z "$dirty" ] || echo "NOT a release: built with uncommitted changes."
 du -sh "${built_names[@]/#/$out/}" "$out/$cli_name"
 upload=()
-for built in "${built_names[@]}" "$cli_name"; do upload+=("$out/$built" "$out/$built.sha256"); done
+for built in "${built_names[@]}" "$cli_name"; do
+  [ "$built" = "$rpm_name" ] || upload+=("$out/$built" "$out/$built.sha256")
+done
 echo
 if [ "$release_build" = 0 ]; then
   echo "Self-update manifest: $out/$update_name, UNSIGNED (a test build)."
@@ -453,6 +417,17 @@ echo "publish it on the v$version release (made by the macOS release) with:"
 printf '  gh release upload v%s -R %s' "$version" "$REPO"
 printf ' %q' "${upload[@]}"
 printf '\n'
+if [ -z "$rpm_dropped" ]; then
+  echo "The .rpm is UNSIGNED, so that command leaves it out. Sign it and build its dnf and zypper repository with"
+  printf '  scripts/linux/rpm/sign-release.sh --dir %q --key <LINUX_RPM_GPG_PRIVATE_KEY file>\n' "$out"
+  if [ "$channel" = stable ]; then
+    echo "then upload the signed .rpm, its .sha256 and the repository, replacing the one publish.sh carried from the stable before:"
+    printf '  gh release upload v%s -R %s --clobber %q %q %q/ardia-rpm-repodata-*\n' "$version" "$REPO" "$out/$rpm_name" "$out/$rpm_name.sha256" "$out"
+  else
+    echo "then upload the signed .rpm and its .sha256 (a nightly carries no repository):"
+    printf '  gh release upload v%s -R %s %q %q\n' "$version" "$REPO" "$out/$rpm_name" "$out/$rpm_name.sha256"
+  fi
+fi
 if [ "$channel" = stable ]; then
   echo "then, unless the Release workflow's aur job did it, move the AUR package to it:"
   printf '  scripts/linux/arch/publish-aur.sh %s --package %q\n' "$version" "$out/$package_name"

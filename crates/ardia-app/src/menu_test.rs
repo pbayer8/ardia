@@ -332,42 +332,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_menu_context_follows_the_plugins_permissions() {
-        use crate::plugins::manifest::Permissions;
-        use crate::plugins::service::shown_command_context;
-        let mut data = serde_json::Map::new();
-        data.insert("from".into(), json!("menu"));
-        data.insert("url".into(), json!("https://example.com/private/path?q=1"));
-        data.insert("title".into(), json!("Secret"));
-        data.insert("tabId".into(), json!("t1"));
-        data.insert("selection".into(), json!("words"));
-        data.insert("nested".into(), json!({ "a": 1 }));
-        let none = shown_command_context(&Permissions::default(), &data);
-        assert_eq!(none.get("from"), Some(&json!("menu")));
-        assert_eq!(none.get("tabId"), Some(&json!("t1")));
-        assert!(none.get("url").is_none() && none.get("title").is_none());
-        assert!(none.get("selection").is_none() && none.get("nested").is_none());
-        let tabs = Permissions {
-            tabs: Some("read".into()),
-            ..Permissions::default()
-        };
-        let shown = shown_command_context(&tabs, &data);
-        assert_eq!(shown.get("title"), Some(&json!("Secret")));
-        assert_ne!(
-            shown.get("url"),
-            Some(&json!("https://example.com/private/path?q=1"))
-        );
-        let full = Permissions {
-            full_urls: true,
-            ..tabs
-        };
-        assert_eq!(
-            shown_command_context(&full, &data).get("url"),
-            Some(&json!("https://example.com/private/path?q=1"))
-        );
-    }
-
-    #[test]
     fn a_prompt_dumps_its_fields_and_takes_the_typed_answer_once() {
         let dir = std::env::temp_dir().join(format!("ardia-prompt-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

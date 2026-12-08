@@ -29,13 +29,24 @@ impl ArcThemeSpace {
     }
 }
 
-pub fn sidebar_path(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/Arc/StorableSidebar.json")
+pub fn sidebar_path(places: &crate::import::Places) -> Option<PathBuf> {
+    crate::import::arc_folder(places)
+        .map(|folder| folder.join(crate::import_readers::arc_sidebar::SIDEBAR_FILE))
 }
 
 pub fn read_spaces(home: &Path) -> Vec<ArcThemeSpace> {
-    let path = sidebar_path(home);
-    crate::opened_file::read_regular(&path, MAX_SIDEBAR_BYTES, crate::opened_file::Links::Follow)
+    read_spaces_in(&crate::import::Places::current(home))
+}
+
+pub fn read_spaces_in(places: &crate::import::Places) -> Vec<ArcThemeSpace> {
+    sidebar_path(places)
+        .and_then(|path| {
+            crate::opened_file::read_regular(
+                &path,
+                MAX_SIDEBAR_BYTES,
+                crate::opened_file::Links::Follow,
+            )
+        })
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .map(|sidebar| themed_spaces(&sidebar))
         .unwrap_or_default()
@@ -377,6 +388,7 @@ pub fn accent_rgb(theme: &ProfileTheme) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import::{Places, Platform};
 
     fn color(r: f64, g: f64, b: f64) -> Value {
         json!({ "red": r, "green": g, "blue": b, "alpha": 1.0 })
@@ -481,7 +493,22 @@ mod tests {
     #[test]
     fn a_missing_or_foreign_sidebar_lists_nothing() {
         assert!(themed_spaces(&json!({ "sidebar": {} })).is_empty());
-        assert!(read_spaces(Path::new("/nonexistent-ardia-home")).is_empty());
+        let home = tempfile::tempdir().unwrap();
+        for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+            assert!(read_spaces_in(&Places::on(platform, home.path())).is_empty());
+        }
+    }
+
+    #[test]
+    fn windows_themes_come_from_arc_in_its_store_package() {
+        let home = tempfile::tempdir().unwrap();
+        crate::import_readers::copy_tree(
+            &crate::import_readers::fixture("home/Library/Application Support/Arc"),
+            &home.path().join(crate::import_readers::WINDOWS_ARC_FOLDER),
+        );
+        let windows = Places::on(Platform::Windows, home.path());
+        assert!(!read_spaces_in(&windows).is_empty());
+        assert!(read_spaces_in(&Places::on(Platform::Mac, home.path())).is_empty());
     }
 
     #[test]

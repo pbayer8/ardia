@@ -335,7 +335,7 @@ class LinuxUpdateParityTests(unittest.TestCase):
         pairs_path = self.dir / 'pairs.json'
         pairs_path.write_text(json.dumps([[a, b] for a, b, _ in pairs]))
         result = subprocess.run([node, *flags, str(script), str(HERE.parent / 'update-vectors.json'), str(pairs_path),
-                                 str(REPO / 'apps/browser/src/lib/versions.ts')], capture_output=True, text=True,
+                                 str(HERE / 'versions.ts')], capture_output=True, text=True,
                                 timeout=120)
         if result.returncode != 0 and ('ERR_UNKNOWN_FILE_EXTENSION' in result.stderr or 'strip-types' in result.stderr):
             unavailable('this node cannot load TypeScript')
@@ -419,6 +419,7 @@ class PackagedVerifierTests(unittest.TestCase):
                 (output / required / 'en-US.pak').write_bytes(b'locale')
             else:
                 (output / required).write_bytes(b'runtime')
+        (output / 'chrome').write_bytes(b'runtime ' + self.packaging.HAND_OFF_MARKER)
         (output / 'chrome').chmod(0o755)
         app_lib.write_bytes(app_library())
         return root, output, app_lib

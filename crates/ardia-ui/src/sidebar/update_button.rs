@@ -116,7 +116,7 @@ pub fn update_button(c: &Chrome, fit: Fit) -> Option<AnyElement> {
             })
             .active(|style| style.opacity(0.78))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, _| host.install_update())
+            .on_click(move |_, _, _| host.update_command(crate::host::UpdateCommand::Install))
             .tooltip(tooltip(SharedString::from(tip(&update)), c.p))
             .with_animation(
                 gpui::ElementId::Name(key),

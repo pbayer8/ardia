@@ -73,6 +73,14 @@ fn depth_within(bytes: &[u8], max_depth: usize) -> bool {
 }
 
 pub fn parse(bytes: &[u8], limits: Limits) -> Result<Value, JsonProblem> {
+    parse_with(bytes, limits, std::marker::PhantomData::<Value>)
+}
+
+pub fn parse_with<'de, S: serde::de::DeserializeSeed<'de>>(
+    bytes: &'de [u8],
+    limits: Limits,
+    seed: S,
+) -> Result<S::Value, JsonProblem> {
     if bytes.len() > limits.max_bytes {
         return Err(JsonProblem::TooLarge);
     }
@@ -84,7 +92,12 @@ pub fn parse(bytes: &[u8], limits: Limits) -> Result<Value, JsonProblem> {
     if !depth_within(text.as_bytes(), limits.max_depth) {
         return Err(JsonProblem::TooDeep);
     }
-    serde_json::from_str(text).map_err(|_| JsonProblem::Invalid)
+    let mut de = serde_json::Deserializer::from_str(text);
+    let value = seed
+        .deserialize(&mut de)
+        .map_err(|_| JsonProblem::Invalid)?;
+    de.end().map_err(|_| JsonProblem::Invalid)?;
+    Ok(value)
 }
 
 #[cfg(test)]

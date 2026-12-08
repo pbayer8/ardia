@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, symlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,6 +66,31 @@ test("each branch keeps its own newest cache, since main cannot restore a branch
   ];
   const doomed = plan({ caches, openPulls: [], newestOnly: ["xcode-cas-release-"] });
   assert.deepEqual(doomed.map((item) => item.id), [1]);
+});
+
+test("the Caches workflow keeps main's newest x64 and arm64 Windows caches side by side", () => {
+  const args = readFileSync(fileURLToPath(new URL("../../.github/workflows/caches.yml", import.meta.url)), "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("--"))
+    .flatMap((line) => line.split(" | ")[0].split(/\s+/));
+  const options = parse(args, {});
+  const lock = "e85089d94ed403d59d03aef6a553777d4adaee6d6176a533d25326d2f5e36f68";
+  const keys = [
+    "gpui-win-verify-v1-x64-6b1ba116",
+    "gpui-win-verify-v1-arm64-6b1ba116",
+    `gpui-win-app-v3-x64-rust-1.100.0-main-${lock}-20261207`,
+    `gpui-win-app-v3-arm64-rust-1.100.0-main-${lock}-20261207`,
+    `gpui-windows-v3-rust-1.100.0-main-${lock}-20261207`,
+    `gpui-lint-windows-v1-rust-1.100.0-main-${lock}-20261207`,
+  ];
+  const caches = keys.map((key, index) => cache(index + 1, key, MAIN, `2026-12-07T0${index}:00:00Z`));
+  const doomed = plan({ caches, openPulls: [], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
+  assert.deepEqual(doomed.map((item) => item.key), []);
+  const older = caches.map((item) => ({ ...item, id: item.id + 100, createdAt: item.createdAt.replace("2026-12-07", "2026-12-06") }));
+  const prOnly = caches.map((item) => ({ ...item, id: item.id + 200, key: item.key.replace("-main-", "-pr-7433-"), ref: "refs/pull/7433/merge" })).filter((item) => item.key.includes("-pr-"));
+  const second = plan({ caches: [...caches, ...older, ...prOnly], openPulls: [7433], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
+  assert.deepEqual(second.map((item) => item.id).sort((one, other) => one - other), [...older.map((item) => item.id), ...prOnly.map((item) => item.id)]);
 });
 
 test("a main-only prefix deletes its caches outside main, open pull requests included, and leaves main's to newest-only", () => {

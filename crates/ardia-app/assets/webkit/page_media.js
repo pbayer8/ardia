@@ -24,7 +24,7 @@
   const doc = document;
   const NativePromise = Promise;
   const then = Promise.prototype.then;
-  const sites = ["netflix.com","disneyplus.com","max.com","hbomax.com","primevideo.com","hulu.com","tv.apple.com","music.apple.com","open.spotify.com","peacocktv.com","paramountplus.com","crunchyroll.com","hotstar.com","jiohotstar.com","v.qq.com","audible.com","audible.co.uk","audible.ca","audible.com.au","audible.de","audible.fr","audible.it","audible.es","audible.co.jp","audible.in","audible.com.br","canalplus.com","mycanal.fr","tv.youtube.com","osnplus.com","anghami.com"];
+  const sites = ["netflix.com","disneyplus.com","max.com","hbomax.com","primevideo.com","hulu.com","tv.apple.com","music.apple.com","open.spotify.com","peacocktv.com","paramountplus.com","crunchyroll.com","hotstar.com","jiohotstar.com","v.qq.com","audible.com","audible.co.uk","audible.ca","audible.com.au","audible.de","audible.fr","audible.it","audible.es","audible.co.jp","audible.in","audible.com.br","canalplus.com","mycanal.fr","tv.youtube.com","osnplus.com","anghami.com","unext.jp"];
   const watched = location.protocol === "https:" && sites.some((site) => location.hostname === site || location.hostname.endsWith("." + site));
   const noop = () => {};
   const reported = Object.create(null);

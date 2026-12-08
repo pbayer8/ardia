@@ -280,13 +280,22 @@ impl Browser {
     }
 
     pub fn click(&self, cx: &mut TestAppContext, selector: &'static str) {
+        self.click_with(cx, selector, gpui::Modifiers::none());
+    }
+
+    pub fn click_with(
+        &self,
+        cx: &mut TestAppContext,
+        selector: &'static str,
+        modifiers: gpui::Modifiers,
+    ) {
         cx.executor().advance_clock(CLICK_REACH);
         self.redraw(cx);
         let bounds = self
             .bounds(cx, selector)
             .unwrap_or_else(|| panic!("{selector} is on screen"));
         let mut visual = VisualTestContext::from_window(self.handle.into(), cx);
-        visual.simulate_click(bounds.center(), gpui::Modifiers::none());
+        visual.simulate_click(bounds.center(), modifiers);
         visual.run_until_parked();
     }
 
@@ -336,4 +345,35 @@ pub fn creep(visual: &mut VisualTestContext, from: gpui::Point<Pixels>, to: gpui
 pub fn release(visual: &mut VisualTestContext, at: gpui::Point<Pixels>) {
     visual.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
     visual.run_until_parked();
+}
+
+struct OtherWindow;
+
+impl gpui::Render for OtherWindow {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div()
+    }
+}
+
+pub fn other_window(cx: &mut TestAppContext) -> gpui::AnyWindowHandle {
+    cx.add_window(|_, _| OtherWindow).into()
+}
+
+pub fn activate(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("the window is open")
+    });
+    cx.run_until_parked();
+}
+
+pub fn bring_forward(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) -> bool {
+    let alive = cx.update(|cx| crate::bring_forward_utility(window, true, cx));
+    cx.run_until_parked();
+    alive
 }

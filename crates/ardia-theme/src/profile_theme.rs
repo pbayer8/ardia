@@ -370,6 +370,23 @@ impl ThemeLook {
         look
     }
 
+    pub fn with_stop_color(&self, index: usize, color: ThemeColor) -> Self {
+        let mut look = self.clone();
+        if let Some(stop) = look.stops.get_mut(index) {
+            let opaque = ThemeColor {
+                r: clamp01(color.r),
+                g: clamp01(color.g),
+                b: clamp01(color.b),
+                a: stop.color.a,
+            };
+            let (x, y) = pad_position(opaque);
+            stop.x = x;
+            stop.y = y;
+            stop.color = opaque;
+        }
+        look
+    }
+
     pub fn with_angle(&self, degrees: f64) -> Self {
         Self {
             angle: Some(normalized_angle(js_round(degrees))),
@@ -1382,14 +1399,77 @@ impl Theme {
             return self.clone();
         }
         let ink = |alpha: f32| self.roles.text_primary.with_alpha(alpha);
+        let border = |color: RgbaColor, min_alpha: f32| color.with_alpha(color.a.max(min_alpha));
         let mut roles = self.roles;
         roles.text_tab = ink(HIGH_CONTRAST_INK.tab);
         roles.text_secondary = ink(HIGH_CONTRAST_INK.secondary);
         roles.text_tertiary = ink(HIGH_CONTRAST_INK.tertiary);
         roles.placeholder = ink(HIGH_CONTRAST_INK.placeholder);
         roles.icon = self.roles.icon.with_alpha(HIGH_CONTRAST_INK.icon);
+        roles.divider = border(roles.divider, 0.35);
+        roles.panel_border = border(roles.panel_border, 0.40);
+        roles.popover_border = border(roles.popover_border, 0.42);
+        roles.control_border = border(roles.control_border, 0.38);
+        roles.field_border = border(roles.field_border, 0.42);
+        let panel = self.opaque_surface(roles.panel);
+        let light_panel = panel.is_light();
+        let (
+            fallback_accent,
+            fallback_destructive,
+            fallback_form_accent,
+            fallback_form_pressed,
+            default_on_accent,
+            extreme_accent,
+        ) = if light_panel {
+            (
+                RgbaColor::hex(0x2659D6),
+                RgbaColor::hex(0xB80012),
+                RgbaColor::hex(0x2659D6),
+                RgbaColor::hex(0x1D47B5),
+                RgbaColor::WHITE,
+                RgbaColor::BLACK,
+            )
+        } else {
+            (
+                RgbaColor::hex(0x7CB2FF),
+                RgbaColor::hex(0xFF6961),
+                RgbaColor::hex(0x7CB2FF),
+                RgbaColor::hex(0x5B9BFF),
+                RgbaColor::BLACK,
+                RgbaColor::WHITE,
+            )
+        };
+        let passes = |color: RgbaColor, on: RgbaColor| {
+            let shown = color.over(panel);
+            let ink = on.over(shown);
+            shown.contrast_ratio(panel) >= 4.5 && ink.contrast_ratio(shown) >= 4.5
+        };
+        let all_pass = |on: RgbaColor, r: &ColorRoles| {
+            passes(r.accent, on)
+                && passes(r.destructive, on)
+                && passes(r.form_accent, on)
+                && passes(r.form_accent_pressed, on)
+        };
+        if !all_pass(roles.on_accent, &roles) {
+            roles.on_accent = default_on_accent;
+            let pick = |color: RgbaColor, fallback: RgbaColor| {
+                if passes(color, roles.on_accent) {
+                    color
+                } else if passes(fallback, roles.on_accent) {
+                    fallback
+                } else {
+                    extreme_accent
+                }
+            };
+            roles.accent = pick(roles.accent, fallback_accent);
+            roles.destructive = pick(roles.destructive, fallback_destructive);
+            roles.form_accent = pick(roles.form_accent, fallback_form_accent);
+            roles.form_accent_pressed = pick(roles.form_accent_pressed, fallback_form_pressed);
+        }
+        let pinned_divider = border(self.pinned_divider, 0.35);
         Theme {
             roles,
+            pinned_divider,
             high_contrast_text: true,
             ..self.clone()
         }
@@ -1534,6 +1614,23 @@ mod tests {
                 {"color": {"a": 1, "b": 0.8458532186887178, "g": 0.6102686258229979, "r": 0.3541467813112822}, "x": 0.23055959302325582, "y": 0.3521984011627907}
             ]
         })
+    }
+
+    #[test]
+    fn with_stop_color_keeps_the_exact_colour_and_moves_the_knob_onto_it() {
+        let look = ProfileTheme::starting(RgbaColor::hex(0x3B82F6))
+            .look
+            .with_added_stop();
+        let picked = ThemeColor::from_rgba(RgbaColor::hex(0x1A2B3C));
+        let next = look.with_stop_color(1, picked);
+        assert_eq!(next.stops[0], look.stops[0]);
+        assert_eq!(next.stops[1].color.to_rgba().to_hex_rgb(), "#1A2B3C");
+        let (x, y) = pad_position(picked);
+        assert_eq!((next.stops[1].x, next.stops[1].y), (x, y));
+        let lightness = stop_lightness(&next.stops[1]);
+        let round_trip = pad_color(x, y, lightness).to_rgba().to_hex_rgb();
+        assert_eq!(round_trip, "#1A2B3C");
+        assert_eq!(look.with_stop_color(9, picked), look);
     }
 
     #[test]
@@ -2068,6 +2165,113 @@ mod tests {
         let theme = Theme::preset(ThemeFamily::Preset(ProfileColor::Plum), true);
         assert_eq!(theme.selected_tab_glow(SelectedTabGlow::Soft).radius, 9.0);
         assert_eq!(theme.selected_tab_glow(SelectedTabGlow::Off).opacity, 0.0);
+    }
+
+    #[test]
+    fn high_contrast_strengthens_borders_and_accents_without_changing_defaults() {
+        for dark in [false, true] {
+            let base = Theme::preset(ThemeFamily::Preset(ProfileColor::Blue), dark);
+            let expected_default = if dark {
+                tokens::DARK.accent
+            } else {
+                tokens::LIGHT.accent
+            };
+            assert_eq!(base.roles.accent, expected_default);
+            let hc = base.high_contrast();
+            assert!(hc.roles.divider.a >= 0.35);
+            assert!(hc.pinned_divider.a >= 0.35);
+            assert!(hc.roles.panel_border.a >= 0.40);
+            assert!(hc.roles.popover_border.a >= 0.42);
+            assert!(hc.roles.control_border.a >= 0.38);
+            assert!(hc.roles.field_border.a >= 0.42);
+            assert!(hc.roles.accent.contrast_ratio(hc.roles.panel) >= 4.5);
+            assert!(hc.roles.accent.contrast_ratio(hc.roles.on_accent) >= 4.5);
+            assert!(hc.roles.destructive.contrast_ratio(hc.roles.panel) >= 4.5);
+            assert!(hc.roles.destructive.contrast_ratio(hc.roles.on_accent) >= 4.5);
+            assert!(hc.roles.form_accent.contrast_ratio(hc.roles.panel) >= 4.5);
+            assert!(hc.roles.form_accent.contrast_ratio(hc.roles.on_accent) >= 4.5);
+            assert!(
+                hc.roles
+                    .form_accent_pressed
+                    .contrast_ratio(hc.roles.on_accent)
+                    >= 4.5
+            );
+        }
+        let mut custom = Theme::preset(ThemeFamily::Preset(ProfileColor::Blue), false);
+        let strong_custom = RgbaColor::hex(0x005500);
+        let strong_form = RgbaColor::hex(0x0044AA);
+        let strong_pressed = RgbaColor::hex(0x003388);
+        custom.roles.accent = strong_custom;
+        custom.roles.form_accent = strong_form;
+        custom.roles.form_accent_pressed = strong_pressed;
+        let custom_hc = custom.high_contrast();
+        assert_eq!(custom_hc.roles.accent, strong_custom);
+        assert_eq!(custom_hc.roles.form_accent, strong_form);
+        assert_eq!(custom_hc.roles.form_accent_pressed, strong_pressed);
+
+        let mut dark_custom = Theme::preset(ThemeFamily::Preset(ProfileColor::Blue), true);
+        dark_custom.roles.panel = RgbaColor::hex(0x000000);
+        dark_custom.roles.accent = RgbaColor::hex(0x757575);
+        let dark_hc = dark_custom.high_contrast();
+        assert!(dark_hc.roles.accent.contrast_ratio(dark_hc.roles.panel) >= 4.5);
+        assert!(dark_hc.roles.accent.contrast_ratio(dark_hc.roles.on_accent) >= 4.5);
+        assert!(
+            dark_hc
+                .roles
+                .form_accent
+                .contrast_ratio(dark_hc.roles.on_accent)
+                >= 4.5
+        );
+        assert!(
+            dark_hc
+                .roles
+                .form_accent_pressed
+                .contrast_ratio(dark_hc.roles.on_accent)
+                >= 4.5
+        );
+        assert!(
+            dark_hc
+                .roles
+                .destructive
+                .contrast_ratio(dark_hc.roles.on_accent)
+                >= 4.5
+        );
+
+        let mut bright_dark = Theme::preset(ThemeFamily::Preset(ProfileColor::Blue), true);
+        let bright_custom = RgbaColor::hex(0x88E5A0);
+        let bright_pressed = RgbaColor::hex(0x6ED48A);
+        bright_dark.roles.accent = bright_custom;
+        bright_dark.roles.form_accent = bright_custom;
+        bright_dark.roles.form_accent_pressed = bright_pressed;
+        bright_dark.roles.on_accent = RgbaColor::BLACK;
+        let bright_hc = bright_dark.high_contrast();
+        assert_eq!(bright_hc.roles.accent, bright_custom);
+        assert_eq!(bright_hc.roles.form_accent, bright_custom);
+        assert_eq!(bright_hc.roles.form_accent_pressed, bright_pressed);
+        assert_eq!(bright_hc.roles.on_accent, RgbaColor::BLACK);
+
+        for (dark, panel_hex, accent) in [
+            (true, 0x555555, RgbaColor::hex(0x5B9BFF)),
+            (true, 0x757575, RgbaColor::hex(0x7CB2FF)),
+            (false, 0xFFFFFF, RgbaColor::hex(0x000000).with_alpha(0.2)),
+        ] {
+            let mut mid = Theme::preset(ThemeFamily::Preset(ProfileColor::Blue), dark);
+            mid.roles.panel = RgbaColor::hex(panel_hex);
+            mid.roles.accent = accent;
+            let mid_hc = mid.high_contrast();
+            let panel = mid_hc.opaque_surface(mid_hc.roles.panel);
+            for token in [
+                mid_hc.roles.accent,
+                mid_hc.roles.destructive,
+                mid_hc.roles.form_accent,
+                mid_hc.roles.form_accent_pressed,
+            ] {
+                let shown = token.over(panel);
+                let ink = mid_hc.roles.on_accent.over(shown);
+                assert!(shown.contrast_ratio(panel) >= 4.5);
+                assert!(ink.contrast_ratio(shown) >= 4.5);
+            }
+        }
     }
 
     proptest! {

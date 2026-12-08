@@ -102,13 +102,10 @@ test("the soft navigation patch takes Chromium's Fuchsia early return on the Mac
   assert.match(softNavigationPatch, /\n {5}if \(context->TimeOrigin\(\) <= loader->GetTiming\(\)\.ReferenceMonotonicTime\(\)\) \{\n/);
 });
 
-test("the soft navigation patch is in the Mac series only, and Windows skips it so its engine key stays", () => {
+test("the soft navigation patch is in the Mac series only, so the Windows engine key stays", () => {
   const steps = series.filter((step) => step.name === softNavigationPatchName);
   assert.deepEqual(steps, [{ kind: "chromium", name: softNavigationPatchName, platform: "mac" }]);
   const firstLayer = series.findIndex((step) => step.kind === "layer");
   assert.ok(series.indexOf(steps[0]) < firstLayer);
-  assert.deepEqual(
-    seriesWin.filter((step) => step.name === softNavigationPatchName),
-    [{ kind: "skip", name: softNavigationPatchName, platform: "all" }],
-  );
+  assert.deepEqual(seriesWin.filter((step) => step.name === softNavigationPatchName), []);
 });

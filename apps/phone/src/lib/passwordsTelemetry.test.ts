@@ -23,7 +23,7 @@ test("a day with only password counts is still sent, with every password counter
   const due = rollOver(day, "2026-12-02").due;
   assert.ok(due, "a day with password counts alone is due");
   assert.deepEqual(passwordsUsageProps(due), { autofill_fills_suggestion: 0, autofill_fills_list: 1, autofill_auth_cancelled: 0, autofill_auth_failed: 0, passwords_open_failed: 0, passwords_store_failed: 0, passwords_save_offered: 0, passwords_saved: 0, passwords_updated: 0, passwords_save_never: 0, passwords_save_failed: 0 });
-  const record = buildRecord("usage_counts", { ...usageProps(due), ...passwordsUsageProps(due) }, IDS, DEVICE, START);
+  const record = buildRecord("usage_counts", { ...usageProps(due, DEVICE.platform), ...passwordsUsageProps(due) }, IDS, DEVICE, START);
   assert.deepEqual(recordProblems(record), []);
   assert.notDeepEqual(recordProblems({ ...record, properties: { ...record.properties, passwords_store_failed: -1 } }), []);
 });

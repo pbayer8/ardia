@@ -266,31 +266,42 @@ impl RenderOnce for Mark {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum GlowPassState {
+    #[default]
+    Inactive,
+    Active(Option<f64>),
+}
+
 thread_local! {
-    static GLOWS_BUILT: std::cell::Cell<Option<Option<f64>>> = const { std::cell::Cell::new(None) };
+    static GLOWS_BUILT: std::cell::Cell<GlowPassState> =
+        const { std::cell::Cell::new(GlowPassState::Inactive) };
 }
 
 pub struct GlowPass {
-    outer: Option<Option<f64>>,
+    outer: GlowPassState,
 }
 
 impl GlowPass {
     pub fn begin() -> Self {
         GlowPass {
-            outer: GLOWS_BUILT.replace(Some(None)),
+            outer: GLOWS_BUILT.replace(GlowPassState::Active(None)),
         }
     }
 
     pub fn end(self) -> Option<std::time::Duration> {
-        let built = GLOWS_BUILT.replace(self.outer).flatten();
+        let built = match GLOWS_BUILT.replace(self.outer) {
+            GlowPassState::Active(seconds) => seconds,
+            GlowPassState::Inactive => None,
+        };
         built.map(|seconds_left| std::time::Duration::from_secs_f64(seconds_left.max(0.0)))
     }
 }
 
 fn note_glow_built(seconds_left: f64) {
     GLOWS_BUILT.with(|built| {
-        if let Some(longest) = built.get() {
-            built.set(Some(Some(
+        if let GlowPassState::Active(longest) = built.get() {
+            built.set(GlowPassState::Active(Some(
                 longest.map_or(seconds_left, |longest| longest.max(seconds_left)),
             )));
         }
@@ -364,7 +375,7 @@ fn incognito_heading(c: &Chrome, bar: Rect, page: Rect) -> AnyElement {
                         .line_height(px(ardia_theme::tokens::DISPLAY_LINE_HEIGHT))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c.p.text)
-                        .child("Incognito"),
+                        .child(crate::i18n::t("Incognito")),
                 ),
         )
         .child(

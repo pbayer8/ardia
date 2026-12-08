@@ -340,7 +340,6 @@ fn read_autofill(
     read.autofill = Some(found);
 }
 
-#[cfg(target_os = "macos")]
 fn read_firefox(
     plan: &ImportPlan,
     profile: &ImportBrowserProfile,
@@ -411,19 +410,6 @@ fn read_firefox(
     ardia_telemetry::counts::count("import_firefox_profiles");
     ardia_telemetry::counts::add("import_firefox_favicons", read.favicons.len() as u64);
     read
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_firefox(
-    _plan: &ImportPlan,
-    profile: &ImportBrowserProfile,
-    _cancel: &AtomicBool,
-) -> ReadProfile {
-    ReadProfile {
-        name: profile.name.clone(),
-        bookmarks: Some(Err("Firefox can only be imported on a Mac".into())),
-        ..ReadProfile::default()
-    }
 }
 
 fn read_pages(read: &ReadProfile) -> Vec<String> {
@@ -532,7 +518,6 @@ fn read_chromium(
     if cancel.load(Ordering::Acquire) {
         return read;
     }
-    #[cfg(target_os = "macos")]
     if wants(plan, "history") {
         read.history = Some(crate::import_readers::chromium_history::read_cancellable(
             &path, cancel,
@@ -572,8 +557,15 @@ fn arc_reads(
     if family(plan) != Family::Arc {
         return None;
     }
-    let folder = home?.join("Library/Application Support/Arc");
-    crate::import_readers::arc_sidebar::load(&folder)
+    crate::import_readers::arc_sidebar::load(&arc_folder_of_plan(plan, home)?)
+}
+
+fn arc_folder_of_plan(plan: &ImportPlan, home: Option<&Path>) -> Option<PathBuf> {
+    let from_profile = plan.profiles.iter().find_map(|profile| {
+        let user_data = crate::import::user_data_of_profile(Path::new(&profile.path), &profile.id)?;
+        crate::import::arc_folder_of(user_data).map(Path::to_path_buf)
+    });
+    from_profile.or_else(|| crate::import::arc_folder(&crate::import::Places::current(home?)))
 }
 
 fn read_arc_extras(
@@ -583,10 +575,9 @@ fn read_arc_extras(
     read: &mut ReadProfile,
 ) {
     use crate::import_readers::{arc_extras, arc_sidebar};
-    let Some(home) = home else {
+    let Some(folder) = arc_folder_of_plan(plan, home) else {
         return;
     };
-    let folder = home.join("Library/Application Support/Arc");
     let names: std::collections::HashMap<String, String> = sidebar
         .map(|s| {
             s.spaces
@@ -616,7 +607,10 @@ fn read_arc_extras(
             } else {
                 arc_extras::archive(
                     data.as_deref(),
-                    arc_extras::threshold(&arc_extras::preferences_file(home)).as_deref(),
+                    home.and_then(|home| {
+                        arc_extras::threshold(&arc_extras::preferences_file(home))
+                    })
+                    .as_deref(),
                     &names,
                 )
             },
@@ -624,7 +618,6 @@ fn read_arc_extras(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn read_chromium_favicons(
     plan: &ImportPlan,
     home: Option<&Path>,
@@ -636,9 +629,8 @@ fn read_chromium_favicons(
     let pages = read_pages(read);
     let mut found = favicons::chromium(&[Path::new(&profile.path)], &pages);
     if family(plan) == Family::Arc
-        && let (Some(home), Some(sidebar)) = (home, sidebar)
+        && let (Some(arc), Some(sidebar)) = (arc_folder_of_plan(plan, home), sidebar)
     {
-        let arc = home.join("Library/Application Support/Arc");
         let cached = arc_extras::cached_favicons(
             &arc.join(arc_extras::ICON_CACHE_FOLDER),
             &arc,
@@ -650,16 +642,6 @@ fn read_chromium_favicons(
         found = favicons::preferring(cached, found);
     }
     read.favicons = found;
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_chromium_favicons(
-    _plan: &ImportPlan,
-    _home: Option<&Path>,
-    _profile: &ImportBrowserProfile,
-    _sidebar: Option<&crate::import_readers::arc_sidebar::ArcSidebar>,
-    _read: &mut ReadProfile,
-) {
 }
 
 pub fn read_plan_reading(
@@ -2013,6 +1995,7 @@ impl AppCoordinator {
             return Ok(Box::pin(async { (0, Vec::new()) }));
         }
         let (engine, dir) = self.import_services(profile).ok_or(NOT_OPEN)?;
+        let consent = ardia_telemetry::counts::consent_in_scope();
         let cancel = Arc::clone(cancel);
         Ok(Box::pin(async move {
             let (mut landed, mut problems) = (0, Vec::new());
@@ -2027,8 +2010,13 @@ impl AppCoordinator {
                 );
                 match reply.await {
                     Ok(reply) => {
-                        landed +=
-                            reply.get("imported").and_then(Value::as_u64).unwrap_or(0) as usize
+                        let count = |key: &str| reply.get(key).and_then(Value::as_u64).unwrap_or(0);
+                        landed += count("imported") as usize;
+                        ardia_telemetry::counts::add_for(
+                            consent.as_ref(),
+                            "import_cookies_rejected",
+                            count("rejected"),
+                        );
                     }
                     Err(problem) => {
                         log::warn!("cookies didn't import: {problem}");
@@ -3036,6 +3024,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read[0].spaces.as_ref().unwrap().as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_arc_folder_keeps_every_part_of_a_nested_profile_id() {
+        let arc = PathBuf::from("arc-root");
+        let mut plan = arc_plan(&[]);
+        for id in ["Default", "Nested/Profile 1"] {
+            plan.profiles[0].id = id.to_owned();
+            plan.profiles[0].path = arc.join("User Data").join(id).display().to_string();
+            assert_eq!(arc_folder_of_plan(&plan, None), Some(arc.clone()), "{id}");
+        }
+        plan.profiles[0].id = "Nested/Profile 1".to_owned();
+        plan.profiles[0].path = arc.join("User Data/Other").display().to_string();
+        assert_eq!(arc_folder_of_plan(&plan, None), None);
+    }
+
+    #[test]
+    fn arc_on_windows_reads_its_sidebar_and_extras_from_the_store_package() {
+        use crate::import_readers::{WINDOWS_ARC_FOLDER, copy_tree};
+        let windows = tempfile::tempdir().unwrap();
+        let arc = windows.path().join(WINDOWS_ARC_FOLDER);
+        copy_tree(&fixture("home/Library/Application Support/Arc"), &arc);
+        let ids: Vec<String> = crate::import_readers::arc_sidebar::load(&arc)
+            .expect("the copied sidebar")
+            .spaces
+            .into_iter()
+            .filter(|s| s.profile_id == "Default")
+            .map(|s| s.id)
+            .collect();
+        let mut plan = arc_plan(&[&ids[0]]);
+        plan.profiles[0].path = arc.join("User Data/Default").display().to_string();
+        plan.kinds
+            .extend(["favorites", "linkRules", "archive"].map(str::to_owned));
+        let elsewhere = tempfile::tempdir().unwrap();
+        for home in [Some(elsewhere.path()), None] {
+            let read =
+                read_plan_reading(&plan, home, &AtomicBool::new(false), None, false, &|| None)
+                    .unwrap();
+            let spaces = read[0].spaces.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(spaces.len(), 1);
+            assert!(spaces[0].pinned_count() > 0);
+            assert!(matches!(read[0].arc_routing, Some(Ok(_))));
+            assert!(matches!(read[0].arc_archive, Some(Ok(_))));
+        }
     }
 
     #[test]

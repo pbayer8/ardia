@@ -1,9 +1,11 @@
 import { AppState, PlatformColor } from "react-native";
 import { Divider, Form, HStack, Image, ScrollView, Section, Text, VStack } from "@expo/ui/swift-ui";
 import { accessibilityAddTraits, accessibilityElement, background, clipShape, fixedSize, font, foregroundStyle, frame, multilineTextAlignment, navigationBarTitleDisplayMode, navigationTitle, padding, tint } from "@expo/ui/swift-ui/modifiers";
-import { PHONE_SHARING_COPY, PHONE_WHATS_SENT } from "../../lib/telemetryCopy";
+import { shownSharingFootnote, shownWhatsSent } from "../../lib/shownWhatsSent";
+import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
 import { askForDefaultBrowser, refreshDefaultBrowser, useDefaultBrowser } from "../../state/settings/defaultBrowser";
 import { defaultBrowserCopy } from "../../state/settings/settingsRules";
+import { syncOffered } from "../../state/sync/offer";
 import { AppIconPreview, modifierList, neverBounces, settingsChrome, SettingsIconTile, settingsUIAvailable } from "../ui";
 import { ExpoSettingsAction } from "./ExpoSettingsParts";
 import { useWhenOpened } from "./settingsOpened";
@@ -59,10 +61,12 @@ function StepIcon({ index, count, inSettings }: { index: number; count: number; 
 }
 
 export function ExpoWhatsSentPage() {
+  const offersSync = syncOffered();
+  const sections = shownWhatsSent("ios", offersSync);
   return (
     <Form modifiers={modifierList(navigationTitle(PHONE_SHARING_COPY.whatsSent), navigationBarTitleDisplayMode("inline"), tint(BLUE), settingsChrome(), neverBounces())}>
-      {PHONE_WHATS_SENT.map((section, index) => (
-        <Section key={section.title} title={section.title} footer={index === PHONE_WHATS_SENT.length - 1 ? <Text>{PHONE_SHARING_COPY.footnote}</Text> : undefined}>
+      {sections.map((section, index) => (
+        <Section key={section.title} title={section.title} footer={index === sections.length - 1 ? <Text>{shownSharingFootnote(offersSync)}</Text> : undefined}>
           {section.items.map((item) => (
             <Text key={item.text} modifiers={[font({ textStyle: "subheadline" })]}>
               {item.text}

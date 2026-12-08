@@ -327,14 +327,6 @@ import Testing
     try FileManager.default.removeItem(at: url)
     #expect(mkfifo(url.path, 0o600) == 0)
     #expect(kit.files.readIndex() == nil, "a pipe is refused without blocking")
-    let countsDirectory = FileManager.default.temporaryDirectory.appending(path: "counts-\(UUID().uuidString)")
-    let counts = AutoFillCounts(directory: countsDirectory)
-    counts.setWindow(3)
-    #expect(counts.window() == 3)
-    let window = countsDirectory.appending(path: "consent-window")
-    try FileManager.default.removeItem(at: window)
-    try FileManager.default.createSymbolicLink(at: window, withDestinationURL: real)
-    #expect(counts.window() == nil)
   }
 
   @Test func anIndexFromConnectionAWithStateFromBIsRefused() throws {

@@ -5,11 +5,6 @@ import { fileURLToPath } from "node:url";
 
 globalThis.__DEV__ ??= false;
 
-const fakes = new Map([
-  ["expo-modules-core", new URL("../../apps/browser/src/test-native/expo.ts", import.meta.url).href],
-  ["react-native", new URL("../../apps/browser/src/test-native/reactNative.ts", import.meta.url).href],
-]);
-
 const tsxCache = new URL("../../node_modules/.cache/ardia-test-tsx/", import.meta.url);
 let typescript;
 
@@ -35,7 +30,6 @@ function transpiledTsx(url) {
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (fakes.has(specifier)) return { url: fakes.get(specifier), shortCircuit: true };
     try {
       return next(specifier, context);
     } catch (error) {

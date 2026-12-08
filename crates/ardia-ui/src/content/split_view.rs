@@ -29,6 +29,7 @@ pub const HANDLE_HOVER_OPACITY: f32 = 0.32;
 pub const HANDLE_DRAG_OPACITY: f32 = 0.55;
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
 pub const FOCUS_RING_GAP: f32 = 1.0;
+pub const SEPARATOR_THICKNESS: f32 = 1.0;
 pub const PANE_GROUP: &str = "split-pane";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,10 +71,11 @@ fn cut(total: f32, sizes: &[f64], gap: f32) -> Vec<(f32, f32)> {
         .iter()
         .enumerate()
         .map(|(index, share)| {
+            let left = (free - used).max(0.0);
             let size = if index + 1 == sizes.len() {
-                free - used
+                left
             } else {
-                (free * *share as f32).round()
+                (free * *share as f32).round().clamp(0.0, left)
             };
             let out = (at, size);
             at += size + gap;
@@ -156,6 +158,183 @@ pub fn handle_rect(divider: &Divider) -> Rect {
     } else {
         Rect::new(r.x, r.y - HANDLE_SLOP, r.w, r.h + 2.0 * HANDLE_SLOP)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Raster {
+    pub interface: f32,
+    pub device: f32,
+}
+
+impl Raster {
+    pub fn of(c: &Chrome) -> Self {
+        Raster {
+            interface: crate::scale::current(),
+            device: f32::from_bits(c.ui.scale_bits),
+        }
+    }
+
+    fn sane(self) -> Self {
+        let usable = |scale: f32| {
+            if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        };
+        Raster {
+            interface: usable(self.interface),
+            device: usable(self.device),
+        }
+    }
+
+    pub fn dots_per_point(self) -> f32 {
+        let sane = self.sane();
+        sane.interface * sane.device
+    }
+
+    pub fn device_dots(self, points: f32) -> f32 {
+        let sane = self.sane();
+        let dots = points * sane.interface * sane.device;
+        (dots.abs() - 0.5).ceil().copysign(dots)
+    }
+}
+
+pub fn separator_dots(raster: Raster) -> f32 {
+    raster.device_dots(SEPARATOR_THICKNESS).max(1.0)
+}
+
+fn cross_span(divider: &Divider) -> (f32, f32) {
+    let r = divider.rect;
+    if divider.vertical {
+        (r.x, r.right())
+    } else {
+        (r.y, r.bottom())
+    }
+}
+
+fn along_span(divider: &Divider) -> (f32, f32) {
+    let r = divider.rect;
+    if divider.vertical {
+        (r.y, r.bottom())
+    } else {
+        (r.x, r.right())
+    }
+}
+
+fn laid_out_gap(divider: &Divider, panes: &[(TabId, Rect)], raster: Raster) -> (f32, f32) {
+    let snap = |points: f32| raster.device_dots(points);
+    let (near, far) = cross_span(divider);
+    let (from, to) = along_span(divider);
+    let across = |rect: &Rect| {
+        if divider.vertical {
+            (rect.x, rect.w, rect.y, rect.bottom())
+        } else {
+            (rect.y, rect.h, rect.x, rect.right())
+        }
+    };
+    let mut lead_end = None::<f32>;
+    let mut trail_start = None::<f32>;
+    for (_, rect) in panes {
+        let (origin, size, reach_from, reach_to) = across(rect);
+        if reach_to <= from || reach_from >= to {
+            continue;
+        }
+        if (origin + size - near).abs() < 0.5 {
+            let end = snap(origin) + snap(size);
+            lead_end = Some(lead_end.map_or(end, |known| known.max(end)));
+        }
+        if (origin - far).abs() < 0.5 {
+            let start = snap(origin);
+            trail_start = Some(trail_start.map_or(start, |known| known.min(start)));
+        }
+    }
+    (
+        lead_end.unwrap_or_else(|| snap(near)),
+        trail_start.unwrap_or_else(|| snap(far)),
+    )
+}
+
+pub fn separator_rects(
+    panes: &[(TabId, Rect)],
+    dividers: &[Divider],
+    framed: bool,
+    raster: Raster,
+) -> Vec<(DividerKind, Rect)> {
+    if framed {
+        return Vec::new();
+    }
+    let dots = raster.dots_per_point();
+    let thickness = separator_dots(raster);
+    let snap = |points: f32| raster.device_dots(points);
+    let strokes: Vec<(f32, f32)> = dividers
+        .iter()
+        .map(|divider| {
+            let (near, far) = laid_out_gap(divider, panes, raster);
+            let stroke = thickness.min((far - near).max(1.0));
+            let origin = near + ((far - near - stroke) / 2.0).floor();
+            (origin, origin + stroke)
+        })
+        .collect();
+    dividers
+        .iter()
+        .zip(&strokes)
+        .map(|(divider, &(near, far))| {
+            let (from, to) = along_span(divider);
+            let (cross_from, cross_to) = cross_span(divider);
+            let middle = (cross_from + cross_to) / 2.0;
+            let (mut start, mut end) = (snap(from), snap(to));
+            for (other, &(other_near, other_far)) in dividers.iter().zip(&strokes) {
+                let (reach_from, reach_to) = along_span(other);
+                if other.vertical == divider.vertical || middle < reach_from || middle > reach_to {
+                    continue;
+                }
+                let (gap_from, gap_to) = cross_span(other);
+                if (gap_to - from).abs() < 0.5 {
+                    start = other_far;
+                }
+                if (gap_from - to).abs() < 0.5 {
+                    end = other_near;
+                }
+            }
+            let points = |value: f32| value / dots;
+            let rect = if divider.vertical {
+                Rect::new(
+                    points(near),
+                    points(start),
+                    points(far - near),
+                    points(end - start),
+                )
+            } else {
+                Rect::new(
+                    points(start),
+                    points(near),
+                    points(end - start),
+                    points(far - near),
+                )
+            };
+            (divider.kind, rect)
+        })
+        .collect()
+}
+
+fn pane_separator(kind: DividerKind, rect: Rect, color: Hsla) -> gpui::Stateful<gpui::Div> {
+    let key = match kind {
+        DividerKind::Root(index) => index,
+        DividerKind::Stack => usize::MAX,
+    };
+    div()
+        .id(("split-separator", key))
+        .debug_selector(move || match kind {
+            DividerKind::Root(index) => format!("split-separator-{index}"),
+            DividerKind::Stack => "split-separator-stack".to_owned(),
+        })
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.w))
+        .h(px(rect.h))
+        .bg(color)
 }
 
 pub fn handle_rects(split: &SplitView, width: f32, height: f32, gap: f32) -> Vec<(usize, Rect)> {
@@ -278,6 +457,7 @@ pub enum PaneDropSide {
     Top,
     Bottom,
     Center,
+    Replace,
 }
 
 impl PaneDropSide {
@@ -294,6 +474,18 @@ impl PaneDropSide {
         PaneDropSide::Bottom,
         PaneDropSide::Center,
     ];
+    pub const EDGES_OR_REPLACE: [PaneDropSide; 5] = [
+        PaneDropSide::Left,
+        PaneDropSide::Right,
+        PaneDropSide::Top,
+        PaneDropSide::Bottom,
+        PaneDropSide::Replace,
+    ];
+    pub const REPLACE: [PaneDropSide; 1] = [PaneDropSide::Replace];
+
+    pub fn fills_pane(self) -> bool {
+        matches!(self, PaneDropSide::Center | PaneDropSide::Replace)
+    }
 
     pub fn vertical(self) -> bool {
         matches!(self, PaneDropSide::Top | PaneDropSide::Bottom)
@@ -311,6 +503,7 @@ impl PaneDropSide {
             PaneDropSide::Bottom => Icon::HalfBottom,
             PaneDropSide::Center if stacked => Icon::SwapVertical,
             PaneDropSide::Center => Icon::SwapHorizontal,
+            PaneDropSide::Replace => Icon::ScreenShare,
         }
     }
 
@@ -321,11 +514,13 @@ impl PaneDropSide {
             (PaneDropSide::Top, false) => "Add top split",
             (PaneDropSide::Bottom, false) => "Add bottom split",
             (PaneDropSide::Center, false) => "Swap panes",
+            (PaneDropSide::Replace, false) => "Replace tab",
             (PaneDropSide::Left, true) => "Left",
             (PaneDropSide::Right, true) => "Right",
             (PaneDropSide::Top, true) => "Top",
             (PaneDropSide::Bottom, true) => "Bottom",
             (PaneDropSide::Center, true) => "Swap",
+            (PaneDropSide::Replace, true) => "Replace",
         }
     }
 }
@@ -362,7 +557,7 @@ pub fn pane_side_at(
     held: Option<PaneDropSide>,
 ) -> Option<PaneDropSide> {
     let mut best: Option<(PaneDropSide, f32)> = None;
-    for side in sides.iter().copied().filter(|s| *s != PaneDropSide::Center) {
+    for side in sides.iter().copied().filter(|s| !s.fills_pane()) {
         let depth = match side {
             PaneDropSide::Left => x - pane.x,
             PaneDropSide::Right => pane.right() - x,
@@ -375,7 +570,7 @@ pub fn pane_side_at(
         }
         let slack = match held {
             Some(h) if h == side => -HELD_SLACK,
-            Some(PaneDropSide::Center) => HELD_SLACK,
+            Some(h) if h.fills_pane() => HELD_SLACK,
             _ => 0.0,
         };
         let reach = (depth + slack) / band;
@@ -383,11 +578,8 @@ pub fn pane_side_at(
             best = Some((side, reach));
         }
     }
-    best.map(|(side, _)| side).or_else(|| {
-        sides
-            .contains(&PaneDropSide::Center)
-            .then_some(PaneDropSide::Center)
-    })
+    best.map(|(side, _)| side)
+        .or_else(|| sides.iter().copied().find(|s| s.fills_pane()))
 }
 
 pub fn pane_drop_target(
@@ -414,7 +606,7 @@ pub fn drop_preview_rect(pane: Rect, side: PaneDropSide) -> Rect {
         pane.h - inset * 2.0,
     );
     match side {
-        PaneDropSide::Center => whole,
+        PaneDropSide::Center | PaneDropSide::Replace => whole,
         PaneDropSide::Top | PaneDropSide::Bottom => {
             let h = pane.h / 2.0 - inset * 1.5;
             let y = if side == PaneDropSide::Top {
@@ -532,23 +724,21 @@ pub fn drop_rules(
             candidates: vec![(fallback.clone(), *rect)],
         });
     }
-    let own_pane = panes.len() > 1 && panes.iter().any(|(t, _)| t == dragged);
-    if panes.len() >= ardia_state::splits::MAX_SPLIT_PANES && !own_pane {
-        return None;
-    }
+    let split = panes.len() > 1;
+    let own_pane = split && panes.iter().any(|(t, _)| t == dragged);
+    let full = panes.len() >= ardia_state::splits::MAX_SPLIT_PANES;
     let candidates: Vec<(TabId, Rect)> = panes
         .iter()
         .filter(|(t, _)| t != dragged)
         .cloned()
         .collect();
-    (!candidates.is_empty()).then_some(DropRules {
-        sides: if own_pane {
-            &PaneDropSide::ALL
-        } else {
-            &PaneDropSide::EDGES
-        },
-        candidates,
-    })
+    let sides: &'static [PaneDropSide] = match (own_pane, split, full) {
+        (true, ..) => &PaneDropSide::ALL,
+        (false, true, true) => &PaneDropSide::REPLACE,
+        (false, true, false) => &PaneDropSide::EDGES_OR_REPLACE,
+        (false, false, _) => &PaneDropSide::EDGES,
+    };
+    (!candidates.is_empty()).then_some(DropRules { sides, candidates })
 }
 
 pub fn split_side(side: PaneDropSide) -> Option<SplitSide> {
@@ -557,12 +747,16 @@ pub fn split_side(side: PaneDropSide) -> Option<SplitSide> {
         PaneDropSide::Right => Some(SplitSide::Right),
         PaneDropSide::Top => Some(SplitSide::Top),
         PaneDropSide::Bottom => Some(SplitSide::Bottom),
-        PaneDropSide::Center => None,
+        PaneDropSide::Center | PaneDropSide::Replace => None,
     }
 }
 
 pub fn note_drop(dragged: &TabId, target: &PaneDrop, panes: &[(TabId, Rect)]) {
     let member = panes.iter().any(|(tab, _)| tab == dragged);
+    if target.side == PaneDropSide::Replace {
+        ardia_telemetry::counts::count("split_pane_drop_replaces");
+        return;
+    }
     match split_side(target.side) {
         None => ardia_telemetry::counts::count("split_pane_drag_swaps"),
         Some(_) if member => ardia_telemetry::counts::count("split_pane_drag_redocks"),
@@ -574,6 +768,12 @@ pub fn note_drop(dragged: &TabId, target: &PaneDrop, panes: &[(TabId, Rect)]) {
 }
 
 pub fn drop_actions(dragged: &TabId, target: &PaneDrop) -> Vec<Action> {
+    if target.side == PaneDropSide::Replace {
+        return vec![Action::PutTabInPane {
+            pane: target.tab.clone(),
+            tab: dragged.clone(),
+        }];
+    }
     match split_side(target.side) {
         None => vec![Action::SwapPanes {
             a: dragged.clone(),
@@ -725,7 +925,8 @@ impl DropAim<'_> {
                 .layer
                 .is_some_and(|layer| !layer.is_hovered_at(position, window));
         let inside = self.area.contains(x, y) && !in_band && !covered;
-        let rules = drop_rules(self.ctx, self.panes, &drag).filter(|_| inside);
+        let one_tab = crate::sidebar::drag::dragged_folder(self.key).is_none();
+        let rules = drop_rules(self.ctx, self.panes, &drag).filter(|_| inside && one_tab);
         let on_page = rules.is_some();
         let next = rules.and_then(|rules| {
             let current = held.read(cx).target.clone();
@@ -899,7 +1100,7 @@ impl PaneLanding {
         crate::primitives::haptics::tick_for_swaps(&actions);
         if !actions.is_empty() {
             self.emit.send(Msg::Stores(actions), window, cx);
-        } else if on_page && self.tears_off && self.ctx.recent.len() > 1 {
+        } else if on_page && self.tears_off && self.ctx.recent.len() > 1 && self.panes.len() <= 1 {
             self.emit.send(
                 Msg::TearOff {
                     tabs: vec![tab.clone()],
@@ -1143,6 +1344,7 @@ fn card_drop_targets(c: &Chrome, panes: Vec<(TabId, Rect)>) -> AnyElement {
 pub fn focus_ring_corners(
     ring: Rect,
     window: [f32; 2],
+    window_edge_radius: f32,
     framed: bool,
     radius: f32,
     outset: f32,
@@ -1156,7 +1358,7 @@ pub fn focus_ring_corners(
             bottom_right: r,
         };
     }
-    let r = crate::window::layout::WINDOW_CORNER_RADIUS;
+    let r = window_edge_radius.max(0.0);
     let touches = |a: f32, b: f32| (a - b).abs() < 0.5;
     let left = touches(ring.x, 0.0);
     let top = touches(ring.y, 0.0);
@@ -1230,6 +1432,28 @@ fn handle_drag_grab(split: &SplitId, divider: DividerKind) -> Option<(Vec<f64>, 
             .filter(|g| &g.split == split && g.divider == divider)
             .map(|g| (g.sizes.clone(), g.pointer))
     })
+}
+
+pub fn cancel_divider_drag(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Option<Option<Action>> {
+    cx.active_drag_value::<SplitHandleDrag>()?;
+    cx.stop_active_drag(window);
+    let restore = HANDLE_GRAB
+        .with(|grab| grab.borrow_mut().take())
+        .and_then(|grab| match grab.divider {
+            DividerKind::Root(_) => Some(Action::ResizeSplit {
+                split: grab.split,
+                sizes: grab.sizes,
+            }),
+            DividerKind::Stack if grab.sizes.len() == 2 => Some(Action::RestackSplit {
+                split: grab.split,
+                stack_sizes: [grab.sizes[0], grab.sizes[1]],
+            }),
+            DividerKind::Stack => None,
+        });
+    Some(restore)
 }
 
 fn divider_handle(
@@ -1370,6 +1594,10 @@ pub fn split_view(
             let focus = tab.clone();
             div()
                 .id(SharedString::from(format!("pane:{tab}")))
+                .debug_selector({
+                    let tab = tab.clone();
+                    move || format!("pane:{tab}")
+                })
                 .group(PANE_GROUP)
                 .absolute()
                 .left(px(rect.x))
@@ -1390,6 +1618,11 @@ pub fn split_view(
                 })
                 .child(crate::content::toolbar::lower_pane(c, &tab, rect, content))
         }))
+        .children(
+            separator_rects(&rects, &dividers, framed, Raster::of(c))
+                .into_iter()
+                .map(|(kind, rect)| pane_separator(kind, rect, p.hairline)),
+        )
         .children(
             dividers
                 .into_iter()
@@ -1412,6 +1645,7 @@ pub fn split_view(
                     ring_box.h,
                 ),
                 window_size,
+                c.layout.window_edge_radius,
                 framed,
                 radius,
                 outset,
@@ -1472,6 +1706,277 @@ mod tests {
         assert_eq!(rects[1].1, Rect::new(505.0, 0.0, 495.0, 600.0));
         let handles = handle_rects(&two(), 1000.0, 600.0, 9.0);
         assert_eq!(handles, vec![(0, Rect::new(494.0, 0.0, 13.0, 600.0))]);
+    }
+
+    const RASTERS: [(f32, f32); 10] = [
+        (0.8, 1.0),
+        (1.0, 1.0),
+        (1.5, 1.0),
+        (0.8, 1.5),
+        (1.0, 1.5),
+        (1.5, 1.5),
+        (0.8, 2.0),
+        (1.0, 2.0),
+        (1.5, 2.0),
+        (1.1, 1.25),
+    ];
+
+    fn raster((interface, device): (f32, f32)) -> Raster {
+        Raster { interface, device }
+    }
+
+    fn laid_out(points: f32, raster: Raster) -> f32 {
+        let dots = points * raster.interface * raster.device;
+        (dots.abs() - 0.5).ceil().copysign(dots)
+    }
+
+    fn dots_of(rect: Rect, raster: Raster) -> [f32; 4] {
+        let (x, y) = (laid_out(rect.x, raster), laid_out(rect.y, raster));
+        [
+            x,
+            y,
+            x + laid_out(rect.w, raster),
+            y + laid_out(rect.h, raster),
+        ]
+    }
+
+    fn shared(shares: &[f64], orientation: Orientation) -> SplitView {
+        let names = ["a", "b", "c"];
+        SplitView::new(
+            SplitId::new("s"),
+            WindowId::new("w"),
+            orientation,
+            shares
+                .iter()
+                .zip(names)
+                .map(|(size, name)| SplitSlot::Pane {
+                    size: *size,
+                    tab_id: TabId::new(name),
+                })
+                .collect(),
+        )
+    }
+
+    fn stacked(stack_first: bool, orientation: Orientation) -> SplitView {
+        let pane = SplitSlot::Pane {
+            size: 0.5,
+            tab_id: TabId::new("a"),
+        };
+        let stack = SplitSlot::Stack {
+            size: 0.5,
+            stack: [TabId::new("b"), TabId::new("c")],
+            stack_sizes: [0.5, 0.5],
+        };
+        let slots = if stack_first {
+            vec![stack, pane]
+        } else {
+            vec![pane, stack]
+        };
+        SplitView::new(SplitId::new("s"), WindowId::new("w"), orientation, slots)
+    }
+
+    fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+    }
+
+    fn rows() -> Vec<(f32, Vec<f64>)> {
+        let mut rows: Vec<(f32, Vec<f64>)> = (0..=40)
+            .map(|step| {
+                let share = 0.3 + 0.01 * f64::from(step);
+                (1003.0, vec![share, 1.0 - share])
+            })
+            .collect();
+        rows.push((1000.0, vec![330.0 / 996.0, 332.0 / 996.0, 334.0 / 996.0]));
+        rows.push((1000.0, vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]));
+        rows.push((1003.0, vec![0.25, 0.4, 0.35]));
+        rows.push((997.0, vec![0.31, 0.29, 0.4]));
+        rows.push((1000.0, vec![346.0 / 996.0, 348.0 / 996.0, 302.0 / 996.0]));
+        rows
+    }
+
+    #[test]
+    fn a_frameless_split_centres_a_steady_device_pixel_hairline_in_every_gap() {
+        let gap = ardia_theme::layout::PageFrame::default_window(0.0).split_gap;
+        for scales in RASTERS {
+            let raster = raster(scales);
+            let thickness = separator_dots(raster);
+            assert!(thickness >= 1.0, "{scales:?}");
+            for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+                let horizontal = orientation == Orientation::Horizontal;
+                for (total, shares) in rows() {
+                    let split = shared(&shares, orientation);
+                    let (width, height) = if horizontal {
+                        (total, 607.0)
+                    } else {
+                        (1003.0, total)
+                    };
+                    let (panes, dividers) = split_geometry(&split, width, height, gap);
+                    let lines = separator_rects(&panes, &dividers, false, raster);
+                    assert_eq!(lines.len(), shares.len() - 1);
+                    let laid: Vec<[f32; 4]> = panes
+                        .iter()
+                        .map(|(_, rect)| dots_of(*rect, raster))
+                        .collect();
+                    for (index, (_, line)) in lines.iter().enumerate() {
+                        let case =
+                            format!("{scales:?} {orientation:?} {total} {shares:?} gap {index}");
+                        let line = dots_of(*line, raster);
+                        let (lead, trail) = (laid[index], laid[index + 1]);
+                        let (near, far, lo, hi) = if horizontal {
+                            (line[0], line[2], lead[2], trail[0])
+                        } else {
+                            (line[1], line[3], lead[3], trail[1])
+                        };
+                        assert_eq!(far - near, thickness, "steady thickness {case}");
+                        assert!(near >= lo && far <= hi, "inside the gap {case}");
+                        assert!(
+                            ((near - lo) - (hi - far)).abs() <= 1.0,
+                            "centred in the gap {case}"
+                        );
+                        for pane in &laid {
+                            assert!(!overlap(line, *pane), "clear of every pane {case}");
+                        }
+                        let (along_from, along_to) = if horizontal {
+                            (line[1], line[3])
+                        } else {
+                            (line[0], line[2])
+                        };
+                        let length = laid_out(if horizontal { 607.0 } else { 1003.0 }, raster);
+                        assert_eq!((along_from, along_to), (0.0, length), "full length {case}");
+                    }
+                }
+            }
+            let (panes, dividers) = split_geometry(&two(), 1000.0, 600.0, gap);
+            assert!(separator_rects(&panes, &dividers, true, raster).is_empty());
+        }
+    }
+
+    fn second_gap(widths: [f32; 3], scales: (f32, f32)) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let gap = ardia_theme::layout::PageFrame::default_window(0.0).split_gap;
+        let free: f32 = widths.iter().sum();
+        let shares: Vec<f64> = widths.iter().map(|w| f64::from(*w / free)).collect();
+        let split = shared(&shares, Orientation::Horizontal);
+        let (panes, dividers) = split_geometry(&split, free + 2.0 * gap, 600.0, gap);
+        let laid: Vec<f32> = panes.iter().map(|(_, rect)| rect.w).collect();
+        assert_eq!(laid, widths.to_vec());
+        let raster = raster(scales);
+        let lines = separator_rects(&panes, &dividers, false, raster);
+        (
+            dots_of(panes[1].1, raster),
+            dots_of(lines[1].1, raster),
+            dots_of(panes[2].1, raster),
+        )
+    }
+
+    #[test]
+    fn the_hairline_clears_a_middle_pane_whose_edges_round_apart_at_80_percent() {
+        let (middle, line, last) = second_gap([330.0, 332.0, 334.0], (0.8, 1.0));
+        assert_eq!((middle[0], middle[2], last[0]), (266.0, 532.0, 533.0));
+        assert_eq!((line[0], line[2]), (532.0, 533.0));
+    }
+
+    #[test]
+    fn the_hairline_scales_points_by_interface_then_display_like_gpui() {
+        let (middle, line, last) = second_gap([346.0, 348.0, 302.0], (1.1, 1.25));
+        assert_eq!((middle[2], last[0]), (958.0, 960.0));
+        assert_eq!((line[0], line[2]), (958.0, 959.0));
+    }
+
+    #[test]
+    fn a_stacked_hairline_meets_the_root_hairline_at_either_side_of_a_t_junction() {
+        let gap = ardia_theme::layout::PageFrame::default_window(0.0).split_gap;
+        for scales in RASTERS {
+            let raster = raster(scales);
+            for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+                let horizontal = orientation == Orientation::Horizontal;
+                for stack_first in [false, true] {
+                    let case = format!("{scales:?} {orientation:?} stack first {stack_first}");
+                    let split = stacked(stack_first, orientation);
+                    let (panes, dividers) = split_geometry(&split, 1000.0, 640.0, gap);
+                    let lines = separator_rects(&panes, &dividers, false, raster);
+                    let root = lines
+                        .iter()
+                        .find(|(kind, _)| *kind == DividerKind::Root(0))
+                        .map(|(_, rect)| dots_of(*rect, raster))
+                        .expect("a root hairline");
+                    let stack = lines
+                        .iter()
+                        .find(|(kind, _)| *kind == DividerKind::Stack)
+                        .map(|(_, rect)| dots_of(*rect, raster))
+                        .expect("a stack hairline");
+                    let (root_near, root_far, stack_from, stack_to) = if horizontal {
+                        (root[0], root[2], stack[0], stack[2])
+                    } else {
+                        (root[1], root[3], stack[1], stack[3])
+                    };
+                    if stack_first {
+                        assert_eq!(stack_to, root_near, "meets the root line {case}");
+                    } else {
+                        assert_eq!(stack_from, root_far, "meets the root line {case}");
+                    }
+                    for (tab, pane) in &panes {
+                        let pane = dots_of(*pane, raster);
+                        assert!(!overlap(root, pane), "root clear of {tab} {case}");
+                        assert!(!overlap(stack, pane), "stack clear of {tab} {case}");
+                    }
+                    assert!(!overlap(root, stack), "no doubled ink {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panes_never_go_negative_on_a_card_narrower_than_their_gaps_and_shares() {
+        let tabs = [TabId::new("a"), TabId::new("b"), TabId::new("c")];
+        let three = |shares: [f64; 3]| {
+            SplitView::new(
+                SplitId::new("s"),
+                WindowId::new("w"),
+                Orientation::Horizontal,
+                tabs.iter()
+                    .zip(shares)
+                    .map(|(tab, size)| SplitSlot::Pane {
+                        size,
+                        tab_id: tab.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        let gap = 9.0;
+        for shares in [[1.0 / 3.0; 3], [0.2, 0.3, 0.5], [0.5, 0.3, 0.2]] {
+            let split = three(shares);
+            for tenth in 0..=600 {
+                let width = tenth as f32 / 10.0;
+                let rects = pane_rects(&split, width, 400.0, gap);
+                let ids: Vec<_> = rects.iter().map(|(tab, _)| tab.clone()).collect();
+                assert_eq!(ids, tabs, "width {width}");
+                let free = (width - 2.0 * gap).max(0.0);
+                let mut total = 0.0;
+                for (tab, rect) in &rects {
+                    assert!(
+                        rect.w.is_finite() && rect.w >= 0.0,
+                        "{tab:?} is {} wide at width {width} with {shares:?}",
+                        rect.w
+                    );
+                    total += rect.w;
+                }
+                assert!(
+                    (total - free).abs() < 1e-3,
+                    "width {width}: {total} != {free}"
+                );
+            }
+            let rects = pane_rects(&split, 1218.0, 400.0, gap);
+            for ((tab, rect), share) in rects.iter().zip(shares) {
+                let expected = 1200.0 * share as f32;
+                assert!(
+                    rect.w > 0.0 && (rect.w - expected).abs() <= 1.0,
+                    "{tab:?} lost its share: {} vs {expected}",
+                    rect.w
+                );
+            }
+        }
+        let equal = pane_rects(&three([1.0 / 3.0; 3]), 19.6, 400.0, gap);
+        assert!(equal.iter().all(|(_, rect)| rect.w >= 0.0), "{equal:?}");
     }
 
     #[test]
@@ -1541,6 +2046,7 @@ mod tests {
         let framed = focus_ring_corners(
             Rect::new(10.0, 10.0, 100.0, 100.0),
             [800.0, 600.0],
+            16.0,
             true,
             10.0,
             3.0,
@@ -1554,23 +2060,25 @@ mod tests {
             ),
             (13.0, 13.0, 13.0, 13.0)
         );
-        let flush = focus_ring_corners(
-            Rect::new(400.0, 0.0, 400.0, 600.0),
-            [800.0, 600.0],
-            false,
-            0.0,
-            0.0,
-        );
-        let r = crate::window::layout::WINDOW_CORNER_RADIUS;
-        assert_eq!(
-            (
-                flush.top_left,
-                flush.top_right,
-                flush.bottom_left,
-                flush.bottom_right
-            ),
-            (0.0, r, 0.0, r)
-        );
+        for r in [0.0, 16.0, 26.0] {
+            let flush = focus_ring_corners(
+                Rect::new(400.0, 0.0, 400.0, 600.0),
+                [800.0, 600.0],
+                r,
+                false,
+                0.0,
+                0.0,
+            );
+            assert_eq!(
+                (
+                    flush.top_left,
+                    flush.top_right,
+                    flush.bottom_left,
+                    flush.bottom_right
+                ),
+                (0.0, r, 0.0, r)
+            );
+        }
     }
 
     #[test]

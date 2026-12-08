@@ -1,1 +1,0 @@
-Hermes JS heap and garbage collection during a freeze. GPUI runs no JS engine for its UI.

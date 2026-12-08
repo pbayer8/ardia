@@ -10,7 +10,7 @@ Pod::Spec.new do |s|
   s.license        = 'Apache-2.0'
   s.author         = 'Ardia'
   s.homepage       = 'https://ardia.dev'
-  s.platforms      = { :ios => '27.0' }
+  s.platforms      = { :ios => '26.0' }
   s.swift_version  = '5.9'
   s.source         = { :git => '' }
   s.static_framework = true

@@ -80,6 +80,14 @@ pub fn bar_fit(widths: &[f32], room: f32, chevron: f32, gap: f32) -> (Fit, Vec<f
     (Fit { mounted, shown }, starts)
 }
 
+pub fn chip_tip(title: &str, url: Option<&str>) -> String {
+    match url {
+        Some(url) if !title.is_empty() => format!("{title}\n{url}"),
+        Some(url) => url.to_owned(),
+        None => title.to_owned(),
+    }
+}
+
 pub fn chip_width(title_width: Option<f32>, icon: f32) -> f32 {
     match title_width {
         Some(text) => (PADDING * 2.0 + icon + TITLE_GAP + text).min(ITEM_MAX_WIDTH),
@@ -335,6 +343,21 @@ impl Slide {
 mod tests {
     use super::*;
     use ardia_state::ids::IdGen;
+
+    #[test]
+    fn untitled_chips_are_square_and_tip_their_address() {
+        assert_eq!(chip_width(None, FAVICON), ITEM);
+        assert!(chip_width(Some(40.0), FAVICON) > ITEM);
+        assert_eq!(
+            chip_tip("", Some("https://solo.example/")),
+            "https://solo.example/"
+        );
+        assert_eq!(
+            chip_tip("Solo", Some("https://solo.example/")),
+            "Solo\nhttps://solo.example/"
+        );
+        assert_eq!(chip_tip("Work", None), "Work");
+    }
 
     #[test]
     fn items_fit_with_an_overflow_chevron() {

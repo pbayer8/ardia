@@ -1942,7 +1942,7 @@ pub fn compact(
                 .is_some_and(|expired| expired(key, &record.v, now))
         };
         if drop {
-            dropped.push(key.clone());
+            dropped.push((key.clone(), record.h.clone()));
         } else {
             records.insert(key.clone(), record.clone());
         }
@@ -1964,10 +1964,12 @@ pub fn compact(
     {
         return Ok(false);
     }
-    for key in dropped {
-        state.drop_record(&key);
-    }
     let id = transport.write(scope, &payload)?;
+    for (key, h) in dropped {
+        if state.records.get(&key).is_some_and(|record| record.h == h) {
+            state.drop_record(&key);
+        }
+    }
     state.files.insert(
         id.clone(),
         FileMeta {
@@ -2420,5 +2422,53 @@ mod rest_value_tests {
             super::super::apply_batches::rest_with_applying(&state, map);
         }
         assert_eq!(state.rest_value(), expected);
+    }
+
+    struct FailingWriteTransport;
+
+    impl Transport for FailingWriteTransport {
+        fn write(&self, _scope: &str, _payload: &str) -> Result<String, TransportError> {
+            Err(TransportError::Failed("disk full".into()))
+        }
+
+        fn read(&self, _scope: &str, _known: &[String]) -> Result<Listing, TransportError> {
+            Ok(Listing {
+                files: Vec::new(),
+                pending: Vec::new(),
+                damaged: Vec::new(),
+                present: Vec::new(),
+            })
+        }
+
+        fn remove(&self, _scope: &str, _ids: &[String]) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_snapshot_write_during_compact_keeps_expired_tombstones() {
+        let mut state = ScopeState::default();
+        let old = 1_000_000;
+        let now = old + 40 * 86_400_000;
+        state.put_record(
+            "t:dead",
+            SyncRecord {
+                h: format!("{old:015}:0000:dev-a"),
+                v: Value::Null,
+                o: ("dev-a".into(), 1),
+            },
+        );
+        let mut options = ScopeOptions::default();
+        let result = compact(
+            &mut state,
+            &FailingWriteTransport,
+            "s",
+            "dev-a",
+            now,
+            &mut options,
+            true,
+        );
+        assert!(result.is_err());
+        assert!(state.records.get("t:dead").is_some_and(|r| r.v.is_null()));
     }
 }

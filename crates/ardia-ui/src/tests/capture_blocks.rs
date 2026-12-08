@@ -48,7 +48,7 @@ fn command_swipe(browser: &Browser, cx: &mut TestAppContext, pane: Bounds<Pixels
     visual.simulate_event(gpui::ScrollEvent {
         position: at(pane, (300.0, 300.0)),
         delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
-        modifiers: Modifiers::command(),
+        modifiers: crate::keybindings::primary_modifiers(),
         touch_phase: gpui::TouchPhase::Moved,
         ..gpui::ScrollEvent::default()
     });
@@ -551,4 +551,18 @@ fn the_outline_springs_to_the_block_unless_motion_is_reduced(cx: &mut TestAppCon
     hover(&browser, cx, pane, (40.0, 30.0));
     answer(&browser, cx, 2, (40.0, 30.0), &[OUTER], Some(0));
     assert_eq!(lens(&browser, cx), Some(outline_of(pane, OUTER)));
+}
+
+#[test]
+fn the_block_hint_names_the_key_that_resizes_the_block() {
+    use crate::window::capture::capture_block_hint_on;
+    use ardia_state::shortcuts::Platform;
+    assert!(capture_block_hint_on(Platform::Mac).contains("\u{2318}-scroll"));
+    for platform in [Platform::Linux, Platform::Windows] {
+        let hint = capture_block_hint_on(platform);
+        assert!(
+            hint.contains("Ctrl-scroll") && !hint.contains('\u{2318}'),
+            "{platform:?}"
+        );
+    }
 }

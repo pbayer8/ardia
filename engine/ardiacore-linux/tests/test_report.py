@@ -75,9 +75,10 @@ class ReportCoreTests(unittest.TestCase):
         self.assertIn(r'/^crash-[1-9][0-9]?\.ips$/', validate)
         self.assertIn(r'/^attachment-[1-9][0-9]?\.[a-z0-9]{1,8}$/', validate)
         self.assertIn('export const ID_PATTERN = /^FB-[2-9A-HJ-NP-Z]{4,5}$/;', (REPO / 'infra/feedback/lib/ids.mjs').read_text())
-        actions = (REPO / 'apps/browser/src/state/report/actions.ts').read_text()
-        self.assertIn('export const FEEDBACK_URL = "https://ardia.dev/api/feedback";', actions)
+        state = (REPO / 'crates/ardia-ui/src/report/state.rs').read_text()
+        self.assertIn('pub const FEEDBACK_URL: &str = "https://ardia.dev/api/feedback";', state)
         self.assertIn('kEndpoint[] = "https://ardia.dev/api/feedback";', header)
+        self.assertIn('pub const INGEST_KEY_HEADER: &str = "X-Ardia-Key";', state)
         self.assertIn('export const INGEST_KEY_HEADER = "X-Ardia-Key";', (REPO / 'packages/core/src/ingestKeys.ts').read_text())
 
     def test_the_uploader_keeps_the_reply_shape_and_limits(self):
@@ -207,8 +208,12 @@ class ReportHostTests(unittest.TestCase):
         progress = self.body('  void OnProgress(', '  void OnLoaded(')
         self.assertIn('.Set("type", "upload").Set("id", id_)', progress)
         self.assertIn('if (done_) std::move(done_).Run(true, Reply(0, std::string(), "cancelled"));', self.service)
-        self.assertIn('| { type: "upload"; id: string; sent: number; total: number }', (REPO / 'packages/demo-shell/src/report.ts').read_text())
-        self.assertIn('export type UploadReply = { status: number; body: string; error?: string | null };', (REPO / 'packages/demo-shell/src/report.ts').read_text())
+        state = (REPO / 'crates/ardia-ui/src/report/state.rs').read_text()
+        for field in ('Uploading {', 'sent: u64,', 'total: u64,'):
+            self.assertIn(field, state)
+        app_report = (REPO / 'crates/ardia-app/src/report.rs').read_text()
+        self.assertIn('struct JsonReply {', app_report)
+        self.assertIn('status: u16,', app_report)
 
     def test_the_host_routes_report_calls_with_its_documents_and_cancels_a_closed_windows_transfers(self):
         route = self.host[self.host.index('if (ardiacore::LinuxReportInvokes(method)) {'):]

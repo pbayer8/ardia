@@ -125,6 +125,39 @@ fn drag_to(
     aimed
 }
 
+fn drag_to_drawn_header_bottom(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    from: Point<Pixels>,
+    near: Point<Pixels>,
+) -> Option<DropSpot> {
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    let lift = from + point(px(0.), px(12.));
+    visual.simulate_mouse_move(lift, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    creep(&mut visual, lift, near);
+    for _ in 0..6 {
+        visual.simulate_mouse_move(near, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    let drawn = visual
+        .debug_bounds("group-header")
+        .expect("the folder header while dragging");
+    let to = point(near.x, drawn.bottom() - px(3.0 * crate::scale::current()));
+    creep(&mut visual, near, to);
+    for _ in 0..3 {
+        visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+    }
+    let aimed = with_drag(browser.window.as_str(), |s| s.spot.clone());
+    release(&mut visual, to);
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    aimed
+}
+
 #[gpui::test]
 fn dragging_a_bottom_pinned_folder_above_a_collapsed_pinned_folder_keeps_it_pinned_at_top(
     cx: &mut TestAppContext,
@@ -743,7 +776,7 @@ fn dragging_an_unpinned_split_row_beside_a_collapsed_unpinned_folder_keeps_the_s
         .expect("the moved split row")
         .center();
     let target_below = group_header_bottom(&browser, &folder);
-    let aimed_below = drag_to(&browser, cx, from_above, target_below);
+    let aimed_below = drag_to_drawn_header_bottom(&browser, cx, from_above, target_below);
     let state = browser.state();
     assert_eq!(
         state.split_of(t[2].as_str()).map(|s| s.id.clone()),

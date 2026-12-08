@@ -86,7 +86,7 @@ pub(super) fn sync_cold_start(telemetry: bool) -> (Lab, SyncRun) {
         })),
     });
     let release_key = key.borrow_mut().take().expect("a held key");
-    lab.app.refresh_sync_status();
+    lab.app.sync_command(ardia_ui::host::SyncCommand::Refresh);
     lab.settle();
     assert!(building(&lab), "sync cold init is waiting on its key");
     lab.add_worker("sync cold init", move |lab| {
@@ -188,7 +188,10 @@ fn sync_cold_init() -> Scenario<SyncRun> {
         injections: vec![
             ("turn History sync off", |lab, run| {
                 *run.history_off.borrow_mut() = true;
-                lab.app.set_sync_type("history".into(), false);
+                lab.app.sync_command(ardia_ui::host::SyncCommand::SetType {
+                    data_type: "history".into(),
+                    on: false,
+                });
             }),
             ("click Sync Now", |lab, run| {
                 ask(lab, run, "Sync Now", SyncAction::SyncNow)

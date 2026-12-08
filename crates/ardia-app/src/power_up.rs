@@ -1448,6 +1448,26 @@ mod glow_timing {
     }
 
     #[test]
+    fn a_window_test_never_takes_an_intro_tests_player() {
+        let player = Player::default();
+        let key = "glow-owner";
+        let start = Instant::now() + Duration::from_secs(1);
+        player
+            .frame_at(&request(key), start)
+            .expect("the intro starts");
+        let _ = super::frame(&request("window-test-tab"));
+        rendered_ahead(&player, key);
+        assert!(
+            player
+                .running
+                .lock()
+                .as_ref()
+                .is_some_and(|running| running.key == key),
+            "another test's new tab took the intro test's player"
+        );
+    }
+
+    #[test]
     fn a_second_intro_reuses_the_compiled_shaders() {
         let player = Player::default();
         let first = first_drawn_frame(&player, "glow-reuse-a");

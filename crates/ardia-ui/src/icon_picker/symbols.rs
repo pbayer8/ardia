@@ -113,9 +113,11 @@ mod tests {
 
     #[test]
     fn fallback_finds_bundled_glyphs() {
-        assert_eq!(fallback_icon("star.fill"), Some(Icon::Star));
+        assert_eq!(fallback_icon("star.fill"), Some(Icon::StarFill));
+        assert_eq!(fallback_icon("eye.fill"), Some(Icon::Eye));
         assert_eq!(fallback_icon("sparkles"), Some(Icon::Sparkles));
-        assert_eq!(fallback_icon("server.rack"), None);
+        assert_eq!(fallback_icon("house.fill"), Some(Icon::HouseFill));
+        assert_eq!(fallback_icon("no.such.symbol"), None);
     }
 
     #[test]

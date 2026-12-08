@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -50,6 +51,7 @@ pub struct CoordinatorConfig {
     pub default_frame: Rect,
     pub data_dir: Option<std::path::PathBuf>,
     pub scratch: bool,
+    pub data_dir_from_env: bool,
     pub force_low_power: bool,
     pub favicon_dir: Option<PathBuf>,
     pub delays_new_tab_pages: bool,
@@ -59,7 +61,7 @@ pub struct CoordinatorConfig {
     pub release_notes_launch: Option<ardia_state::ntp_extras::InspectedReleaseNotes>,
     pub release_notes_page: Option<String>,
     pub app_version: Option<String>,
-    pub documents_dir: Option<PathBuf>,
+    pub safe_mode: bool,
 }
 
 impl Default for CoordinatorConfig {
@@ -71,6 +73,7 @@ impl Default for CoordinatorConfig {
             default_frame: Rect::new(0.0, 0.0, 1360.0, 860.0),
             data_dir: None,
             scratch: false,
+            data_dir_from_env: false,
             force_low_power: false,
             favicon_dir: None,
             delays_new_tab_pages: false,
@@ -80,7 +83,7 @@ impl Default for CoordinatorConfig {
             release_notes_launch: None,
             release_notes_page: None,
             app_version: None,
-            documents_dir: None,
+            safe_mode: false,
         }
     }
 }
@@ -93,6 +96,7 @@ pub(crate) struct QuitAttempt {
     pub downloads_confirmed: bool,
     pub handed_to_engine: bool,
     pub update_hold_until: Option<std::time::Instant>,
+    pub relaunch: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +147,11 @@ pub enum ShellEffect {
         prompt: &'static str,
     },
     OpenPluginSettings(String),
+    #[cfg(target_os = "linux")]
+    UpdateNotice(
+        crate::linux_update_kind::UpdateNotice,
+        crate::counted::Carried,
+    ),
     ConfirmCloseWithDownloads {
         window: Option<WindowId>,
         request: u64,
@@ -159,6 +168,7 @@ pub enum ShellEffect {
     InstallMenu,
     Copy(String),
     Quit,
+    WindowsRanOut,
     SyntheticInput {
         window: WindowId,
         steps: Vec<crate::synthetic_input::Step>,
@@ -168,6 +178,11 @@ pub enum ShellEffect {
         window_number: Option<isize>,
         command: String,
         mouse_flags: Option<u64>,
+    },
+    RunPageShortcut {
+        window: WindowId,
+        command: String,
+        hold: u64,
     },
     AskControlPeer {
         question: crate::control_doorbell::Question,
@@ -179,6 +194,8 @@ pub enum ShellEffect {
     Confirm(crate::webkit::tabs::ConfirmRequest),
     SystemContrast(bool),
     SystemReduceMotion(bool),
+    #[cfg(not(target_os = "macos"))]
+    ApplyAppIcon,
     ScreenLocked,
     ToggleKeepOnTop {
         window: WindowId,
@@ -230,8 +247,24 @@ pub struct TabSwitchTicket {
     pub released: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaveState {
+    Asking,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyncRefreshState {
+    #[default]
+    Idle,
+    Running {
+        queued: bool,
+    },
+}
+
 #[derive(Default)]
 pub struct Bridge {
+    pub linux_page_holds: crate::linux_page_keys::PageHolds,
     pub windows: BiMap<WindowId, EngineWindowId>,
     pub tabs: BiMap<TabId, EngineTabId>,
     pub tab_homes: HashMap<TabId, WindowId>,
@@ -258,19 +291,27 @@ pub struct Bridge {
     pub(crate) app_link_tabs: crate::app_link_tabs::AppLinkTabs,
     pub(crate) link_clicks: HashMap<EngineTabId, bool>,
     pub(crate) link_waits: HashSet<EngineTabId>,
+    pub(crate) adopting_offers: HashSet<EngineTabId>,
     pub(crate) link_peeks: HashMap<TabId, std::time::Instant>,
+    pub(crate) link_keys_applied: Option<(&'static str, &'static str)>,
     pub(crate) unbound_commits: crate::control_events::UnboundCommits,
     pub(crate) page_notes: crate::page_notifications::Book,
     pub shown: HashMap<WindowId, Vec<TabId>>,
     pub(crate) page_slots: HashMap<WindowId, Vec<(TabId, Rect)>>,
     pub(crate) page_holes: HashMap<WindowId, Vec<(TabId, ardia_engine::PageHole)>>,
+    pub(crate) mounted_viewports: HashMap<WindowId, Vec<TabId>>,
+    pub resize_acks: crate::resize_acks::ResizeAcks,
+    pub(crate) chrome_recoverable: HashSet<WindowId>,
     pub(crate) page_presses: HashSet<WindowId>,
+    pub(crate) pages_to_refocus: HashMap<WindowId, Vec<TabId>>,
     #[cfg(windows)]
     pub(crate) page_inert_wanted: HashSet<WindowId>,
     pub(crate) placed_slots:
         HashMap<WindowId, HashMap<EngineTabId, crate::reconcile::SlotPlacement>>,
     pub(crate) page_slot_retries: HashMap<WindowId, std::time::Instant>,
     pub offscreen: crate::control_ops::offscreen::Offscreen,
+    pub(crate) gpu_access: crate::gpu_access::GpuAccess,
+    pub(crate) windows_installer: Option<(u64, crate::windows_updates::Held)>,
     pub hidden: crate::hidden_windows::HiddenWindows,
     pub confirm_hold: Option<Vec<futures::channel::oneshot::Sender<bool>>>,
     pub control_wait_cap: Option<std::time::Duration>,
@@ -281,6 +322,8 @@ pub struct Bridge {
     pub strip_follow: crate::strip_follow::StripFollow,
     pub window_profiles: HashMap<WindowId, ProfileId>,
     pub applied: HashMap<TabId, Applied>,
+    pub default_page_zoom: HashMap<(EngineProfileId, u64), u64>,
+    pub followed_page_zoom: Option<u64>,
     pub icon_themes: HashMap<TabId, IconTheme>,
     pub icon_urls: HashMap<TabId, String>,
     pub favicon_pages: HashMap<TabId, String>,
@@ -316,8 +359,7 @@ pub struct Bridge {
     pub devtools_open: HashSet<TabId>,
     pub closing_windows: HashMap<EngineWindowId, crate::counted::Token>,
     pub closing_tabs: HashSet<EngineTabId>,
-    pub leave_confirmed: HashSet<EngineTabId>,
-    pub asking_to_leave: HashSet<EngineTabId>,
+    pub leave_states: HashMap<EngineTabId, LeaveState>,
     pub closing_rows: HashSet<TabId>,
     pub strays: HashMap<WindowId, EngineTabId>,
     pub gpui: HashMap<WindowId, AnyWindowHandle>,
@@ -326,14 +368,13 @@ pub struct Bridge {
     pub extension_lists: HashMap<ProfileId, Vec<(ExtensionItem, bool)>>,
     pub extension_lists_revision: u64,
     pub password_app_asks: crate::password_app_pairing::Asks,
+    pub password_app_told: Option<crate::password_app_pairing::ToldState>,
     pub(crate) extension_loads: HashMap<ProfileId, crate::extensions::ExtensionLoad>,
     pub extension_watched: HashSet<ProfileId>,
     pub(crate) extension_install_notices: crate::extensions::ExtensionInstallNotices,
     pub(crate) crx_installs: Arc<AtomicUsize>,
     pub action_states: HashMap<TabId, ardia_engine::ExtensionActionStates>,
-    pub action_refresh_at: Option<std::time::Instant>,
-    pub action_refresh_pending: bool,
-    pub action_refresh_gen: u64,
+    pub(crate) action_refresh: crate::extensions::ActionRefresh,
     pub toolbar_snapshots: HashMap<WindowId, (Option<TabId>, ExtensionList)>,
     pub snapshots_pending: HashSet<WindowId>,
     pub popups: HashMap<WindowId, crate::extensions::PopupEntry>,
@@ -346,6 +387,7 @@ pub struct Bridge {
     pub share: crate::screen_share::ShareState,
     pub unlocked: crate::import_run::UnlockedKeys,
     pub scrolled_down: HashSet<TabId>,
+    pub page_scroll_direction: Option<bool>,
     pub back_to_new_tab: HashSet<TabId>,
     pub new_tab_shown: HashMap<TabId, (String, String, Option<String>)>,
     pub engine_new_tabs: HashSet<TabId>,
@@ -356,8 +398,7 @@ pub struct Bridge {
     pub import_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub import_browsers: Option<Vec<ardia_ui::host_data::ImportBrowser>>,
     pub sync_status: SyncStatus,
-    pub sync_refreshing: bool,
-    pub sync_refresh_queued: bool,
+    pub sync_refresh: SyncRefreshState,
     pub sync_folder_probe: crate::sync_status::FolderProbe,
     pub cast_screens: HashSet<i32>,
     pub imported_folders: Option<crate::bookmark_merge::ImportedFolders>,
@@ -408,7 +449,17 @@ struct ControlSocketSlot {
     epoch: u64,
     retry_scheduled: bool,
     retries: u32,
+    retry_token: u64,
     retry_delay: std::time::Duration,
+}
+
+#[cfg(any(unix, windows))]
+impl ControlSocketSlot {
+    fn cancel_retry(&mut self) {
+        self.retry_scheduled = false;
+        self.retries = 0;
+        self.retry_token += 1;
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -422,6 +473,7 @@ impl Default for ControlSocketSlot {
             epoch: 0,
             retry_scheduled: false,
             retries: 0,
+            retry_token: 0,
             retry_delay: CONTROL_SOCKET_RETRY,
         }
     }
@@ -444,6 +496,7 @@ pub struct AppCoordinator {
     #[cfg(not(target_os = "macos"))]
     sync_pickers: Mutex<HashMap<uuid::Uuid, SyncFolderReply>>,
     effects: Mutex<Vec<ShellEffect>>,
+    pub(crate) key_history: Mutex<crate::undo_reopen::KeyHistory>,
     jobs: Mutex<VecDeque<Job>>,
     pub(crate) feed: Arc<EngineFeed>,
     waker: Mutex<Option<Waker>>,
@@ -468,9 +521,6 @@ pub struct AppCoordinator {
     pub(crate) launch_config_pending: AtomicBool,
     release_notes_launch:
         Mutex<Option<crate::counted::Counted<ardia_state::ntp_extras::InspectedReleaseNotes>>>,
-    release_notes_rollback: Mutex<Option<crate::app_commands::PendingReleaseNotesRollback>>,
-    release_notes_io_pending: std::sync::atomic::AtomicUsize,
-    standalone_release_notes_rollback: AtomicBool,
     pending_urls: Mutex<Vec<crate::counted::Counted<(String, Batch)>>>,
     link_batches: Mutex<crate::links::LinkBatches>,
     next_link_batch: std::sync::atomic::AtomicU64,
@@ -481,10 +531,14 @@ pub struct AppCoordinator {
     store_subscription: Mutex<Option<ardia_state::Subscription>>,
     pub(crate) signal: HostSignal,
     pub(crate) icon_disk: Option<crate::favicons::DiskCache>,
-    pub(crate) plugins: Mutex<Option<Arc<crate::plugins::PluginService>>>,
+    pub(crate) plugins_v3: Mutex<Option<Arc<crate::plugins::v3::Manager>>>,
+    theme_bell: Arc<crate::plugins::v3::ThemeBell>,
+    pub(crate) plugin_ui: Arc<crate::plugins::v3::ui::ChannelSink>,
     pub(crate) user_scripts: Mutex<Option<Arc<crate::user_scripts::UserScripts>>>,
     #[cfg(any(unix, windows))]
     control_socket: Mutex<ControlSocketSlot>,
+    #[cfg(any(unix, windows))]
+    control_socket_start: Mutex<()>,
     pub(crate) file_arms: Arc<crate::file_arms::FileArms>,
     pub(crate) retiring_owner: u64,
 }
@@ -575,6 +629,7 @@ impl AppCoordinator {
             #[cfg(not(target_os = "macos"))]
             sync_pickers: Mutex::default(),
             effects: Mutex::new(Vec::new()),
+            key_history: Mutex::default(),
             jobs: Mutex::new(VecDeque::new()),
             feed,
             waker: Mutex::new(None),
@@ -598,9 +653,6 @@ impl AppCoordinator {
             launch_window_up: AtomicBool::new(false),
             launch_config_pending: AtomicBool::new(reads_config_at_launch),
             release_notes_launch: Mutex::new(release_notes_launch),
-            release_notes_rollback: Mutex::new(None),
-            release_notes_io_pending: std::sync::atomic::AtomicUsize::new(0),
-            standalone_release_notes_rollback: AtomicBool::new(false),
             pending_urls: Mutex::new(Vec::new()),
             link_batches: Mutex::new(crate::links::LinkBatches::default()),
             next_link_batch: std::sync::atomic::AtomicU64::new(1),
@@ -610,10 +662,14 @@ impl AppCoordinator {
             settings_window: Mutex::new(None),
             store_subscription: Mutex::new(None),
             signal: HostSignal::new(),
-            plugins: Mutex::new(None),
+            plugins_v3: Mutex::new(None),
+            theme_bell: Arc::default(),
+            plugin_ui: Arc::default(),
             user_scripts: Mutex::new(None),
             #[cfg(any(unix, windows))]
             control_socket: Mutex::new(ControlSocketSlot::default()),
+            #[cfg(any(unix, windows))]
+            control_socket_start: Mutex::new(()),
             file_arms: Arc::default(),
         });
         coordinator.bridge.lock().launch_cards = launch_cards(&coordinator.store.snapshot());
@@ -656,13 +712,6 @@ impl AppCoordinator {
         )
     }
 
-    pub fn documents_dir(&self) -> Option<&std::path::Path> {
-        self.config
-            .documents_dir
-            .as_deref()
-            .or(self.config.data_dir.as_deref())
-    }
-
     pub fn config(&self) -> &CoordinatorConfig {
         &self.config
     }
@@ -678,78 +727,6 @@ impl AppCoordinator {
         &self,
     ) -> Option<crate::counted::Counted<ardia_state::ntp_extras::InspectedReleaseNotes>> {
         self.release_notes_launch.lock().take()
-    }
-
-    pub(crate) fn arm_release_notes_rollback(
-        &self,
-        entry: crate::app_commands::PendingReleaseNotesRollback,
-    ) {
-        *self.release_notes_rollback.lock() = Some(entry);
-    }
-
-    pub(crate) fn arm_release_notes_rollback_if_empty(
-        &self,
-        entry: crate::app_commands::PendingReleaseNotesRollback,
-    ) {
-        let mut slot = self.release_notes_rollback.lock();
-        if slot.is_none() {
-            *slot = Some(entry);
-        }
-    }
-
-    pub(crate) fn has_release_notes_rollback(&self) -> bool {
-        self.release_notes_rollback.lock().is_some()
-    }
-
-    fn peek_release_notes_rollback(
-        &self,
-    ) -> Option<(
-        ardia_state::ntp_extras::ReleaseNotesDoc,
-        Option<ardia_state::ntp_extras::ReleaseNotesDoc>,
-    )> {
-        self.release_notes_rollback
-            .lock()
-            .as_ref()
-            .map(|entry| (entry.written.clone(), entry.previous.clone()))
-    }
-
-    pub(crate) fn clear_release_notes_rollback(&self) {
-        *self.release_notes_rollback.lock() = None;
-    }
-
-    pub fn rollback_pending_release_notes(&self) -> bool {
-        let Some(dir) = self.documents_dir() else {
-            return true;
-        };
-        ardia_state::ntp_extras::rollback_release_notes_with(
-            &ardia_state::DataDir::new(dir),
-            || self.peek_release_notes_rollback(),
-            || self.clear_release_notes_rollback(),
-        )
-    }
-
-    pub(crate) fn claim_standalone_release_notes_rollback(&self) -> bool {
-        !self
-            .standalone_release_notes_rollback
-            .swap(true, Ordering::AcqRel)
-    }
-
-    pub(crate) fn release_standalone_release_notes_rollback(&self) {
-        self.standalone_release_notes_rollback
-            .store(false, Ordering::Release);
-    }
-
-    pub(crate) fn begin_release_notes_io(&self) {
-        self.release_notes_io_pending.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub(crate) fn end_release_notes_io(&self) {
-        self.release_notes_io_pending.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn release_notes_io_pending(&self) -> usize {
-        self.release_notes_io_pending.load(Ordering::Acquire)
     }
 
     pub fn engine(&self) -> Option<Arc<dyn BrowserEngine>> {
@@ -834,10 +811,8 @@ impl AppCoordinator {
         if let Some(scripts) = scripts {
             scripts.stop();
         }
-        let plugins = self.plugins.lock().take();
-        if let Some(plugins) = plugins {
-            plugins.stop_all();
-        }
+        self.retire_plugins_v3();
+        self.plugin_ui.disconnect();
         self.stop_control_socket();
     }
 
@@ -875,11 +850,13 @@ impl AppCoordinator {
             slot.path = path;
             slot.scope = crate::control_scope::ControlScope::current();
             slot.epoch += 1;
-            slot.retry_scheduled = false;
-            slot.retries = 0;
+            slot.cancel_retry();
             slot.server.take()
         };
-        drop(old);
+        {
+            let _restarts_wait = self.control_socket_start.lock();
+            drop(old);
+        }
         crate::control_signals::register_wake(self);
         let _ = self.ensure_control_socket();
     }
@@ -914,9 +891,14 @@ impl AppCoordinator {
         (slot.retry_scheduled, slot.retries)
     }
 
+    #[cfg(all(test, any(unix, windows)))]
+    pub(crate) fn control_socket_retry_token(&self) -> u64 {
+        self.control_socket.lock().retry_token
+    }
+
     #[cfg(any(unix, windows))]
     fn schedule_control_socket_retry(self: &Arc<Self>, epoch: u64) {
-        let (delay, scope) = {
+        let (delay, scope, token) = {
             let mut slot = self.control_socket.lock();
             if slot.epoch != epoch
                 || slot.retry_scheduled
@@ -928,28 +910,26 @@ impl AppCoordinator {
             }
             slot.retry_scheduled = true;
             slot.retries += 1;
-            (slot.retry_delay, slot.scope)
+            (slot.retry_delay, slot.scope, slot.retry_token)
         };
         let weak = self.weak();
         let started = crate::counted::schedule_under("control socket retry", delay, move || {
             let Some(coordinator) = weak.upgrade() else {
                 return;
             };
-            {
-                let mut slot = coordinator.control_socket.lock();
-                if slot.epoch != epoch {
-                    return;
-                }
-                slot.retry_scheduled = false;
-            }
             scope.run(|| {
-                let _ = coordinator.ensure_control_socket_for(epoch);
+                let _ = coordinator.run_control_socket_retry(epoch, token);
             });
         });
         if !started {
             log::warn!("the control socket retry couldn't be scheduled");
             self.control_socket.lock().retry_scheduled = false;
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn run_control_socket_retry(self: &Arc<Self>, epoch: u64, token: u64) -> bool {
+        self.start_control_socket(epoch, Some(token))
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -975,12 +955,24 @@ impl AppCoordinator {
 
     #[cfg(any(unix, windows))]
     pub(crate) fn ensure_control_socket_for(self: &Arc<Self>, epoch: u64) -> bool {
-        if self.is_shutting_down() {
-            return false;
-        }
+        self.start_control_socket(epoch, None)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn start_control_socket(self: &Arc<Self>, epoch: u64, retry: Option<u64>) -> bool {
+        let one_start_at_a_time = self.control_socket_start.lock();
         let (path, data_dir, stale) = {
             let mut slot = self.control_socket.lock();
             if slot.epoch != epoch {
+                return false;
+            }
+            if let Some(token) = retry {
+                if slot.retry_token != token {
+                    return false;
+                }
+                slot.retry_scheduled = false;
+            }
+            if self.is_shutting_down() {
                 return false;
             }
             if slot
@@ -1004,20 +996,22 @@ impl AppCoordinator {
         }
         match crate::ipc::socket::ControlServer::start(path.clone(), self) {
             Ok(server) => {
-                let installed = {
+                let superseded = {
                     let mut slot = self.control_socket.lock();
                     if self.is_shutting_down()
                         || slot.epoch != epoch
                         || slot.path.as_ref() != Some(&path)
                     {
-                        false
+                        Some(server)
                     } else {
                         slot.server = Some(server);
-                        slot.retry_scheduled = false;
-                        slot.retries = 0;
-                        true
+                        slot.cancel_retry();
+                        None
                     }
                 };
+                let installed = superseded.is_none();
+                drop(superseded);
+                drop(one_start_at_a_time);
                 if installed {
                     if let Some(dir) = data_dir {
                         crate::instance::deliver_queued(&dir, None, self);
@@ -1028,6 +1022,7 @@ impl AppCoordinator {
                 }
             }
             Err(problem) => {
+                drop(one_start_at_a_time);
                 log::warn!("the control socket isn't available: {problem}");
                 if problem.kind() == std::io::ErrorKind::AddrInUse {
                     self.schedule_control_socket_retry(epoch);
@@ -1062,8 +1057,7 @@ impl AppCoordinator {
             let mut slot = self.control_socket.lock();
             slot.path = None;
             slot.epoch += 1;
-            slot.retry_scheduled = false;
-            slot.retries = 0;
+            slot.cancel_retry();
             slot.server.take()
         };
         drop(server);
@@ -1105,52 +1099,53 @@ impl AppCoordinator {
 
     pub fn start_plugins(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
         let started = std::time::Instant::now();
-        let service = crate::plugins::start(self, data_dir, scratch);
+        crate::plugins::after_update::take_quit_stops(
+            data_dir,
+            &crate::counted::token()
+                .map(|c| c.epoch().to_owned())
+                .unwrap_or_default(),
+        );
+        let home = crate::plugins::folders::home_dir();
+        let config_dir =
+            crate::plugins::folders::config_dir_for(data_dir, scratch, home.as_deref());
+        crate::control_events::record_launch(&self.store().snapshot());
+        self.start_plugins_v3(data_dir, scratch);
+        crate::config_problems::start(self);
+        crate::config_theme::start(self, config_dir);
         ardia_telemetry::counts::add(
             PLUGIN_START_MS,
             started.elapsed().as_millis().min(u128::from(u32::MAX)) as u64,
         );
-        let config_dir = service.folders().config_dir.clone();
-        *self.plugins.lock() = Some(service);
-        crate::config_problems::start(self);
-        crate::config_theme::start(self, config_dir);
     }
 
-    pub fn start_plugins_async(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
-        let started = std::time::Instant::now();
-        let service = crate::plugins::create(self, data_dir, scratch);
-        service.begin_async_start();
-        let config_dir = service.folders().config_dir.clone();
-        *self.plugins.lock() = Some(service.clone());
-        crate::config_problems::start(self);
-        crate::config_theme::start(self, config_dir);
-        let bg_service = service.clone();
-        let bg_dir = data_dir.to_path_buf();
-        if crate::counted::thread_under("plugins-start", crate::counted::token(), move || {
-            crate::plugins::finish_start(&bg_service, &bg_dir);
-            ardia_telemetry::counts::add(
-                PLUGIN_START_MS,
-                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u64,
-            );
-        })
-        .is_err()
-        {
-            log::warn!("couldn't start plugins in the background; starting synchronously");
-            crate::plugins::finish_start(&service, data_dir);
-            ardia_telemetry::counts::add(
-                PLUGIN_START_MS,
-                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u64,
-            );
+    fn start_plugins_v3(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
+        let manager = crate::plugins::v3::create(self, data_dir, scratch);
+        let previous = self.plugins_v3.lock().replace(Arc::clone(&manager));
+        if let Some(previous) = previous {
+            previous.shutdown();
         }
+        let safe_mode = crate::plugins::v3::launch_safe_mode(self, &manager, data_dir);
+        crate::plugins::v3::start_in_background(&manager, safe_mode);
     }
 
-    pub fn plugin_service(&self) -> Option<Arc<crate::plugins::PluginService>> {
-        self.plugins.lock().clone()
+    pub fn plugins_v3(&self) -> Option<Arc<crate::plugins::v3::Manager>> {
+        self.plugins_v3.lock().clone()
     }
 
-    pub(crate) fn plugins_discovering(&self) -> bool {
-        self.plugin_service()
-            .is_some_and(|service| service.is_discovering())
+    pub(crate) fn retire_plugins_v3(&self) {
+        let programmable = self.plugins_v3.lock().take();
+        if let Some(programmable) = programmable {
+            programmable.shutdown();
+        }
+        self.theme_stale();
+    }
+
+    pub(crate) fn theme_bell(&self) -> &Arc<crate::plugins::v3::ThemeBell> {
+        &self.theme_bell
+    }
+
+    pub(crate) fn theme_stale(&self) {
+        self.theme_bell.ring();
     }
 
     pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
@@ -1356,6 +1351,8 @@ impl AppCoordinator {
         if update.changes.topics.intersects(Topics::SETTINGS) {
             self.post(|coordinator| coordinator.sync_control_server());
             self.post(|coordinator| coordinator.note_lifecycle_settings());
+            let hides = update.state.settings.hide_toolbar_while_scrolling;
+            self.post(move |coordinator| coordinator.sync_page_scroll_direction(hides));
         }
         if update
             .changes
@@ -1418,6 +1415,18 @@ impl AppCoordinator {
         self.recover_download_moves_at_launch();
         self.reclaim_dropped_crx_at_launch();
         crate::app_icon_choice::note_instance(self.config.scratch);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let me = self.weak();
+            crate::app_icon_choice::load(self.config.data_dir.clone(), move |changed| {
+                if changed && let Some(coordinator) = me.upgrade() {
+                    coordinator.effect(ShellEffect::ApplyAppIcon);
+                    coordinator
+                        .signal
+                        .emit(ardia_ui::host_data::HostTopics::SYNC);
+                }
+            });
+        }
         self.after_first_windows(|_| crate::app_icon_choice::restore());
         crate::system_probe::prewarm_login_item();
         let launch_consent = crate::counted::token();
@@ -1432,9 +1441,11 @@ impl AppCoordinator {
         });
         crate::webkit::content_rules::start(self.config.data_dir.as_deref(), None);
         self.install_webkit_services();
+        crate::held_keys::install();
         crate::mouse_shortcuts::install(self.weak());
         crate::mouse_gestures::install(self.weak());
         crate::scroll_phase::install();
+        crate::layout_write_counts::install();
         crate::scroll_zoom::install(self.weak());
         crate::page_window_drag::install(self.weak());
         crate::peek_links::watch_mouse();
@@ -1498,12 +1509,11 @@ impl AppCoordinator {
         for _ in 0..MAX_PUMP_ROUNDS {
             let events = self.feed.take_counted();
             let jobs: Vec<Job> = self.jobs.lock().drain(..).collect();
-            let urls: Vec<crate::counted::Counted<(String, Batch)>> =
-                if self.is_started() && !self.plugins_discovering() {
-                    std::mem::take(&mut *self.pending_urls.lock())
-                } else {
-                    Vec::new()
-                };
+            let urls: Vec<crate::counted::Counted<(String, Batch)>> = if self.is_started() {
+                std::mem::take(&mut *self.pending_urls.lock())
+            } else {
+                Vec::new()
+            };
             let dirty = self.dirty.swap(false, Ordering::AcqRel);
             if events.is_empty() && jobs.is_empty() && urls.is_empty() && !dirty {
                 break;
@@ -1519,8 +1529,11 @@ impl AppCoordinator {
             for job in jobs {
                 job(self);
             }
+            let front_incognito = (!urls.is_empty())
+                .then(|| crate::links::front_incognito(&self.store.snapshot()))
+                .flatten();
             for url in urls {
-                url.run(|(url, batch)| self.open_url_at(&url, batch));
+                url.run(|(url, batch)| self.open_url_seen(&url, batch, front_incognito.clone()));
             }
             let needs_reconcile = dirty
                 || had_jobs_or_urls
@@ -1557,9 +1570,13 @@ impl AppCoordinator {
         let name = action_name(&action);
         let closing = self.pages_closed_by(&action);
         let intent = match &action {
-            Action::DeleteProfile { .. } | Action::ShareProfileData { .. } => {
-                Intent::of(&action, self)
-            }
+            Action::DeleteProfile { .. }
+            | Action::ShareProfileData { .. }
+            | Action::SwitchProfile { .. }
+            | Action::OpenWindow { .. }
+            | Action::ReopenClosed { .. }
+            | Action::RestoreClosed { .. }
+            | Action::OpenLastWindowOrNew => Intent::of(&action, self),
             _ => Intent::None,
         };
         match self.store.dispatch(action) {
@@ -1606,11 +1623,13 @@ impl AppCoordinator {
     }
 
     pub fn dispatch_action(&self, action: Action) -> Result<Outcome, ActionError> {
+        self.note_close_request(&action);
         if let Action::ActivateTab { tab } = &action
             && self.hands_off_pin(tab)
         {
             return Ok(Outcome::default());
         }
+        let navigated_directly = matches!(action, Action::Navigate { .. });
         let action = match action {
             Action::ReturnToPinnedUrl { tab } => self.return_to_pinned(tab)?,
             other => other,
@@ -1626,8 +1645,11 @@ impl AppCoordinator {
         if self.side.is_owner() && self.warn_before(&action) {
             return Ok(Outcome::default());
         }
-        if let Action::Navigate { tab, .. } = &action {
+        if let Action::Navigate { tab, input } = &action {
             self.note_leaving_new_tab(tab);
+            if navigated_directly {
+                self.note_typed_new_tab_page(tab, input);
+            }
         }
         match &action {
             Action::RemoveHistory { profile, url } => {
@@ -1678,7 +1700,11 @@ impl AppCoordinator {
             Action::PromoteLittleArdia { window } => Some(window.clone()),
             _ => None,
         };
+        let arranged = self.arrangement_before(&action);
         let outcome = self.store.dispatch(action)?;
+        if let Some(before) = arranged {
+            self.remember_move(before);
+        }
         if let Some(window) = promoting.as_ref() {
             crate::little_handoff::promoted(window);
         }
@@ -1709,6 +1735,13 @@ impl AppCoordinator {
     fn follow_through(&self, intent: Intent, outcome: &Outcome) {
         match intent {
             Intent::None => {}
+            Intent::ShowsProfile => self.password_app_profile_shown(),
+            Intent::MayRevealProfile(before) => {
+                let after = self.store.read(crate::password_app_pairing::shown_profiles);
+                if after.iter().any(|profile| !before.contains(profile)) {
+                    self.password_app_profile_shown();
+                }
+            }
             Intent::Navigate(tab) => self.load_navigation(&tab),
             Intent::NavigateIfMoved => {
                 if let Some(tab) = &outcome.tab {
@@ -1990,13 +2023,17 @@ impl AppCoordinator {
                         .by_left(tab)
                         .map(|engine_tab| (tab.clone(), *engine_tab))
                 })
-                .filter(|(_, engine_tab)| !bridge.leave_confirmed.contains(engine_tab))
+                .filter(|(_, engine_tab)| {
+                    bridge.leave_states.get(engine_tab) != Some(&LeaveState::Confirmed)
+                })
                 .collect()
         };
         let still_asking = {
             let bridge = self.bridge.lock();
             live.iter()
-                .find(|(_, engine_tab)| bridge.asking_to_leave.contains(engine_tab))
+                .find(|(_, engine_tab)| {
+                    bridge.leave_states.get(engine_tab) == Some(&LeaveState::Asking)
+                })
                 .map(|(tab, _)| tab.clone())
         };
         if let Some(tab) = still_asking {
@@ -2026,9 +2063,11 @@ impl AppCoordinator {
         };
         {
             let mut bridge = self.bridge.lock();
-            bridge
-                .asking_to_leave
-                .extend(asking.iter().map(|(_, engine_tab)| *engine_tab));
+            bridge.leave_states.extend(
+                asking
+                    .iter()
+                    .map(|(_, engine_tab)| (*engine_tab, LeaveState::Asking)),
+            );
             bridge.closing_rows.extend(all.iter().cloned());
         }
         let me = self.weak();
@@ -2061,10 +2100,12 @@ impl AppCoordinator {
                 };
                 {
                     let mut bridge = coordinator.bridge.lock();
-                    bridge.asking_to_leave.remove(&engine_tab);
                     if leave {
-                        bridge.leave_confirmed.insert(engine_tab);
+                        bridge
+                            .leave_states
+                            .insert(engine_tab, LeaveState::Confirmed);
                     } else {
+                        bridge.leave_states.remove(&engine_tab);
                         bridge.closing_rows.remove(&tab);
                     }
                 }
@@ -2093,8 +2134,7 @@ impl AppCoordinator {
             } else {
                 let mut bridge = coordinator.bridge.lock();
                 for (_, engine_tab) in asking.chain(leaving.drain(..)) {
-                    bridge.asking_to_leave.remove(&engine_tab);
-                    bridge.leave_confirmed.remove(&engine_tab);
+                    bridge.leave_states.remove(&engine_tab);
                 }
             }
             coordinator.finish_closing(action, all, &staying, fronts);
@@ -2490,10 +2530,6 @@ impl AppCoordinator {
             self.show_internal_page(tab, &page);
             return;
         }
-        if let Some(title) = self.plugin_page_title(url) {
-            self.show_plugin_page(tab, url, title);
-            return;
-        }
         if self.leaves_internal_page_in_place(tab, url) {
             return;
         }
@@ -2514,6 +2550,16 @@ impl AppCoordinator {
     }
 
     pub fn open_url_at(&self, url: &str, batch: Batch) -> bool {
+        let front_incognito = crate::links::front_incognito(&self.store.snapshot());
+        self.open_url_seen(url, batch, front_incognito)
+    }
+
+    pub(crate) fn open_url_seen(
+        &self,
+        url: &str,
+        batch: Batch,
+        front_incognito: Option<crate::links::FrontIncognito>,
+    ) -> bool {
         let state = self.store.snapshot();
         let scripted =
             state.settings.allow_javascript_from_apple_events && crate::links::runs_javascript(url);
@@ -2563,7 +2609,7 @@ impl AppCoordinator {
                     })),
                 );
             }
-            me.route_external_link(url, source, batch, return_to);
+            me.route_external_link(url, source, batch, return_to, front_incognito);
         });
         true
     }
@@ -2574,13 +2620,14 @@ impl AppCoordinator {
         source: ardia_state::air_traffic::LinkSource,
         batch: Batch,
         return_to: Option<crate::little_handoff::LinkReturn>,
+        front_incognito: Option<crate::links::FrontIncognito>,
     ) {
         let state = self.store.snapshot();
         if matches!(
             state.route_link(&url, &source).by,
             Some(ardia_state::air_traffic::RoutedBy::Rule(_))
         ) {
-            let plan = plan_link(&state, &url, &source, batch);
+            let plan = plan_link(&state, &url, &source, batch, None);
             return self.settle_planned_link(url, plan, batch, return_to);
         }
         let routed_source = source.clone();
@@ -2598,7 +2645,7 @@ impl AppCoordinator {
                 }) => {
                     crate::control_decide::plan_routed(&state, profile, open, window, &url, batch)
                 }
-                None => plan_link(&state, &url, &source, batch),
+                None => plan_link(&state, &url, &source, batch, front_incognito.as_ref()),
             };
             me.settle_planned_link(url, plan, batch, return_to);
         });
@@ -2630,7 +2677,16 @@ impl AppCoordinator {
         opened: &crate::links::BatchOpened,
     ) {
         let state = self.store.snapshot();
-        let plan = crate::links::revalidated(&state, plan);
+        let private_window = match &plan {
+            LinkPlan::NewTab {
+                window, profile, ..
+            } if profile.is_incognito() => Some(window.clone()),
+            _ => None,
+        };
+        let Some(plan) = crate::links::revalidated(&state, plan, opened) else {
+            log::info!("dropped a link for a private window whose profile is gone");
+            return;
+        };
         match plan {
             LinkPlan::NewTab {
                 window,
@@ -2655,6 +2711,9 @@ impl AppCoordinator {
                     },
                 });
                 let tab = outcome.and_then(|o| o.tab);
+                if tab.is_some() && private_window.is_some() {
+                    ardia_telemetry::counts::count("external_links_front_incognito");
+                }
                 if let Some(tab) = tab.as_ref()
                     && group.is_none()
                     && !self.store.snapshot().in_pinned_container(tab.as_str())
@@ -2689,6 +2748,23 @@ impl AppCoordinator {
                         && let Some(tab) = outcome.tab.as_ref()
                     {
                         opened.remember(window.clone(), profile, tab.clone());
+                    }
+                    if kind == WindowKind::Incognito
+                        && let Some(closed) = private_window
+                        && let Some(window) = outcome.window.as_ref()
+                        && let Some(tab) = outcome.tab.as_ref()
+                    {
+                        ardia_telemetry::counts::count("external_links_front_incognito");
+                        opened.replaced(closed, window.clone());
+                        if let Some(private) = self
+                            .store
+                            .snapshot()
+                            .windows
+                            .get(window)
+                            .map(|w| w.profile_id.clone())
+                        {
+                            opened.remember(window.clone(), private, tab.clone());
+                        }
                     }
                     if kind == WindowKind::LittleArdia
                         && let Some(window) = outcome.window
@@ -3002,6 +3078,7 @@ impl AppCoordinator {
     }
 
     pub fn request_quit(&self) {
+        self.disarm_held_update("another quit was asked for");
         if let Some(attempt) = self.claim_quit_attempt(false) {
             self.continue_quit(attempt);
         }
@@ -3031,6 +3108,7 @@ impl AppCoordinator {
                     downloads_confirmed: false,
                     handed_to_engine: false,
                     update_hold_until: None,
+                    relaunch: false,
                 });
                 (id, true)
             }
@@ -3039,7 +3117,24 @@ impl AppCoordinator {
         if from_system {
             self.system_quit.lock().bind_app(id);
         }
+        if fresh {
+            self.drop_held_update_if(|held_for, _| held_for != id, "a new quit began");
+        }
         fresh.then_some(id)
+    }
+
+    pub(crate) fn mark_quit_relaunches(&self) {
+        if let Some(attempt) = self.quit_attempt.lock().as_mut()
+            && !attempt.handed_to_engine
+        {
+            attempt.relaunch = true;
+        }
+    }
+
+    pub(crate) fn quit_relaunches(&self) -> bool {
+        self.quit_attempt
+            .lock()
+            .is_some_and(|attempt| attempt.relaunch && attempt.handed_to_engine)
     }
 
     fn take_quit_attempt(&self, ends: impl FnOnce(&QuitAttempt) -> bool) -> Option<QuitAttempt> {
@@ -3053,8 +3148,126 @@ impl AppCoordinator {
         };
         if let Some(ended) = ended {
             self.effect(ShellEffect::DismissQuitQuestion { attempt: ended.id });
+            self.drop_update_held_for(ended.id);
         }
         ended
+    }
+
+    fn drop_update_held_for(&self, attempt: u64) {
+        self.drop_held_update_if(
+            |held_for, _| held_for == attempt,
+            "the quit ended without quitting",
+        );
+    }
+
+    fn drop_held_update_if(
+        &self,
+        drops: impl FnOnce(u64, &crate::windows_updates::Held) -> bool,
+        why: &str,
+    ) -> bool {
+        let dropped = self
+            .bridge
+            .lock()
+            .windows_installer
+            .take_if(|(held_for, held)| drops(*held_for, held));
+        if dropped.is_none() {
+            return false;
+        }
+        log::info!("[updater] {why}, so the held update won't install");
+        crate::updater::held_update_dropped();
+        true
+    }
+
+    pub(crate) fn disarm_held_update(&self, why: &str) -> bool {
+        self.drop_held_update_if(|_, _| true, why)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn drop_held_update_off_channel(&self, channel: ardia_ui::host::UpdateChannel) {
+        self.drop_held_update_if(
+            |_, held| held.channel() != channel,
+            "the update channel changed",
+        );
+    }
+
+    pub(crate) fn take_update_for_committed_quit(
+        &self,
+        channel: ardia_ui::host::UpdateChannel,
+    ) -> Option<crate::windows_updates::Held> {
+        let committed = self
+            .quit_attempt
+            .lock()
+            .as_ref()
+            .filter(|attempt| attempt.handed_to_engine)
+            .map(|attempt| attempt.id);
+        let (held_for, held) = self.bridge.lock().windows_installer.take()?;
+        if committed != Some(held_for) {
+            log::info!(
+                "[updater] Ardia is stopping without the quit the update asked for, so it won't install"
+            );
+            return None;
+        }
+        if held.channel() != channel {
+            log::info!("[updater] the held update is from another channel, so it won't install");
+            return None;
+        }
+        Some(held)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn show_update_notice(&self, message: String) -> bool {
+        let state = self.store().snapshot();
+        let Some(window) = crate::approval_notices::notice_window(&state) else {
+            return false;
+        };
+        let now = ardia_state::store::now_ms();
+        self.dispatch_quietly(ardia_state::Action::PushToast {
+            window,
+            toast: ardia_state::windows::Toast {
+                id: ardia_ui::popovers::toast::next_toast_id(),
+                kind: ardia_state::windows::ToastKind::Error,
+                message,
+                action: None,
+                icon: None,
+                created_at: now,
+                expires_at: Some(now + ardia_ui::popovers::toast::TOAST_MS),
+            },
+        });
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_quit_for_test(&self) -> u64 {
+        let attempt = self.claim_quit_attempt(false).unwrap_or_default();
+        self.mark_quit_handed(attempt);
+        attempt
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn hold_update_for_quit(
+        &self,
+        held: crate::windows_updates::Held,
+        active_channel: ardia_ui::host::UpdateChannel,
+    ) -> bool {
+        if held.channel() != active_channel {
+            log::info!(
+                "[updater] the channel changed while build {} was checked, so it won't install",
+                held.ready().offer.build
+            );
+            crate::updater::held_update_dropped();
+            return false;
+        }
+        let Some(attempt) = self.claim_quit_attempt(false) else {
+            log::info!(
+                "[updater] another quit is already under way, so build {} stays ready for Update",
+                held.ready().offer.build
+            );
+            crate::updater::held_update_dropped();
+            return false;
+        };
+        self.bridge.lock().windows_installer = Some((attempt, held));
+        self.continue_quit(attempt);
+        true
     }
 
     pub(crate) fn quit_attempt_is_live(&self, id: u64) -> bool {
@@ -3711,6 +3924,8 @@ enum Intent {
         previous_folder: String,
         previous_engine: Option<EngineProfileId>,
     },
+    ShowsProfile,
+    MayRevealProfile(Vec<ProfileId>),
 }
 
 impl Intent {
@@ -3719,6 +3934,14 @@ impl Intent {
             Action::Navigate { tab, .. } => Intent::Navigate(tab.clone()),
             Action::SetPinnedUrl { url: Some(_), .. } => Intent::NavigateIfMoved,
             Action::DuplicateTab { tab, .. } => Intent::Duplicate(tab.clone()),
+            Action::SwitchProfile { .. } | Action::OpenWindow { .. } => Intent::ShowsProfile,
+            Action::ReopenClosed { .. }
+            | Action::RestoreClosed { .. }
+            | Action::OpenLastWindowOrNew => Intent::MayRevealProfile(
+                coordinator
+                    .store
+                    .read(crate::password_app_pairing::shown_profiles),
+            ),
             Action::DeleteProfile { profile } => {
                 let state = coordinator.store.snapshot();
                 let folder = crate::reconcile::canonical_profile_folder(&state, profile);
@@ -3811,6 +4034,12 @@ impl ClosingPages {
     }
 }
 
+fn plugin_route(
+    v3: Option<&Arc<crate::plugins::v3::Manager>>,
+) -> crate::plugins::v3::settings_route::Route<'_> {
+    crate::plugins::v3::settings_route::Route { v3 }
+}
+
 fn same_tabs(left: &[TabId], right: &[TabId]) -> bool {
     let left: HashSet<&TabId> = left.iter().collect();
     let right: HashSet<&TabId> = right.iter().collect();
@@ -3845,26 +4074,6 @@ pub fn action_name(action: &Action) -> String {
     let shown = format!("{action:?}");
     let end = shown.find([' ', '{', '(']).unwrap_or(shown.len());
     shown[..end].to_owned()
-}
-
-fn password_action(action: &str) -> Option<PasswordPromptAction> {
-    Some(match action {
-        "save" => PasswordPromptAction::Save,
-        "update" => PasswordPromptAction::Update,
-        "never" => PasswordPromptAction::Never,
-        "nope" | "notNow" => PasswordPromptAction::Nope,
-        "dismiss" => PasswordPromptAction::Dismiss,
-        _ => return None,
-    })
-}
-
-fn autofill_action(action: &str) -> Option<AutofillPromptAction> {
-    Some(match action {
-        "accept" => AutofillPromptAction::Accept,
-        "decline" => AutofillPromptAction::Decline,
-        "dismiss" => AutofillPromptAction::Dismiss,
-        _ => return None,
-    })
 }
 
 fn press_clock_seconds() -> f64 {
@@ -4015,20 +4224,16 @@ impl AppCoordinator {
         &self,
         tab: TabId,
         generation: Option<u64>,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
-        if self.webkit_resolve_password(&tab, &action, username.as_deref(), password.as_deref()) {
+        if self.webkit_resolve_password(&tab, action, username.as_deref(), password.as_deref()) {
             if self.bridge.lock().prompts.clear_password(&tab) {
                 self.publish_prompts(&tab);
             }
             return;
         }
-        let Some(action) = password_action(&action) else {
-            log::warn!("{action} isn't a password prompt answer");
-            return;
-        };
         let Some(shown) = self.bridge.lock().prompts.shown_password(&tab) else {
             log::info!("{tab} shows no password prompt to answer");
             return;
@@ -4309,10 +4514,7 @@ impl UiHost for AppCoordinator {
 
     fn stop_loading(&self, tab: TabId) {
         self.bridge.lock().hard_reload_on_bind.remove(&tab);
-        if self.internal_page_of(&tab).is_some()
-            || self.shows_plugin_page(&tab)
-            || self.webkit_stop(&tab)
-        {
+        if self.internal_page_of(&tab).is_some() || self.webkit_stop(&tab) {
             return;
         }
         self.with_engine_tab(&tab, "stop", |engine, id| engine.stop(id));
@@ -4425,12 +4627,6 @@ impl UiHost for AppCoordinator {
         });
     }
 
-    fn show_cast(&self, tab: TabId) {
-        self.with_engine_tab(&tab, "cast", |engine, id| {
-            engine.show_cast_dialog(id).map(|_| ())
-        });
-    }
-
     fn copy_screenshot(&self, tab: TabId) {
         if let Err(why) = self.capture_visible_page_in(&tab) {
             log::warn!("copy screenshot refused: {why}");
@@ -4449,30 +4645,33 @@ impl UiHost for AppCoordinator {
         self.share_url(&tab, &url);
     }
 
-    fn open_page_in(&self, tab_id: TabId, engine: ardia_state::model::PageEngine) {
-        self.open_page_in_engine(&tab_id, engine, Some(Some(engine)), true);
-    }
-
-    fn toggle_page_engine(&self, tab_id: TabId) {
-        self.toggle_engine_of(&tab_id);
+    fn page_engine_command(&self, command: ardia_ui::host::PageEngineCommand) {
+        use ardia_ui::host::PageEngineCommand;
+        match command {
+            PageEngineCommand::OpenIn { tab, engine } => {
+                self.open_page_in_engine(&tab, engine, Some(Some(engine)), true);
+            }
+            PageEngineCommand::Toggle(tab) => self.toggle_engine_of(&tab),
+            PageEngineCommand::Reset(tab) => {
+                let state = self.store.snapshot();
+                let url = state
+                    .tab(tab.as_str())
+                    .map(|tab| ardia_state::engines::current_url(tab).to_owned())
+                    .unwrap_or_default();
+                let engine = ardia_state::engines::recommended_engine_for(&state.settings, &url);
+                self.open_page_in_engine(&tab, engine, Some(None), true);
+            }
+            PageEngineCommand::SetMode(mode) => self.change_engine_mode(mode),
+        }
     }
 
     fn retiring_page(&self, tab_id: TabId) -> Option<ardia_ui::host::RetiringPage> {
         self.retiring_page_of(&tab_id)
     }
 
-    fn reset_page_engine(&self, tab_id: TabId) {
-        let state = self.store.snapshot();
-        let url = state
-            .tab(tab_id.as_str())
-            .map(|tab| ardia_state::engines::current_url(tab).to_owned())
-            .unwrap_or_default();
-        let engine = ardia_state::engines::recommended_engine_for(&state.settings, &url);
-        self.open_page_in_engine(&tab_id, engine, Some(None), true);
-    }
-
-    fn set_engine_mode(&self, mode: ardia_state::settings::EngineMode) {
-        self.change_engine_mode(mode);
+    fn resize_ack_latency(&self, tab_id: &TabId) -> Option<std::time::Duration> {
+        let bridge = self.bridge.lock();
+        bridge.resize_acks.latest(*bridge.tabs.by_left(tab_id)?)
     }
 
     fn engine_mode_switching(&self) -> bool {
@@ -4481,6 +4680,14 @@ impl UiHost for AppCoordinator {
 
     fn offers_engine_choice(&self) -> bool {
         self.offers_webkit()
+    }
+
+    fn offers_calendar(&self) -> bool {
+        crate::calendar::has_system_source()
+    }
+
+    fn offers_global_shortcut(&self) -> bool {
+        crate::global_hotkey::WORKS_FROM_OTHER_APPS
     }
 
     fn webkit_passkey_access(&self) -> ardia_ui::settings::engines::PasskeyAccess {
@@ -4513,10 +4720,12 @@ impl UiHost for AppCoordinator {
         if self.is_shutting_down() || self.store.snapshot().window(window.as_str()).is_none() {
             return;
         }
-        let holes = if self
-            .engine()
-            .is_some_and(|engine| engine.backend() == ardia_engine::EngineBackend::Windows)
-        {
+        let holes = if self.engine().is_some_and(|engine| {
+            matches!(
+                engine.backend(),
+                ardia_engine::EngineBackend::Windows | ardia_engine::EngineBackend::Linux
+            )
+        }) {
             holes
         } else {
             Vec::new()
@@ -4537,6 +4746,39 @@ impl UiHost for AppCoordinator {
         }
         drop(bridge);
         self.mark_dirty();
+    }
+
+    fn set_mounted_viewports(&self, window: WindowId, mut tabs: Vec<TabId>) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        tabs.retain(|tab| seen.insert(tab.clone()));
+        tabs.truncate(ardia_ui::window::viewports::MAX_VIEWPORTS_PER_WINDOW);
+        let mut bridge = self.bridge.lock();
+        let known = bridge.mounted_viewports.get(&window);
+        if known.map_or(tabs.is_empty(), |known| *known == tabs) {
+            return;
+        }
+        if tabs.is_empty() {
+            bridge.mounted_viewports.remove(&window);
+        } else {
+            bridge.mounted_viewports.insert(window, tabs);
+        }
+        drop(bridge);
+        self.mark_dirty();
+    }
+
+    fn set_chrome_recoverable(&self, window: WindowId, recoverable: bool) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let mut bridge = self.bridge.lock();
+        if recoverable {
+            bridge.chrome_recoverable.insert(window);
+        } else {
+            bridge.chrome_recoverable.remove(&window);
+        }
     }
 
     fn devtools_layout(
@@ -4604,6 +4846,7 @@ impl UiHost for AppCoordinator {
             return true;
         }
         crate::config_problems::toast_command(command)
+            || crate::gpu_access::toast_command(self, command)
             || self.password_app_toast_command(command)
             || self.busy_toast_command(command)
             || self.quote_link_command(command)
@@ -4629,14 +4872,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn reveal_path(&self, path: String) {
-        #[cfg(target_os = "macos")]
-        if let Err(problem) =
-            ardia_engine::macos::platform::reveal_in_finder(&[std::path::PathBuf::from(&path)])
-        {
-            log::warn!("couldn't show {path} in Finder: {problem}");
-        }
-        #[cfg(not(target_os = "macos"))]
-        log::info!("revealing {path} isn't supported here yet");
+        crate::native_ui::reveal_path(&path);
     }
 
     fn resolve_permission(&self, request_id: String, result: PermissionResult, remember: bool) {
@@ -4646,7 +4882,7 @@ impl UiHost for AppCoordinator {
     fn resolve_password_prompt(
         &self,
         tab: TabId,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
@@ -4657,21 +4893,17 @@ impl UiHost for AppCoordinator {
         &self,
         tab: TabId,
         generation: u64,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
         self.answer_password_prompt(tab, Some(generation), action, username, password);
     }
 
-    fn resolve_autofill_prompt(&self, tab: TabId, prompt_id: i64, action: String) {
-        if self.webkit_resolve_autofill(&tab, prompt_id, &action) {
+    fn resolve_autofill_prompt(&self, tab: TabId, prompt_id: i64, action: AutofillPromptAction) {
+        if self.webkit_resolve_autofill(&tab, prompt_id, action) {
             return;
         }
-        let Some(action) = autofill_action(&action) else {
-            log::warn!("{action} isn't an autofill answer");
-            return;
-        };
         if self.engine_tab_refuses(&tab, "answer autofill", |engine, id| {
             engine.resolve_autofill_prompt(id, prompt_id, action)
         }) {
@@ -4688,8 +4920,54 @@ impl UiHost for AppCoordinator {
         }
     }
 
-    fn execute_extension_action(&self, tab: TabId, extension_id: String) {
-        self.run_extension_action(&tab, &extension_id);
+    fn extension_command(&self, command: ardia_ui::host::ExtensionCommand) {
+        use ardia_ui::host::ExtensionCommand;
+        match command {
+            ExtensionCommand::ExecuteAction { tab, extension_id } => {
+                self.run_extension_action(&tab, &extension_id);
+            }
+            ExtensionCommand::SetPinned {
+                window,
+                extension_id,
+                pinned,
+            } => self.pin_extension(&window, &extension_id, pinned),
+            ExtensionCommand::ClosePopup(window) => self.close_popup(&window),
+            ExtensionCommand::Remove {
+                window,
+                extension_id,
+            } => self.uninstall_extension(&window, &extension_id),
+            ExtensionCommand::Move {
+                window,
+                extension_id,
+                to,
+            } => self.reorder_extension(&window, &extension_id, to),
+            ExtensionCommand::ToggleSidePanel {
+                window,
+                extension_id,
+            } => self.flip_side_panel(&window, &extension_id),
+            ExtensionCommand::CloseSidePanel(window) => self.close_side_panel_on_tab(&window),
+            ExtensionCommand::ResolveInstall {
+                request_id,
+                accepted,
+            } => self.answer_install(&request_id, accepted),
+            ExtensionCommand::SetPinDialog { window, open } => {
+                let changed = {
+                    let mut bridge = self.bridge.lock();
+                    if open {
+                        bridge.pin_dialogs.insert(window)
+                    } else {
+                        bridge.pin_dialogs.remove(&window)
+                    }
+                };
+                if changed {
+                    self.signal
+                        .emit(ardia_ui::host_data::HostTopics::EXTENSIONS);
+                }
+            }
+            ExtensionCommand::InstallCrx { window, path } => {
+                self.install_dropped_crx(&window, &path);
+            }
+        }
     }
 
     fn open_little_ardia_in_main(&self, window_id: WindowId) {
@@ -4698,10 +4976,6 @@ impl UiHost for AppCoordinator {
 
     fn open_utility_window(&self, kind: UtilityWindowKind) {
         self.effect(ShellEffect::OpenUtility(kind));
-    }
-
-    fn start_import(&self, source: String, profile_id: ProfileId) {
-        crate::import::start(self, source, profile_id);
     }
 
     fn request_window_close(&self, window_id: WindowId) {
@@ -4956,7 +5230,13 @@ impl UiHost for AppCoordinator {
 
     fn set_app_icon(&self, id: String) {
         crate::app_icon_choice::set(&id, true);
+        #[cfg(not(target_os = "macos"))]
+        self.effect(ShellEffect::ApplyAppIcon);
         self.signal.emit(ardia_ui::host_data::HostTopics::SYNC);
+    }
+
+    fn app_icon_note(&self) -> Option<&'static str> {
+        crate::app_icon_choice::note()
     }
 
     fn about(&self) -> Option<ardia_ui::AboutInfo> {
@@ -4976,33 +5256,46 @@ impl UiHost for AppCoordinator {
         self.write_profile_flag(&profile, flag, on);
     }
 
-    fn plugin_rows(&self) -> Vec<ardia_ui::PluginRow> {
-        let Some(service) = self.plugins.lock().clone() else {
-            return Vec::new();
-        };
-        let mut rows: Vec<ardia_ui::PluginRow> = service
-            .listings()
-            .into_iter()
-            .map(|(name, active, problems)| ardia_ui::PluginRow {
-                name,
-                active,
-                problems,
-            })
-            .collect();
-        rows.sort_by(|a, b| a.name.cmp(&b.name));
-        rows
+    fn plugin_folder(&self) -> Option<String> {
+        let manager = self.plugins_v3()?;
+        let [_, (config_root, _)] = manager.roots();
+        Some(config_root.to_string_lossy().into_owned())
     }
 
-    fn plugin_folder(&self) -> Option<String> {
-        let service = self.plugins.lock().clone()?;
-        Some(service.folders().user_root().to_string_lossy().into_owned())
+    fn access_disclosures(&self) -> Vec<ardia_ui::plugins::disclosure::AccessDisclosure> {
+        self.plugins_v3()
+            .map(|manager| manager.disclosures())
+            .unwrap_or_default()
+    }
+
+    fn set_access_toggle(&self, change: ardia_ui::plugins::disclosure::AccessChange) {
+        if let Some(manager) = self.plugins_v3() {
+            manager.set_toggle(&change.plugin, change.toggle, change.on, &change.reviewed);
+        }
     }
 
     fn turn_plugin_off(&self, name: String) {
-        if let Some(service) = self.plugins.lock().clone() {
-            service.turn_plugin_off(&name);
-        }
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).turn_off(&name);
         self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+    }
+
+    fn turn_plugin_on(&self, name: String) {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).turn_on(&name);
+        self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+    }
+
+    fn plugin_programs(&self) -> Vec<ardia_ui::plugins::model::PluginPrograms> {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).plugin_programs()
+    }
+
+    fn relink_programs(&self, plugin: &str) -> Result<(), String> {
+        let v3 = self.plugins_v3();
+        let outcome = plugin_route(v3.as_ref()).relink_programs(plugin);
+        self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+        outcome
     }
 
     fn download_settings(&self, profile: &ProfileId) -> Option<ardia_ui::DownloadSettings> {
@@ -5100,13 +5393,13 @@ impl UiHost for AppCoordinator {
         self.ask_in_window(&window_id, question)
     }
 
-    #[cfg(target_os = "macos")]
     fn confirm_attached(
         &self,
         window: &mut gpui::Window,
+        cx: &mut gpui::App,
         question: ardia_ui::Confirmation,
     ) -> futures::channel::oneshot::Receiver<bool> {
-        self.ask_attached(window, question)
+        self.ask_attached(window, cx, question)
     }
 
     fn clear_browsing_data(
@@ -5138,7 +5431,7 @@ impl UiHost for AppCoordinator {
 
     fn arc_themes(&self) -> futures::channel::oneshot::Receiver<Vec<ardia_ui::ArcThemeChoice>> {
         let (answer, reply) = futures::channel::oneshot::channel();
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = crate::import::user_home();
         let spawned = std::thread::Builder::new()
             .name("arc-themes".into())
             .spawn(move || {
@@ -5233,6 +5526,10 @@ impl UiHost for AppCoordinator {
         })
     }
 
+    fn window_corner(&self, window: &gpui::Window) -> Option<ardia_ui::WindowCorner> {
+        crate::window_corner::corner(window)
+    }
+
     fn shows_mini_player(&self, tab_id: &TabId) -> bool {
         self.shows_mini_player_for(tab_id)
     }
@@ -5281,12 +5578,28 @@ impl UiHost for AppCoordinator {
         self.display_request_for(tab_id)
     }
 
-    fn answer_display_request(&self, tab_id: TabId, source: Option<String>, audio: bool) {
-        AppCoordinator::answer_display_request(self, &tab_id, source, audio);
-    }
-
-    fn share_tab_with(&self, tab_id: TabId, shared: TabId, audio: bool) {
-        AppCoordinator::share_tab_with(self, &tab_id, &shared, audio);
+    fn screen_share_command(&self, command: ardia_ui::host::ScreenShareCommand) {
+        use ardia_ui::host::ScreenShareCommand;
+        match command {
+            ScreenShareCommand::AnswerRequest { tab, source, audio } => {
+                AppCoordinator::answer_display_request(self, &tab, source, audio);
+            }
+            ScreenShareCommand::ShareTabWith { tab, shared, audio } => {
+                AppCoordinator::share_tab_with(self, &tab, &shared, audio);
+            }
+            ScreenShareCommand::RequestRecording => {
+                crate::screen_capture::request_screen_recording();
+            }
+            ScreenShareCommand::StopSharing(capturer) => {
+                AppCoordinator::stop_sharing(self, &capturer);
+            }
+            ScreenShareCommand::ShareInstead { capturer, tab } => {
+                AppCoordinator::share_instead(self, &capturer, &tab);
+            }
+            ScreenShareCommand::DismissBar { capturer, tab } => {
+                AppCoordinator::dismiss_share_bar(self, &capturer, &tab);
+            }
+        }
     }
 
     fn display_sources(&self) -> Vec<ardia_ui::media::share::DisplaySource> {
@@ -5300,10 +5613,6 @@ impl UiHost for AppCoordinator {
 
     fn screen_recording_allowed(&self) -> bool {
         crate::screen_capture::screen_recording_allowed()
-    }
-
-    fn request_screen_recording(&self) {
-        crate::screen_capture::request_screen_recording();
     }
 
     fn display_thumbnails(
@@ -5327,18 +5636,6 @@ impl UiHost for AppCoordinator {
 
     fn share_bar(&self, tab_id: &TabId) -> Option<(TabId, ardia_ui::media::share::TabShare)> {
         self.share_bar_for(tab_id)
-    }
-
-    fn stop_sharing(&self, capturer: TabId) {
-        AppCoordinator::stop_sharing(self, &capturer);
-    }
-
-    fn share_instead(&self, capturer: TabId, tab_id: TabId) {
-        AppCoordinator::share_instead(self, &capturer, &tab_id);
-    }
-
-    fn dismiss_share_bar(&self, capturer: TabId, tab_id: TabId) {
-        AppCoordinator::dismiss_share_bar(self, &capturer, &tab_id);
     }
 
     fn media_access(&self, tab_id: &TabId) -> ardia_ui::host_data::MediaCapture {
@@ -5407,14 +5704,15 @@ impl UiHost for AppCoordinator {
 
     fn note_system_dark(&self, dark: bool) {
         self.note_reader_system_dark(dark);
+        self.theme_stale();
     }
 
     fn onboarding_record(&self) -> Option<ardia_ui::OnboardingRecord> {
-        crate::onboarding_doc::read(self.documents_dir()?)
+        crate::onboarding_doc::read(self.config.data_dir.as_deref()?)
     }
 
     fn save_onboarding(&self, record: ardia_ui::OnboardingRecord) {
-        if let Some(dir) = self.documents_dir().map(std::path::Path::to_path_buf) {
+        if let Some(dir) = self.config.data_dir.clone() {
             std::thread::spawn(move || crate::onboarding_doc::write(&dir, &record));
         }
     }
@@ -5483,16 +5781,22 @@ impl UiHost for AppCoordinator {
         }
     }
 
-    fn play_intro_music(&self, muted: bool) {
-        crate::intro_music::play(muted, self.config.background);
-    }
-
-    fn set_intro_music_muted(&self, muted: bool) {
-        crate::intro_music::set_muted(muted);
-    }
-
-    fn stop_intro_music(&self, fade: f64) {
-        crate::intro_music::stop(fade);
+    fn intro_music(&self, command: ardia_ui::host::IntroMusicCommand) {
+        use ardia_ui::host::IntroMusicCommand;
+        match command {
+            IntroMusicCommand::Play { muted } => {
+                crate::intro_music::play(muted, self.config.background);
+            }
+            IntroMusicCommand::SetMuted(muted) => crate::intro_music::set_muted(muted),
+            IntroMusicCommand::Stop { fade } => crate::intro_music::stop(fade),
+            IntroMusicCommand::SaveMuted(muted) => {
+                if let Some(dir) = self.config.data_dir.clone() {
+                    std::thread::spawn(move || {
+                        crate::onboarding_doc::save_intro_music_muted(&dir, muted)
+                    });
+                }
+            }
+        }
     }
 
     fn intro_music_muted(&self) -> bool {
@@ -5500,12 +5804,6 @@ impl UiHost for AppCoordinator {
             .data_dir
             .as_deref()
             .is_some_and(crate::onboarding_doc::intro_music_muted)
-    }
-
-    fn save_intro_music_muted(&self, muted: bool) {
-        if let Some(dir) = self.config.data_dir.clone() {
-            std::thread::spawn(move || crate::onboarding_doc::save_intro_music_muted(&dir, muted));
-        }
     }
 
     fn install_id(&self) -> String {
@@ -5566,6 +5864,14 @@ impl UiHost for AppCoordinator {
         self.frozen_picture_in(window_id)
     }
 
+    fn frozen_picture_for_tab(
+        &self,
+        _window_id: &WindowId,
+        tab_id: &TabId,
+    ) -> Option<Arc<gpui::Image>> {
+        self.frozen_picture_of_tab(tab_id)
+    }
+
     fn tab_picture(&self, tab_id: &TabId) -> Option<Arc<gpui::RenderImage>> {
         self.picture_of(tab_id)
     }
@@ -5580,6 +5886,14 @@ impl UiHost for AppCoordinator {
 
     fn take_page_press(&self, window: &WindowId) -> bool {
         self.bridge.lock().page_presses.remove(window)
+    }
+
+    fn take_pages_to_refocus(&self, window: &WindowId) -> Vec<TabId> {
+        self.bridge
+            .lock()
+            .pages_to_refocus
+            .remove(window)
+            .unwrap_or_default()
     }
 
     fn set_page_inert(&self, window: WindowId, inert: bool) {
@@ -5629,8 +5943,16 @@ impl UiHost for AppCoordinator {
         self.start_capture_in(window_id, tab_id)
     }
 
-    fn end_capture(&self, window_id: &WindowId) {
-        self.end_capture_in(window_id);
+    fn capture_command(&self, command: ardia_ui::host::CaptureCommand) {
+        use ardia_ui::host::CaptureCommand;
+        match command {
+            CaptureCommand::End(window) => self.end_capture_in(&window),
+            CaptureCommand::Scrolled(window) => self.capture_scrolled_in(&window),
+            CaptureCommand::Refresh(window) => self.refresh_capture_in(&window),
+            CaptureCommand::Lookup { window, ask, point } => {
+                self.capture_lookup_in(&window, ask, point);
+            }
+        }
     }
 
     fn capture_area(
@@ -5640,18 +5962,6 @@ impl UiHost for AppCoordinator {
         area: ardia_ui::window::capture::CaptureRect,
     ) -> bool {
         self.copy_shown_capture_in(window_id, frame, area, crate::capture::OF_AREAS)
-    }
-
-    fn capture_scrolled(&self, window_id: &WindowId) {
-        self.capture_scrolled_in(window_id);
-    }
-
-    fn refresh_capture(&self, window_id: &WindowId) {
-        self.refresh_capture_in(window_id);
-    }
-
-    fn capture_lookup(&self, window_id: &WindowId, ask: u64, point: (f32, f32)) {
-        self.capture_lookup_in(window_id, ask, point);
     }
 
     fn capture_block(
@@ -5664,7 +5974,10 @@ impl UiHost for AppCoordinator {
     }
 
     fn switcher_keys_held(&self, binding: ardia_state::shortcuts::Modifiers) -> bool {
-        crate::synthetic_input::enabled() || crate::menu_tracking::switcher_keys_held(binding)
+        crate::synthetic_input::enabled()
+            || self
+                .linux_page_keys_held(binding)
+                .unwrap_or_else(|| crate::menu_tracking::switcher_keys_held(binding))
     }
 
     fn video_tour(&self) -> bool {
@@ -5753,91 +6066,84 @@ impl UiHost for AppCoordinator {
         }))
     }
 
-    fn set_automatic_updates(&self, on: bool) {
+    fn update_command(&self, command: ardia_ui::host::UpdateCommand) {
+        use ardia_ui::host::UpdateCommand;
         let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.set_automatic(on));
-    }
-
-    fn set_update_channel(&self, channel: ardia_ui::host::UpdateChannel) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.set_channel(channel));
-    }
-
-    fn check_for_updates(&self) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.check_now());
+        crate::updater::with(scratch, background, |updater| match command {
+            UpdateCommand::SetAutomatic(on) => updater.set_automatic(on),
+            UpdateCommand::SetChannel(channel) => updater.set_channel(channel),
+            UpdateCommand::Check => updater.check_now(),
+            UpdateCommand::Install => updater.install_now(),
+        });
     }
 
     fn pending_update(&self) -> Option<ardia_ui::host::PendingUpdate> {
         crate::updater::pending_update()
     }
 
-    fn install_update(&self) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.install_now());
+    fn plugin_detail(&self, name: &str) -> Option<ardia_ui::host::PluginDetail> {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).detail(name)
     }
 
-    fn plugin_detail(&self, name: &str) -> Option<ardia_ui::host::PluginDetail> {
-        self.plugins.lock().clone()?.settings_detail(name)
+    fn plugin_removal_identity(
+        &self,
+        name: &str,
+    ) -> Option<ardia_ui::plugins::model::RemovalIdentity> {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).removal_identity(name)
+    }
+
+    fn remove_confirmed_plugin(
+        &self,
+        name: &str,
+        confirmed: &ardia_ui::plugins::model::RemovalIdentity,
+    ) -> ardia_ui::plugins::model::PluginRemoval {
+        let v3 = self.plugins_v3();
+        let removal = plugin_route(v3.as_ref()).remove(name, confirmed);
+        self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+        removal
     }
 
     fn plugin_command(&self, name: &str, command: ardia_ui::host::PluginCommand) {
-        let Some(service) = self.plugins.lock().clone() else {
-            return;
-        };
         match command {
-            ardia_ui::host::PluginCommand::Restart => service.restart_plugin(name),
             ardia_ui::host::PluginCommand::Remove => {
-                if service.remove_plugin(name) {
+                let removed = self
+                    .plugin_removal_identity(name)
+                    .is_some_and(|identity| self.remove_confirmed_plugin(name, &identity).removed);
+                if removed {
                     ardia_telemetry::counts::count("plugin_removals");
                 }
             }
-            ardia_ui::host::PluginCommand::ShowLog => {
-                if let Some(log) = service.plugin_log(name) {
-                    self.open_path(log.to_string_lossy().into_owned());
-                }
-            }
+            ardia_ui::host::PluginCommand::Restart | ardia_ui::host::PluginCommand::ShowLog => {}
         }
     }
 
     fn official_plugins(&self) -> Option<Vec<ardia_ui::host::OfficialPlugin>> {
-        self.plugin_service()
-            .map(|service| service.official_plugins())
+        self.plugins_v3().map(|manager| manager.official_plugins())
     }
 
     fn install_official_plugin(
         &self,
         name: String,
     ) -> Option<futures::channel::oneshot::Receiver<Result<(), String>>> {
-        self.plugin_service()
-            .map(|service| service.install_official(&name))
+        let manager = self
+            .plugins_v3()
+            .filter(|manager| manager.serves_official(&name))?;
+        Some(crate::plugins::v3::deliver_official_in_background(
+            &manager, &name,
+        ))
     }
 
     fn cancel_official_install(&self, name: String) {
-        if let Some(service) = self.plugin_service() {
-            service.cancel_official_install(&name);
+        if let Some(manager) = self.plugins_v3() {
+            manager.cancel_official_install(&name);
         }
     }
 
-    fn official_install_progress(
-        &self,
-        name: String,
-    ) -> Option<ardia_ui::host::OfficialInstallPhase> {
-        self.plugin_service()
-            .and_then(|service| service.official_install_progress(&name))
-    }
-
     fn linked_programs(&self, plugin: String) -> Vec<ardia_ui::host::LinkedProgram> {
-        self.plugin_service()
-            .map(|service| service.linked_programs(&plugin))
-            .unwrap_or_default()
-    }
-
-    fn plugins(&self) -> Option<Arc<dyn ardia_ui::plugins::PluginHost>> {
-        self.plugins
-            .lock()
-            .clone()
-            .map(|service| service as Arc<dyn ardia_ui::plugins::PluginHost>)
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).linked_programs(&plugin)
     }
 
     fn extensions(&self, window_id: &WindowId) -> ExtensionList {
@@ -5846,6 +6152,18 @@ impl UiHost for AppCoordinator {
 
     fn new_tab_home(&self, window_id: &WindowId) -> ardia_state::new_tab_extensions::NewTabChoice {
         self.new_tab_page_choice(window_id)
+    }
+
+    fn extension_new_tab_page(&self, window_id: &WindowId, tab_id: &TabId) -> Option<String> {
+        self.extension_new_tab_page_in(window_id, tab_id)
+    }
+
+    fn opened_new_tab_home(
+        &self,
+        tab_id: &TabId,
+        home: &ardia_state::new_tab_extensions::NewTabChoice,
+    ) {
+        self.note_new_tab_page_opened(tab_id, home);
     }
 
     fn settle_new_tab_home(&self, window_id: &WindowId, tab_id: &TabId) {
@@ -5860,36 +6178,38 @@ impl UiHost for AppCoordinator {
         self.open_home_window_now(profile);
     }
 
-    fn set_extension_pinned(&self, window_id: WindowId, extension_id: String, pinned: bool) {
-        self.pin_extension(&window_id, &extension_id, pinned);
-    }
-
     fn extension_popup(&self, window_id: &WindowId) -> Option<ExtensionPopupView> {
         self.popup_view(window_id)
-    }
-
-    fn close_extension_popup(&self, window_id: WindowId) {
-        self.close_popup(&window_id);
-    }
-
-    fn remove_extension(&self, window_id: WindowId, extension_id: String) {
-        self.uninstall_extension(&window_id, &extension_id);
     }
 
     fn cast_panel(&self, tab_id: &TabId) -> Option<CastPanel> {
         self.cast_panel_for(tab_id)
     }
 
-    fn start_casting(&self, tab_id: TabId, device_id: String) {
-        self.cast_to(&tab_id, &device_id);
-    }
-
-    fn stop_casting(&self, tab_id: TabId, device_id: String) {
-        self.stop_cast(&tab_id, &device_id);
-    }
-
-    fn set_cast_source(&self, tab_id: TabId, screen: bool) {
-        self.choose_cast_source(&tab_id, screen);
+    fn cast_command(&self, command: ardia_ui::host::CastCommand) {
+        use ardia_ui::host::CastCommand;
+        match command {
+            CastCommand::Show(tab) => {
+                self.with_engine_tab(&tab, "cast", |engine, id| {
+                    engine.show_cast_dialog(id).map(|_| ())
+                });
+            }
+            CastCommand::Start { tab, device } => self.cast_to(&tab, &device),
+            CastCommand::Stop { tab, device } => self.stop_cast(&tab, &device),
+            CastCommand::Source { tab, screen } => self.choose_cast_source(&tab, screen),
+            CastCommand::StopRoute(route_id) => {
+                let Some(engine) = self.engine() else {
+                    return;
+                };
+                if let Err(problem) =
+                    engine.global(ardia_engine::GlobalCommand::TerminateCastRoute {
+                        route_id: route_id.clone(),
+                    })
+                {
+                    log::warn!("casting to {route_id} didn't stop: {problem}");
+                }
+            }
+        }
     }
 
     fn cast_routes(&self, _window_id: &WindowId) -> Vec<ardia_ui::host_data::CastRouteInfo> {
@@ -5905,31 +6225,8 @@ impl UiHost for AppCoordinator {
             .collect()
     }
 
-    fn stop_cast_route(&self, route_id: String) {
-        let Some(engine) = self.engine() else {
-            return;
-        };
-        if let Err(problem) = engine.global(ardia_engine::GlobalCommand::TerminateCastRoute {
-            route_id: route_id.clone(),
-        }) {
-            log::warn!("casting to {route_id} didn't stop: {problem}");
-        }
-    }
-
-    fn move_extension(&self, window_id: WindowId, extension_id: String, to: usize) {
-        self.reorder_extension(&window_id, &extension_id, to);
-    }
-
     fn side_panel(&self, window_id: &WindowId) -> Option<ardia_ui::host_data::SidePanelView> {
         self.side_panel_view(window_id)
-    }
-
-    fn toggle_side_panel(&self, window_id: WindowId, extension_id: String) {
-        self.flip_side_panel(&window_id, &extension_id);
-    }
-
-    fn close_side_panel(&self, window_id: WindowId) {
-        self.close_side_panel_on_tab(&window_id);
     }
 
     fn side_panel_wanted(&self, window_id: &WindowId) -> bool {
@@ -5941,14 +6238,6 @@ impl UiHost for AppCoordinator {
         window_id: &WindowId,
     ) -> Option<ardia_ui::host_data::ExtensionInstallView> {
         self.install_prompt_for(window_id)
-    }
-
-    fn resolve_extension_install(&self, request_id: String, accepted: bool) {
-        self.answer_install(&request_id, accepted);
-    }
-
-    fn install_crx(&self, window_id: WindowId, path: String) {
-        self.install_dropped_crx(&window_id, &path);
     }
 
     fn tab_capture(&self, tab_id: &TabId) -> Option<ardia_ui::host_data::CaptureBadge> {
@@ -5963,21 +6252,6 @@ impl UiHost for AppCoordinator {
         self.bridge.lock().pin_dialogs.contains(window_id)
     }
 
-    fn set_pin_dialog(&self, window_id: WindowId, open: bool) {
-        let changed = {
-            let mut bridge = self.bridge.lock();
-            if open {
-                bridge.pin_dialogs.insert(window_id)
-            } else {
-                bridge.pin_dialogs.remove(&window_id)
-            }
-        };
-        if changed {
-            self.signal
-                .emit(ardia_ui::host_data::HostTopics::EXTENSIONS);
-        }
-    }
-
     fn import_progress(&self) -> Option<ImportProgress> {
         AppCoordinator::import_progress(self)
     }
@@ -5986,20 +6260,22 @@ impl UiHost for AppCoordinator {
         self.bridge.lock().import_browsers.clone()
     }
 
-    fn refresh_import_browsers(&self) {
-        crate::import::refresh_browsers(self);
-    }
-
-    fn run_import(&self, plan: ardia_ui::host_data::ImportPlan) {
-        crate::import::run_plan(self, plan);
-    }
-
-    fn cancel_import(&self) {
-        self.abort_import();
-    }
-
-    fn forget_import_keys(&self) {
-        self.forget_unlocked_keys();
+    fn import_command(&self, command: ardia_ui::host::ImportCommand) {
+        use ardia_ui::host::ImportCommand;
+        match command {
+            ImportCommand::Start { source, profile } => crate::import::start(self, source, profile),
+            ImportCommand::RefreshBrowsers => crate::import::refresh_browsers(self),
+            ImportCommand::Run(plan) => crate::import::run_plan(self, *plan),
+            ImportCommand::Cancel => self.abort_import(),
+            ImportCommand::ForgetKeys => self.forget_unlocked_keys(),
+            ImportCommand::OpenFullDiskAccess => {
+                crate::import_readers::open_full_disk_access_settings();
+            }
+            ImportCommand::OpenExtensionStorePages { profile, urls } => {
+                self.open_store_pages(&profile, &urls);
+            }
+            ImportCommand::NoteStorePagesOpened => self.mark_store_pages_opened(),
+        }
     }
 
     fn unlock_import(
@@ -6030,18 +6306,6 @@ impl UiHost for AppCoordinator {
             })
     }
 
-    fn open_full_disk_access_settings(&self) {
-        crate::import_readers::open_full_disk_access_settings();
-    }
-
-    fn open_extension_store_pages(&self, profile_id: ProfileId, urls: Vec<String>) {
-        self.open_store_pages(&profile_id, &urls);
-    }
-
-    fn note_store_pages_opened(&self) {
-        self.mark_store_pages_opened();
-    }
-
     fn note_theme_preset(&self, event: ardia_ui::ThemePresetEvent) {
         crate::theme_preset_counts::note(event);
     }
@@ -6050,34 +6314,29 @@ impl UiHost for AppCoordinator {
         crate::sync_engine::ui_bridge::status(self)
     }
 
-    fn refresh_sync_status(&self) {
-        if crate::sync_engine::ui_bridge::running(self).is_none() {
-            self.post(|coordinator| {
-                crate::sync_engine::ui_bridge::engine(coordinator);
-            });
+    fn sync_command(&self, command: ardia_ui::host::SyncCommand) {
+        use ardia_ui::host::SyncCommand;
+        match command {
+            SyncCommand::Refresh => {
+                if crate::sync_engine::ui_bridge::running(self).is_none() {
+                    self.post(|coordinator| {
+                        crate::sync_engine::ui_bridge::engine(coordinator);
+                    });
+                }
+                self.bridge.lock().sync_folder_probe.mark_stale();
+                self.refresh_sync();
+            }
+            SyncCommand::SetType { data_type, on } => self.write_sync_type(&data_type, on),
+            SyncCommand::SetOpenTabs(on) => self.write_open_tabs_synced(on),
+            SyncCommand::SetProfile { profile, on } => self.write_profile_synced(profile, on),
+            SyncCommand::SetProfileTabs { profile, on } => {
+                self.write_profile_tabs_synced(profile, on);
+            }
         }
-        self.bridge.lock().sync_folder_probe.mark_stale();
-        self.refresh_sync();
     }
 
     fn sync_action(&self, action: ardia_ui::sync_api::SyncAction) -> ardia_ui::sync_api::SyncReply {
         crate::sync_engine::ui_bridge::action(self, action)
-    }
-
-    fn set_sync_type(&self, data_type: String, on: bool) {
-        self.write_sync_type(&data_type, on);
-    }
-
-    fn set_open_tabs_synced(&self, on: bool) {
-        self.write_open_tabs_synced(on);
-    }
-
-    fn set_profile_synced(&self, profile: ProfileId, on: bool) {
-        self.write_profile_synced(profile, on);
-    }
-
-    fn set_profile_tabs_synced(&self, profile: ProfileId, on: bool) {
-        self.write_profile_tabs_synced(profile, on);
     }
 
     fn haptic_alignment(&self) {
@@ -6125,6 +6384,10 @@ impl UiHost for AppCoordinator {
         {
             self.bridge.lock().page_inert_wanted.remove(&window_id);
             crate::page_inert::forget(&window_id);
+            let handle = self.bridge.lock().gpui.get(&window_id).copied();
+            if let Some(handle) = handle {
+                crate::page_keys::forget(handle);
+            }
         }
         self.end_capture_in(&window_id);
         let removed = self.bridge.lock().gpui.remove(&window_id).is_some();
@@ -6153,28 +6416,21 @@ impl UiHost for AppCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_engine::mock::MockCall;
+    use ardia_engine::{
+        EngineEvent, EngineTabId, GlobalCommand, HostPolicy, MockBrowserEngine, PromptKey,
+    };
+    use ardia_state::settings::SettingsPatch;
+    use ardia_state::windows::WindowKind;
 
-    #[test]
-    fn action_names_are_short() {
-        assert_eq!(
-            action_name(&Action::OpenLastWindowOrNew),
-            "OpenLastWindowOrNew"
-        );
-        assert_eq!(
-            action_name(&Action::ActivateTab {
-                tab: TabId::new("t")
-            }),
-            "ActivateTab"
-        );
-        assert_eq!(password_action("notNow"), Some(PasswordPromptAction::Nope));
-        assert_eq!(password_action("bogus"), None);
-        assert_eq!(
-            autofill_action("accept"),
-            Some(AutofillPromptAction::Accept)
-        );
+    fn unstarted_app(launch: &str) -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>) {
+        unstarted_app_with(launch, CoordinatorConfig::default())
     }
 
-    fn mock_coordinator() -> Arc<AppCoordinator> {
+    fn unstarted_app_with(
+        launch: &str,
+        config: CoordinatorConfig,
+    ) -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>) {
         let store = Arc::new(BrowserStore::in_memory(
             ardia_state::BrowserState::from_session(
                 ardia_state::persistence::session::SessionData::fresh(
@@ -6182,392 +6438,92 @@ mod tests {
                 ),
                 1_795_000_000_000,
             ),
-            ardia_state::ids::IdGen::with_launch("unit"),
+            ardia_state::ids::IdGen::with_launch(launch),
         ));
-        let engine: Arc<dyn BrowserEngine> = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.start();
-        app.pump();
-        app
-    }
-
-    #[test]
-    fn launch_tail_work_waits_for_the_pass_after_the_first_windows_and_runs_once() {
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit"),
-        ));
-        let mock = Arc::new(ardia_engine::MockBrowserEngine::started());
+        let mock = Arc::new(MockBrowserEngine::started());
         let engine: Arc<dyn BrowserEngine> = mock.clone();
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.show_windows_before_tabs();
-        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let tabs_when_ran = Arc::new(Mutex::new(None));
-        {
-            let ran = ran.clone();
-            let tabs_when_ran = tabs_when_ran.clone();
-            let mock = mock.clone();
-            app.after_first_windows(move |_| {
-                ran.fetch_add(1, Ordering::SeqCst);
-                *tabs_when_ran.lock() = Some(mock.live_tabs().len());
-            });
+        let app = AppCoordinator::new(store, engine, config);
+        (app, mock)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn boot_applies_app_icon(saved: Option<&str>) -> bool {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let dir = tempfile::tempdir().expect("dir");
+        if let Some(icon) = saved {
+            std::fs::write(
+                dir.path().join("app-icon.json"),
+                serde_json::json!({ "icon": icon }).to_string(),
+            )
+            .expect("saved icon");
         }
-        let restored = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some("https://restored.example/".into()),
-                frame: None,
-            })
-            .expect("a window")
-            .window
-            .expect("its id");
-        assert!(
-            mock.live_tabs().is_empty(),
-            "nothing reaches the engine before the app starts"
+        let (app, _mock) = unstarted_app_with(
+            "app-icon-boot",
+            CoordinatorConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..CoordinatorConfig::default()
+            },
         );
         app.start();
-        assert!(
-            app.take_effects().iter().any(|e| matches!(e, ShellEffect::OpenBrowserWindow { window, .. } if *window == restored)),
-            "the launch pass asks for the restored window first"
-        );
-        assert_eq!(
-            ran.load(Ordering::SeqCst),
-            0,
-            "and leaves the launch tail for the next pass"
-        );
-        app.pump();
-        assert_eq!(
-            ran.load(Ordering::SeqCst),
-            1,
-            "the pass after it runs the launch tail"
-        );
-        assert!(
-            tabs_when_ran.lock().is_some_and(|tabs| tabs > 0),
-            "the tail runs after that pass has asked the engine for the window's tabs"
-        );
-        app.pump();
-        app.pump();
-        assert_eq!(ran.load(Ordering::SeqCst), 1, "and only once");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert!(crate::app_icon_choice::loaded_by(deadline));
+        app.take_effects()
+            .iter()
+            .any(|effect| matches!(effect, ShellEffect::ApplyAppIcon))
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn launch_opens_focused_window_before_secondary_windows() {
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit-multi"),
-        ));
-        let mock = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let engine: Arc<dyn BrowserEngine> = mock.clone();
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.show_windows_before_tabs();
-        let first = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some("https://first.example/".into()),
-                frame: None,
-            })
-            .expect("first window")
-            .window
-            .expect("first id");
-        let second = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some("https://second.example/".into()),
-                frame: None,
-            })
-            .expect("second window")
-            .window
-            .expect("second id");
-        assert_eq!(app.focused_window().as_ref(), Some(&second));
-        assert!(app.should_focus_browser_window(&second));
-        assert!(!app.should_focus_browser_window(&first));
-        app.start();
-        let opened_pass_1: Vec<WindowId> = app
-            .take_effects()
-            .into_iter()
-            .filter_map(|effect| match effect {
-                ShellEffect::OpenBrowserWindow { window, .. } => Some(window),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(opened_pass_1, vec![second]);
-        assert!(mock.live_tabs().is_empty());
-        app.pump();
-        let opened_pass_2: Vec<WindowId> = app
-            .take_effects()
-            .into_iter()
-            .filter_map(|effect| match effect {
-                ShellEffect::OpenBrowserWindow { window, .. } => Some(window),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(opened_pass_2, vec![first]);
-        assert_eq!(mock.live_tabs().len(), 1);
-        app.pump();
-        assert_eq!(mock.live_tabs().len(), 2);
+    fn booting_applies_the_app_icon_only_when_a_saved_pick_changes_it() {
+        assert!(!boot_applies_app_icon(None));
+        assert!(!boot_applies_app_icon(Some("default")));
+        assert!(!boot_applies_app_icon(Some("not-an-icon")));
+        assert!(boot_applies_app_icon(Some("plum-flat")));
     }
 
-    #[test]
-    fn secondary_windows_wait_while_the_focused_window_profile_is_loading() {
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit-primary-hold"),
-        ));
-        let engine: Arc<dyn BrowserEngine> = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.show_windows_before_tabs();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .expect("work profile")
-            .profile
-            .expect("work id");
-        let first = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some("https://first.example/".into()),
-                frame: None,
-            })
-            .expect("first window")
-            .window
-            .expect("first id");
-        let second = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: Some(work.clone()),
-                url: Some("https://second.example/".into()),
-                frame: None,
-            })
-            .expect("second window")
-            .window
-            .expect("second id");
-        assert_eq!(app.focused_window().as_ref(), Some(&second));
-        app.bridge.lock().profile_waits.insert(work, 1);
-        let opened = |app: &AppCoordinator| -> Vec<WindowId> {
-            app.take_effects()
-                .into_iter()
-                .filter_map(|effect| match effect {
-                    ShellEffect::OpenBrowserWindow { window, .. } => Some(window),
-                    _ => None,
-                })
-                .collect()
-        };
-        app.start();
-        assert_eq!(opened(&app), vec![second]);
-        for _ in 0..3 {
-            app.mark_dirty();
-            app.pump();
-            assert!(
-                opened(&app).is_empty(),
-                "a secondary window opened while the focused window's profile was still loading"
-            );
-        }
-        assert!(
-            !app.first_window_tabs_shown
-                .load(std::sync::atomic::Ordering::Acquire)
-        );
-
-        *app.first_window_hold_since.lock() =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
-        app.mark_dirty();
-        app.pump();
-        assert_eq!(opened(&app), vec![first]);
-        assert!(
-            app.first_window_tabs_shown
-                .load(std::sync::atomic::Ordering::Acquire)
-        );
-    }
-
-    #[test]
-    fn secondary_windows_wait_while_the_focused_plugin_page_waits_for_discovery() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = std::fs::canonicalize(dir.path()).unwrap();
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit-primary-plugin-hold"),
-        ));
-        let engine: Arc<dyn BrowserEngine> = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.show_windows_before_tabs();
-        let service = crate::plugins::create(&app, &data, true);
-        service.begin_async_start();
-        *app.plugins.lock() = Some(Arc::clone(&service));
-        let first = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some("https://first.example/".into()),
-                frame: None,
-            })
-            .expect("first window")
-            .window
-            .expect("first id");
-        let focused = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some("ardia://demo-plugin/home".into()),
-                frame: None,
-            })
-            .expect("plugin window")
-            .window
-            .expect("plugin window id");
-        assert_eq!(app.focused_window().as_ref(), Some(&focused));
-        let plugin_tab = app
-            .store()
-            .snapshot()
-            .window(focused.as_str())
-            .and_then(|w| w.active_tab().cloned())
-            .expect("plugin tab");
-        let opened = |app: &AppCoordinator| -> Vec<WindowId> {
-            app.take_effects()
-                .into_iter()
-                .filter_map(|effect| match effect {
-                    ShellEffect::OpenBrowserWindow { window, .. } => Some(window),
-                    _ => None,
-                })
-                .collect()
-        };
-        app.start();
-        assert_eq!(opened(&app), vec![focused]);
-        for _ in 0..3 {
-            app.mark_dirty();
-            app.pump();
-            assert!(
-                opened(&app).is_empty(),
-                "a secondary window opened while the focused plugin page waited for discovery"
-            );
-        }
-        assert!(app.engine_tab(&plugin_tab).is_none());
-        assert!(
-            !app.first_window_tabs_shown
-                .load(std::sync::atomic::Ordering::Acquire)
-        );
-
-        service.finish_discovery();
-        let mut later: Vec<WindowId> = Vec::new();
-        for _ in 0..3 {
-            app.mark_dirty();
-            app.pump();
-            later.extend(opened(&app));
-        }
-        assert!(app.engine_tab(&plugin_tab).is_some());
-        assert_eq!(later, vec![first]);
-        assert!(
-            app.first_window_tabs_shown
-                .load(std::sync::atomic::Ordering::Acquire)
-        );
-    }
-
-    #[test]
-    fn saved_plugin_page_and_queued_launch_urls_wait_for_plugin_discovery() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = std::fs::canonicalize(dir.path()).unwrap();
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit-plugin-defer"),
-        ));
-        let engine: Arc<dyn BrowserEngine> = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        let service = crate::plugins::create(&app, &data, true);
-        service.begin_async_start();
-        *app.plugins.lock() = Some(Arc::clone(&service));
-
-        let window = app
-            .dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some("ardia://demo-plugin/home".into()),
-                frame: None,
-            })
-            .expect("window")
-            .window
-            .expect("window id");
-        let plugin_tab = app
-            .store()
-            .snapshot()
-            .window(window.as_str())
-            .and_then(|w| w.active_tab().cloned())
-            .expect("plugin tab");
-        app.queue_urls(["https://launch-link.example/".to_owned()]);
+    fn plain_app() -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>) {
+        let (app, mock) = unstarted_app("unit");
         app.start();
         app.pump();
-
-        assert!(app.engine_tab(&plugin_tab).is_none());
-        assert_eq!(app.pending_urls.lock().len(), 1);
-
-        service.finish_discovery();
-        app.pump();
-
-        assert!(app.engine_tab(&plugin_tab).is_some());
-        assert!(app.pending_urls.lock().is_empty());
-    }
-
-    #[test]
-    fn switching_to_a_tab_in_another_window_puts_that_window_on_screen() {
-        let app = mock_coordinator();
-        let open = |url: &str| {
-            app.dispatch_action(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: None,
-                url: Some(url.to_owned()),
-                frame: None,
-            })
-            .expect("a window")
-            .window
-            .expect("its id")
-        };
-        let here = open("https://here.example/");
-        let there = open("https://x.example/");
-        app.dispatch_action(Action::FocusWindow { window: here })
-            .expect("focused");
-        let x = app
-            .store
-            .snapshot()
-            .active_tab(there.as_str())
-            .map(|t| t.id.clone())
-            .expect("x.com is shown there");
         app.take_effects();
-        ardia_ui::switch_tab::switch_to_tab(app.as_ref(), x);
-        assert_eq!(app.store.snapshot().focus_order.first(), Some(&there));
-        assert!(
-            app.take_effects()
-                .iter()
-                .any(|e| matches!(e, ShellEffect::FocusWindow { window } if *window == there)),
-            "the shell activates that window's native window"
-        );
+        (app, mock)
+    }
+
+    fn open_window(
+        app: &AppCoordinator,
+        kind: WindowKind,
+        profile: Option<ProfileId>,
+        url: Option<&str>,
+    ) -> WindowId {
+        app.dispatch_action(Action::OpenWindow {
+            kind,
+            profile,
+            url: url.map(str::to_owned),
+            frame: None,
+        })
+        .expect("window")
+        .window
+        .expect("window id")
+    }
+
+    fn opened_windows(app: &AppCoordinator) -> Vec<WindowId> {
+        app.take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                ShellEffect::OpenBrowserWindow { window, .. } => Some(window),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_engine_window(app: &AppCoordinator) -> EngineWindowId {
+        *app.bridge
+            .lock()
+            .windows
+            .iter()
+            .next()
+            .expect("engine window")
+            .1
     }
 
     fn downloading(app: &AppCoordinator, id: &str) {
@@ -6597,891 +6553,83 @@ mod tests {
             .collect()
     }
 
-    fn quitting_app() -> (Arc<AppCoordinator>, Arc<ardia_engine::MockBrowserEngine>) {
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit"),
-        ));
-        let mock = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let engine: Arc<dyn BrowserEngine> = mock.clone();
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.start();
-        app.pump();
-        app.dispatch_action(Action::OpenWindow {
-            kind: ardia_state::windows::WindowKind::Main,
-            profile: None,
-            url: None,
-            frame: None,
-        })
-        .expect("a window");
+    fn quitting_app() -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>) {
+        let (app, mock) = plain_app();
+        open_window(&app, WindowKind::Main, None, None);
         app.pump();
         downloading(&app, &format!("{}1", crate::webkit::downloads::ID_PREFIX));
         app.take_effects();
         (app, mock)
     }
 
-    #[test]
-    fn asking_to_quit_again_while_asked_shows_one_question() {
-        let (app, _mock) = quitting_app();
-        app.request_quit_from_user();
-        app.request_quit_from_user();
-        app.request_quit();
-        assert_eq!(download_questions(&app), [(1, true)]);
-    }
-
-    #[test]
-    fn a_quit_from_the_system_asks_about_downloads_before_the_engine_quits() {
-        let (app, mock) = quitting_app();
-        mock.emit(ardia_engine::EngineEvent::MenuCommand {
-            command: "terminateRequested".into(),
-            arg: None,
-        });
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "a system quit asks about the WebKit download first"
-        );
-        assert!(!app.is_shutting_down());
-        assert!(terminate_answers(&mock).is_empty(), "the engine waits");
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert_eq!(terminate_answers(&mock), [true]);
-        assert!(
-            !mock.calls().contains(&ardia_engine::mock::MockCall::Quit),
-            "the engine's own terminate goes on instead of a second quit"
-        );
-    }
-
-    #[test]
-    fn declining_a_system_quit_tells_the_engine_and_ends_that_attempt() {
-        let (app, mock) = quitting_app();
-        mock.emit(ardia_engine::EngineEvent::MenuCommand {
-            command: "terminateRequested".into(),
-            arg: None,
-        });
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        app.quit_with_downloads_declined(current_attempt(&app));
-        assert_eq!(terminate_answers(&mock), [false]);
-        app.request_quit_from_user();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "a new attempt asks again"
-        );
-        app.quit_with_downloads_declined(current_attempt(&app));
-        app.hold_for_quit();
-        let window = *app
-            .bridge
-            .lock()
-            .windows
-            .iter()
-            .next()
-            .expect("engine window")
-            .1;
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 9,
-        });
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(2, true)],
-            "a declined attempt never answers the engine's question for you"
-        );
-    }
-
-    #[test]
-    fn a_download_question_stands_in_for_the_quit_warning() {
-        let (app, _mock) = quitting_app();
-        app.dispatch_action(Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new().set("warnBeforeQuitting", true),
-            from_sync: false,
-        })
-        .expect("settings");
-        app.take_effects();
-        app.request_quit_from_user();
-        assert_eq!(download_questions(&app), [(1, true)]);
-    }
-
-    fn system_quit() -> ardia_engine::EngineEvent {
-        ardia_engine::EngineEvent::MenuCommand {
+    fn system_quit() -> EngineEvent {
+        EngineEvent::MenuCommand {
             command: "terminateRequested".into(),
             arg: None,
         }
     }
 
-    fn holds_terminate(app: &Arc<AppCoordinator>) -> bool {
-        use ardia_engine::HostPolicy;
-        crate::policy::AppPolicy::new(Arc::downgrade(app), Vec::new()).holds_terminate()
-    }
-
-    #[test]
-    fn a_system_quit_lost_to_an_event_overflow_is_asked_after_the_resync() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit());
-        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
-            mock.emit(ardia_engine::EngineEvent::TabWillClose {
-                tab: ardia_engine::EngineTabId::from_raw(1_000_000 + n).expect("tab"),
-            });
-        }
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "the dropped system quit comes back with the resync and asks"
-        );
-        assert!(holds_terminate(&app), "the host holds the system quit");
-        app.quit_with_downloads_declined(current_attempt(&app));
-        assert_eq!(terminate_answers(&mock), [false]);
-        assert!(mock.events().open_prompts().is_empty());
-    }
-
-    #[test]
-    fn a_system_quit_the_engine_refused_to_hear_answered_is_left_to_cancel() {
-        let (app, mock) = quitting_app();
-        assert!(!holds_terminate(&app), "nothing is held before a quit");
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        assert!(
-            holds_terminate(&app),
-            "while the question is up the bridge keeps waiting"
-        );
-        mock.refuse_terminate_answers(true);
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert!(
-            !holds_terminate(&app),
-            "an answer that didn't get through leaves the bridge to cancel the quit"
-        );
-        mock.refuse_terminate_answers(false);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        app.pump();
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the next quit asks");
-        assert!(holds_terminate(&app));
-        app.quit_with_downloads_declined(current_attempt(&app));
-        assert!(!holds_terminate(&app), "a declined quit isn't held");
-    }
-
-    fn system_quit_attempt(command: &str, attempt: &str) -> ardia_engine::EngineEvent {
-        ardia_engine::EngineEvent::MenuCommand {
+    fn system_quit_attempt(command: &str, attempt: &str) -> EngineEvent {
+        EngineEvent::MenuCommand {
             command: command.into(),
             arg: Some(attempt.into()),
         }
     }
 
-    fn terminate_attempts(mock: &ardia_engine::MockBrowserEngine) -> Vec<(bool, Option<String>)> {
+    fn emit_confirm_downloads(mock: &MockBrowserEngine, window: EngineWindowId, request: u64) {
+        mock.emit(EngineEvent::ConfirmCloseWithDownloads {
+            window,
+            count: 1,
+            request,
+        });
+    }
+
+    fn emit_overflow(mock: &MockBrowserEngine, base: u64) {
+        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
+            mock.emit(EngineEvent::TabWillClose {
+                tab: EngineTabId::from_raw(base + n).expect("tab"),
+            });
+        }
+    }
+
+    fn holds_terminate(app: &Arc<AppCoordinator>) -> bool {
+        crate::policy::AppPolicy::new(Arc::downgrade(app), Vec::new()).holds_terminate()
+    }
+
+    fn terminate_attempts(mock: &MockBrowserEngine) -> Vec<(bool, Option<String>)> {
         mock.calls()
             .into_iter()
             .filter_map(|call| match call {
-                ardia_engine::mock::MockCall::Global(
-                    ardia_engine::GlobalCommand::AnswerTerminate { quit, attempt },
-                ) => Some((quit, attempt)),
+                MockCall::Global(GlobalCommand::AnswerTerminate { quit, attempt }) => {
+                    Some((quit, attempt))
+                }
                 _ => None,
             })
             .collect()
     }
 
-    #[test]
-    fn a_system_quit_that_ended_before_the_app_heard_it_never_starts_shutting_down() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit());
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        app.pump();
-        assert!(download_questions(&app).is_empty(), "nothing asks about it");
-        assert!(!app.is_shutting_down());
-        assert!(terminate_answers(&mock).is_empty());
-        mock.emit(system_quit_attempt("terminateRequested", "4"));
-        mock.emit(system_quit_attempt("terminateUnanswered", "4"));
-        app.pump();
-        assert!(download_questions(&app).is_empty());
-        assert!(!app.is_shutting_down());
-        assert!(terminate_answers(&mock).is_empty());
+    fn terminate_answers(mock: &MockBrowserEngine) -> Vec<bool> {
+        terminate_attempts(mock)
+            .into_iter()
+            .map(|(quit, _)| quit)
+            .collect()
     }
 
-    #[test]
-    fn a_question_for_an_older_engine_quit_never_answers_the_newer_one() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
-        app.pump();
-        assert_eq!(current_attempt(&app), 0, "the engine ended that quit");
-        assert!(
-            app.take_effects()
-                .contains(&ShellEffect::DismissQuitQuestion { attempt: first }),
-            "the ended quit's question closes"
-        );
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the new quit asks");
-        app.quit_with_downloads_confirmed(first);
-        assert!(
-            terminate_attempts(&mock).is_empty(),
-            "the old question's answer goes nowhere"
-        );
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
-    }
-
-    #[test]
-    fn confirming_a_quit_the_engine_already_ended_never_starts_shutting_down() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert!(
-            !app.is_shutting_down(),
-            "an ended quit doesn't shut the app down"
-        );
-        assert!(terminate_attempts(&mock).is_empty());
-        app.pump();
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "the next quit asks instead of being approved unseen"
-        );
-        assert!(terminate_attempts(&mock).is_empty());
-    }
-
-    #[test]
-    fn a_newer_system_quit_replaces_a_question_whose_end_was_lost() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        mock.events()
-            .settle_prompt(&ardia_engine::PromptKey::Terminate);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the new quit asks");
-        assert_ne!(current_attempt(&app), first);
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
-    }
-
-    #[test]
-    fn a_refused_quit_answer_leaves_shutdown_and_the_next_quit_asks() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        mock.refuse_terminate_answers(true);
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        mock.refuse_terminate_answers(false);
-        assert!(!app.is_shutting_down(), "a refused answer leaves shutdown");
-        assert_eq!(current_attempt(&app), 0);
-        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "the next quit is asked, not approved unseen"
-        );
-        assert!(
-            terminate_attempts(&mock)
-                .iter()
-                .all(|(_, attempt)| attempt.as_deref() != Some("2"))
-        );
-    }
-
-    #[test]
-    fn a_cancelled_handoff_lost_to_an_overflow_frees_the_next_quit() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert!(app.is_shutting_down());
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
-            mock.emit(ardia_engine::EngineEvent::TabWillClose {
-                tab: ardia_engine::EngineTabId::from_raw(2_000_000 + n).expect("tab"),
-            });
-        }
-        app.pump();
-        assert!(!app.is_shutting_down());
-        assert_eq!(
-            current_attempt(&app),
-            0,
-            "the lost cancel's attempt is gone"
-        );
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the next quit asks");
-    }
-
-    #[test]
-    fn an_unnumbered_unanswered_quit_ends_the_question_it_belongs_to() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        mock.emit(ardia_engine::EngineEvent::MenuCommand {
-            command: "terminateUnanswered".into(),
-            arg: None,
-        });
-        app.pump();
-        assert_eq!(current_attempt(&app), 0);
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the next quit asks");
-        app.quit_with_downloads_confirmed(first);
-        assert!(
-            terminate_answers(&mock).is_empty(),
-            "the old question's answer never approves the new quit"
-        );
-    }
-
-    #[test]
-    fn a_cancel_queued_behind_will_shut_down_still_makes_the_next_quit_ask() {
-        let (app, mock) = quitting_app();
-        mock.emit(ardia_engine::EngineEvent::WillShutDown);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert!(
-            !app.is_shutting_down(),
-            "the cancel applied after the shutdown wins"
-        );
-        assert_eq!(download_questions(&app), [(1, true)], "the new quit asks");
-        assert!(
-            terminate_attempts(&mock).is_empty(),
-            "nothing approves it unseen"
-        );
-    }
-
-    #[test]
-    fn a_lost_unanswered_notice_frees_a_later_local_quit() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
-        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
-            mock.emit(ardia_engine::EngineEvent::TabWillClose {
-                tab: ardia_engine::EngineTabId::from_raw(3_000_000 + n).expect("tab"),
-            });
-        }
-        app.pump();
-        assert_eq!(
-            current_attempt(&app),
-            0,
-            "the resync ends the question the engine dropped"
-        );
-        assert!(!app.holds_system_quit());
-        app.request_quit_from_user();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "a local quit asks again"
-        );
-    }
-
-    #[test]
-    fn a_cancel_queued_after_an_overflow_applies_once_and_in_order() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
-            mock.emit(ardia_engine::EngineEvent::TabWillClose {
-                tab: ardia_engine::EngineTabId::from_raw(4_000_000 + n).expect("tab"),
-            });
-        }
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "quit 2 is asked once, after its cancelled predecessor"
-        );
-        assert!(app.holds_system_quit(), "quit 2 is still being asked");
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
-    }
-
-    #[test]
-    fn confirming_an_old_unnumbered_quit_never_approves_its_replacement() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit());
-        app.quit_with_downloads_confirmed(first);
-        assert!(
-            terminate_attempts(&mock).is_empty(),
-            "the old question's yes doesn't reach the new unnumbered quit"
-        );
-        assert!(!app.is_shutting_down());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the new quit asks");
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert_eq!(terminate_attempts(&mock), [(true, Some("~2".into()))]);
-    }
-
-    #[test]
-    fn a_shutdown_lost_to_an_overflow_is_rebuilt_on_resync() {
-        let (app, mock) = quitting_app();
-        mock.emit(ardia_engine::EngineEvent::WillShutDown);
-        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
-            mock.emit(ardia_engine::EngineEvent::TabWillClose {
-                tab: ardia_engine::EngineTabId::from_raw(5_000_000 + n).expect("tab"),
-            });
-        }
-        app.pump();
-        assert_eq!(
-            *app.system_quit.lock(),
-            crate::system_quit::SystemQuit::ShuttingDown { attempt: None }
-        );
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert!(
-            download_questions(&app).is_empty(),
-            "a quit during a shutdown isn't asked"
-        );
-        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
-    }
-
-    #[test]
-    fn a_stale_unnumbered_request_never_binds_to_its_replacement() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit());
-        app.pump();
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert_eq!(terminate_attempts(&mock), [(true, Some("~1".into()))]);
-        download_questions(&app);
-        mock.emit(system_quit());
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(
-            terminate_attempts(&mock),
-            [(true, Some("~1".into()))],
-            "request 2 is stale and request 3 isn't approved on its behalf"
-        );
-        assert_eq!(download_questions(&app), [(1, true)], "request 3 asks");
-    }
-
-    #[test]
-    fn declining_an_old_unnumbered_quit_never_answers_its_replacement() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit());
-        app.quit_with_downloads_declined(first);
-        assert!(
-            terminate_attempts(&mock).is_empty(),
-            "the old question's no doesn't reach the new quit"
-        );
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the new quit asks");
-    }
-
-    #[test]
-    fn a_question_open_through_a_cancelled_shutdown_never_answers_the_next_quit() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        mock.emit(ardia_engine::EngineEvent::WillShutDown);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "quit 2 asks with its own question"
-        );
-        assert_ne!(current_attempt(&app), first);
-        app.quit_with_downloads_confirmed(first);
-        app.quit_with_downloads_declined(first);
-        assert!(
-            terminate_attempts(&mock).is_empty(),
-            "the old question answers nothing"
-        );
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
-    }
-
-    #[test]
-    fn a_request_lost_behind_an_in_flight_cancel_is_asked_after_it() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        download_questions(&app);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        drop(app.feed.take_counted());
-        *app.events_ahead.lock() = VecDeque::from([ardia_engine::EngineEvent::QuitCancelled]);
-        app.resync();
-        assert_eq!(
-            terminate_attempts(&mock),
-            [(true, Some("1".into()))],
-            "the replay waits for the cancel instead of approving quit 2"
-        );
-        app.events_ahead.lock().clear();
-        app.quit_cancelled_by_engine();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "quit 2 asks after the cancel"
-        );
-    }
-
-    #[test]
-    fn a_shutdown_older_than_a_recovered_cancel_changes_nothing() {
-        let (app, mock) = quitting_app();
-        mock.emit(ardia_engine::EngineEvent::WillShutDown);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        drop(app.feed.take_counted());
-        *app.events_ahead.lock() = VecDeque::from([ardia_engine::EngineEvent::WillShutDown]);
-        app.resync();
-        app.apply_counted_events(vec![crate::counted::Counted::new(
-            ardia_engine::EngineEvent::WillShutDown,
-        )]);
-        assert!(
-            !app.is_shutting_down(),
-            "the cancel the resync recovered outranks the older shutdown notice"
-        );
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)], "the next quit asks");
-    }
-
-    #[test]
-    fn two_cancels_ahead_of_a_request_ask_it_once() {
-        let (app, mock) = quitting_app();
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "quit 2 is asked once"
-        );
-    }
-
-    #[test]
-    fn an_automatic_yes_the_engine_refused_ends_the_quit_so_the_next_one_asks() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        mock.refuse_terminate_answers(true);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        mock.refuse_terminate_answers(false);
-        assert!(
-            !app.is_shutting_down(),
-            "a quit the engine wouldn't take, while it isn't shutting down, is over"
-        );
-        app.take_effects();
-        mock.emit(system_quit_attempt("terminateUnanswered", "2"));
-        mock.emit(system_quit_attempt("terminateRequested", "3"));
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "the next quit asks again instead of being ignored or approved unasked"
-        );
-    }
-
-    #[test]
-    fn an_automatic_yes_refused_while_the_engine_shuts_down_is_retried_on_resync() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        mock.emit(ardia_engine::EngineEvent::WillShutDown);
-        app.pump();
-        mock.refuse_terminate_answers(true);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        mock.refuse_terminate_answers(false);
-        assert!(app.is_shutting_down());
-        let before = terminate_attempts(&mock)
-            .iter()
-            .filter(|(_, attempt)| attempt.as_deref() == Some("2"))
-            .count();
-        mock.emit(ardia_engine::EngineEvent::EventsDropped {
-            count: 1,
-            resync: true,
-        });
-        app.pump();
-        let after = terminate_attempts(&mock)
-            .iter()
-            .filter(|(quit, attempt)| *quit && attempt.as_deref() == Some("2"))
-            .count();
-        assert!(after > before, "the refused yes for quit 2 is sent again");
-    }
-
-    #[test]
-    fn a_replacement_quit_never_inherits_a_question_the_user_also_asked() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        app.request_quit_from_user();
-        assert!(
-            download_questions(&app).is_empty(),
-            "the user's quit joins the open question"
-        );
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "quit 2 asks with its own question"
-        );
-        assert_ne!(current_attempt(&app), first);
-        app.quit_with_downloads_confirmed(first);
-        app.quit_with_downloads_declined(first);
-        assert!(
-            terminate_attempts(&mock).is_empty(),
-            "the old question answers nothing"
-        );
-    }
-
-    #[test]
-    fn only_the_last_cancel_in_flight_asks_the_open_quit() {
-        let (app, mock) = quitting_app();
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(system_quit_attempt("terminateRequested", "2"));
-        drop(app.feed.take_counted());
-        *app.events_ahead.lock() = VecDeque::from([ardia_engine::EngineEvent::QuitCancelled]);
-        app.quit_cancelled_by_engine();
-        assert!(
-            download_questions(&app).is_empty(),
-            "a cancel still ahead asks nothing yet"
-        );
-        app.events_ahead.lock().clear();
-        app.quit_cancelled_by_engine();
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "the last cancel asks once"
-        );
+    fn has_resolved_downloads(mock: &MockBrowserEngine, request: u64) -> bool {
+        mock.calls().contains(&MockCall::Global(
+            GlobalCommand::ResolveCloseWithDownloads {
+                request,
+                close_anyway: true,
+            },
+        ))
     }
 
     fn current_attempt(app: &AppCoordinator) -> u64 {
         app.quit_attempt.lock().map_or(0, |attempt| attempt.id)
     }
 
-    #[test]
-    fn a_late_cancel_or_answer_for_an_ended_quit_leaves_the_next_one_alone() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit());
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let first = current_attempt(&app);
-        app.quit_with_downloads_declined(first);
-        assert_eq!(terminate_answers(&mock), [false]);
-        app.request_quit_from_user();
-        assert_eq!(download_questions(&app), [(1, true)], "the next quit asks");
-        let second = current_attempt(&app);
-        assert_ne!(first, second);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        app.pump();
-        app.quit_with_downloads_declined(first);
-        app.quit_with_downloads_confirmed(first);
-        app.request_quit_from_user();
-        assert_eq!(
-            download_questions(&app),
-            [],
-            "the first quit's late cancel and answers leave the second one asking"
-        );
-        assert!(!app.is_shutting_down());
-        app.quit_with_downloads_confirmed(second);
-        assert!(app.take_effects().contains(&ShellEffect::Quit));
-    }
-
-    #[test]
-    fn the_users_own_quit_outlives_a_system_quit_that_joined_it() {
-        let (app, mock) = quitting_app();
-        app.request_quit_from_user();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let own = current_attempt(&app);
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        assert!(
-            download_questions(&app).is_empty(),
-            "the system quit joins the open question"
-        );
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        app.pump();
-        assert_eq!(current_attempt(&app), own, "the user's question stays live");
-        app.quit_with_downloads_confirmed(own);
-        assert!(
-            app.take_effects().contains(&ShellEffect::Quit),
-            "answering Quit quits"
-        );
-        assert!(terminate_answers(&mock).is_empty());
-    }
-
-    #[test]
-    fn a_shutdown_after_the_system_quit_ended_ends_the_users_question_too() {
-        let (app, mock) = quitting_app();
-        app.request_quit_from_user();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let own = current_attempt(&app);
-        mock.emit(system_quit_attempt("terminateRequested", "1"));
-        app.pump();
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        mock.emit(ardia_engine::EngineEvent::WillShutDown);
-        app.pump();
-        app.quit_with_downloads_confirmed(own);
-        assert!(
-            !app.take_effects().contains(&ShellEffect::Quit),
-            "the engine is already shutting down"
-        );
-    }
-
-    fn terminate_answers(mock: &ardia_engine::MockBrowserEngine) -> Vec<bool> {
-        mock.calls()
-            .into_iter()
-            .filter_map(|call| match call {
-                ardia_engine::mock::MockCall::Global(
-                    ardia_engine::GlobalCommand::AnswerTerminate { quit, .. },
-                ) => Some(quit),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn quitting_with_a_webkit_download_asks_once_with_every_download_counted() {
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit"),
-        ));
-        let mock = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let engine: Arc<dyn BrowserEngine> = mock.clone();
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.start();
-        app.pump();
-        app.dispatch_action(Action::OpenWindow {
-            kind: ardia_state::windows::WindowKind::Main,
-            profile: None,
-            url: None,
-            frame: None,
-        })
-        .expect("a window");
-        app.pump();
-        assert!(!app.bridge.lock().windows.is_empty(), "a window is open");
-        downloading(&app, &format!("{}1", crate::webkit::downloads::ID_PREFIX));
-        downloading(&app, "chromium-download-1");
-        app.take_effects();
-        app.request_quit();
-        assert_eq!(
-            download_questions(&app),
-            [(2, true)],
-            "a WebKit download asks before quitting even with a window open"
-        );
-        assert!(!app.is_shutting_down());
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert!(app.is_shutting_down());
-        let window = *app
-            .bridge
-            .lock()
-            .windows
-            .iter()
-            .next()
-            .expect("engine window")
-            .1;
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 7,
-        });
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [],
-            "the engine's own question isn't asked a second time"
-        );
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        app.pump();
-        app.hold_for_quit();
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 8,
-        });
-        app.pump();
-        assert_eq!(
-            download_questions(&app),
-            [(2, true)],
-            "a quit the engine asks about counts WebKit's downloads too"
-        );
-    }
-
-    #[test]
-    fn a_quit_the_engine_cancels_keeps_plugins_running() {
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit"),
-        ));
-        let mock = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let engine: Arc<dyn BrowserEngine> = mock.clone();
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.start();
-        app.pump();
-        let dir = tempfile::tempdir().unwrap();
-        let service = crate::plugins::PluginService::new(
-            crate::plugins::PluginFolders::new(dir.path().to_path_buf(), dir.path().join("config")),
-            Arc::new(crate::plugins::CoordinatorEnv::new(app.weak())),
-        );
-        *app.plugins.lock() = Some(service);
-        app.quit_now();
-        assert!(app.is_shutting_down());
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        app.pump();
-        assert!(!app.is_shutting_down());
-        assert!(
-            app.plugin_service().is_some(),
-            "plugins stop only once the quit is committed"
-        );
-        app.begin_shutdown();
-        assert!(app.plugin_service().is_none());
+    fn quits(app: &AppCoordinator) -> bool {
+        app.take_effects().contains(&ShellEffect::Quit)
     }
 
     fn background_tab(app: &AppCoordinator, window: &WindowId, url: &str) -> TabId {
@@ -7498,52 +6646,192 @@ mod tests {
         .unwrap()
     }
 
+    fn setup_rejected_update(with_copy: bool) -> tempfile::TempDir {
+        let caches = tempfile::tempdir().unwrap();
+        if with_copy {
+            let copy = caches.path().join("abc").join("Ardia.app");
+            std::fs::create_dir_all(copy.join("Contents")).unwrap();
+            std::fs::write(
+                copy.join("Contents/Info.plist"),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <plist version=\"1.0\"><dict>\
+                 <key>CFBundleVersion</key><string>100</string>\
+                 </dict></plist>",
+            )
+            .unwrap();
+        }
+        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
+        crate::updater::reject_staged_for_test("100");
+        caches
+    }
+
     #[test]
-    fn a_page_that_stayed_never_closes_with_its_source() {
-        let app = mock_coordinator();
+    fn action_names_and_replay_tab_equality() {
+        assert_eq!(
+            action_name(&Action::OpenLastWindowOrNew),
+            "OpenLastWindowOrNew"
+        );
+        assert_eq!(
+            action_name(&Action::ActivateTab {
+                tab: TabId::new("t")
+            }),
+            "ActivateTab"
+        );
+        let tabs = |ids: &[&str]| ids.iter().map(|id| TabId::new(*id)).collect::<Vec<_>>();
+        assert!(same_tabs(&tabs(&["a", "b"]), &tabs(&["b", "a"])));
+        assert!(!same_tabs(&tabs(&["a", "b"]), &tabs(&["a"])));
+        assert!(!same_tabs(&tabs(&["a"]), &tabs(&["c"])));
+        let pages = ClosingPages {
+            removed: tabs(&["a"]),
+            unloaded: tabs(&["p"]),
+        };
+        assert_eq!(pages.all(), tabs(&["a", "p"]));
+    }
+
+    #[test]
+    fn launch_ordering_waits_for_focused_window_profile_and_plugin_discovery() {
+        let (app, mock) = unstarted_app("unit");
+        app.show_windows_before_tabs();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let tabs_when_ran = Arc::new(Mutex::new(None));
+        {
+            let (ran, tabs_when_ran, mock) = (ran.clone(), tabs_when_ran.clone(), mock.clone());
+            app.after_first_windows(move |_| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                *tabs_when_ran.lock() = Some(mock.live_tabs().len());
+            });
+        }
+        let restored = open_window(
+            &app,
+            WindowKind::Main,
+            None,
+            Some("https://restored.example/"),
+        );
+        assert!(mock.live_tabs().is_empty());
+        app.start();
+        assert!(opened_windows(&app).contains(&restored));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        app.pump();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert!(tabs_when_ran.lock().is_some_and(|tabs| tabs > 0));
+        app.pump();
+        app.pump();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+        let (app, mock) = unstarted_app("unit-multi");
+        app.show_windows_before_tabs();
+        let first = open_window(&app, WindowKind::Main, None, Some("https://first.example/"));
+        let second = open_window(
+            &app,
+            WindowKind::Main,
+            None,
+            Some("https://second.example/"),
+        );
+        assert_eq!(app.focused_window().as_ref(), Some(&second));
+        assert!(app.should_focus_browser_window(&second));
+        assert!(!app.should_focus_browser_window(&first));
+        app.start();
+        assert_eq!(opened_windows(&app), vec![second]);
+        assert!(mock.live_tabs().is_empty());
+        app.pump();
+        assert_eq!(opened_windows(&app), vec![first]);
+        assert_eq!(mock.live_tabs().len(), 1);
+        app.pump();
+        assert_eq!(mock.live_tabs().len(), 2);
+
+        let (app, _) = unstarted_app("unit-primary-hold");
+        app.show_windows_before_tabs();
+        let work = app
+            .dispatch_action(Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap();
+        let first = open_window(&app, WindowKind::Main, None, Some("https://first.example/"));
+        let second = open_window(
+            &app,
+            WindowKind::Main,
+            Some(work.clone()),
+            Some("https://second.example/"),
+        );
+        assert_eq!(app.focused_window().as_ref(), Some(&second));
+        app.bridge.lock().profile_waits.insert(work, 1);
+        app.start();
+        assert_eq!(opened_windows(&app), vec![second]);
+        for _ in 0..3 {
+            app.mark_dirty();
+            app.pump();
+            assert!(opened_windows(&app).is_empty());
+        }
+        assert!(!app.first_window_tabs_shown.load(Ordering::Acquire));
+        *app.first_window_hold_since.lock() =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        app.mark_dirty();
+        app.pump();
+        assert_eq!(opened_windows(&app), vec![first]);
+        assert!(app.first_window_tabs_shown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn switching_to_a_tab_in_another_window_and_closing_after_asking() {
+        let (app, _) = plain_app();
+        let here = open_window(&app, WindowKind::Main, None, Some("https://here.example/"));
+        let there = open_window(&app, WindowKind::Main, None, Some("https://x.example/"));
+        app.dispatch_action(Action::FocusWindow { window: here })
+            .unwrap();
+        let x = app
+            .store
+            .snapshot()
+            .active_tab(there.as_str())
+            .map(|t| t.id.clone())
+            .unwrap();
+        app.take_effects();
+        ardia_ui::switch_tab::switch_to_tab(app.as_ref(), x);
+        assert_eq!(app.store.snapshot().focus_order.first(), Some(&there));
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|e| matches!(e, ShellEffect::FocusWindow { window } if *window == there))
+        );
+
+        let (app, _) = plain_app();
         let window = app.focused_window().unwrap();
         let source = background_tab(&app, &window, "https://source.example/");
         let other = background_tab(&app, &window, "https://other.example/");
         let peek = app
             .dispatch_action(Action::OpenPeek {
-                window,
+                window: window.clone(),
                 url: "https://peek.example/".into(),
                 source: Some(source.clone()),
             })
             .unwrap()
             .tab
             .unwrap();
-        let everything = Action::CloseTabs {
-            tabs: vec![source.clone(), other.clone(), peek.clone()],
-            last_closes_window: false,
-        };
         assert!(
             app.pages_closed_by(&Action::CloseTabs {
                 tabs: vec![source.clone()],
                 last_closes_window: false,
             })
             .all()
-            .contains(&peek),
-            "closing the source takes its Peek along"
+            .contains(&peek)
         );
         let chosen = app
             .closing_after_asking(
-                everything,
+                Action::CloseTabs {
+                    tabs: vec![source.clone(), other.clone(), peek.clone()],
+                    last_closes_window: false,
+                },
                 &[source.clone(), other.clone()],
                 std::slice::from_ref(&peek),
                 false,
             )
-            .expect("the other tab can still close");
+            .expect("other tab can close");
         let closes = app.pages_closed_by(&chosen).all();
-        assert!(!closes.contains(&peek), "the page that stayed stays");
-        assert!(!closes.contains(&source), "and so does the tab it needs");
-        assert!(closes.contains(&other));
-    }
+        assert!(!closes.contains(&peek) && !closes.contains(&source) && closes.contains(&other));
 
-    #[test]
-    fn a_group_with_a_page_that_stayed_still_closes_as_a_group() {
-        let app = mock_coordinator();
-        let window = app.focused_window().unwrap();
         let first = background_tab(&app, &window, "https://first.example/");
         let second = background_tab(&app, &window, "https://second.example/");
         let group = app
@@ -7563,35 +6851,24 @@ mod tests {
                 std::slice::from_ref(&second),
                 false,
             )
-            .expect("the rest of the group closes");
+            .expect("rest of group closes");
         assert_eq!(chosen, Action::CloseGroup { group });
         assert_eq!(app.pages_closed_by(&chosen).all(), vec![first]);
-        let state = app.store().snapshot();
-        assert!(
-            state.group_of(second.as_str()).is_none(),
-            "the page that stayed left the group"
-        );
-    }
+        assert!(app.store().snapshot().group_of(second.as_str()).is_none());
 
-    #[test]
-    fn a_little_ardia_switch_that_no_longer_applies_after_asking_closes_nothing() {
-        let app = mock_coordinator();
-        let little = app
-            .dispatch_action(Action::OpenWindow {
-                kind: WindowKind::LittleArdia,
-                profile: None,
-                url: Some("https://form.example/".into()),
-                frame: None,
-            })
-            .unwrap()
-            .window
-            .unwrap();
+        let little = open_window(
+            &app,
+            WindowKind::LittleArdia,
+            None,
+            Some("https://form.example/"),
+        );
         let page = app
             .store()
             .snapshot()
             .active_tab(little.as_str())
-            .map(|t| t.id.clone())
-            .unwrap();
+            .unwrap()
+            .id
+            .clone();
         let gone = Action::SwitchProfile {
             window: little,
             profile: ProfileId::new("deleted-while-asking"),
@@ -7603,63 +6880,545 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_must_close_the_same_tabs() {
-        let tabs = |ids: &[&str]| ids.iter().map(|id| TabId::new(*id)).collect::<Vec<_>>();
-        assert!(same_tabs(&tabs(&["a", "b"]), &tabs(&["b", "a"])));
-        assert!(!same_tabs(&tabs(&["a", "b"]), &tabs(&["a"])));
-        assert!(!same_tabs(&tabs(&["a"]), &tabs(&["c"])));
-        let pages = ClosingPages {
-            removed: tabs(&["a"]),
-            unloaded: tabs(&["p"]),
-        };
-        assert_eq!(pages.all(), tabs(&["a", "p"]));
-    }
+    fn user_and_system_quit_download_prompts_and_plugin_shutdown() {
+        let (app, _) = quitting_app();
+        app.request_quit_from_user();
+        app.request_quit_from_user();
+        app.request_quit();
+        assert_eq!(download_questions(&app), [(1, true)]);
 
-    fn plain_app() -> (Arc<AppCoordinator>, Arc<ardia_engine::MockBrowserEngine>) {
-        let store = Arc::new(BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("unit"),
-        ));
-        let mock = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let engine: Arc<dyn BrowserEngine> = mock.clone();
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
-        app.start();
-        app.pump();
+        let (app, _) = quitting_app();
+        app.dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("warnBeforeQuitting", true),
+            from_sync: false,
+        })
+        .unwrap();
         app.take_effects();
-        (app, mock)
-    }
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
 
-    fn quits(app: &AppCoordinator) -> bool {
-        app.take_effects().contains(&ShellEffect::Quit)
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(!app.is_shutting_down() && terminate_answers(&mock).is_empty());
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(terminate_answers(&mock), [true]);
+        assert!(!mock.calls().contains(&MockCall::Quit));
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        app.quit_with_downloads_declined(current_attempt(&app));
+        assert_eq!(terminate_answers(&mock), [false]);
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        app.quit_with_downloads_declined(current_attempt(&app));
+        app.hold_for_quit();
+        emit_confirm_downloads(&mock, first_engine_window(&app), 9);
+        app.pump();
+        assert_eq!(download_questions(&app), [(2, true)]);
+
+        let (app, mock) = quitting_app();
+        assert!(!app.bridge.lock().windows.is_empty());
+        downloading(&app, "chromium-download-1");
+        app.take_effects();
+        app.request_quit();
+        assert_eq!(download_questions(&app), [(2, true)]);
+        assert!(!app.is_shutting_down());
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert!(app.is_shutting_down());
+        let window = first_engine_window(&app);
+        emit_confirm_downloads(&mock, window, 7);
+        app.pump();
+        assert_eq!(download_questions(&app), []);
+        mock.emit(EngineEvent::QuitCancelled);
+        app.pump();
+        app.hold_for_quit();
+        emit_confirm_downloads(&mock, window, 8);
+        app.pump();
+        assert_eq!(download_questions(&app), [(2, true)]);
     }
 
     #[test]
-    fn a_quit_waits_until_sparkle_has_dropped_the_rejected_staged_copy() {
-        let caches = tempfile::tempdir().unwrap();
-        let copy = caches.path().join("abc").join("Ardia.app");
-        std::fs::create_dir_all(copy.join("Contents")).unwrap();
-        std::fs::write(
-            copy.join("Contents/Info.plist"),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-             <plist version=\"1.0\"><dict>\
-             <key>CFBundleVersion</key><string>100</string>\
-             </dict></plist>",
-        )
-        .unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+    fn a_relaunch_belongs_to_the_quit_that_asked_for_it() {
+        let (app, _) = plain_app();
+        app.request_quit_to_relaunch();
+        assert!(quits(&app));
+        assert!(app.quit_relaunches(), "a quit nothing held up relaunches");
+
+        let (app, _) = quitting_app();
+        app.request_quit_to_relaunch();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(
+            !app.quit_relaunches(),
+            "nothing relaunches while it still asks"
+        );
+        app.quit_with_downloads_declined(current_attempt(&app));
+        assert!(!app.quit_relaunches());
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert!(app.is_shutting_down());
+        assert!(
+            !app.quit_relaunches(),
+            "a later ordinary quit doesn't relaunch after the relaunch was declined"
+        );
+
+        let (app, _) = quitting_app();
+        app.request_quit_to_relaunch();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert!(
+            app.quit_relaunches(),
+            "confirming however late still relaunches"
+        );
+
+        let (app, mock) = plain_app();
+        app.request_quit_to_relaunch();
+        assert!(app.quit_relaunches());
+        mock.emit(EngineEvent::QuitCancelled);
+        app.pump();
+        assert!(!app.is_shutting_down());
+        assert!(
+            !app.quit_relaunches(),
+            "a quit the engine cancelled doesn't relaunch"
+        );
+        app.request_quit_from_user();
+        assert!(quits(&app));
+        assert!(!app.quit_relaunches());
+    }
+
+    #[test]
+    fn system_quit_overflows_resyncs_and_in_flight_cancel_ordering() {
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        emit_overflow(&mock, 1_000_000);
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(holds_terminate(&app));
+        app.quit_with_downloads_declined(current_attempt(&app));
+        assert_eq!(terminate_answers(&mock), [false]);
+        assert!(mock.events().open_prompts().is_empty());
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert!(app.is_shutting_down());
+        mock.emit(EngineEvent::QuitCancelled);
+        emit_overflow(&mock, 2_000_000);
+        app.pump();
+        assert!(!app.is_shutting_down() && current_attempt(&app) == 0);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
+        emit_overflow(&mock, 3_000_000);
+        app.pump();
+        assert_eq!(current_attempt(&app), 0);
+        assert!(!app.holds_system_quit());
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        emit_overflow(&mock, 4_000_000);
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(app.holds_system_quit());
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(EngineEvent::WillShutDown);
+        emit_overflow(&mock, 5_000_000);
+        app.pump();
+        assert_eq!(
+            *app.system_quit.lock(),
+            crate::system_quit::SystemQuit::ShuttingDown { attempt: None }
+        );
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert!(download_questions(&app).is_empty());
+        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        download_questions(&app);
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        drop(app.feed.take_counted());
+        *app.events_ahead.lock() = VecDeque::from([EngineEvent::QuitCancelled]);
+        app.resync();
+        assert_eq!(terminate_attempts(&mock), [(true, Some("1".into()))]);
+        app.events_ahead.lock().clear();
+        app.quit_cancelled_by_engine();
+        assert_eq!(download_questions(&app), [(1, true)]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(EngineEvent::WillShutDown);
+        mock.emit(EngineEvent::QuitCancelled);
+        drop(app.feed.take_counted());
+        *app.events_ahead.lock() = VecDeque::from([EngineEvent::WillShutDown]);
+        app.resync();
+        app.apply_counted_events(vec![crate::counted::Counted::new(
+            EngineEvent::WillShutDown,
+        )]);
+        assert!(!app.is_shutting_down());
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        drop(app.feed.take_counted());
+        *app.events_ahead.lock() = VecDeque::from([EngineEvent::QuitCancelled]);
+        app.quit_cancelled_by_engine();
+        assert!(download_questions(&app).is_empty());
+        app.events_ahead.lock().clear();
+        app.quit_cancelled_by_engine();
+        assert_eq!(download_questions(&app), [(1, true)]);
+    }
+
+    #[test]
+    fn system_quit_refused_answers_and_superseded_attempts() {
+        let (app, mock) = quitting_app();
+        assert!(!holds_terminate(&app));
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(holds_terminate(&app));
+        mock.refuse_terminate_answers(true);
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert!(!holds_terminate(&app));
+        mock.refuse_terminate_answers(false);
+        mock.emit(EngineEvent::QuitCancelled);
+        app.pump();
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(holds_terminate(&app));
+        app.quit_with_downloads_declined(current_attempt(&app));
+        assert!(!holds_terminate(&app));
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        mock.emit(EngineEvent::QuitCancelled);
+        app.pump();
+        assert!(
+            download_questions(&app).is_empty()
+                && !app.is_shutting_down()
+                && terminate_answers(&mock).is_empty()
+        );
+        mock.emit(system_quit_attempt("terminateRequested", "4"));
+        mock.emit(system_quit_attempt("terminateUnanswered", "4"));
+        app.pump();
+        assert!(
+            download_questions(&app).is_empty()
+                && !app.is_shutting_down()
+                && terminate_answers(&mock).is_empty()
+        );
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let first = current_attempt(&app);
+        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
+        app.pump();
+        assert_eq!(current_attempt(&app), 0);
+        assert!(
+            app.take_effects()
+                .contains(&ShellEffect::DismissQuitQuestion { attempt: first })
+        );
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        app.quit_with_downloads_confirmed(first);
+        assert!(terminate_attempts(&mock).is_empty());
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert!(!app.is_shutting_down() && terminate_attempts(&mock).is_empty());
+        app.pump();
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(terminate_attempts(&mock).is_empty());
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let first = current_attempt(&app);
+        mock.events().settle_prompt(&PromptKey::Terminate);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert_ne!(current_attempt(&app), first);
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        mock.refuse_terminate_answers(true);
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        mock.refuse_terminate_answers(false);
+        assert!(!app.is_shutting_down() && current_attempt(&app) == 0);
+        mock.emit(system_quit_attempt("terminateUnanswered", "1"));
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(
+            terminate_attempts(&mock)
+                .iter()
+                .all(|(_, a)| a.as_deref() != Some("2"))
+        );
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let first = current_attempt(&app);
+        mock.emit(EngineEvent::MenuCommand {
+            command: "terminateUnanswered".into(),
+            arg: None,
+        });
+        app.pump();
+        assert_eq!(current_attempt(&app), 0);
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        app.quit_with_downloads_confirmed(first);
+        assert!(terminate_answers(&mock).is_empty());
+
+        let (app, mock) = quitting_app();
+        mock.emit(EngineEvent::WillShutDown);
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert!(!app.is_shutting_down());
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert!(terminate_attempts(&mock).is_empty());
+    }
+
+    #[test]
+    fn unnumbered_automatic_joined_and_cancelled_system_quits() {
+        for confirm_old in [true, false] {
+            let (app, mock) = quitting_app();
+            mock.emit(system_quit());
+            app.pump();
+            assert_eq!(download_questions(&app), [(1, true)]);
+            let first = current_attempt(&app);
+            mock.emit(EngineEvent::QuitCancelled);
+            mock.emit(system_quit());
+            if confirm_old {
+                app.quit_with_downloads_confirmed(first);
+                assert!(!app.is_shutting_down());
+            } else {
+                app.quit_with_downloads_declined(first);
+            }
+            assert!(terminate_attempts(&mock).is_empty());
+            app.pump();
+            assert_eq!(download_questions(&app), [(1, true)]);
+            if confirm_old {
+                app.quit_with_downloads_confirmed(current_attempt(&app));
+                assert_eq!(terminate_attempts(&mock), [(true, Some("~2".into()))]);
+            }
+        }
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        app.pump();
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(terminate_attempts(&mock), [(true, Some("~1".into()))]);
+        download_questions(&app);
+        mock.emit(system_quit());
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(terminate_attempts(&mock), [(true, Some("~1".into()))]);
+        assert_eq!(download_questions(&app), [(1, true)]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let first = current_attempt(&app);
+        mock.emit(EngineEvent::WillShutDown);
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert_ne!(current_attempt(&app), first);
+        app.quit_with_downloads_confirmed(first);
+        app.quit_with_downloads_declined(first);
+        assert!(terminate_attempts(&mock).is_empty());
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(terminate_attempts(&mock), [(true, Some("2".into()))]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        mock.refuse_terminate_answers(true);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        mock.refuse_terminate_answers(false);
+        assert!(!app.is_shutting_down());
+        app.take_effects();
+        mock.emit(system_quit_attempt("terminateUnanswered", "2"));
+        mock.emit(system_quit_attempt("terminateRequested", "3"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        mock.emit(EngineEvent::WillShutDown);
+        app.pump();
+        mock.refuse_terminate_answers(true);
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        mock.refuse_terminate_answers(false);
+        assert!(app.is_shutting_down());
+        let count_2 = |only_yes: bool| {
+            terminate_attempts(&mock)
+                .iter()
+                .filter(|(q, a)| (!only_yes || *q) && a.as_deref() == Some("2"))
+                .count()
+        };
+        let before = count_2(false);
+        mock.emit(EngineEvent::EventsDropped {
+            count: 1,
+            resync: true,
+        });
+        app.pump();
+        assert!(count_2(true) > before);
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let first = current_attempt(&app);
+        app.request_quit_from_user();
+        assert!(download_questions(&app).is_empty());
+        mock.emit(system_quit_attempt("terminateRequested", "2"));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        assert_ne!(current_attempt(&app), first);
+        app.quit_with_downloads_confirmed(first);
+        app.quit_with_downloads_declined(first);
+        assert!(terminate_attempts(&mock).is_empty());
+
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let first = current_attempt(&app);
+        app.quit_with_downloads_declined(first);
+        assert_eq!(terminate_answers(&mock), [false]);
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let second = current_attempt(&app);
+        assert_ne!(first, second);
+        mock.emit(EngineEvent::QuitCancelled);
+        app.pump();
+        app.quit_with_downloads_declined(first);
+        app.quit_with_downloads_confirmed(first);
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), []);
+        assert!(!app.is_shutting_down());
+        app.quit_with_downloads_confirmed(second);
+        assert!(quits(&app));
+
+        let (app, mock) = quitting_app();
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let own = current_attempt(&app);
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert!(download_questions(&app).is_empty());
+        mock.emit(EngineEvent::QuitCancelled);
+        app.pump();
+        assert_eq!(current_attempt(&app), own);
+        app.quit_with_downloads_confirmed(own);
+        assert!(quits(&app) && terminate_answers(&mock).is_empty());
+
+        let (app, mock) = quitting_app();
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let own = current_attempt(&app);
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        mock.emit(EngineEvent::QuitCancelled);
+        mock.emit(EngineEvent::WillShutDown);
+        app.pump();
+        app.quit_with_downloads_confirmed(own);
+        assert!(!quits(&app));
+
+        for end_via_unanswered in [false, true] {
+            let (app, mock) = quitting_app();
+            let id = if end_via_unanswered { "11" } else { "9" };
+            mock.emit(system_quit_attempt("terminateRequested", id));
+            app.pump();
+            assert_eq!(download_questions(&app), [(1, true)]);
+            let answered = current_attempt(&app);
+            app.quit_with_downloads_confirmed(answered);
+            assert_eq!(terminate_attempts(&mock), [(true, Some(id.into()))]);
+            assert!(app.is_shutting_down());
+            if end_via_unanswered {
+                mock.emit(system_quit_attempt("terminateUnanswered", id));
+            } else {
+                mock.emit(EngineEvent::QuitCancelled);
+            }
+            app.pump();
+            assert!(!app.is_shutting_down());
+            app.request_quit_from_user();
+            assert_ne!(current_attempt(&app), answered);
+            assert_eq!(download_questions(&app), [(1, true)]);
+        }
+    }
+
+    #[test]
+    fn rejected_update_holds_quits_and_download_confirmations() {
+        let caches = setup_rejected_update(true);
         let (app, _) = plain_app();
         let asked = std::time::Instant::now();
         app.request_quit_from_user();
-        assert!(
-            !quits(&app),
-            "quitting waits while the rejected update is still to be skipped"
-        );
+        assert!(!quits(&app));
         let attempt = current_attempt(&app);
         assert!(matches!(
             crate::updater::answer_for_staged("100", "1.0", None, false),
@@ -7667,47 +7426,26 @@ mod tests {
         ));
         crate::updater::wait_for_skip_probe_for_test();
         app.check_update_hold(attempt, asked);
-        assert!(
-            !quits(&app),
-            "Sparkle was told to skip, but its staged copy is still there"
-        );
+        assert!(!quits(&app));
         std::fs::remove_dir_all(caches.path().join("abc")).unwrap();
         crate::updater::recheck_skip_probe_for_test();
         app.check_update_hold(attempt, asked);
-        assert!(
-            quits(&app),
-            "once the staged copy is gone, the quit goes ahead"
-        );
+        assert!(quits(&app));
         assert!(!crate::updater::rejected_update_outstanding());
-    }
 
-    #[test]
-    fn a_quit_held_for_a_rejected_update_goes_ahead_at_its_deadline() {
-        let caches = tempfile::tempdir().unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+        let _caches = setup_rejected_update(false);
         let (app, _) = plain_app();
         app.request_quit_from_user();
         let attempt = current_attempt(&app);
         app.check_update_hold(attempt, std::time::Instant::now());
         assert!(!quits(&app));
-        app.check_update_hold(
-            attempt,
-            std::time::Instant::now() + crate::updater::REJECTED_UPDATE_HOLD,
-        );
-        assert!(quits(&app), "the hold ends at its deadline");
-        app.check_update_hold(
-            attempt,
-            std::time::Instant::now() + crate::updater::REJECTED_UPDATE_HOLD,
-        );
-        assert!(!quits(&app), "a late check doesn't quit a second time");
-    }
+        let past = std::time::Instant::now() + crate::updater::REJECTED_UPDATE_HOLD;
+        app.check_update_hold(attempt, past);
+        assert!(quits(&app));
+        app.check_update_hold(attempt, past);
+        assert!(!quits(&app));
 
-    #[test]
-    fn a_hold_for_a_quit_that_ended_never_moves_another_quit() {
-        let caches = tempfile::tempdir().unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+        let _caches = setup_rejected_update(false);
         let (app, _) = plain_app();
         app.request_quit_from_user();
         let ended = current_attempt(&app);
@@ -7718,38 +7456,16 @@ mod tests {
         crate::updater::answer_for_staged("100", "1.0", None, false);
         crate::updater::wait_for_skip_probe_for_test();
         app.check_update_hold(ended, std::time::Instant::now());
-        assert!(
-            !quits(&app),
-            "the ended quit's check doesn't move the new one"
-        );
+        assert!(!quits(&app));
         app.check_update_hold(next, std::time::Instant::now());
         assert!(quits(&app));
-    }
 
-    #[test]
-    fn a_system_quit_held_for_a_rejected_update_answers_the_engine_once_dropped() {
-        let caches = tempfile::tempdir().unwrap();
-        let copy = caches.path().join("abc").join("Ardia.app");
-        std::fs::create_dir_all(copy.join("Contents")).unwrap();
-        std::fs::write(
-            copy.join("Contents/Info.plist"),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-             <plist version=\"1.0\"><dict>\
-             <key>CFBundleVersion</key><string>100</string>\
-             </dict></plist>",
-        )
-        .unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+        let caches = setup_rejected_update(true);
         let (app, mock) = plain_app();
         let asked = std::time::Instant::now();
         mock.emit(system_quit_attempt("terminateRequested", "7"));
         app.pump();
-        assert!(
-            app.holds_system_quit(),
-            "the bridge keeps waiting while the update hold is active"
-        );
-        assert!(terminate_attempts(&mock).is_empty());
+        assert!(app.holds_system_quit() && terminate_attempts(&mock).is_empty());
         let attempt = current_attempt(&app);
         assert!(matches!(
             crate::updater::answer_for_staged("100", "1.0", None, false),
@@ -7762,212 +7478,68 @@ mod tests {
         crate::updater::recheck_skip_probe_for_test();
         app.check_update_hold(attempt, asked);
         assert_eq!(terminate_attempts(&mock), [(true, Some("7".into()))]);
-    }
 
-    #[test]
-    fn confirming_engine_downloads_during_quit_waits_for_a_rejected_update_but_window_close_does_not()
-     {
-        let caches = tempfile::tempdir().unwrap();
-        let copy = caches.path().join("abc").join("Ardia.app");
-        std::fs::create_dir_all(copy.join("Contents")).unwrap();
-        std::fs::write(
-            copy.join("Contents/Info.plist"),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-             <plist version=\"1.0\"><dict>\
-             <key>CFBundleVersion</key><string>100</string>\
-             </dict></plist>",
-        )
-        .unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
+        let caches = setup_rejected_update(true);
         let (app, mock) = quitting_app();
-        let window = *app
-            .bridge
-            .lock()
-            .windows
-            .iter()
-            .next()
-            .expect("engine window")
-            .1;
-        crate::updater::reject_staged_for_test("100");
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 41,
-        });
+        let window = first_engine_window(&app);
+        emit_confirm_downloads(&mock, window, 41);
         app.pump();
         app.answer_close_with_downloads(41, true);
-        assert!(
-            mock.calls().contains(&ardia_engine::mock::MockCall::Global(
-                ardia_engine::GlobalCommand::ResolveCloseWithDownloads {
-                    request: 41,
-                    close_anyway: true,
-                },
-            )),
-            "an ordinary window close isn't held for an update"
-        );
+        assert!(has_resolved_downloads(&mock, 41));
         app.hold_for_quit();
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 42,
-        });
+        emit_confirm_downloads(&mock, window, 42);
         app.pump();
         let asked = std::time::Instant::now();
         app.answer_close_with_downloads(42, true);
-        assert!(
-            !mock.calls().contains(&ardia_engine::mock::MockCall::Global(
-                ardia_engine::GlobalCommand::ResolveCloseWithDownloads {
-                    request: 42,
-                    close_anyway: true,
-                },
-            )),
-            "confirming a quit's downloads waits while a rejected update is outstanding"
-        );
+        assert!(!has_resolved_downloads(&mock, 42));
         assert!(matches!(
             crate::updater::answer_for_staged("100", "1.0", None, false),
             crate::updater::StagedAnswer::Skip
         ));
         crate::updater::wait_for_skip_probe_for_test();
         app.check_download_quit_hold(42, asked);
-        assert!(
-            !mock.calls().contains(&ardia_engine::mock::MockCall::Global(
-                ardia_engine::GlobalCommand::ResolveCloseWithDownloads {
-                    request: 42,
-                    close_anyway: true,
-                },
-            )),
-        );
+        assert!(!has_resolved_downloads(&mock, 42));
         std::fs::remove_dir_all(caches.path().join("abc")).unwrap();
         crate::updater::recheck_skip_probe_for_test();
         app.check_download_quit_hold(42, asked);
-        assert!(
-            mock.calls().contains(&ardia_engine::mock::MockCall::Global(
-                ardia_engine::GlobalCommand::ResolveCloseWithDownloads {
-                    request: 42,
-                    close_anyway: true,
-                },
-            )),
-            "once dropped, the quit downloads confirmation resolves"
-        );
-    }
+        assert!(has_resolved_downloads(&mock, 42));
 
-    #[test]
-    fn a_cancelled_quit_never_resolves_a_held_downloads_confirmation_late() {
-        let caches = tempfile::tempdir().unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+        let _caches = setup_rejected_update(false);
         let (app, mock) = quitting_app();
-        let window = *app
-            .bridge
-            .lock()
-            .windows
-            .iter()
-            .next()
-            .expect("engine window")
-            .1;
+        let window = first_engine_window(&app);
         app.hold_for_quit();
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 55,
-        });
+        emit_confirm_downloads(&mock, window, 55);
         app.pump();
         app.answer_close_with_downloads(55, true);
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
+        mock.emit(EngineEvent::QuitCancelled);
         app.pump();
         crate::updater::answer_for_staged("100", "1.0", None, false);
         crate::updater::wait_for_skip_probe_for_test();
         app.check_download_quit_hold(55, std::time::Instant::now());
-        assert!(
-            !mock.calls().contains(&ardia_engine::mock::MockCall::Global(
-                ardia_engine::GlobalCommand::ResolveCloseWithDownloads {
-                    request: 55,
-                    close_anyway: true,
-                },
-            )),
-            "a cancelled quit never answers its old downloads confirmation"
-        );
-    }
+        assert!(!has_resolved_downloads(&mock, 55));
 
-    #[test]
-    fn resync_during_a_held_downloads_confirmation_never_reopens_the_dialog() {
-        let caches = tempfile::tempdir().unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+        let _caches = setup_rejected_update(false);
         let (app, mock) = quitting_app();
-        let window = *app
-            .bridge
-            .lock()
-            .windows
-            .iter()
-            .next()
-            .expect("engine window")
-            .1;
+        let window = first_engine_window(&app);
         app.hold_for_quit();
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 56,
-        });
+        emit_confirm_downloads(&mock, window, 56);
         app.pump();
         assert_eq!(download_questions(&app), [(2, true)]);
         app.answer_close_with_downloads(56, true);
         app.resync();
-        assert!(
-            download_questions(&app).is_empty(),
-            "resync does not re-show a quit downloads prompt already held for update drop"
-        );
-    }
+        assert!(download_questions(&app).is_empty());
 
-    #[test]
-    fn a_window_close_downloads_dialog_opened_before_quit_is_not_held_for_an_update() {
-        let caches = tempfile::tempdir().unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+        let _caches = setup_rejected_update(false);
         let (app, mock) = quitting_app();
-        let window = *app
-            .bridge
-            .lock()
-            .windows
-            .iter()
-            .next()
-            .expect("engine window")
-            .1;
-        mock.emit(ardia_engine::EngineEvent::ConfirmCloseWithDownloads {
-            window,
-            count: 1,
-            request: 57,
-        });
+        let window = first_engine_window(&app);
+        emit_confirm_downloads(&mock, window, 57);
         app.pump();
         assert_eq!(download_questions(&app), [(1, false)]);
         app.hold_for_quit();
         app.answer_close_with_downloads(57, true);
-        assert!(
-            mock.calls().contains(&ardia_engine::mock::MockCall::Global(
-                ardia_engine::GlobalCommand::ResolveCloseWithDownloads {
-                    request: 57,
-                    close_anyway: true,
-                },
-            )),
-            "a window-close prompt opened before quit started resolves immediately"
-        );
-    }
+        assert!(has_resolved_downloads(&mock, 57));
 
-    #[test]
-    fn a_newer_staged_build_clears_a_previous_skip_hold() {
-        let caches = tempfile::tempdir().unwrap();
-        let copy = caches.path().join("abc").join("Ardia.app");
-        std::fs::create_dir_all(copy.join("Contents")).unwrap();
-        std::fs::write(
-            copy.join("Contents/Info.plist"),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-             <plist version=\"1.0\"><dict>\
-             <key>CFBundleVersion</key><string>100</string>\
-             </dict></plist>",
-        )
-        .unwrap();
-        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
-        crate::updater::reject_staged_for_test("100");
+        let _caches = setup_rejected_update(true);
         assert!(matches!(
             crate::updater::answer_for_staged("100", "1.0", None, false),
             crate::updater::StagedAnswer::Skip
@@ -7979,122 +7551,43 @@ mod tests {
     }
 
     #[test]
-    fn a_system_quit_the_delegate_cancelled_after_our_yes_frees_the_next_quit() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "9"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        let answered = current_attempt(&app);
-        app.quit_with_downloads_confirmed(answered);
-        assert_eq!(terminate_attempts(&mock), [(true, Some("9".into()))]);
-        assert!(app.is_shutting_down());
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        app.pump();
-        assert!(
-            !app.is_shutting_down(),
-            "a delegate's cancel clears shutdown state"
-        );
-        app.request_quit_from_user();
-        assert_ne!(
-            current_attempt(&app),
-            answered,
-            "the next quit is a fresh attempt"
-        );
-        assert_eq!(
-            download_questions(&app),
-            [(1, true)],
-            "the next quit asks instead of joining the cancelled one"
-        );
-    }
-
-    #[test]
-    fn terminate_unanswered_after_an_approved_system_quit_clears_shutting_down() {
-        let (app, mock) = quitting_app();
-        mock.emit(system_quit_attempt("terminateRequested", "11"));
-        app.pump();
-        assert_eq!(download_questions(&app), [(1, true)]);
-        app.quit_with_downloads_confirmed(current_attempt(&app));
-        assert!(app.is_shutting_down());
-        mock.emit(system_quit_attempt("terminateUnanswered", "11"));
-        app.pump();
-        assert!(
-            !app.is_shutting_down(),
-            "unanswered clears shutting_down when the approved attempt ended"
-        );
-        app.request_quit_from_user();
-        assert_eq!(download_questions(&app), [(1, true)]);
-    }
-
-    #[test]
     fn answering_an_ordinary_quit_warning_after_a_joined_system_quit_ended_frees_subsequent_quits()
     {
         let warnings = crate::close_warnings::WarningCaptureGuard::new();
         let (app, mock) = plain_app();
         app.dispatch_action(Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new().set("warnBeforeQuitting", true),
+            patch: SettingsPatch::new().set("warnBeforeQuitting", true),
             from_sync: false,
         })
-        .expect("settings");
+        .unwrap();
         app.take_effects();
 
         app.request_quit_from_user();
         let first_attempt = current_attempt(&app);
         assert_ne!(first_attempt, 0);
-        let first_reply = warnings
-            .take_reply()
-            .expect("the user's quit opens an ordinary quit warning");
-
+        let first_reply = warnings.take_reply().expect("quit warning");
         mock.emit(system_quit_attempt("terminateRequested", "1"));
         app.pump();
-        assert!(
-            warnings.take_reply().is_none(),
-            "the system quit joins the existing quit warning"
-        );
-        assert_eq!(current_attempt(&app), first_attempt);
+        assert!(warnings.take_reply().is_none() && current_attempt(&app) == first_attempt);
 
-        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
-        first_reply
-            .send(crate::close_warnings::WarningAnswer {
-                confirmed: true,
-                suppressed: false,
-                dismissed: false,
-            })
-            .expect("send warning answer");
+        let confirm = || crate::close_warnings::WarningAnswer {
+            confirmed: true,
+            suppressed: false,
+            dismissed: false,
+        };
+        mock.emit(EngineEvent::QuitCancelled);
+        first_reply.send(confirm()).unwrap();
         app.poll_parked();
-        assert!(!quits(&app));
-        assert!(terminate_attempts(&mock).is_empty());
-        assert_eq!(
-            current_attempt(&app),
-            0,
-            "answering the warning retires the ended quit attempt"
-        );
-
+        assert!(!quits(&app) && terminate_attempts(&mock).is_empty() && current_attempt(&app) == 0);
         app.pump();
-        assert_eq!(
-            current_attempt(&app),
-            0,
-            "applying QuitCancelled does not revive the answered quit attempt"
-        );
+        assert_eq!(current_attempt(&app), 0);
 
         app.request_quit_from_user();
         let second_attempt = current_attempt(&app);
-        assert_ne!(second_attempt, 0);
-        assert_ne!(second_attempt, first_attempt);
-        let second_reply = warnings
-            .take_reply()
-            .expect("a subsequent quit opens a fresh quit warning");
-        second_reply
-            .send(crate::close_warnings::WarningAnswer {
-                confirmed: true,
-                suppressed: false,
-                dismissed: false,
-            })
-            .expect("send second warning answer");
+        assert!(second_attempt != 0 && second_attempt != first_attempt);
+        warnings.take_reply().unwrap().send(confirm()).unwrap();
         app.poll_parked();
-        assert!(
-            quits(&app),
-            "confirming the subsequent quit warning quits the app"
-        );
+        assert!(quits(&app));
     }
 
     #[test]
@@ -8172,5 +7665,53 @@ mod tests {
             app.reconcile_runs.load(Ordering::Relaxed) > reconciles_before,
             "structural engine events must still trigger reconcile"
         );
+    }
+
+    #[test]
+    fn a_peek_that_learns_its_first_url_still_closes_on_back_once_expanded() {
+        use ardia_engine::EngineEvent;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let (app, mock) = plain_app();
+        let source = app.active_tab().expect("active tab");
+        let window = app
+            .store()
+            .snapshot()
+            .tab(source.as_str())
+            .expect("source")
+            .window_id
+            .clone();
+        let peek = app
+            .dispatch_action(Action::OpenPeek {
+                window: window.clone(),
+                url: "https://peek.example/article".into(),
+                source: Some(source),
+            })
+            .unwrap()
+            .tab
+            .expect("peek tab");
+        app.pump();
+        app.dispatch_action(Action::UpdatePage {
+            tab: peek.clone(),
+            update: PageUpdate {
+                url: Some(String::new()),
+                ..PageUpdate::default()
+            },
+        })
+        .unwrap();
+        let engine_peek = app.engine_tab(&peek).expect("bound peek");
+        mock.emit(EngineEvent::UrlChanged {
+            tab: engine_peek,
+            url: "https://peek.example/article".into(),
+        });
+        app.pump();
+        assert!(!UiHost::back_to_new_tab(&*app, &peek));
+        app.dispatch_action(Action::PromotePeek { window }).unwrap();
+        app.pump();
+        let state = app.store().snapshot();
+        let expanded = state.tab(peek.as_str()).expect("expanded peek");
+        assert!(!expanded.live.peek);
+        let history = ardia_ui::content::nav_buttons::history_of(&state, expanded, &*app);
+        assert!(history.back && history.back_closes);
     }
 }

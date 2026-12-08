@@ -24,7 +24,7 @@ the same rule a macOS test instance follows. The schemas go to `<data dir>/confi
   config.json          settings and the theme choice
   hooks.json           automation hooks (spec/automation.md)
   themes/<name>.json   colour overrides
-  plugins/<name>/      plugins (packages/plugin-broker/plugins.md)
+  plugins/<name>/      plugins (spec/plugins-v3.md)
   config.schema.json   written by the app
   theme.schema.json    written by the app
   plugin.schema.json   written by the app

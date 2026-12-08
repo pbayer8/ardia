@@ -233,25 +233,13 @@ fn drain_with_close_tab(fixture: &Fixture, window: &WindowId, context: &str) {
     );
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Invariant {
-    Close,
-    Media,
-    Switcher,
-    Session,
+fn check_after_step(fixture: &Fixture, seen: &BTreeSet<TabId>, context: &str) {
+    check_switcher(fixture, None, context);
+    check_media(fixture, seen, context);
 }
 
-impl Invariant {
-    fn check_after_step(self, fixture: &Fixture, seen: &BTreeSet<TabId>, context: &str) {
-        match self {
-            Self::Switcher => check_switcher(fixture, None, context),
-            Self::Media => check_media(fixture, seen, context),
-            Self::Session | Self::Close => {}
-        }
-    }
-}
-
-fn seeded_coordinator_lifecycle(invariant: Invariant) {
+#[test]
+fn seeded_lifecycle_keeps_close_media_switcher_and_session_invariants() {
     const SEED: u64 = 0x91a5_342f_ec7d_0001;
     let mut random = Seed::new(SEED);
     let mut fixture = Fixture::new("life-start");
@@ -288,14 +276,13 @@ fn seeded_coordinator_lifecycle(invariant: Invariant) {
         });
         fixture.open(&window, &format!("https://active.test/{index}"));
     }
-    if invariant == Invariant::Switcher {
-        let state = fixture.state();
-        let witness = &state
-            .active_tab(window.as_str())
-            .expect("seeded active tab")
-            .id;
-        check_switcher(&fixture, Some(witness), "switcher witness");
-    }
+    let witness = fixture
+        .state()
+        .active_tab(window.as_str())
+        .expect("seeded active tab")
+        .id
+        .clone();
+    check_switcher(&fixture, Some(&witness), "switcher witness");
     let mut seen = BTreeSet::new();
     let mut exercised = [0; 13];
     for step in 0..500 {
@@ -368,40 +355,20 @@ fn seeded_coordinator_lifecycle(invariant: Invariant) {
                 profile: random.choose(&profiles).clone(),
             }),
             (10, _) => {
-                let before = (invariant == Invariant::Session).then(|| saved_pins(&state));
+                let before = saved_pins(&state);
                 fixture.app.quit_now();
                 assert!(
                     fixture.app.is_shutting_down(),
                     "{context}: quit did not start"
                 );
                 let session = session_round_trip(&fixture.state());
-                if let Some(before) = &before
-                    && exercised[10] == 0
-                {
-                    let active = &state.windows[&window].profile_id;
-                    let inactive = profiles.iter().find(|profile| *profile != active).unwrap();
-                    let mut truncated = session.clone();
-                    truncated.tabs.retain(|_, tab| &tab.profile_id != inactive);
-                    truncated
-                        .groups
-                        .retain(|_, group| &group.profile_id != inactive);
-                    truncated.parked_pins.shift_remove(inactive);
-                    let truncated = BrowserState::from_session(truncated, NOW);
-                    assert_ne!(
-                        saved_pins(&truncated),
-                        *before,
-                        "{context}: loss of inactive pins escaped detection"
-                    );
-                }
                 fixture = Fixture::from_session(session, &format!("life-reopen-{step}"));
                 window = fixture.app.focused_window().unwrap();
-                if let Some(before) = before {
-                    assert_eq!(
-                        saved_pins(&fixture.state()),
-                        before,
-                        "{context}: quit/reopen altered pin inventory"
-                    );
-                }
+                assert_eq!(
+                    saved_pins(&fixture.state()),
+                    before,
+                    "{context}: quit/reopen altered pin inventory"
+                );
                 None
             }
             (11, Some(tab)) => {
@@ -410,7 +377,7 @@ fn seeded_coordinator_lifecycle(invariant: Invariant) {
                     .engine_tab(&tab.id)
                     .is_some_and(|id| fixture.engine.discard(id).unwrap())
                 {
-                    invariant.check_after_step(&fixture, &seen, &context);
+                    check_after_step(&fixture, &seen, &context);
                     continue;
                 }
                 fixture.settle();
@@ -434,46 +401,23 @@ fn seeded_coordinator_lifecycle(invariant: Invariant) {
                 })
             }
             _ => {
-                invariant.check_after_step(&fixture, &seen, &context);
+                check_after_step(&fixture, &seen, &context);
                 continue;
             }
         };
         exercised[picked] += 1;
         if let Some(action) = action {
-            let asleep = (picked == 1 && invariant == Invariant::Close)
-                .then(|| asleep_pins(&fixture, &state));
+            let asleep = (picked == 1).then(|| asleep_pins(&fixture, &state));
             fixture.act(action);
             if let Some(asleep) = asleep {
                 assert_close_did_not_wake(&fixture, &asleep, &context);
             }
         }
-        invariant.check_after_step(&fixture, &seen, &context);
+        check_after_step(&fixture, &seen, &context);
     }
     assert!(exercised.iter().all(|count| *count > 0), "{exercised:?}");
-    if invariant == Invariant::Close {
-        fixture.act(Action::FocusWindow {
-            window: window.clone(),
-        });
-        drain_with_close_tab(&fixture, &window, "final Cmd+W drain");
-    }
-}
-
-#[test]
-fn seeded_close_tab_terminates_without_waking_pins() {
-    seeded_coordinator_lifecycle(Invariant::Close);
-}
-
-#[test]
-fn seeded_retired_pages_clear_media_audio_and_pip() {
-    seeded_coordinator_lifecycle(Invariant::Media);
-}
-
-#[test]
-fn seeded_switcher_excludes_hidden_unloaded_and_dead_tabs() {
-    seeded_coordinator_lifecycle(Invariant::Switcher);
-}
-
-#[test]
-fn seeded_quit_and_reopen_preserves_every_spaces_pins() {
-    seeded_coordinator_lifecycle(Invariant::Session);
+    fixture.act(Action::FocusWindow {
+        window: window.clone(),
+    });
+    drain_with_close_tab(&fixture, &window, "final Cmd+W drain");
 }

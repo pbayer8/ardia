@@ -491,7 +491,7 @@
       }
     },
     {
-      "name": "an empty or blank title takes the url",
+      "name": "an empty or blank link title stays empty",
       "file": {
         "text": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n<DT><A HREF=\"https://empty.example/\"></A>\n<DT><A HREF=\"https://blank.example/\">   \t </A>\n<DT><A HREF=\"https://nbsp.example/\">&nbsp;</A>\n<DT><A HREF=\"https://ideographic.example/\">　x　</A>\n<DT><A HREF=\"https://bom.example/\">﻿y﻿</A>\n</DL><p>\n"
       },
@@ -502,17 +502,17 @@
           "children": [
             {
               "type": "url",
-              "title": "https://empty.example/",
+              "title": "",
               "url": "https://empty.example/"
             },
             {
               "type": "url",
-              "title": "https://blank.example/",
+              "title": "",
               "url": "https://blank.example/"
             },
             {
               "type": "url",
-              "title": "https://nbsp.example/",
+              "title": "",
               "url": "https://nbsp.example/"
             },
             {
@@ -560,6 +560,39 @@
             ],
             "title": "Bookmarks",
             "type": "folder"
+          }
+        },
+        "swift": {
+          "ok": {
+            "type": "folder",
+            "title": "Bookmarks",
+            "children": [
+              {
+                "type": "url",
+                "title": "https://empty.example/",
+                "url": "https://empty.example/"
+              },
+              {
+                "type": "url",
+                "title": "https://blank.example/",
+                "url": "https://blank.example/"
+              },
+              {
+                "type": "url",
+                "title": "https://nbsp.example/",
+                "url": "https://nbsp.example/"
+              },
+              {
+                "type": "url",
+                "title": "x",
+                "url": "https://ideographic.example/"
+              },
+              {
+                "type": "url",
+                "title": "﻿y﻿",
+                "url": "https://bom.example/"
+              }
+            ]
           }
         }
       }
@@ -1067,7 +1100,7 @@
             },
             {
               "type": "url",
-              "title": "https://eof.example/>eof\n</DL><p>",
+              "title": "",
               "url": "https://eof.example/>eof\n</DL><p>"
             }
           ]
@@ -1090,6 +1123,24 @@
             ],
             "title": "Bookmarks",
             "type": "folder"
+          }
+        },
+        "linux": {
+          "ok": {
+            "type": "folder",
+            "title": "Bookmarks",
+            "children": [
+              {
+                "type": "url",
+                "title": "kept",
+                "url": "https://kept.example/"
+              },
+              {
+                "type": "url",
+                "title": "https://eof.example/>eof\n</DL><p>",
+                "url": "https://eof.example/>eof\n</DL><p>"
+              }
+            ]
           }
         }
       }

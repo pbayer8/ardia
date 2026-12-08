@@ -7,6 +7,7 @@ use std::sync::atomic::{
 };
 use std::time::{Duration, Instant};
 
+use crate::freeze::{self, Stack};
 use crate::hist::Histogram;
 use crate::names::{FrameMetric, FrameSlot, InputKind, Span};
 use crate::trace;
@@ -1000,6 +1001,24 @@ pub struct Hang {
     pub culprit: &'static str,
     pub input_wait_us: u64,
     pub action_in_flight: &'static str,
+    pub app_active: Option<bool>,
+    pub samples: Option<u8>,
+    pub stack: Stack,
+}
+
+impl Default for Hang {
+    fn default() -> Self {
+        Hang {
+            at_ns: 0,
+            us: 0,
+            culprit: "",
+            input_wait_us: 0,
+            action_in_flight: "none",
+            app_active: None,
+            samples: None,
+            stack: Stack::EMPTY,
+        }
+    }
 }
 
 struct Hangs {
@@ -1042,6 +1061,7 @@ fn main_busy_began_reading(clock: impl FnOnce() -> u64) {
     take_culprit();
     BUSY_PERIOD.store(period, Relaxed);
     BUSY_SINCE_NS.store(at_ns, Relaxed);
+    freeze::busy_began();
 }
 
 #[cfg(test)]
@@ -1119,17 +1139,18 @@ fn stall(at_ns: u64, us: u64, culprit: &'static str, period: Option<u64>) {
         .position(|limit| us < *limit)
         .unwrap_or(STALL_LIMITS_US.len());
     LONGEST_STALL_US.fetch_max(us, Relaxed);
-    let action_in_flight = if us >= HANG_EVENT_FLOOR_US {
-        action_in_flight()
-    } else {
-        "none"
-    };
+    let eventful = us >= HANG_EVENT_FLOOR_US;
+    let action_in_flight = if eventful { action_in_flight() } else { "none" };
+    let captured = eventful.then(|| freeze::take(at_ns));
     let hang = Hang {
         at_ns,
         us,
         culprit,
         input_wait_us: INPUT_WAIT_NS.load(Relaxed) / 1_000,
         action_in_flight,
+        app_active: captured.as_ref().and_then(|taken| taken.app_active),
+        samples: captured.as_ref().and_then(|taken| taken.samples),
+        stack: captured.map_or(Stack::EMPTY, |taken| taken.stack),
     };
     if trace::on() {
         trace::push(culprit, at_ns, Duration::from_micros(us));
@@ -1351,6 +1372,7 @@ pub(crate) fn reset_for_tests() {
         hangs.queued.clear();
         hangs.queued_ever = 0;
     }
+    crate::freeze::reset_for_tests();
     crate::reset_telemetry_for_tests();
     #[cfg(debug_assertions)]
     crate::strict::reset_for_tests();

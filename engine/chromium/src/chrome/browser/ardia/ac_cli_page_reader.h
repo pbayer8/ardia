@@ -3,18 +3,21 @@
 #ifndef CHROME_BROWSER_ARDIA_AC_CLI_PAGE_READER_H_
 #define CHROME_BROWSER_ARDIA_AC_CLI_PAGE_READER_H_
 
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/types/expected.h"
 #include "chrome/browser/ardia/ac_cli_cdp.h"
+#include "chrome/browser/ardia/ac_cli_mojo_snapshot.h"
 #include "chrome/browser/ardia/ac_cli_page_model.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/gfx/geometry/size_f.h"
@@ -27,6 +30,10 @@ class WebContents;
 namespace ardia {
 
 inline constexpr size_t kMaxPageFrames = 24;
+inline constexpr int kMaxLargeReadsInFlight = 4;
+inline constexpr size_t kMaxRetainedAxNodes = 300000;
+inline constexpr size_t kMaxRetainedDomNodes = 500000;
+inline constexpr size_t kMaxRetainedAxBytes = 64 * 1024 * 1024;
 
 class PageReader : public content::WebContentsObserver {
  public:
@@ -41,10 +48,19 @@ class PageReader : public content::WebContentsObserver {
   ~PageReader() override;
 
   void Read(Done done);
+  void NotifySessionAttached();
+  bool failed_permanently() const { return failed_permanently_; }
 
   void DidFinishNavigation(content::NavigationHandle* navigation) override;
 
  private:
+  struct LargeRead {
+    std::string method;
+    base::DictValue params;
+    std::string session;
+    CdpDone done;
+  };
+
   struct Planned {
     std::string token;
     int parent = -1;
@@ -54,8 +70,17 @@ class PageReader : public content::WebContentsObserver {
   };
 
   bool Plan();
+  void TryMojoSnapshot();
+  void OnMojoSnapshot(MojoSnapshotOutcome outcome);
+  bool RefreshSessions();
   void WaitForSessions();
-  void ReadMetrics();
+  void BeginRead();
+  void QueueLargeRead(std::string method,
+                      base::DictValue params,
+                      std::string session,
+                      CdpDone done);
+  void PumpLargeReads();
+  void LargeReadDone(CdpDone done, CdpResult result);
   void GotMetrics(CdpResult result);
   void Step();
   void GotSnapshot(std::string session, CdpResult result);
@@ -64,6 +89,7 @@ class PageReader : public content::WebContentsObserver {
   void GotOwner(int owner, std::string session, CdpResult result);
   void Finish();
   void Fail(const std::string& why);
+  void FailOversized(const std::string& why);
 
   raw_ptr<content::WebContents> contents_;
   raw_ptr<CdpSession> probe_;
@@ -78,9 +104,20 @@ class PageReader : public content::WebContentsObserver {
   std::set<std::string> planned_tokens_;
   std::set<std::string> stale_tokens_;
   gfx::SizeF viewport_;
+  bool metrics_ok_ = false;
+  bool main_tree_failed_ = false;
+  bool failed_permanently_ = false;
+  std::string main_tree_error_;
+  size_t retained_ax_nodes_ = 0;
+  size_t retained_ax_bytes_ = 0;
+  size_t retained_dom_nodes_ = 0;
+  std::deque<LargeRead> large_reads_;
+  int large_in_flight_ = 0;
   int waiting_ = 0;
   int phase_ = 0;
   int session_polls_ = 0;
+  bool waiting_sessions_ = false;
+  base::ScopedClosureRunner mojo_cancel_;
   base::OneShotTimer poll_;
   base::WeakPtrFactory<PageReader> weak_factory_{this};
 };

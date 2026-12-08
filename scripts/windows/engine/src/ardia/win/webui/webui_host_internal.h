@@ -53,6 +53,13 @@ bool SomeWindowIsNamed(Profile* profile, std::string_view requested);
 std::string ExecuteExtensionAction(content::WebContents* contents,
                                    const base::ListValue* values);
 
+std::optional<base::DictValue> ExtensionActionStatesOf(
+    content::WebContents* contents,
+    const base::ListValue& ids);
+
+std::string ExtensionSidePanelUrl(content::WebContents* contents,
+                                  const std::string& extension_id);
+
 }
 
 #endif

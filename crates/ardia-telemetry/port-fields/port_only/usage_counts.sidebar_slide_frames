@@ -1,1 +1,0 @@
-Frames the window drew while its docked sidebar slid in or out (⌘S or Auto-Hide Tabs), summed over each slide; a slide reversed midway counts up to the reversal. Hover peeks are not counted

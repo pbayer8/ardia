@@ -1,1 +1,0 @@
-Times a new macOS trackpad touch arrived while a page's previous scroll gesture could still be waiting for its end inside Chromium, and Ardia ended that gesture first so the page could not stay stretched

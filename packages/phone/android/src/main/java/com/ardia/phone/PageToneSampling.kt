@@ -1,7 +1,14 @@
 package com.ardia.phone
 
+import com.ardia.browser.PageState
 import com.ardia.browser.PageTone
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class ToneSampleOutcome {
@@ -13,6 +20,30 @@ internal enum class ToneSampleOutcome {
 
 internal object PageToneSampling {
     data class Attempt(val tone: PageTone?, val stale: Boolean = false, val paused: Boolean = false)
+
+    suspend fun observe(
+        states: Flow<PageState>,
+        resamples: Flow<Long>,
+        scrolls: Flow<Long>,
+        isPaused: () -> Boolean,
+        sample: suspend () -> Unit,
+    ) {
+        val changes = states.map { Triple(it.isLoading, it.scrollDirection, it.isScrolledToTop) }.distinctUntilChanged()
+        val scrollTriggers = flow {
+            var kept: Long? = null
+            scrolls.collect { current ->
+                val next = if (isPaused()) kept ?: current else current
+                if (next != kept) {
+                    kept = next
+                    emit(next)
+                }
+            }
+        }
+        combine(changes, resamples, scrollTriggers) { state, _, _ -> state.first }.collectLatest { loading ->
+            if (loading) return@collectLatest
+            sample()
+        }
+    }
 
     suspend fun run(
         budgetMillis: Long,

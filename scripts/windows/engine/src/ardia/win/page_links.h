@@ -46,6 +46,7 @@ class PageLinks : public content::WebContentsUserData<PageLinks>,
   void FrameCommitted(content::RenderFrameHost* frame, bool restored);
   void ReattachForTest();
   void RendererReady();
+  void ResampleTheme();
   bool TakeNewTabLink(const std::vector<GURL>& urls);
   int ScriptFrames() const { return static_cast<int>(contexts_.size()); }
   base::ListValue ReportsForTest() const;
@@ -96,6 +97,7 @@ class PageLinks : public content::WebContentsUserData<PageLinks>,
   std::string PageKey();
   bool PeeksOtherSites();
   void Heard(int context, const std::string& payload);
+  void ResampleThemeNow();
   void PeekLink(const base::DictValue& data, int context, bool main);
   void NoteNewTabLink(const base::DictValue& data);
   void DropStaleNewTabLinks();
@@ -119,6 +121,7 @@ class PageLinks : public content::WebContentsUserData<PageLinks>,
   int session_ = 0;
   bool recovering_ = false;
   bool reattach_spent_ = false;
+  bool theme_resample_pending_ = false;
   std::vector<NewTabLink> new_tab_links_;
   std::vector<base::DictValue> reports_for_test_;
   int report_seq_ = 0;

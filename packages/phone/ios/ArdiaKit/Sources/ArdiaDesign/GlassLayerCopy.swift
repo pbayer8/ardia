@@ -12,10 +12,7 @@ public final class GlassLayerTree: @unchecked Sendable {
   }
 
   public func render(in context: CGContext) {
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
     root.render(in: context)
-    CATransaction.commit()
   }
 }
 

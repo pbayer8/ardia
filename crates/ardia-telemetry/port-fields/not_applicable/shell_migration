@@ -1,1 +1,0 @@
-Windows only: the one-time move from the React Native Windows shell to the WebUI shell. The GPUI app is macOS and has no older shell to migrate from.

@@ -4,7 +4,6 @@ on:
   pull_request:
     paths: &rust
       - "packages/core-rs/**"
-      - "packages/plugin-broker/**"
       - "packages/sync/tests/fixtures/**"
       - "packages/sync/ios/Core/Wordlist.swift"
       - "packages/phone/android/src/main/java/com/ardia/sync/core/Wordlist.kt"
@@ -28,7 +27,6 @@ on:
       - "scripts/linux/dev.ardia.linux.policy"
       - "scripts/linux/arch/**"
       - ".github/actions/linux-update-verify/**"
-      - "apps/browser/src/lib/versions.ts"
       - "packages/import/ios/Core/**"
       - "scripts/windows/windows-update.pem"
       - "scripts/windows/sign-update.mjs"
@@ -85,7 +83,6 @@ jobs:
       core_macos: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.core_macos == 'true' }}
       core_windows: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.core_windows == 'true' }}
       update_helper: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.update_helper == 'true' }}
-      plugin_broker: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.plugin_broker == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'push'
@@ -107,7 +104,6 @@ jobs:
               - "scripts/windows/windows-update.pem"
               - "scripts/windows/sign-update*"
               - "scripts/security/hostile-inputs.mjs"
-              - "apps/browser/src/lib/versions.ts"
               - ".github/workflows/rust.yml"
             core_macos:
               - "packages/core-rs/**"
@@ -129,12 +125,8 @@ jobs:
               - "packages/core-rs/crates/ardia-crypto/**"
               - "packages/core-rs/crates/ardia-update-*/**"
               - "scripts/linux/**"
-              - "apps/browser/src/lib/versions.ts"
+              - "packages/core-rs/tests/linux-update/**"
               - ".github/actions/linux-update-verify/**"
-              - ".github/workflows/rust.yml"
-            plugin_broker:
-              - "packages/plugin-broker/**"
-              - "packages/shaders/package.json"
               - ".github/workflows/rust.yml"
 
   core-linux:
@@ -396,38 +388,3 @@ jobs:
         run: scripts/linux/update-helper-test.sh
       - name: Linux package dependencies
         run: python3 -I scripts/linux/linux_formats_test.py
-
-  plugin-broker:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.plugin_broker == 'true' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-        working-directory: packages/plugin-broker
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            packages/plugin-broker/target
-          key: plugin-broker-${{ runner.os }}-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/plugin-broker/Cargo.lock') }}
-          restore-keys: plugin-broker-${{ runner.os }}-
-      - name: Toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal && rustup override set 1.100.0
-      - name: Build
-        run: cargo build --locked --all-targets
-      - name: Test
-        run: cargo test --locked --workspace --lib --bins
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 24
-      - name: esbuild for the sdk-bench fixture, at the version packages/shaders pins
-        run: npm install --no-save --no-package-lock --prefix . "esbuild@$(node -p 'require("../shaders/package.json").devDependencies.esbuild')"
-      - name: Plugin host sandbox order and end to end
-        run: cargo test --locked -p ardia-plugin-host --test confine_order --test e2e

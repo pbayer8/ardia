@@ -1,5 +1,9 @@
 use ardia_ui::NativeMenuItem;
 
+pub mod shell;
+
+pub use shell::{move_to_trash, open_file_path, reveal_path};
+
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::{Cell, RefCell};
@@ -262,7 +266,7 @@ mod mac {
         super::Trashed::Moved {
             landed: landed
                 .and_then(|landed| landed.path())
-                .map(|path| path.to_string()),
+                .map(|path| std::path::PathBuf::from(path.to_string())),
         }
     }
 }
@@ -317,7 +321,7 @@ pub fn file_icon_png(path: &str, points: f64) -> Option<Vec<u8>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Trashed {
     NotMoved,
-    Moved { landed: Option<String> },
+    Moved { landed: Option<std::path::PathBuf> },
 }
 
 impl Trashed {
@@ -327,17 +331,6 @@ impl Trashed {
 }
 
 pub type MoveToTrash = fn(&str) -> Trashed;
-
-#[cfg(target_os = "macos")]
-pub fn move_to_trash(path: &str) -> Trashed {
-    mac::move_to_trash(path)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn move_to_trash(path: &str) -> Trashed {
-    let _ = path;
-    Trashed::NotMoved
-}
 
 #[cfg(test)]
 mod tests {

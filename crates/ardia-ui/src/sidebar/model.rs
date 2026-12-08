@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ardia_state::groups::{self, TabGroup};
 use ardia_state::splits::SplitView;
 use ardia_state::tabs::Tab;
 use ardia_state::{BrowserState, GroupId, TabId};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub enum Entry {
@@ -31,6 +31,14 @@ impl Entry {
             Entry::Tab { tab, .. } => vec![tab.id.clone()],
             Entry::Split { tabs, .. } => tabs.iter().map(|t| t.id.clone()).collect(),
             Entry::Group { children, .. } => children.iter().flat_map(Entry::tab_ids).collect(),
+        }
+    }
+
+    pub fn tab_count(&self) -> usize {
+        match self {
+            Entry::Tab { .. } => 1,
+            Entry::Split { tabs, .. } => tabs.len(),
+            Entry::Group { count, .. } => *count,
         }
     }
 
@@ -61,7 +69,7 @@ pub struct Sections {
 
 impl Sections {
     pub fn unpinned_count(&self) -> usize {
-        self.unpinned.iter().map(|e| e.tab_ids().len()).sum()
+        self.unpinned.iter().map(Entry::tab_count).sum()
     }
 
     pub fn ordered_tabs(&self) -> Vec<TabId> {
@@ -108,9 +116,9 @@ impl<'a> BuildIndex<'a> {
         }
     }
 
-    fn group_chain(&mut self, state: &BrowserState, tab: &str) -> Vec<GroupId> {
+    fn group_chain(&mut self, state: &BrowserState, tab: &str) -> &[GroupId] {
         let Some((_, innermost)) = self.innermost.get(tab).copied() else {
-            return Vec::new();
+            return &[];
         };
         self.chains
             .entry(innermost)
@@ -120,7 +128,7 @@ impl<'a> BuildIndex<'a> {
                 chain.push(innermost.clone());
                 chain
             })
-            .clone()
+            .as_slice()
     }
 }
 
@@ -132,11 +140,7 @@ struct Open {
 
 fn close(stack: &mut Vec<Open>, out: &mut Vec<Entry>) {
     if let Some(open) = stack.pop() {
-        let count = open
-            .children
-            .iter()
-            .map(|e| e.tab_ids().len())
-            .sum::<usize>();
+        let count = open.children.iter().map(Entry::tab_count).sum::<usize>();
         let entry = Entry::Group {
             group: open.group,
             depth: open.depth,
@@ -160,25 +164,27 @@ fn push(stack: &mut [Open], out: &mut Vec<Entry>, entry: Entry) {
 fn build(state: &BrowserState, tabs: &[Arc<Tab>]) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut stack: Vec<Open> = Vec::new();
-    let mut seen_splits: HashSet<String> = HashSet::new();
+    let mut seen_splits: HashSet<&str> = HashSet::new();
     let mut index = BuildIndex::new(state);
     for tab in tabs {
-        let chain = index.group_chain(state, tab.id.as_str());
-        let shared = stack
-            .iter()
-            .zip(&chain)
-            .take_while(|(open, id)| &open.group.id == *id)
-            .count();
-        while stack.len() > shared {
-            close(&mut stack, &mut out);
-        }
-        for id in &chain[shared..] {
-            if let Some(group) = state.group(id.as_str()) {
-                stack.push(Open {
-                    group: Arc::clone(group),
-                    depth: stack.len(),
-                    children: Vec::new(),
-                });
+        {
+            let chain = index.group_chain(state, tab.id.as_str());
+            let shared = stack
+                .iter()
+                .zip(chain)
+                .take_while(|(open, id)| &open.group.id == *id)
+                .count();
+            while stack.len() > shared {
+                close(&mut stack, &mut out);
+            }
+            for id in &chain[shared..] {
+                if let Some(group) = state.group(id.as_str()) {
+                    stack.push(Open {
+                        group: Arc::clone(group),
+                        depth: stack.len(),
+                        children: Vec::new(),
+                    });
+                }
             }
         }
         let depth = stack.len();
@@ -188,7 +194,7 @@ fn build(state: &BrowserState, tabs: &[Arc<Tab>]) -> Vec<Entry> {
         });
         match split.filter(|_| panes.contains(&tab.id)) {
             Some(split) => {
-                if seen_splits.insert(split.id.to_string()) {
+                if seen_splits.insert(split.id.as_str()) {
                     let members: Vec<Arc<Tab>> = panes
                         .iter()
                         .filter_map(|id| state.tab(id.as_str()).cloned())
@@ -236,8 +242,8 @@ struct SectionsMemo {
 type SectionsKey = (String, Option<ardia_state::ProfileId>);
 
 thread_local! {
-    static SECTIONS: std::cell::RefCell<std::collections::HashMap<SectionsKey, SectionsMemo>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static SECTIONS: std::cell::RefCell<HashMap<SectionsKey, SectionsMemo>> =
+        std::cell::RefCell::new(HashMap::new());
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -461,15 +467,6 @@ pub fn entry_height(state: &BrowserState, window: &str, entry: &Entry) -> f32 {
                 + stack_height(&heights, shown.first().copied())
         }
     }
-}
-
-pub fn grid_columns(count: usize, inner_width: f32) -> (usize, f32) {
-    const MIN_TILE: f32 = 50.0;
-    const GAP: f32 = ardia_theme::layout::sidebar::PINNED_TILE_GAP;
-    let fit = (((inner_width + GAP) / (MIN_TILE + GAP)).floor() as usize).max(1);
-    let columns = count.clamp(1, fit);
-    let width = ((inner_width - GAP * (columns as f32 - 1.0)) / columns as f32 * 2.0).floor() / 2.0;
-    (columns, width.max(0.0))
 }
 
 #[cfg(test)]
@@ -720,13 +717,5 @@ mod tests {
         assert!(!ids.contains(&b));
         assert!(!ids.contains(&c));
         assert_eq!(ids.len(), 1);
-    }
-
-    #[test]
-    fn pinned_grid_columns_follow_the_sidebar_width() {
-        assert_eq!(grid_columns(5, 172.0), (3, 53.0));
-        assert_eq!(grid_columns(2, 172.0), (2, 83.0));
-        assert_eq!(grid_columns(8, 230.0), (4, 53.0));
-        assert_eq!(grid_columns(0, 172.0).0, 1);
     }
 }

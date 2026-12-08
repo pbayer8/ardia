@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { launchArdia } from "./lib/ardia.mjs";
 import { connectCdp, evaluate } from "./lib/cdp.mjs";
 import { until } from "./lib/util.mjs";
@@ -178,7 +179,7 @@ function parse(argv) {
   return options;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   let options;
   try {
     options = parse(process.argv.slice(2));

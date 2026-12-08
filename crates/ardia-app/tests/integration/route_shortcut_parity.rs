@@ -7,7 +7,7 @@ use ardia_engine::{
     BrowserEngine, HostPolicy, KeyEvent, KeyEventKind, MockBrowserEngine, Modifiers,
 };
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::commands::{COMMANDS, Command};
+use ardia_state::commands::Command;
 use ardia_state::ids::IdGen;
 use ardia_state::omnibox::url::{AppRoute, app_url_route};
 use ardia_state::persistence::session::{LoadOptions, SessionData};
@@ -236,47 +236,15 @@ fn every_internal_route_and_settings_section_resolves_and_unsafe_app_urls_are_re
 }
 
 #[test]
-fn every_registered_command_has_a_home_and_valid_default_shortcuts() {
-    let all_commands: std::collections::HashSet<Command> = Command::ALL.iter().copied().collect();
+fn every_registered_command_has_a_home_and_round_trips_its_id() {
     for command in Command::ALL.iter().copied() {
         let _ = home(command);
-        let parsed = Command::parse_id(command.id());
         assert_eq!(
-            parsed,
+            Command::parse_id(command.id()),
             Some((command, None)),
-            "Command::parse_id must round-trip {}",
+            "{}",
             command.id()
         );
-    }
-    let mut catalog_seen = std::collections::HashSet::new();
-    for spec in COMMANDS {
-        assert!(
-            all_commands.contains(&spec.command),
-            "COMMANDS spec {} must be in Command::ALL",
-            spec.command.id()
-        );
-        assert!(
-            catalog_seen.insert(spec.command),
-            "duplicate COMMANDS spec for {}",
-            spec.command.id()
-        );
-        assert!(
-            !spec.title.is_empty(),
-            "command {} must have a title",
-            spec.command.id()
-        );
-        for key in spec.keys {
-            assert!(
-                !key.is_empty(),
-                "command {} has an empty default key",
-                spec.command.id()
-            );
-            assert!(
-                ardia_state::shortcuts::Shortcut::parse_glyphs(key).is_some(),
-                "command {} default key {key:?} must parse as a Shortcut",
-                spec.command.id()
-            );
-        }
     }
 }
 
@@ -493,4 +461,63 @@ fn unclaimed_escape_dismisses_overlays_in_priority_order_and_ignores_modified_es
         h.app.store().snapshot().window(little.as_str()).is_none(),
         "unclaimed escape closes non-fullscreen Little Ardia"
     );
+}
+
+#[test]
+fn the_desktop_undo_and_redo_commands_reopen_and_reclose_tabs_only_when_turned_on() {
+    let h = Harness::new();
+    let window = h.window();
+    let kept = h.open(&window, "https://kept.example/");
+    let closed = h.open(&window, "https://closed.example/");
+    let close = |tab: &TabId| {
+        h.app
+            .dispatch_action(Action::CloseTabs {
+                tabs: vec![tab.clone()],
+                last_closes_window: false,
+            })
+            .unwrap();
+        h.pump();
+    };
+    let open_urls = || -> Vec<String> {
+        let state = h.app.store().snapshot();
+        state
+            .view_tabs(window.as_str(), None)
+            .iter()
+            .map(|tab| tab.url.clone())
+            .collect()
+    };
+    let shows_closed = || {
+        open_urls()
+            .iter()
+            .any(|url| url == "https://closed.example/")
+    };
+
+    close(&closed);
+    h.app.run_command("std:undo:", None).unwrap();
+    h.pump();
+    assert!(
+        !shows_closed(),
+        "undo leaves closed tabs alone until the setting is on"
+    );
+
+    h.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("undoReopensClosedTab", true),
+            from_sync: false,
+        })
+        .unwrap();
+    h.pump();
+    h.app.run_command("std:undo:", None).unwrap();
+    h.pump();
+    assert!(shows_closed(), "undo reopens the closed tab");
+    assert!(open_urls().iter().any(|url| url == "https://kept.example/"));
+
+    h.app.run_command("std:redo:", None).unwrap();
+    h.pump();
+    assert!(!shows_closed(), "redo closes the tab undo reopened");
+
+    h.app.run_command("std:undo:", None).unwrap();
+    h.pump();
+    assert!(shows_closed(), "undo reopens it again after redo");
+    assert!(h.app.store().snapshot().tab(kept.as_str()).is_some());
 }

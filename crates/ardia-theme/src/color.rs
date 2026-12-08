@@ -129,6 +129,16 @@ impl RgbaColor {
         }
     }
 
+    pub fn parse_hex_rgb(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let digits = text.strip_prefix('#').unwrap_or(text);
+        if matches!(digits.len(), 3 | 6) {
+            parse_hex(digits)
+        } else {
+            None
+        }
+    }
+
     pub fn to_u8(self) -> [u8; 4] {
         [byte(self.r), byte(self.g), byte(self.b), byte(self.a)]
     }
@@ -515,6 +525,32 @@ mod tests {
 
     fn close(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn parse_hex_rgb_takes_typed_and_pasted_opaque_hex_only() {
+        let rgb = |text: &str| RgbaColor::parse_hex_rgb(text).map(RgbaColor::to_u8);
+        assert_eq!(rgb("#1a2b3c"), Some([0x1A, 0x2B, 0x3C, 255]));
+        assert_eq!(rgb("1A2B3C"), Some([0x1A, 0x2B, 0x3C, 255]));
+        assert_eq!(rgb("  #1a2B3c\n"), Some([0x1A, 0x2B, 0x3C, 255]));
+        assert_eq!(rgb("#f80"), Some([0xFF, 0x88, 0x00, 255]));
+        assert_eq!(rgb("F80"), Some([0xFF, 0x88, 0x00, 255]));
+        for bad in [
+            "",
+            "#",
+            "#1a",
+            "#1a2b",
+            "#1a2b3",
+            "#1a2b3c4",
+            "#1a2b3c4d",
+            "##1a2b3c",
+            "#1g2b3c",
+            "1a 2b3c",
+            "rgb(1,2,3)",
+            "#\u{e9}e9",
+        ] {
+            assert_eq!(rgb(bad), None, "{bad:?} is not an opaque hex colour");
+        }
     }
 
     #[test]

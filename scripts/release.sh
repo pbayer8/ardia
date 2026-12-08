@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/release.sh <version> [--rc] [--phased <seconds>] [--phase build|sign|check]  (a -nightly.<n> version is a nightly; it builds the GPUI app in GPUI_TREE, this checkout by default, nightly only)"
+usage="usage: [ARDIA_ARCH=arm64|x86_64] scripts/release.sh <version> [--rc] [--phased <seconds>] [--phase build|sign|check]  (a -nightly.<n> version is a nightly; it builds the GPUI app in GPUI_TREE, this checkout by default, nightly only; ARDIA_ARCH=x86_64 builds the Intel app into dist/<version>-x86_64 with arch-named assets and appcast-x86_64.xml)"
 version="${1:?$usage}"
 shift
 rc=0
@@ -30,8 +30,13 @@ stages="$(cd "$(dirname "$0")/release" && pwd -P)"
 . "$stages/engine-checks.sh"
 . "$root/scripts/lib/paths.sh"
 channel="$(channel_of "$version")"
+arch="$(mac_arch)" || exit 1
+export ARDIA_ARCH="$arch"
+arch_suffix="$(mac_arch_suffix "$arch")"
+stem="$(mac_asset_stem "$version" "$arch")"
+feed_name="$(mac_feed_name "$arch")"
 
-if [ "$rc" = 1 ]; then dist="$root/dist/$version-rc"; else dist="$root/dist/$version"; fi
+if [ "$rc" = 1 ]; then dist="$root/dist/$version-rc$arch_suffix"; else dist="$root/dist/$version$arch_suffix"; fi
 [ "$rc" = 1 ] && [ -n "${RC_DIST:-}" ] && dist="$(cd "$root" && mkdir -p "$RC_DIST" && cd "$RC_DIST" && pwd)"
 app="$dist/export/Ardia.app"
 build_input="${RELEASE_BUILD_INPUT:-}"
@@ -88,8 +93,8 @@ trap cleanup_release EXIT
 base_feed="$work/appcast.xml"
 preflight_mode=release
 [ "$rc" = 1 ] && preflight_mode="${RELEASE_PREFLIGHT_MODE:-candidate}"
-preflight_args=(--mode "$preflight_mode" --feed "${APPCAST_BASE:-$LATEST_DOWNLOAD_URL/appcast.xml}" --feed-out "$base_feed" --values-out "$work/values")
-[ "${RELEASE_FEED_MAY_BE_MISSING:-0}" = 1 ] && preflight_args+=(--allow-no-feed)
+preflight_args=(--mode "$preflight_mode" --feed "${APPCAST_BASE:-$LATEST_DOWNLOAD_URL/$feed_name}" --feed-out "$base_feed" --values-out "$work/values")
+{ [ "${RELEASE_FEED_MAY_BE_MISSING:-0}" = 1 ] || [ "$arch" != arm64 ]; } && preflight_args+=(--allow-no-feed)
 node "$stages/preflight.mjs" "$version" "${preflight_args[@]}" || die "preflight stopped the release (above)"
 checked() { sed -n "s/^$1=//p" "$work/values"; }
 project_version="$(checked project_version)"
@@ -121,7 +126,7 @@ if [ "$phase" != sign ]; then
   fi
   [ -n "${ARDIACORE_FRAMEWORK_ENGINE:-}" ] || die "the GPUI app is built against a prebuilt engine: set ARDIACORE_FRAMEWORK_ENGINE with ARDIACORE_FRAMEWORK, or neither"
   bundler_help="$("$gpui_tree/scripts/build-gpui-macos.sh" --help 2>&1 || true)"
-  for flag in --release --brand --framework --out --skip-build --print-framework; do
+  for flag in --release --brand --framework --out --skip-build --print-framework ${arch_suffix:+--arch}; do
     grep -q -- "$flag" <<<"$bundler_help" || die "the port's scripts/build-gpui-macos.sh has no $flag: $gpui_tree isn't a port this release path can build"
   done
 fi
@@ -150,9 +155,15 @@ if [ "$phase" = build ] || [ "$phase" = all ] || [ "$phase" = sign ]; then
   fi
   engine_floor="${RELEASE_ENGINE_FLOOR:-}"
   shipped_by=""
+  floor_feed="$base_feed"
+  if [ -z "$engine_floor" ] && [ ! -s "$base_feed" ] && [ "$arch" != arm64 ]; then
+    floor_feed="$work/arm64-appcast.xml"
+    curl -fsSL --retry 3 -o "$floor_feed" "${APPCAST_FLOOR_BASE:-$LATEST_DOWNLOAD_URL/appcast.xml}" 2>/dev/null || : > "$floor_feed"
+    [ ! -s "$floor_feed" ] || echo "engine: no $feed_name yet, so the floor is the Apple Silicon feed's"
+  fi
   if [ -z "$engine_floor" ]; then
-    [ -s "$base_feed" ] || die "no published appcast to compare the engine with: set RELEASE_ENGINE_FLOOR to the Chromium version people run now"
-    read -r shipped_by _ engine_floor < <(python3 -I "$stages/shipped-engine.py" "$base_feed" --exclude "$version") \
+    [ -s "$floor_feed" ] || die "no published appcast to compare the engine with: set RELEASE_ENGINE_FLOOR to the Chromium version people run now"
+    read -r shipped_by _ engine_floor < <(python3 -I "$stages/shipped-engine.py" "$floor_feed" --exclude "$version") \
       || die "couldn't read which Chromium the newest published release shipped (above): set RELEASE_ENGINE_FLOOR"
   fi
   [ "$(printf '%s\n%s\n' "$engine_floor" "$engine_version" | sort -V | tail -1)" = "$engine_version" ] \
@@ -184,8 +195,8 @@ if [ -n "$dirty" ]; then
 fi
 
 [ -d "$framework_src" ] || die "no ArdiaCore framework at $framework_src (engine/ardiacore/apply.sh, then build chrome_framework)"
-[ "$phase" = sign ] || [[ " $(lipo -archs "$framework_src/Versions/Current/Chromium Framework" 2>/dev/null) " == *" arm64 "* ]] \
-  || die "the ArdiaCore framework at $framework_src has no arm64 slice"
+[ "$phase" = sign ] || [[ " $(lipo -archs "$framework_src/Versions/Current/Chromium Framework" 2>/dev/null) " == *" $arch "* ]] \
+  || die "the ArdiaCore framework at $framework_src has no $arch slice"
 if [ "$phase" = sign ]; then
   [ -n "$provisioning_profile" ] || die "--phase sign exports the ad hoc archive --phase build made: set RELEASE_PROVISIONING_PROFILE"
 elif [ -n "$framework_engine" ]; then
@@ -198,27 +209,28 @@ fi
 engine_source=""
 if [ "$phase" != build ]; then
   engine_tree="$(macos_engine_key)"
+  engine_table_name="$(mac_engine_table "$arch")"
   if [ -n "$gpui_tree" ]; then
-    engine_table="$gpui_tree/packages/ardiacore/prebuilt-engines.tsv"
+    engine_table="$gpui_tree/packages/ardiacore/$engine_table_name"
   else
     engine_table="$work/port-engines.tsv"
-    git -C "$root" show "$port_sha:packages/ardiacore/prebuilt-engines.tsv" > "$engine_table" \
-      || die "the port commit $port_sha has no packages/ardiacore/prebuilt-engines.tsv"
+    git -C "$root" show "$port_sha:packages/ardiacore/$engine_table_name" > "$engine_table" \
+      || die "the port commit $port_sha has no packages/ardiacore/$engine_table_name"
   fi
   [ -f "$engine_table" ] || die "no engine table at $engine_table"
   if ! awk -v t="$engine_tree" '$1 == t { found = 1 } END { exit !found }' "$engine_table" \
-    && awk -v t="$engine_tree" '$1 == t { found = 1 } END { exit !found }' "$ardiacore/prebuilt-engines.tsv"; then
+    && awk -v t="$engine_tree" '$1 == t { found = 1 } END { exit !found }' "$ardiacore/$engine_table_name"; then
     echo "engine: the port commit's table predates ${engine_tree:0:12}'s row; using the release commit's"
-    engine_table="$ardiacore/prebuilt-engines.tsv"
+    engine_table="$ardiacore/$engine_table_name"
   fi
   read -r engine_release engine_built <<<"$(awk -v t="$engine_tree" '$1 == t { print $2, ($4 == "" ? $1 : $4); exit }' "$engine_table")"
   [ -n "$engine_release" ] \
     || die "$engine_table lists no published engine for this engine key (${engine_tree:0:12}): publish it with scripts/publish-engine.sh, commit the table line, then release"
   case "$engine_release" in engine-*) engine_tag="$engine_release" ;; *) engine_tag="v$engine_release" ;; esac
   [ -n "$engine_release" ] \
-    && engine_source="$REPO_URL/releases/download/$engine_tag/ArdiaCore-${engine_built:0:12}-source.tar.xz"
+    && engine_source="$REPO_URL/releases/download/$engine_tag/$(mac_engine_asset "$engine_built" "$arch" -source)"
   engine_sha="$(awk -v t="$engine_tree" '$1 == t { print $3; exit }' "$engine_table")"
-  curl -fsSL --retry 3 -o "$work/engine.tar.xz" "$REPO_URL/releases/download/$engine_tag/ArdiaCore-${engine_built:0:12}.tar.xz" \
+  curl -fsSL --retry 3 -o "$work/engine.tar.xz" "$REPO_URL/releases/download/$engine_tag/$(mac_engine_asset "$engine_built" "$arch")" \
     || die "couldn't download the published engine $engine_tag to compare the build's framework with"
   framework_is_published_engine "$framework_src" "$work/engine.tar.xz" "$engine_sha" \
     || die "the GPUI build's framework isn't the engine its port commit pins (above)"
@@ -300,9 +312,9 @@ dmg_log="$work/dmg.log"
 start_bg "$dmg_log" bash -euo pipefail -c '
   "$1/package.sh" "$2" "$3" "$4" --dmg-only
   if [ "$5" = 1 ]; then
-    "$1/notarize.sh" "$2/Ardia-$3.dmg" "$2"
+    "$1/notarize.sh" "$2/$6.dmg" "$2"
   fi
-' _ "$stages" "$dist" "$version" "$identity" "$notarize"
+' _ "$stages" "$dist" "$version" "$identity" "$notarize" "$stem"
 dmg_pid="$bg_pid"
 
 SPARKLE_BIN="$sparkle" SPARKLE_KEY_FILE="$sparkle_key_file" "$stages/appcast.sh" "$dist" "$version" "$headline" "$notes_body" "$base_feed" ${phased:+"$phased"} \
@@ -311,12 +323,13 @@ dmg_rc=0
 wait "$dmg_pid" || dmg_rc=$?
 bg_pids=()
 cat "$dmg_log"
-[ "$dmg_rc" = 0 ] || die "building or notarizing Ardia-$version.dmg failed (above)"
+[ "$dmg_rc" = 0 ] || die "building or notarizing $stem.dmg failed (above)"
 
 echo
 [ "$notarize" = 1 ] && echo "Notarized and stapled." || echo "NOT notarized."
-[ "$rc" = 1 ] && echo "Release candidate: never publish dist/$version-rc."
-[ "$channel" = nightly ] && [ "$rc" = 0 ] && echo "Nightly: publish it with .claude/skills/release/scripts/publish.sh $version (a prerelease; the feed and ardia.dev/nightly follow)."
+[ "$rc" = 1 ] && echo "Release candidate: never publish dist/$version-rc$arch_suffix."
+[ "$channel" = nightly ] && [ "$rc" = 0 ] && [ "$arch" = arm64 ] && echo "Nightly: publish it with .claude/skills/release/scripts/publish.sh $version (a prerelease; the feed and ardia.dev/nightly follow)."
+[ "$channel" = nightly ] && [ "$rc" = 0 ] && [ "$arch" != arm64 ] && echo "Intel nightly: after the Apple Silicon one is published, add it with ARDIA_ARCH=$arch .claude/skills/release/scripts/publish.sh $version ($feed_name and ardia.dev/nightly-intel follow)."
 [ "$phase" = sign ] && echo "Not launched yet: remove the signing keys, then run the launch check (--phase check)."
 [ -n "$phased" ] && echo "Phased rollout: $phased s between steps (the appcast item has phasedRolloutInterval; the whole release takes $((phased * 7)) s)."
-du -sh "$app" "$dist/Ardia-$version.dmg" "$dist/Ardia-$version.zip" "$dist/appcast.xml" "$dist/release-notes.md"
+du -sh "$app" "$dist/$stem.dmg" "$dist/$stem.zip" "$dist/$feed_name" "$dist/release-notes.md"

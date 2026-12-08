@@ -9,7 +9,7 @@ the same id is told apart from a sync install that was cancelled or is still run
 
 --- a/chrome/browser/extensions/updater/extension_updater.cc
 +++ b/chrome/browser/extensions/updater/extension_updater.cc
-@@ -77,6 +77,11 @@
+@@ -80,6 +80,11 @@
  using content::BrowserThread;
  using Error = extensions::ExtensionDownloaderDelegate::Error;
  using PingResult = extensions::ExtensionDownloaderDelegate::PingResult;
@@ -21,7 +21,7 @@ the same id is told apart from a sync install that was cancelled or is still run
  
  namespace extensions {
  
-@@ -952,6 +957,11 @@
+@@ -970,6 +975,11 @@
  
    installer->set_delete_source(file_ownership_passed);
  
@@ -35,7 +35,7 @@ the same id is told apart from a sync install that was cancelled or is still run
  
 --- a/extensions/browser/crx_installer.cc
 +++ b/extensions/browser/crx_installer.cc
-@@ -88,6 +88,11 @@
+@@ -90,6 +90,11 @@
  
  using content::BrowserThread;
  
@@ -47,7 +47,7 @@ the same id is told apart from a sync install that was cancelled or is still run
  namespace extensions {
  
  namespace {
-@@ -1060,6 +1065,10 @@
+@@ -1165,6 +1170,10 @@
                                true);
    }
  

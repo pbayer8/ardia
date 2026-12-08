@@ -286,15 +286,35 @@ impl Tx<'_> {
         if !SplitView::can_insert(existing.as_deref(), anchor.as_str(), side) {
             return Err(ActionError::Invalid("this split is full"));
         }
+        if leaves_top_apps(&moving, &target) {
+            let joins_lane = self.fresh_pane_joins_lane(&target, existing.as_deref());
+            let copy = self.split_copy_of_top_app(tab, joins_lane)?;
+            return self.dock_in_split(&copy, &target, existing.as_deref(), side, joins_lane);
+        }
         if let Some(own) = self.s.split_of(tab.as_str()).cloned() {
             let rest = own.without_panes(&HashSet::from([tab.clone()]));
             self.replace_split(&own.id, Some(rest));
         }
-        if !target.pin.as_ref().is_some_and(TabPin::is_tile) {
-            self.place_beside_panes(&window, tab, anchor);
+        self.dock_in_split(tab, &target, existing.as_deref(), side, true)
+    }
+
+    fn dock_in_split(
+        &mut self,
+        tab: &TabId,
+        target: &Tab,
+        existing: Option<&SplitView>,
+        side: SplitSide,
+        joins_lane: bool,
+    ) -> Result<(), ActionError> {
+        let anchor = &target.id;
+        let window = target.window_id.clone();
+        if joins_lane {
+            if !target.pin.as_ref().is_some_and(TabPin::is_tile) {
+                self.place_beside_panes(&window, tab, anchor);
+            }
+            self.join_lane(anchor, std::slice::from_ref(tab));
         }
-        self.join_lane(anchor, std::slice::from_ref(tab));
-        let view = match &existing {
+        let view = match existing {
             Some(split) => split
                 .inserted(anchor, tab, side)
                 .ok_or(ActionError::Invalid("this split is full"))?,
@@ -309,6 +329,16 @@ impl Tx<'_> {
         self.out.split = Some(id);
         self.activate(tab);
         Ok(())
+    }
+
+    fn split_copy_of_top_app(
+        &mut self,
+        top_app: &TabId,
+        beside_top_app: bool,
+    ) -> Result<TabId, ActionError> {
+        let copy = self.duplicate_at(top_app, true, beside_top_app)?;
+        self.out.counts.push(("split_top_app_copies", 1));
+        Ok(copy)
     }
 
     fn place_beside_panes(&mut self, window: &WindowId, tab: &TabId, anchor: &TabId) {
@@ -373,10 +403,70 @@ impl Tx<'_> {
         pane: &TabId,
         tab: &TabId,
     ) -> Result<(), ActionError> {
+        let (split, held) = self.pane_taker(pane, tab)?;
+        let incoming = self.require_listed_tab(tab)?;
+        if leaves_top_apps(&incoming, &held) {
+            let copy = self.split_copy_of_top_app(tab, false)?;
+            self.place_beside_panes(&held.window_id, &copy, pane);
+            return self.replace_split_pane(pane, &copy);
+        }
+        self.leave_own_split(tab);
+        self.join_lane(pane, std::slice::from_ref(tab));
+        self.fill_pane(&split, pane, tab)?;
+        self.close_tabs(std::slice::from_ref(pane), false);
+        self.reorder_window(&held.window_id);
+        self.activate(tab);
+        Ok(())
+    }
+
+    pub(super) fn put_tab_in_pane(&mut self, pane: &TabId, tab: &TabId) -> Result<(), ActionError> {
+        let (split, held) = self.pane_taker(pane, tab)?;
+        let top_app = self
+            .s
+            .tabs
+            .get(tab)
+            .is_some_and(|t| t.pin.as_ref().is_some_and(TabPin::is_tile));
+        let incoming = if top_app {
+            self.duplicate(tab, true)?
+        } else {
+            self.leave_own_split(tab);
+            tab.clone()
+        };
+        self.join_lane(pane, std::slice::from_ref(&incoming));
+        self.fill_pane(&split, pane, &incoming)?;
+        let window = held.window_id.clone();
+        if !held.pin.as_ref().is_some_and(TabPin::is_tile) {
+            self.take_pane_slot(&window, &incoming, pane);
+        }
+        self.reorder_window(&window);
+        if self.order_tabs_as_panes(&window, &split) {
+            self.reorder_window(&window);
+        }
+        self.out.split = Some(split);
+        self.activate(&incoming);
+        Ok(())
+    }
+
+    fn take_pane_slot(&mut self, window: &WindowId, tab: &TabId, pane: &TabId) {
+        let Some(w) = self.s.windows.get(window) else {
+            return;
+        };
+        let mut order: Vec<TabId> = w.tab_ids.iter().filter(|t| *t != tab).cloned().collect();
+        let Some(at) = order.iter().position(|t| t == pane) else {
+            return;
+        };
+        order.insert(at, tab.clone());
+        if order != w.tab_ids
+            && let Some(w) = self.window_mut(window)
+        {
+            w.tab_ids = order;
+        }
+    }
+
+    fn pane_taker(&self, pane: &TabId, tab: &TabId) -> Result<(SplitId, Arc<Tab>), ActionError> {
         let split = self
             .s
             .split_of(pane.as_str())
-            .cloned()
             .ok_or(ActionError::Invalid("the pane isn't split"))?;
         let held = self.require_tab(pane)?;
         let incoming = self.require_listed_tab(tab)?;
@@ -386,21 +476,24 @@ impl Tx<'_> {
         {
             return Err(ActionError::Invalid("that tab can't take this pane"));
         }
+        Ok((split.id.clone(), held))
+    }
+
+    fn leave_own_split(&mut self, tab: &TabId) {
         if let Some(own) = self.s.split_of(tab.as_str()).cloned() {
             let rest = own.without_panes(&HashSet::from([tab.clone()]));
             self.replace_split(&own.id, Some(rest));
         }
-        self.join_lane(pane, std::slice::from_ref(tab));
-        let current = self.require_split(&split.id)?;
+    }
+
+    fn fill_pane(&mut self, split: &SplitId, pane: &TabId, tab: &TabId) -> Result<(), ActionError> {
+        let current = self.require_split(split)?;
         let ids: Vec<TabId> = current
             .tab_ids()
             .into_iter()
             .map(|id| if id == *pane { tab.clone() } else { id })
             .collect();
-        self.replace_split(&split.id, Some(current.with_pane_ids(&ids)));
-        self.close_tabs(std::slice::from_ref(pane), false);
-        self.reorder_window(&held.window_id);
-        self.activate(tab);
+        self.replace_split(split, Some(current.with_pane_ids(&ids)));
         Ok(())
     }
 
@@ -568,4 +661,9 @@ impl Tx<'_> {
         self.replace_split(&split, Some(view.flipped()));
         Ok(())
     }
+}
+
+fn leaves_top_apps(moving: &Tab, target: &Tab) -> bool {
+    moving.pin.as_ref().is_some_and(TabPin::is_tile)
+        && !target.pin.as_ref().is_some_and(TabPin::is_tile)
 }

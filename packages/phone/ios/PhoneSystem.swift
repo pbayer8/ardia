@@ -136,7 +136,12 @@ public final class SystemModule: Module {
 
     OnCreate {
       PhoneExits.shared.follow(sharing: UsageConsent.state().sharing)
-      DispatchQueue.main.async { MainActor.assumeIsolated { KeyboardWarmUp.watchTouches() } }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          KeyboardWarmUp.watchTouches()
+          PhoneDisplayCorner.warm(in: nil)
+        }
+      }
     }
 
     Events("onSystemLink")
@@ -157,6 +162,10 @@ public final class SystemModule: Module {
 
     Function("setWidgetColorChoice") { (choice: String?) in
       DispatchQueue.main.async { MainActor.assumeIsolated { PhoneSyncHost.shared.widgetColorChoice = choice } }
+    }
+
+    Function("displayCornerRadius") { () -> Double? in
+      DisplayCorner.current().map(Double.init)
     }
 
     Function("usageConsent") { () -> [String: Any] in
@@ -245,5 +254,16 @@ enum ProcessStart {
     let start = record.kp_proc.p_un.__p_starttime
     let milliseconds = Double(start.tv_sec) * 1000 + Double(start.tv_usec) / 1000
     return milliseconds > 0 ? milliseconds.rounded() : nil
+  }
+}
+
+@MainActor
+public enum PhoneDisplayCorner {
+  public static func warm(in window: UIWindow?) {
+    let measured = DisplayCorner.warm(in: window)
+    if PhoneTestBuild.isOn {
+      let current = DisplayCorner.current()
+      NSLog("ARDIA_DISPLAY_CORNER measured=%.2f current=%.2f model=%@", measured ?? -1, current ?? -1, DisplayCorner.hardwareModel() ?? "nil")
+    }
   }
 }

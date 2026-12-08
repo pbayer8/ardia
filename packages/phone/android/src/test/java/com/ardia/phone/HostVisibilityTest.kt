@@ -42,6 +42,79 @@ class HostVisibilityTest {
     }
 
     @Test
+    fun aStopForRecreationHidesTheHostWithoutLeaving() {
+        var recreatingNow = false
+        val reports = mutableListOf<String>()
+        val watching = HostVisibility(
+            shown = { reports += "shown" },
+            hidden = { leaving -> reports += if (leaving) "left" else "recreating" },
+            staying = { recreatingNow },
+        )
+        val host = onScreen()
+        watching.watch(host)
+
+        recreatingNow = true
+        host.reach(Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP)
+        assertEquals("a rotation or theme change stops the activity but is not the person leaving Ardia", listOf("shown", "recreating"), reports)
+
+        recreatingNow = false
+        host.reach(Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME, Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP)
+        assertEquals(listOf("shown", "recreating", "shown", "left"), reports)
+    }
+
+    @Test
+    fun aStopWhileArdiaWaitsForAResultIsNotLeaving() {
+        val reports = mutableListOf<Boolean>()
+        val watching = HostVisibility(shown = {}, hidden = { leaving -> reports += leaving })
+        val host = onScreen()
+        watching.watch(host)
+        try {
+            HostTrips.forResult { host.reach(Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP) }
+            assertEquals("a folder picker or a sign-in Ardia opened is not the person leaving", listOf(false), reports)
+
+            HostTrips.returned()
+            host.reach(Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME, Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP)
+            assertEquals(listOf(false, true), reports)
+        } finally {
+            HostTrips.returned()
+        }
+    }
+
+    @Test
+    fun onlyALaunchThatAsksForAResultWaits() {
+        try {
+            HostTrips.forRequest(-1) { assertFalse("startActivity passes -1: another app opened, Ardia is left", HostTrips.awaitingResult) }
+            assertFalse(HostTrips.awaitingResult)
+            HostTrips.forRequest(0) { assertTrue(HostTrips.awaitingResult) }
+            assertTrue(HostTrips.awaitingResult)
+            HostTrips.returned()
+            HostTrips.forRequest(47_201) { assertTrue(HostTrips.awaitingResult) }
+        } finally {
+            HostTrips.returned()
+        }
+    }
+
+    @Test
+    fun aLaunchThatFailsLeavesNothingWaiting() {
+        try {
+            HostTrips.forResult { throw IllegalStateException("no activity") }
+        } catch (expected: IllegalStateException) {
+            assertFalse(HostTrips.awaitingResult)
+        }
+        assertFalse(HostTrips.awaitingResult)
+    }
+
+    @Test
+    fun aHostThatIsNotAnActivityIsNeverRecreating() {
+        val reports = mutableListOf<Boolean>()
+        val watching = HostVisibility(shown = {}, hidden = { leaving -> reports += leaving })
+        val host = onScreen()
+        watching.watch(host)
+        host.reach(Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP)
+        assertEquals(listOf(true), reports)
+    }
+
+    @Test
     fun watchingTheSameHostAgainReportsNothingNew() {
         val host = onScreen()
         visibility.watch(host)

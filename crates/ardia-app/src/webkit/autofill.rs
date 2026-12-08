@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ardia_engine::AutofillPrompt;
+use ardia_engine::{AutofillPrompt, AutofillPromptAction};
 use ardia_state::TabId;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -1247,7 +1247,7 @@ impl AppCoordinator {
         &self,
         tab: &TabId,
         prompt_id: i64,
-        action: &str,
+        action: AutofillPromptAction,
     ) -> bool {
         if !crate::webkit::page::has(tab) {
             return false;
@@ -1260,7 +1260,7 @@ impl AppCoordinator {
             return true;
         };
         match action {
-            "accept" => {
+            AutofillPromptAction::Accept => {
                 with_book(|book| book.strikes.remove(&offer.strike_key));
                 let counted = if offer.kind == "card" {
                     "autofillCardSave"
@@ -1313,10 +1313,10 @@ impl AppCoordinator {
                     }
                 }
             }
-            "decline" => {
+            AutofillPromptAction::Decline => {
                 with_book(|book| *book.strikes.entry(offer.strike_key.clone()).or_default() += 1)
             }
-            _ => {}
+            AutofillPromptAction::Dismiss => {}
         }
         self.webkit_close_autofill_prompt(tab, prompt_id);
         self.webkit_show_next_offer(tab);

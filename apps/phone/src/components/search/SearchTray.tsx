@@ -1,15 +1,17 @@
 import { launchArguments, probes } from "../../state/app/launchFlags";
 import { whenIdle } from "../../lib/whenIdle";
+import { closeStageBeforeKeyboard } from "../../lib/stageClose";
 import { createContext, memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { labLog, labTrace, markShownFrame, traceSlice } from "../../platform/lab";
 import { hardwareKeyboardShown, subscribeHardwareKeyboard, system, type KeyboardWarmUp } from "@ardia/phone-native";
 import { IncognitoEyes } from "../ui/IncognitoEyes";
+import { IncognitoMark } from "../ui/IncognitoMark";
 import { FabricCatchUp } from "../ui/FabricCatchUp";
 import { countRender } from "../../state/app/interactionPerf";
 import { AppState, Keyboard, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
 import { SheetScrollContext, SheetScrollView, sheetPullTranslation, type SheetScroll } from "../ui/Sheet";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import Animated, { cancelAnimation, FadeIn, FadeOut, ReduceMotion, runOnJS, runOnUI, useAnimatedProps, useAnimatedReaction, useAnimatedStyle, useDerivedValue, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
+import Animated, { cancelAnimation, FadeIn, FadeInLeft, FadeOut, FadeOutLeft, ReduceMotion, runOnJS, runOnUI, useAnimatedProps, useAnimatedReaction, useAnimatedStyle, useDerivedValue, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
 import type { GestureType } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { activateRow, cancelSearch, pageCovered, submitSearch, toggleTrayIncognito } from "../../state/browse/store";
@@ -21,7 +23,7 @@ import { SearchStage, SearchStagePanel, searchStageIsNative, type SearchStageHan
 import { useScreenLayout } from "../../state/app/screenLayout";
 import { isOpenDuo } from "../../lib/bottomBarSpan";
 import { initialPresence, presenceSettled, presenceShown, presenceTarget } from "../../lib/sheetPresence";
-import { clampedProgress, keyboardIsUp, keyboardProgress, liveLift, TRAY_LIFT, trayDragDismisses, trayDragOffset, trayDragReleasesKeyboard, trayDragTranslation, trayOffset, trayVelocity } from "../../lib/trayMotion";
+import { clampedProgress, keyboardIsUp, keyboardProgress, liveLift, TRAY_LIFT, trayArrivalOrigin, trayArrivalPose, trayDragDismisses, trayDragOffset, trayDragReleasesKeyboard, trayDragTranslation, trayOffset, trayVelocity } from "../../lib/trayMotion";
 import { useOnboarding } from "../../state/onboarding/store";
 import { useVoice } from "../../state/voice/store";
 import { idleScrub, SCRUB, scrubBegin, scrubEnd, scrubMove, type RowFrame, type ScrubState } from "../../lib/trayScrub";
@@ -330,7 +332,11 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
     () => !standby || shownNow.value,
     (shown, was) => {
       if (!arrives || shown === was) return;
-      arrival.value = shown ? withTiming(1, { duration: reduceMotion ? trayMotion.reduced : trayMotion.arrive.ms, easing: trayMotion.dimEasing, reduceMotion: ReduceMotion.Never }) : 0;
+      if (!shown) {
+        arrival.value = 0;
+        return;
+      }
+      arrival.value = reduceMotion ? withTiming(1, { duration: trayMotion.reduced, easing: trayMotion.dimEasing, reduceMotion: ReduceMotion.Never }) : withSpring(1, { ...trayMotion.arrive, reduceMotion: ReduceMotion.Never });
     },
   );
   const shownMark = useAnimatedProps(() => ({ markWhenShown: armed.value !== 0 ? `search-ui:${armed.value}` : "" }));
@@ -490,12 +496,19 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
     return () => clearTimeout(land);
   }, [session, closing, standby]);
 
+  const cancelSettleAfterDrag = () => {
+    if (settleTimer.current) {
+      clearTimeout(settleTimer.current);
+      settleTimer.current = null;
+    }
+  };
   const settleAfterDrag = () => {
     if (heldLift.value < 0 || isClosing.value) return;
     if (mayFocusTray()) focusTray();
-    if (settleTimer.current) clearTimeout(settleTimer.current);
+    cancelSettleAfterDrag();
     settleTimer.current = setTimeout(() => {
-      if (heldLift.value < 0 || isClosing.value) return;
+      settleTimer.current = null;
+      if (heldLift.value < 0 || isClosing.value || dragging.value) return;
       const to = liveLift(keyboard.height.value, safeBottom, hasLanded.value, false);
       heldLift.value = reduceMotion
         ? withTiming(to, { duration: trayMotion.reduced, easing: tabsCurve.easeOut }, (finished) => {
@@ -506,12 +519,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
           });
     }, TRAY_LIFT.settleHoldMs);
   };
-  useEffect(
-    () => () => {
-      if (settleTimer.current) clearTimeout(settleTimer.current);
-    },
-    [],
-  );
+  useEffect(() => cancelSettleAfterDrag, []);
 
   const voice = useVoice((state) => state.presented);
   const voiceWasUp = useRef(voice);
@@ -525,14 +533,16 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
   const heightNow = useSharedValue(trayHeight);
   const bottomNow = useSharedValue(safeBottom);
   const reducedNow = useSharedValue(reduceMotion);
+  const grabbed = useSharedValue(0);
   useEffect(() => {
     heightNow.value = trayHeight;
     bottomNow.value = safeBottom;
     reducedNow.value = reduceMotion;
   }, [trayHeight, safeBottom, reduceMotion]);
-  const settleRef = useRef(settleAfterDrag);
-  settleRef.current = settleAfterDrag;
-  const settleLatest = useCallback(() => settleRef.current(), []);
+  const settleRef = useRef({ settleAfterDrag, cancelSettleAfterDrag });
+  settleRef.current = { settleAfterDrag, cancelSettleAfterDrag };
+  const settleLatest = useCallback(() => settleRef.current.settleAfterDrag(), []);
+  const cancelSettleLatest = useCallback(() => settleRef.current.cancelSettleAfterDrag(), []);
 
   const dismissDrag = useMemo(
     () =>
@@ -543,24 +553,46 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
         .failOffsetX([-24, 24])
         .onStart(() => {
           cancelAnimation(drag);
+          cancelAnimation(heldLift);
+          grabbed.value = trayDragTranslation(drag.value);
           dragging.value = true;
           released.value = false;
+          runOnJS(cancelSettleLatest)();
         })
         .onUpdate((event) => {
-          if (!released.value && trayDragReleasesKeyboard(event.translationY)) {
+          const translation = grabbed.value + event.translationY;
+          if (!released.value && trayDragReleasesKeyboard(translation)) {
             released.value = true;
             if (heldLift.value < 0) heldLift.value = liveLift(keyboard.height.value, bottomNow.value, hasLanded.value, isClosing.value);
             runOnJS(letKeyboardGo)();
           }
-          drag.value = trayDragOffset(event.translationY);
+          drag.value = trayDragOffset(translation);
         })
-        .onEnd((event) => {
+        .onEnd((event, success) => {
+          if (!success) return;
           dragging.value = false;
-          if (trayDragDismisses(event.translationY, event.velocityY, heightNow.value)) {
+          released.value = false;
+          const translation = grabbed.value + event.translationY;
+          grabbed.value = 0;
+          if (trayDragDismisses(translation, event.velocityY, heightNow.value)) {
             runOnJS(cancelSearch)();
             return;
           }
-          drag.value = reducedNow.value ? withTiming(0, { duration: trayMotion.reduced, easing: tabsCurve.easeOut }) : withSpring(0, trayMotion.settle);
+          const rawVelocity = trayVelocity(translation, event.velocityY);
+          const velocity = drag.value <= 0 && rawVelocity < 0 ? 0 : rawVelocity;
+          drag.value = reducedNow.value
+            ? withTiming(0, { duration: trayMotion.reduced, easing: tabsCurve.easeOut })
+            : withSpring(0, { ...trayMotion.settle, velocity, overshootClamping: true });
+          runOnJS(settleLatest)();
+        })
+        .onFinalize((_event, success) => {
+          if (success || !dragging.value) return;
+          dragging.value = false;
+          released.value = false;
+          grabbed.value = 0;
+          if (drag.value !== 0) {
+            drag.value = reducedNow.value ? withTiming(0, { duration: trayMotion.reduced, easing: tabsCurve.easeOut }) : withSpring(0, trayMotion.settle);
+          }
           runOnJS(settleLatest)();
         }),
     [closing],
@@ -650,7 +682,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
     "worklet";
     return departurePose.value?.lift ?? liftOf(heldLift.value, frameHeight ?? keyboard.height.value, keyboard.full.value, hasLanded.value, isClosing.value, pinned.value, floor.value, typesOnHardware.value);
   };
-  const dimStyle = useAnimatedStyle(() => ({ opacity: dim.value * arrival.value * (1 - clampedProgress(drag.value, trayHeight + currentLift())) }), [trayHeight, safeBottom]);
+  const dimStyle = useAnimatedStyle(() => ({ opacity: dim.value * trayArrivalPose(arrival.value, reduceMotion).opacity * (1 - clampedProgress(drag.value, trayHeight + currentLift())) }), [trayHeight, safeBottom, reduceMotion]);
   const covered = useTrayCovers((state) => state.covers > 0);
   const voicePresented = useVoice((state) => state.presented);
   const trayOnTop = !closing && !covered && !voicePresented && !standby;
@@ -682,9 +714,11 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
     const liveRise = departurePose.value?.rise ?? Math.max(landing.value, keyboardProgress(keyboard.height.value, keyboard.full.value, 0));
     const rise = reduceMotion ? 1 : liveRise;
     if (command) return commandBarMotion(liveRise, dim.value, reduceMotion, drag.value, back.value * trayBackTravel);
+    const arriving = trayArrivalPose(arrival.value, reduceMotion);
     return {
-      opacity: reduceMotion ? dim.value * arrival.value : arrival.value,
-      transform: [{ translateY: trayOffset(lift, drag.value, rise, trayHeight, panelRadius) + back.value * trayBackTravel + (reduceMotion ? 0 : (1 - arrival.value) * trayMotion.arrive.rise) }],
+      opacity: reduceMotion ? dim.value * arriving.opacity : arriving.opacity,
+      transformOrigin: trayArrivalOrigin(trayHeight),
+      transform: [{ translateY: trayOffset(lift, drag.value, rise, trayHeight, panelRadius) + back.value * trayBackTravel + arriving.rise }, { scale: arriving.scale }],
     };
   }, [trayHeight, safeBottom, reduceMotion, command !== null, panelRadius]);
 
@@ -894,6 +928,7 @@ function StagedTray() {
       now.closing = false;
       now.revealed = false;
       now.velocity = 0;
+      liftHeld.current = false;
       if (searchPanelShown(phoneLayout, command !== null)) clearPagePrefill();
       setMounted(session);
       setClosing(false);
@@ -908,13 +943,13 @@ function StagedTray() {
     if (now.mounted === null || now.closing) return;
     now.closing = true;
     markSearchClosePhase("closing");
+    liftHeld.current = false;
     clearHeldRelease();
     setClosing(true);
     setHoldsScroll(true);
-    putKeyboardAway();
     const velocity = now.velocity;
     now.velocity = 0;
-    stage.current?.close(stageExit(searchState().ending, now.morphs), velocity);
+    closeStageBeforeKeyboard({ closeStage: () => stage.current?.close(stageExit(searchState().ending, now.morphs), velocity), putKeyboardAway });
   }, [open, session]);
 
 
@@ -938,6 +973,7 @@ function StagedTray() {
     now.mounted = null;
     markSearchClosePhase(`${landed ? "landed" : "settled"} ${path ?? "unknown"}`);
     endSearchTiming();
+    liftHeld.current = false;
     clearHeldRelease();
     stageSettled(landed);
     setHoldsScroll(false);
@@ -1007,22 +1043,30 @@ function StagedTray() {
     closeFromTouch();
   };
 
+  const liftHeld = useRef(false);
   const letKeyboardGoHeld = () => {
     clearHeldRelease();
     if (!Keyboard.isVisible()) return;
+    liftHeld.current = true;
     stage.current?.holdLift();
     putKeyboardAway();
   };
-  const settleHeld = () => {
-    if (live.current.closing) return;
+  const settleHeld = (wasReleased: boolean) => {
+    if (!wasReleased && !liftHeld.current) return;
+    if (live.current.closing) {
+      liftHeld.current = false;
+      return;
+    }
     if (mayFocusTray()) focusTray();
     clearHeldRelease();
     heldRelease.current = setTimeout(() => {
       heldRelease.current = null;
+      liftHeld.current = false;
       if (!live.current.closing) stage.current?.releaseLift();
     }, stageMotion.heldLiftGraceMs);
   };
   const dismissByDrag = (velocity: number) => {
+    liftHeld.current = false;
     live.current.velocity = velocity;
     closeFromTouch();
   };
@@ -1030,13 +1074,15 @@ function StagedTray() {
   handlers.current = { letKeyboardGoHeld, settleHeld, dismissByDrag, clearHeldRelease };
   const onGrab = useCallback(() => handlers.current.clearHeldRelease(), []);
   const onRelease = useCallback(() => handlers.current.letKeyboardGoHeld(), []);
-  const onSettle = useCallback(() => handlers.current.settleHeld(), []);
+  const onSettle = useCallback((wasReleased: boolean) => handlers.current.settleHeld(wasReleased), []);
   const onDismiss = useCallback((velocity: number) => handlers.current.dismissByDrag(velocity), []);
 
   const listAtTop = useSharedValue(true);
   const listScrolls = useSharedValue(false);
   const listNative = useMemo(() => Gesture.Native(), []);
-  const trayDrag = (testId: string, list: boolean) =>
+  const dismissActive = useSharedValue(false);
+  const listActive = useSharedValue(false);
+  const trayDrag = (testId: string, list: boolean, active: SharedValue<boolean>) =>
     Gesture.Pan()
       .withTestId(testId)
       .enabled(!closing)
@@ -1044,13 +1090,18 @@ function StagedTray() {
       .failOffsetX([-24, 24])
       .simultaneousWithExternalGesture(list ? listNative : Gesture.Manual().enabled(false))
       .onStart(() => {
+        active.value = true;
         cancelAnimation(drag);
         grabbed.value = trayDragTranslation(drag.value);
         released.value = false;
         runOnJS(onGrab)();
       })
       .onUpdate((event) => {
-        const pulled = list ? sheetPullTranslation(event.translationY, listScrolls.value, listAtTop.value) : event.translationY;
+        const pulled = list
+          ? listScrolls.value && grabbed.value > 0 && event.translationY < 0
+            ? Math.max(grabbed.value + event.translationY, 0) - grabbed.value
+            : sheetPullTranslation(event.translationY, listScrolls.value, listAtTop.value)
+          : event.translationY;
         const translation = grabbed.value + pulled;
         if (!released.value && trayDragReleasesKeyboard(translation)) {
           released.value = true;
@@ -1058,21 +1109,44 @@ function StagedTray() {
         }
         drag.value = trayDragOffset(translation);
       })
-      .onEnd((event) => {
-        const pulled = list ? sheetPullTranslation(event.translationY, listScrolls.value, listAtTop.value) : event.translationY;
+      .onEnd((event, success) => {
+        if (!success) return;
+        active.value = false;
+        const wasReleased = released.value;
+        released.value = false;
+        const base = grabbed.value;
+        const pulled = list
+          ? listScrolls.value && base > 0 && event.translationY < 0
+            ? Math.max(base + event.translationY, 0) - base
+            : sheetPullTranslation(event.translationY, listScrolls.value, listAtTop.value)
+          : event.translationY;
         const speed = pulled === 0 ? 0 : event.velocityY;
-        const translation = grabbed.value + pulled;
+        const translation = base + pulled;
         grabbed.value = 0;
-        const velocity = trayVelocity(translation, speed);
+        const rawVelocity = trayVelocity(translation, speed);
         if (trayDragDismisses(translation, speed, heightNow.value)) {
-          runOnJS(onDismiss)(velocity);
+          runOnJS(onDismiss)(rawVelocity);
           return;
         }
-        drag.value = reducedNow.value ? withTiming(0, { duration: trayMotion.reduced, easing: tabsCurve.easeOut }) : withSpring(0, { ...stageMotion.settle, velocity });
-        if (released.value) runOnJS(onSettle)();
+        const velocity = drag.value <= 0 && rawVelocity < 0 ? 0 : rawVelocity;
+        drag.value = reducedNow.value
+          ? withTiming(0, { duration: trayMotion.reduced, easing: tabsCurve.easeOut })
+          : withSpring(0, { ...stageMotion.settle, velocity, overshootClamping: true });
+        runOnJS(onSettle)(wasReleased);
+      })
+      .onFinalize((_event, success) => {
+        if (success || !active.value) return;
+        active.value = false;
+        const wasReleased = released.value;
+        released.value = false;
+        grabbed.value = 0;
+        if (drag.value !== 0) {
+          drag.value = reducedNow.value ? withTiming(0, { duration: trayMotion.reduced, easing: tabsCurve.easeOut }) : withSpring(0, stageMotion.settle);
+        }
+        runOnJS(onSettle)(wasReleased);
       });
-  const dismissDrag = useMemo(() => trayDrag("trayDismissDrag", false), [closing]);
-  const listDrag = useMemo(() => trayDrag("trayListDrag", true), [closing]);
+  const dismissDrag = useMemo(() => trayDrag("trayDismissDrag", false, dismissActive), [closing]);
+  const listDrag = useMemo(() => trayDrag("trayListDrag", true, listActive), [closing]);
   const trayList = useMemo<TrayList>(() => ({ drag: listDrag, scroll: { native: listNative, atTop: listAtTop, scrolls: listScrolls } }), [listDrag, listNative]);
 
   const dimStyle = useAnimatedStyle(() => ({ opacity: dim.value * (1 - clampedProgress(drag.value, travel.value)) }));
@@ -1213,21 +1287,10 @@ const letKeyboardGo = () => putKeyboardAway();
 const resultsIn = FadeIn.duration(trayMotion.resultsIn);
 const resultsOut = FadeOut.duration(trayMotion.resultsIn);
 
-const modeToggleIn = () => {
-  "worklet";
-  return {
-    initialValues: { opacity: 0, transform: [{ scale: 0.9 }] },
-    animations: { opacity: withSpring(1, trayMotion.modeToggle), transform: [{ scale: withSpring(1, trayMotion.modeToggle) }] },
-  };
-};
-
-const modeToggleOut = () => {
-  "worklet";
-  return {
-    initialValues: { opacity: 1, transform: [{ scale: 1 }] },
-    animations: { opacity: withSpring(0, trayMotion.modeToggle), transform: [{ scale: withSpring(0.9, trayMotion.modeToggle) }] },
-  };
-};
+const labelSlide = 25;
+const modeAccessoryMotion = { duration: 200, easing: tabsCurve.easeInOut };
+const micIn = FadeInLeft.duration(modeAccessoryMotion.duration).easing(modeAccessoryMotion.easing);
+const micOut = FadeOutLeft.duration(modeAccessoryMotion.duration).easing(modeAccessoryMotion.easing);
 
 let trayInput: TrayInputHandle | null = null;
 
@@ -1350,7 +1413,7 @@ function FieldInput({ first, closing, standby = false, reveal }: { first: boolea
             }}
           />
         ) : (
-          <VoiceButton />
+          <VoiceButton panel={panelField} />
         )}
         {panelField ? <PanelIncognitoToggle /> : <IncognitoToggle />}
         </View>
@@ -1359,13 +1422,22 @@ function FieldInput({ first, closing, standby = false, reveal }: { first: boolea
   );
 }
 
-function VoiceButton() {
+function VoiceButton({ panel }: { panel: boolean }) {
   const theme = useTrayTheme();
   const incognito = useIncognito();
   const { fontScale } = useWindowDimensions();
   const button = useRef<ViewInstance>(null);
   if (incognito || fontScale > LARGE_FONT_SCALE || !canSearchByVoice()) return null;
-  return <FieldAccessory testID="trayVoice" buttonRef={button} icon={iconRoles.voice} label={VOICE_SEARCH} color={theme.foregroundTertiary} onPress={() => presentVoiceSearchFrom(() => button.current)} />;
+  const mic = <FieldAccessory testID="trayVoice" buttonRef={button} style={panel ? styles.panelVoiceButton : undefined} icon={iconRoles.voice} label={VOICE_SEARCH} color={theme.foregroundTertiary} onPress={() => presentVoiceSearchFrom(() => button.current)} />;
+  if (!panel) return mic;
+  return (
+    <>
+      <View style={styles.panelVoiceSlot} />
+      <Animated.View entering={micIn} exiting={micOut} pointerEvents="box-none" style={styles.panelVoice}>
+        {mic}
+      </Animated.View>
+    </>
+  );
 }
 
 const VOICE_SEARCH = "Voice Search";
@@ -1378,7 +1450,7 @@ function IncognitoToggle() {
   return (
     <ToggleIconButton testID="trayIncognito" checked={on} onChange={toggleTrayIncognito} label={INCOGNITO} role="switch" visual={searchPanel.eyes}>
       <View testID="trayIncognitoGlyph">
-        <IncognitoEyes incognito={on} size={searchPanel.eyes} color={theme.label} />
+        <IncognitoEyes incognito={on} size={searchPanel.eyes} color={Platform.OS === "android" ? theme.foregroundTertiary : theme.label} />
       </View>
     </ToggleIconButton>
   );
@@ -1388,17 +1460,52 @@ function PanelIncognitoToggle() {
   const theme = useTrayTheme();
   const on = useIncognito();
   const { fontScale } = useWindowDimensions();
+  const showLabel = on && fontScale <= LARGE_FONT_SCALE;
+  const [retainLabel, setRetainLabel] = useState(showLabel);
+  const labelProgress = useSharedValue(0);
+  useEffect(() => {
+    if (showLabel) {
+      setRetainLabel(true);
+      labelProgress.set(withTiming(1, modeAccessoryMotion));
+    } else {
+      labelProgress.set(withTiming(0, modeAccessoryMotion, (finished) => {
+        if (finished) runOnJS(setRetainLabel)(false);
+      }));
+    }
+  }, [labelProgress, showLabel]);
+  const labelMotion = useAnimatedStyle(() => {
+    const progress = labelProgress.get();
+    return { opacity: progress, transform: [{ translateX: (1 - progress) * labelSlide }] };
+  });
   return (
-    <ToggleIconButton testID="trayIncognito" checked={on} onChange={toggleTrayIncognito} label={INCOGNITO} role="switch" visual={searchPanel.eyes} style={styles.panelIncognitoToggle}>
-      {on && fontScale <= LARGE_FONT_SCALE ? (
-        <Animated.Text testID="trayIncognitoLabel" entering={modeToggleIn} exiting={modeToggleOut} numberOfLines={1} style={[styles.panelIncognitoLabel, { color: searchPanel.incognito.label }]}>
-          {INCOGNITO}
-        </Animated.Text>
+    <View style={styles.panelIncognitoRow}>
+      {showLabel || retainLabel ? (
+        <Pressable
+          accessible={false}
+          focusable={false}
+          accessibilityElementsHidden={true}
+          importantForAccessibility={"no-hide-descendants"}
+          collapsable={false}
+          disabled={!showLabel}
+          pointerEvents={showLabel ? "auto" : "none"}
+          onPress={toggleTrayIncognito}
+          style={showLabel ? styles.panelIncognitoLabelFlow : styles.panelIncognitoLabelLeaving}
+        >
+          <Animated.Text
+            testID="trayIncognitoLabel"
+            numberOfLines={1}
+            style={[styles.panelIncognitoLabel, { color: searchPanel.incognito.label }, labelMotion]}
+          >
+            {INCOGNITO}
+          </Animated.Text>
+        </Pressable>
       ) : null}
-      <View testID="trayIncognitoGlyph">
-        <IncognitoEyes incognito={on} size={searchPanel.eyes} color={theme.label} />
-      </View>
-    </ToggleIconButton>
+      <ToggleIconButton testID="trayIncognito" checked={on} onChange={toggleTrayIncognito} label={INCOGNITO} role="switch" visual={searchPanel.eyes} style={styles.panelIncognitoToggle}>
+        <View testID="trayIncognitoGlyph">
+          <IncognitoEyes incognito={on} size={searchPanel.eyes} color={Platform.OS === "android" ? theme.foregroundTertiary : theme.label} />
+        </View>
+      </ToggleIconButton>
+    </View>
   );
 }
 
@@ -1476,6 +1583,7 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
         <Animated.View key="caption" testID="searchPanelCaption" entering={resultsIn} exiting={resultsOut} style={styles.rows}>
           {currentPage ? <View style={styles.searchPanelRowsContent}>{currentPage}</View> : null}
           <View style={[styles.rows, styles.incognitoNote]}>
+            {Platform.OS === "android" ? <IncognitoMark size={64} color={searchPanel.incognito.caption} /> : null}
             <Text style={[styles.searchPanelCaption, styles.centered, { color: searchPanel.incognito.caption }]}>You’re browsing Incognito</Text>
           </View>
         </Animated.View>
@@ -1486,6 +1594,7 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
     return (
       <GestureDetector gesture={dismissDrag}>
         <Animated.View key="caption" entering={resultsIn} exiting={resultsOut} style={[styles.rows, styles.incognitoNote]}>
+          {Platform.OS === "android" ? <IncognitoMark size={64} color={tabsInk.onDarkSoft} /> : null}
           <Text style={[font.title3, styles.semibold, styles.centered, { color: tabsInk.onDarkSoft }]}>You’re browsing Incognito</Text>
         </Animated.View>
       </GestureDetector>
@@ -1675,8 +1784,8 @@ function ScrubbedRows({ rows, typed, lastRowRadius, budget, guard, onRefine, onM
           scrub.value = moved.state;
           if (moved.ticks) runOnJS(tick)();
         })
-        .onEnd((event) => {
-          if (menuTaken.value) return;
+        .onEnd((event, success) => {
+          if (!success || menuTaken.value) return;
           const ended = scrubEnd({ ...scrub.value, scrubbing: true }, frames.value, event.x, event.y);
           if (ended.kind === "activate") runOnJS(release)(ended.index);
         })
@@ -1792,8 +1901,25 @@ const styles = StyleSheet.create({
     ...smoothCorners,
   },
   searchPanelInput: { flex: 1, paddingVertical: 0 },
-  panelIncognitoToggle: { width: "auto", minWidth: slotAround(searchPanel.eyes).width, flexDirection: "row", gap: searchPanel.eyesGap, paddingHorizontal: space.xs },
+  panelVoiceSlot: { width: searchPanel.accessorySlot - space.s },
+  panelVoice: { position: "absolute", end: searchPanel.accessorySlot, top: 0, bottom: 0, justifyContent: "center" },
+  panelVoiceButton: { width: searchPanel.accessorySlot, height: searchPanel.accessorySlot, paddingStart: space.m },
+  panelIncognitoRow: { flexDirection: "row", alignItems: "center" },
+  panelIncognitoToggle: {
+    width: searchPanel.accessorySlot,
+    height: searchPanel.accessorySlot,
+  },
   panelIncognitoLabel: { fontSize: searchPanel.incognitoLabel, fontWeight: "600" },
+  panelIncognitoLabelFlow: {
+    height: searchPanel.accessorySlot,
+    justifyContent: "center",
+    paddingStart: space.xs,
+    marginEnd: searchPanel.eyesGap - (searchPanel.accessorySlot - searchPanel.eyes) / 2,
+  },
+  panelIncognitoLabelLeaving: {
+    position: "absolute",
+    end: (searchPanel.accessorySlot + searchPanel.eyes) / 2 + searchPanel.eyesGap,
+  },
   searchPanelWeight: { fontWeight: "500" },
   searchPanelRowsContent: { paddingHorizontal: searchPanel.rowInset, paddingBottom: searchPanel.bottom },
   currentPage: { flexDirection: "row", alignItems: "center" },

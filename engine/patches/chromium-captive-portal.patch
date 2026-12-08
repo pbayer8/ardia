@@ -1,0 +1,93 @@
+--- a/components/captive_portal/core/captive_portal_detector.cc
++++ b/components/captive_portal/core/captive_portal_detector.cc
+@@ -21,9 +21,9 @@
+ #include "url/gurl.h"
+ 
+ namespace {
+-constexpr char kLegacyURL[] = "http://www.95tat1c.qjz9zk/generate_204";
++constexpr char kLegacyURL[] = "http://www.gstatic.com/generate_204";
+ constexpr char kDefaultURL[] =
+-    "http://connectivitycheck.95tat1c.qjz9zk/generate_204";
++    "http://connectivitycheck.gstatic.com/generate_204";
+ }  // namespace
+ 
+ namespace captive_portal {
+--- a/components/captive_portal/content/captive_portal_service.cc
++++ b/components/captive_portal/content/captive_portal_service.cc
+@@ -238,8 +238,9 @@
+ void CaptivePortalService::UpdateEnabledState() {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   bool enabled_before = enabled_;
+   enabled_ = testing_state_ != DISABLED_FOR_TESTING &&
+-             resolve_errors_with_web_service_.GetValue();
++             (resolve_errors_with_web_service_.IsDefaultValue() ||
++              resolve_errors_with_web_service_.GetValue());
+ 
+   if (enabled_before == enabled_)
+     return;
+--- a/chrome/browser/ssl/chrome_security_blocking_page_factory.cc
++++ b/chrome/browser/ssl/chrome_security_blocking_page_factory.cc
+@@ -356,9 +356,14 @@
+   Navigate(&params);
+ 
+   content::WebContents* new_contents = params.navigated_or_inserted_contents;
++  if (!new_contents) {
++    return;
++  }
+   captive_portal::CaptivePortalTabHelper* captive_portal_tab_helper =
+       captive_portal::CaptivePortalTabHelper::FromWebContents(new_contents);
+-  captive_portal_tab_helper->SetIsLoginTab();
++  if (captive_portal_tab_helper) {
++    captive_portal_tab_helper->SetIsLoginTab();
++  }
+ }
+ 
+ // static
+@@ -370,18 +375,31 @@
+           ->GetSecureDnsConfiguration(
+               false /* force_check_parental_controls */);
+ 
++  BrowserWindowInterface* browser = get_browser();
++  if (!browser) {
++    return;
++  }
++  Profile* const profile = browser->GetProfile();
++
+   // If the DNS mode is SECURE, captive portal login tabs should be opened in
+   // new popup windows where secure DNS will be disabled.
+   if (secure_dns_config.mode() == net::SecureDnsMode::kSecure) {
+     // If there is already a captive portal popup window, do not create another.
+     bool found_login_tab = false;
+-    tabs::ForEachTabInterface([&found_login_tab](tabs::TabInterface* tab) {
++    tabs::ForEachTabInterface([&found_login_tab,
++                               profile](tabs::TabInterface* tab) {
++      BrowserWindowInterface* const browser_with_login_tab =
++          tab->GetBrowserWindowInterface();
++      if (!browser_with_login_tab ||
++          browser_with_login_tab->GetProfile() != profile) {
++        return true;
++      }
+       content::WebContents* const contents = tab->GetContents();
+       captive_portal::CaptivePortalTabHelper* const captive_portal_tab_helper =
+           captive_portal::CaptivePortalTabHelper::FromWebContents(contents);
+-      if (captive_portal_tab_helper->IsLoginTab()) {
+-        BrowserWindowInterface* const browser_with_login_tab =
+-            tab->GetBrowserWindowInterface();
++      if (captive_portal_tab_helper &&
++          captive_portal_tab_helper->is_captive_portal_window() &&
++          captive_portal_tab_helper->IsLoginTab()) {
+         browser_with_login_tab->GetWindow()->Show();
+         TabStripModel* const tab_strip_model =
+             browser_with_login_tab->GetTabStripModel();
+@@ -395,11 +413,6 @@
+     }
+   }
+ 
+-  BrowserWindowInterface* browser = get_browser();
+-  // If the Profile doesn't have a tabbed browser window open, do nothing.
+-  if (!browser) {
+-    return;
+-  }
+   // Create a captive portal popup window.
+   if (secure_dns_config.mode() == net::SecureDnsMode::kSecure) {
+     OpenLoginTab(browser, captive_portal::CaptivePortalWindowType::kPopup);

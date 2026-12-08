@@ -36,7 +36,6 @@ pub fn netscape_bookmarks_with(file: ProfileFile<'_>, limits: &Limits) -> Result
             if href.is_empty() || starts_with_ignoring_case(&href, SKIPPED_SCHEME) {
                 continue;
             }
-            let title = if title.is_empty() { href.clone() } else { title };
             tree.link(BookmarkNode::link(
                 title,
                 href,

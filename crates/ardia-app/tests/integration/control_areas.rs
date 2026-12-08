@@ -582,6 +582,18 @@ fn bookmarks_answer_like_the_old_socket() {
     let updated = rig.result("bookmarks.update", json!({ "id": a, "title": "AA" }));
     assert_eq!(updated["title"], "AA");
     assert_eq!(
+        rig.error("bookmarks.addFolder", json!({ "title": "  " })),
+        err("bad_request", "A folder needs a name.")
+    );
+    assert_eq!(
+        rig.error("bookmarks.update", json!({ "id": f, "title": " \t" })),
+        err("bad_request", "A folder needs a name.")
+    );
+    let untitled = rig.result("bookmarks.update", json!({ "id": a, "title": "   " }));
+    assert_eq!(untitled["title"], "");
+    let renamed = rig.result("bookmarks.update", json!({ "id": a, "title": "AA" }));
+    assert_eq!(renamed["title"], "AA");
+    assert_eq!(
         rig.error(
             "bookmarks.update",
             json!({ "id": f, "url": "https://x.example/" })

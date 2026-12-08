@@ -8,8 +8,8 @@ import subprocess
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-MANIFESTS = ('Cargo.toml', 'packages/plugin-broker/Cargo.toml', 'packages/core-rs/Cargo.toml')
-BINARIES = ('ardia-app-host', 'ardia-plugin-host')
+MANIFESTS = ('Cargo.toml', 'packages/core-rs/Cargo.toml')
+BINARIES = ('ardia-app-host',)
 
 
 def linux_pull_request_paths():

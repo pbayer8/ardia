@@ -25,3 +25,10 @@ test("positions outside base62 get a fresh position, like order.rs", () => {
   assert.deepEqual(assignPositions(["#", undefined, "$"]), ["V", "l", "t"]);
   assert.deepEqual(assignPositions([undefined, "#"]), ["V", "l"]);
 });
+
+test("a long anchor position does not exhaust the call stack", () => {
+  const anchor = "z".repeat(20000);
+  const positions = assignPositions([anchor, undefined]);
+  assert.equal(positions[0], anchor);
+  assert.equal(positions[1], `${anchor}V`);
+});

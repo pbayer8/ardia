@@ -377,6 +377,7 @@ fn app_links(view: &SettingsWindowView) -> AnyElement {
                         *id == profile,
                         command("appLinksProfile", id.as_str()),
                     )
+                    .verbatim()
                 })
                 .collect(),
         )

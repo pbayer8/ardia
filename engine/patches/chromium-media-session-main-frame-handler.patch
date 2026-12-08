@@ -10,7 +10,7 @@ diff --git a/content/browser/media/session/media_session_impl.cc b/content/brows
  
  namespace content {
  
-@@ -2414,5 +2416,13 @@
+@@ -2436,5 +2438,13 @@
  PAGE_USER_DATA_KEY_IMPL(MediaSessionImpl::PageData);
  
  WEB_CONTENTS_USER_DATA_KEY_IMPL(MediaSessionImpl);

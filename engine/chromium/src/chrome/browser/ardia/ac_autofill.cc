@@ -86,6 +86,8 @@ using Ready = base::OnceCallback<void(PersonalDataManager*)>;
 std::u16string CardNumberPrompt() {
 #if BUILDFLAG(IS_LINUX)
   return u"Show a saved card number";
+#elif BUILDFLAG(IS_WIN)
+  return std::u16string();
 #else
   return l10n_util::GetStringUTF16(
       IDS_PAYMENTS_AUTOFILL_EDIT_CARD_MANDATORY_REAUTH_PROMPT);

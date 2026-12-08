@@ -435,7 +435,6 @@ impl TimelineSession {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         Dialog::new("history-restore-dialog", SheetSize::S, p)
-                            .glass(look.glass)
                             .on_dismiss(choose(None))
                             .on_submit(choose(Some(false)))
                             .child(content),

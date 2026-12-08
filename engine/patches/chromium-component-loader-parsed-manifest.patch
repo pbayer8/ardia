@@ -1,0 +1,27 @@
+--- a/chrome/browser/extensions/component_loader.cc
++++ b/chrome/browser/extensions/component_loader.cc
+@@ -411,6 +411,12 @@
+   return Add(std::move(*manifest), absolute_path, true);
+ }
+ 
++ExtensionId ComponentLoader::AddOrReplace(base::DictValue manifest,
++                                          const base::FilePath& root_directory) {
++  Remove(GenerateId(manifest));
++  return Add(std::move(manifest), root_directory, true);
++}
++
+ void ComponentLoader::Reload(const ExtensionId& extension_id) {
+   for (const auto& component_extension : component_extensions_) {
+     if (component_extension.extension_id == extension_id) {
+--- a/chrome/browser/extensions/component_loader.h
++++ b/chrome/browser/extensions/component_loader.h
+@@ -99,6 +99,9 @@
+   // extension with the same ID.
+   ExtensionId AddOrReplace(const base::FilePath& path);
+ 
++  ExtensionId AddOrReplace(base::DictValue manifest,
++                           const base::FilePath& root_directory);
++
+   // Returns true if an extension with the specified id has been added.
+   bool Exists(const ExtensionId& id) const;
+ 

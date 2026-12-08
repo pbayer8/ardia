@@ -3,6 +3,7 @@
 #import "ACPiPHost.h"
 #import "ACPiPHost.h"
 #import "ArdiaPiPThrowMath.h"
+#import "ArdiaPiPClickMath.h"
 #import "ArdiaPiPSeekMath.h"
 #import "ArdiaPiPZoomMath.h"
 
@@ -41,15 +42,23 @@ BOOL OnStashHandle(NSWindow *window, NSEvent *event) {
   return NSPointInRect([handle convertPoint:event.locationInWindow fromView:nil], handle.bounds);
 }
 
-NSString *WhyPressPasses(NSWindow *window, NSEvent *event) {
+ardia_pip_click::CentreClickMemory gCentreClick;
+
+ardia_pip_click::Press PressOf(NSWindow *window, NSEvent *event, BOOL followsCentreClick) {
+  ArdiaPiPController *controller = [ArdiaPiPController forWindow:window];
+  return {event.clickCount, ClickSkipSeconds(window, event.locationInWindow), (bool)OnStashHandle(window, event),
+          controller.stashedEdge != ArdiaPiPEdgeNone, (bool)followsCentreClick};
+}
+
+NSString *WhyPressPasses(NSWindow *window, NSEvent *event, const ardia_pip_click::Press &press) {
   if (event.modifierFlags & NSEventModifierFlagControl) return @"control held";
-  if (OnStashHandle(window, event)) return nil;
-  if (event.clickCount > 1 && !ClickSkipSeconds(window, event.locationInWindow)) return @"double click";
+  if (press.onHandle) return nil;
   if ([window respondsToSelector:@selector(_resizeDirectionForMouseLocation:)] &&
       [window _resizeDirectionForMouseLocation:event.locationInWindow] != -1)
     return @"resize edge";
   NSView *frameView = window.contentView.superview;
-  return frameView && [frameView hitTest:event.locationInWindow] == frameView ? nil : @"Chrome control";
+  if (!frameView || [frameView hitTest:event.locationInWindow] != frameView) return @"Chrome control";
+  return ardia_pip_click::PassesDoubleClick(press) ? @"double click" : nil;
 }
 
 void NotePress(NSWindow *window, NSEvent *event, NSString *outcome) {
@@ -65,11 +74,7 @@ NSPoint gGrabMouse;
 
 double gGrabTravel;
 
-double gGrabSkip;
-
-NSInteger gGrabClicks;
-
-BOOL gGrabHandle;
+ardia_pip_click::Press gGrab;
 
 void NoteGrabTravel(NSEvent *event) {
   const NSPoint mouse = PointerOf(event);
@@ -85,24 +90,28 @@ void InstallDragMonitor() {
                                                     if (event.type == NSEventTypeLeftMouseDown) {
                                                       NSWindow *window = event.window;
                                                       ArdiaPiPController *pressed = window ? [ArdiaPiPController forWindow:window] : nil;
+                                                      const BOOL followsCentreClick = ardia_pip_click::TakeCentreClick(gCentreClick, window.windowNumber);
                                                       if ([ArdiaPiPZoom beginEdgeResize:window event:event]) {
                                                         NotePress(window, event, @"edge resize");
                                                         ActivateWithOnlyPictureInPicture(pressed, NO);
                                                         return nil;
                                                       }
-                                                      NSString *passes = pressed ? WhyPressPasses(window, event) : @"";
+                                                      const auto press = pressed ? PressOf(window, event, followsCentreClick) : ardia_pip_click::Press{};
+                                                      NSString *passes = pressed ? WhyPressPasses(window, event, press) : @"";
                                                       ArdiaPiPController *grabbed = passes ? nil : pressed;
                                                       gDragged = grabbed;
-                                                      if (pressed) NotePress(window, event, passes ? [@"passed: " stringByAppendingString:passes] : @"grab");
+                                                      if (pressed)
+                                                        NotePress(window, event,
+                                                                  passes ? [@"passed: " stringByAppendingString:passes]
+                                                                         : ardia_pip_click::BacksToTab(press) ? @"grab, back to tab on release"
+                                                                                                              : @"grab");
                                                       if (!grabbed) return event;
                                                       ActivateWithOnlyPictureInPicture(grabbed, NO);
                                                       [grabbed dragBegan:event];
                                                       gGrabMouse = PointerOf(event);
                                                       gGrabLocal = NSMakePoint(gGrabMouse.x - NSMinX(window.frame), gGrabMouse.y - NSMinY(window.frame));
                                                       gGrabTravel = 0;
-                                                      gGrabSkip = ClickSkipSeconds(window, event.locationInWindow);
-                                                      gGrabClicks = event.clickCount;
-                                                      gGrabHandle = OnStashHandle(window, event);
+                                                      gGrab = press;
                                                       ardia_host::NotePointer(event, @"pipDrag");
                                                       return nil;
                                                     }
@@ -112,11 +121,15 @@ void InstallDragMonitor() {
                                                     if (event.type == NSEventTypeLeftMouseUp) {
                                                       gDragged = nil;
                                                       [dragged dragEnded:event];
-                                                      if (gGrabSkip && ardia_pip_seek::IsClick(gGrabTravel))
-                                                        [dragged skipDraggedBy:gGrabSkip at:gGrabLocal clickCount:gGrabClicks];
-                                                      if (gGrabHandle && ardia_pip_seek::IsClick(gGrabTravel)) [dragged unstashFromHandle];
-                                                      NoteGesture(@"release window=%ld travel=%.0f click=%d skip=%+.0f handle=%d", (long)dragged.window.windowNumber,
-                                                                  gGrabTravel, ardia_pip_seek::IsClick(gGrabTravel), gGrabSkip, gGrabHandle);
+                                                      ardia_pip_click::NoteRelease(gCentreClick, dragged.window.windowNumber, gGrab, gGrabTravel);
+                                                      const auto release = ardia_pip_click::ReleaseOf(gGrab, gGrabTravel);
+                                                      NoteGesture(@"release window=%ld travel=%.0f click=%d skip=%+.0f handle=%d back=%d", (long)dragged.window.windowNumber,
+                                                                  gGrabTravel, ardia_pip_seek::IsClick(gGrabTravel), gGrab.skipSeconds, gGrab.onHandle,
+                                                                  release == ardia_pip_click::Release::BackToTab);
+                                                      if (release == ardia_pip_click::Release::Skip)
+                                                        [dragged skipDraggedBy:gGrab.skipSeconds at:gGrabLocal clickCount:gGrab.clickCount];
+                                                      if (release == ardia_pip_click::Release::Unstash) [dragged unstashFromHandle];
+                                                      if (release == ardia_pip_click::Release::BackToTab) [dragged backToTabFromDoubleClick];
                                                       ardia_host::NotePointer(event, @"pipDrag");
                                                     } else {
                                                       [dragged dragMoved:event];

@@ -803,12 +803,14 @@ impl Tx<'_> {
             .map(|e| e.id().clone())
             .ok_or(ActionError::Invalid("nothing was closed recently"))?;
         let closed = Arc::clone(&self.s.closed);
-        match closed.newest(|e| e.id() == &id) {
-            Some(ClosedEntry::Tab(entry)) => self.restore_tab(entry, window).map(|_| ()),
-            Some(ClosedEntry::Window(entry)) => self.restore_window(entry).map(|_| ()),
-            Some(ClosedEntry::Group(entry)) => self.restore_group(entry, window).map(|_| ()),
-            None => Err(ActionError::Invalid("nothing was closed recently")),
-        }
+        let reopened = match closed.newest(|e| e.id() == &id) {
+            Some(ClosedEntry::Tab(entry)) => Reopened::Tab(self.restore_tab(entry, window)?),
+            Some(ClosedEntry::Window(entry)) => Reopened::Window(self.restore_window(entry)?),
+            Some(ClosedEntry::Group(entry)) => Reopened::Group(self.restore_group(entry, window)?),
+            None => return Err(ActionError::Invalid("nothing was closed recently")),
+        };
+        self.out.reopened = Some(reopened);
+        Ok(())
     }
 
     pub(super) fn clear_recently_closed(&mut self, window: Option<&WindowId>) -> usize {

@@ -1,1 +1,0 @@
-Counted by the old app's JS WeakMap object-identity change detection over zustand records (state/browser/changes.ts); GPUI state is Rust Arc maps with typed change topics.

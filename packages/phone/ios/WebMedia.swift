@@ -302,6 +302,35 @@ final class WebMedia {
     return true
   }
 
+  static func pictureInPictureQuery(floatsFullScreen: Bool) -> String {
+    """
+    (() => {
+      const getter = (prototype, name) => Object.getOwnPropertyDescriptor(prototype, name)?.get;
+      const floating = getter(Document.prototype, "pictureInPictureElement");
+      if (floating && floating.call(document) instanceof HTMLVideoElement) return true;
+      const mode = getter(HTMLVideoElement.prototype, "webkitPresentationMode");
+      const paused = getter(HTMLMediaElement.prototype, "paused");
+      if (!mode || !paused) return false;
+      const floatsFullScreen = \(floatsFullScreen);
+      return Array.prototype.some.call(Document.prototype.querySelectorAll.call(document, "video"), (video) => {
+        const shown = mode.call(video);
+        return shown === "picture-in-picture" || (floatsFullScreen && shown === "fullscreen" && !paused.call(video));
+      });
+    })()
+    """
+  }
+
+  func pictureInPictureShown(automatic: Bool) async -> Bool {
+    if automatic && WebVideoFloat.isPresentingWebVideo { return true }
+    let query = Self.pictureInPictureQuery(floatsFullScreen: automatic)
+    let reporting = frames.flatMap { pageID, pageFrames in pageFrames.values.map { (pageID, $0.frame) } }
+    for (pageID, frame) in reporting {
+      guard let webView = host.webView(pageID) else { continue }
+      if (try? await webView.evaluateJavaScript(query, in: frame, contentWorld: .defaultClient)) as? Bool == true { return true }
+    }
+    return false
+  }
+
   private func willLeave() {
     departure += 1
     returning.resignedActive()

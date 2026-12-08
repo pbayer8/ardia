@@ -9,8 +9,8 @@ use ardia_state::omnibox::url::display_url;
 use ardia_state::tabs::Tab;
 use ardia_state::{TabId, WindowId};
 use gpui::{
-    AnyElement, App, Bounds, FontWeight, IntoElement, NativeView, ParentElement, Pixels,
-    SharedString, Styled, Window, canvas, div, prelude::*, relative,
+    AnyElement, App, Bounds, DevicePixels, FontWeight, ForeignWindowShade, IntoElement, NativeView,
+    ParentElement, Pixels, SharedString, Styled, Window, canvas, div, prelude::*, relative,
 };
 
 use crate::look::Palette;
@@ -22,6 +22,7 @@ use crate::window::chrome::{Chrome, tab_title};
 struct Measured {
     frames: Vec<(TabId, Rect)>,
     holes: Vec<(usize, PageHole)>,
+    shades: Vec<(usize, f32)>,
 }
 
 type Shared = Rc<RefCell<Measured>>;
@@ -49,7 +50,7 @@ impl PageSlots {
         OPEN_SLOTS.with_borrow_mut(|open| open.insert(window_id, Rc::clone(&slots.0)));
         let host = Arc::clone(host);
         let id = id.clone();
-        window.defer(cx, move |_, _| {
+        window.defer(cx, move |window, _| {
             OPEN_SLOTS.with_borrow_mut(|open| {
                 if open
                     .get(&window_id)
@@ -60,9 +61,17 @@ impl PageSlots {
             });
             let measured = taken.0.take();
             let holes = holes_by_tab(&measured.frames, &measured.holes);
+            if window.shades_foreign_windows() {
+                window.set_foreign_window_shades(page_shades(&measured));
+            }
             host.page_slots(id, measured.frames, holes);
         });
         Some(slots)
+    }
+
+    pub(crate) fn current(window: &Window) -> Option<Self> {
+        let window_id = window.window_handle().window_id();
+        OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned().map(PageSlots))
     }
 
     pub(crate) fn measure(&self, tab: &TabId) -> impl IntoElement {
@@ -94,30 +103,86 @@ fn holes_by_tab(frames: &[(TabId, Rect)], holes: &[(usize, PageHole)]) -> Vec<(T
         .collect()
 }
 
+fn page_shades(measured: &Measured) -> Vec<ForeignWindowShade> {
+    let device = |value: f64| DevicePixels(value.round() as i32);
+    let mut shades: Vec<ForeignWindowShade> = Vec::new();
+    for (below, opacity) in &measured.shades {
+        for (tab, frame) in measured.frames.iter().take(*below) {
+            let id = shade_id(tab);
+            let bounds = Bounds {
+                origin: gpui::point(device(frame.x), device(frame.y)),
+                size: gpui::size(device(frame.width), device(frame.height)),
+            };
+            match shades.iter_mut().find(|shade| shade.id == id) {
+                Some(shade) => shade.opacity = shade.opacity.max(*opacity),
+                None => shades.push(ForeignWindowShade {
+                    id,
+                    bounds,
+                    opacity: *opacity,
+                }),
+            }
+        }
+    }
+    shades
+}
+
+fn shade_id(tab: &TabId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tab.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn page_shade(opacity: f32) -> impl IntoElement {
+    let pane = crate::window::panes::drawing_pane();
+    let parts = crate::window::parts::enclosing_parts();
+    canvas(
+        move |_, window, _| {
+            if opacity.is_nan() || opacity <= 0.0 {
+                return;
+            }
+            let window_id = window.window_handle().window_id();
+            let Some(measured) = OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned())
+            else {
+                return;
+            };
+            let mut shaded = measured.borrow_mut();
+            let below = shaded.frames.len();
+            shaded.shades.push((below, opacity.min(1.0)));
+            crate::window::panes::note_hole_in(pane);
+            crate::window::parts::note_hole_in(&parts);
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 pub fn page_cover() -> impl IntoElement {
     page_hole(0.0)
 }
 
-fn push_hole(measured: &Shared, hole: PageHole) {
+fn push_hole(measured: &Shared, below: Option<usize>, hole: PageHole) {
     let mut measured = measured.borrow_mut();
-    let below = measured.frames.len();
+    let below = below.unwrap_or(measured.frames.len());
     measured.holes.push((below, hole));
 }
 
 fn record_hole(
     window_id: gpui::WindowId,
     measured: &Shared,
+    below: Option<usize>,
     hole: PageHole,
     pane: Option<gpui::EntityId>,
     parts: &[gpui::EntityId],
 ) {
-    push_hole(measured, hole);
+    push_hole(measured, below, hole);
     crate::window::panes::note_hole_in(pane);
     crate::window::parts::note_hole_in(parts);
     crate::window::parts::on_reuse(|| {
         Rc::new(move |_: &mut gpui::Window, _: &mut gpui::App| {
             if let Some(measured) = OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned()) {
-                push_hole(&measured, hole);
+                push_hole(&measured, None, hole);
             }
         })
     });
@@ -127,30 +192,567 @@ pub fn page_hole(radius: f32) -> impl IntoElement {
     let pane = crate::window::panes::drawing_pane();
     let parts = crate::window::parts::enclosing_parts();
     canvas(
-        move |bounds, window, _| {
-            let window_id = window.window_handle().window_id();
-            let Some(measured) = OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned())
-            else {
-                return;
-            };
-            if !has_area(bounds) {
-                return;
-            }
-            let drawn = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
-            let bounds = drawn.bounds.intersect(&drawn.content_mask.bounds);
-            let scale = window.scale_factor();
-            if let Some(frame) = covering_frame(bounds, scale) {
-                let hole = PageHole::new(
-                    frame,
-                    hole_radius(radius, crate::scale::current(), window.paint_scale(), scale),
-                );
-                record_hole(window_id, &measured, hole, pane, &parts);
-            }
-        },
+        move |bounds, window, _| record_drawn_hole(window, bounds, radius, pane, &parts),
         |_, (), _, _| {},
     )
     .absolute()
     .inset_0()
+}
+
+fn record_drawn_hole(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    pane: Option<gpui::EntityId>,
+    parts: &[gpui::EntityId],
+) {
+    let window_id = window.window_handle().window_id();
+    let Some(measured) = OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned()) else {
+        return;
+    };
+    if !has_area(bounds) {
+        return;
+    }
+    let drawn = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
+    let visible = drawn.bounds.intersect(&drawn.content_mask.bounds);
+    let scale = window.scale_factor();
+    let Some(frame) = covering_frame(visible, scale) else {
+        return;
+    };
+    let whole = covering_frame(drawn.bounds, scale).unwrap_or(frame);
+    let radius = hole_radius(radius, crate::scale::current(), window.paint_scale(), scale);
+    for hole in clipped_hole(whole, frame, radius) {
+        record_hole(window_id, &measured, None, hole, pane, parts);
+    }
+}
+
+fn clipped_hole(whole: Rect, visible: Rect, radius: f64) -> Vec<PageHole> {
+    if radius <= 0.0 || visible == whole {
+        return vec![PageHole::new(visible, radius)];
+    }
+    let edges = |rect: Rect| {
+        (
+            rect.x as i64,
+            rect.y as i64,
+            (rect.x + rect.width) as i64,
+            (rect.y + rect.height) as i64,
+        )
+    };
+    let (left, top, right, bottom) = edges(whole);
+    let (shown_left, shown_top, shown_right, shown_bottom) = edges(visible);
+    let corner = (radius.round() as i64).min((right - left).min(bottom - top) / 2);
+    let (body_top, body_bottom) = (top + corner, bottom - corner);
+    let span_at = |inset: i64| {
+        let (x0, x1) = (
+            (left + inset).max(shown_left),
+            (right - inset).min(shown_right),
+        );
+        (x0 < x1).then_some((x0, x1))
+    };
+    let shown_row = |y: i64| y >= shown_top && y < shown_bottom;
+    let mut rects: Vec<(i64, i64, i64, i64)> = Vec::new();
+    let mut corner_spans: Vec<(i64, i64)> = Vec::new();
+    let mut previous = None;
+    for row in 0..corner {
+        let y = top + row;
+        let Some(span) = span_at(region_row_inset(corner, row)).filter(|_| shown_row(y)) else {
+            continue;
+        };
+        if previous == Some(span) {
+            continue;
+        }
+        previous = Some(span);
+        corner_spans.push(span);
+        rects.push((span.0, y, span.1, shown_bottom.min(body_bottom).max(y + 1)));
+    }
+    previous = None;
+    for row in 0..corner {
+        let y = bottom - row - 1;
+        let Some(span) = span_at(region_row_inset(corner, row)).filter(|_| shown_row(y)) else {
+            continue;
+        };
+        if previous == Some(span) {
+            continue;
+        }
+        previous = Some(span);
+        corner_spans.push(span);
+        rects.push((span.0, shown_top.max(body_top).min(y), span.1, y + 1));
+    }
+    let (body_y0, body_y1) = (shown_top.max(body_top), shown_bottom.min(body_bottom));
+    if let Some(span) = span_at(0).filter(|_| body_y0 < body_y1)
+        && !corner_spans.contains(&span)
+    {
+        rects.push((span.0, body_y0, span.1, body_y1));
+    }
+    rects
+        .into_iter()
+        .map(|(x0, y0, x1, y1)| {
+            PageHole::new(
+                Rect::new(x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64),
+                0.0,
+            )
+        })
+        .collect()
+}
+
+fn region_row_inset(corner: i64, row: i64) -> i64 {
+    if corner <= 0 || row < 0 || row >= corner {
+        return 0;
+    }
+    let reach_of = corner as f64;
+    let rise = reach_of - (row as f64 + 0.5);
+    let reach = (reach_of * reach_of - rise * rise).max(0.0).sqrt();
+    ((reach_of - reach - 0.5).ceil() as i64).clamp(0, corner)
+}
+
+pub fn page_hole_cover(child: AnyElement) -> AnyElement {
+    PageHoleCover {
+        child,
+        pane: crate::window::panes::drawing_pane(),
+        parts: crate::window::parts::enclosing_parts(),
+        below: None,
+    }
+    .into_any_element()
+}
+
+const MAX_SURFACE_HOLES: usize = 32;
+const MAX_MERGE_CANDIDATES: usize = 128;
+const MAX_EXACT_COVER_PIECES: usize = 24;
+
+type Surface = (Bounds<Pixels>, Pixels);
+
+fn merged_surfaces(surfaces: Vec<Surface>) -> Vec<Surface> {
+    let candidates = bounded_candidates(surfaces);
+    let mut kept = without_contained(candidates);
+    if kept.len() <= MAX_MERGE_CANDIDATES {
+        while let Some(fewer) = join_gapless(&kept) {
+            kept = without_contained(fewer);
+        }
+    }
+    within_budget(kept)
+}
+
+fn bounded_candidates(surfaces: Vec<Surface>) -> Vec<Surface> {
+    let mut unique: std::collections::HashMap<(u32, u32, u32, u32), Surface> =
+        std::collections::HashMap::with_capacity(surfaces.len().min(MAX_MERGE_CANDIDATES * 4));
+    let mut order: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for (bounds, radius) in surfaces {
+        if !has_area(bounds) {
+            continue;
+        }
+        let key = (
+            f32::from(bounds.origin.x).to_bits(),
+            f32::from(bounds.origin.y).to_bits(),
+            f32::from(bounds.size.width).to_bits(),
+            f32::from(bounds.size.height).to_bits(),
+        );
+        match unique.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if radius > slot.get().1 {
+                    slot.get_mut().1 = radius;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((bounds, radius));
+                order.push(key);
+            }
+        }
+    }
+    let mut out: Vec<Surface> = order
+        .into_iter()
+        .filter_map(|key| unique.remove(&key))
+        .collect();
+    if out.len() > MAX_MERGE_CANDIDATES {
+        let mut indices: Vec<usize> = (0..out.len()).collect();
+        let cmp =
+            |a: &usize, b: &usize| surface_area(&out[*b].0).total_cmp(&surface_area(&out[*a].0));
+        indices.select_nth_unstable_by(MAX_MERGE_CANDIDATES - 1, cmp);
+        indices.truncate(MAX_MERGE_CANDIDATES);
+        indices.sort_unstable();
+        out = indices.into_iter().map(|at| out[at]).collect();
+    }
+    out
+}
+
+fn without_contained(surfaces: Vec<Surface>) -> Vec<Surface> {
+    let mut kept: Vec<Surface> = Vec::with_capacity(surfaces.len());
+    for (bounds, radius) in surfaces {
+        if !has_area(bounds) {
+            continue;
+        }
+        if kept
+            .iter()
+            .any(|(known, _)| bounds.is_contained_within(known))
+        {
+            continue;
+        }
+        kept.retain(|(known, _)| !known.is_contained_within(&bounds));
+        kept.push((bounds, radius));
+    }
+    kept
+}
+
+fn touching(a: &Bounds<Pixels>, b: &Bounds<Pixels>) -> bool {
+    a.dilate(px(0.5)).intersects(b)
+}
+
+fn touching_groups(surfaces: &[Surface]) -> Vec<Vec<usize>> {
+    fn root(parent: &mut [usize], mut at: usize) -> usize {
+        while parent[at] != at {
+            parent[at] = parent[parent[at]];
+            at = parent[at];
+        }
+        at
+    }
+    let mut parent: Vec<usize> = (0..surfaces.len()).collect();
+    for (i, (near, _)) in surfaces.iter().enumerate() {
+        for (j, (far, _)) in surfaces.iter().enumerate().skip(i + 1) {
+            if touching(near, far) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                if a != b {
+                    parent[b.max(a)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for at in 0..surfaces.len() {
+        let top = root(&mut parent, at);
+        match groups.iter_mut().find(|(known, _)| *known == top) {
+            Some((_, members)) => members.push(at),
+            None => groups.push((top, vec![at])),
+        }
+    }
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+fn join_gapless(surfaces: &[Surface]) -> Option<Vec<Surface>> {
+    let groups = touching_groups(surfaces);
+    for members in groups.iter().filter(|members| members.len() > 1) {
+        let pieces: Vec<Bounds<Pixels>> = members.iter().map(|&at| surfaces[at].0).collect();
+        if covers_without_gaps(&pieces) {
+            return Some(joined(surfaces, members));
+        }
+    }
+    for members in groups.iter().filter(|members| members.len() > 2) {
+        for (index, &i) in members.iter().enumerate() {
+            for &j in &members[index + 1..] {
+                let (a, b) = (surfaces[i].0, surfaces[j].0);
+                if touching(&a, &b) && covers_without_gaps(&[a, b]) {
+                    return Some(joined(surfaces, &[i, j]));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn joined(surfaces: &[Surface], members: &[usize]) -> Vec<Surface> {
+    let first = members.iter().copied().min().unwrap_or(0);
+    let (bounds, radius) = members
+        .iter()
+        .fold(surfaces[first], |(bounds, radius), &at| {
+            let (next, next_radius) = surfaces[at];
+            (bounds.union(&next), radius.max(next_radius))
+        });
+    surfaces
+        .iter()
+        .enumerate()
+        .filter_map(|(at, surface)| {
+            if at == first {
+                Some((bounds, radius))
+            } else if members.contains(&at) {
+                None
+            } else {
+                Some(*surface)
+            }
+        })
+        .collect()
+}
+
+fn surface_area(bounds: &Bounds<Pixels>) -> f32 {
+    f32::from(bounds.size.width).max(0.0) * f32::from(bounds.size.height).max(0.0)
+}
+
+fn covers_without_gaps(pieces: &[Bounds<Pixels>]) -> bool {
+    if pieces.is_empty() || pieces.len() > MAX_EXACT_COVER_PIECES {
+        return false;
+    }
+    let mut xs: Vec<f32> = pieces
+        .iter()
+        .flat_map(|piece| [f32::from(piece.left()), f32::from(piece.right())])
+        .collect();
+    let mut ys: Vec<f32> = pieces
+        .iter()
+        .flat_map(|piece| [f32::from(piece.top()), f32::from(piece.bottom())])
+        .collect();
+    xs.sort_by(f32::total_cmp);
+    xs.dedup();
+    ys.sort_by(f32::total_cmp);
+    ys.dedup();
+    for column in xs.windows(2) {
+        if column[1] - column[0] <= 0.0 {
+            continue;
+        }
+        for row in ys.windows(2) {
+            if row[1] - row[0] <= 0.0 {
+                continue;
+            }
+            let inside = pieces.iter().any(|piece| {
+                f32::from(piece.left()) <= column[0]
+                    && column[1] <= f32::from(piece.right())
+                    && f32::from(piece.top()) <= row[0]
+                    && row[1] <= f32::from(piece.bottom())
+            });
+            if !inside {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn within_budget(surfaces: Vec<Surface>) -> Vec<Surface> {
+    if surfaces.len() <= MAX_SURFACE_HOLES {
+        return surfaces;
+    }
+    let mut order: Vec<usize> = (0..surfaces.len()).collect();
+    order.sort_by(|a, b| surface_area(&surfaces[*b].0).total_cmp(&surface_area(&surfaces[*a].0)));
+    order.truncate(MAX_SURFACE_HOLES);
+    order.sort_unstable();
+    order.into_iter().map(|at| surfaces[at]).collect()
+}
+
+fn record_covered_surfaces(
+    window: &Window,
+    window_id: gpui::WindowId,
+    start: usize,
+    below: Option<usize>,
+    pane: Option<gpui::EntityId>,
+    parts: &[gpui::EntityId],
+) {
+    let Some(measured) = OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned()) else {
+        return;
+    };
+    let scale = window.scale_factor();
+    for (bounds, radius) in merged_surfaces(window.painted_surfaces_since(start)) {
+        if let Some(frame) = covering_frame(bounds, scale) {
+            let hole = PageHole::new(frame, hole_radius(f32::from(radius), 1.0, 1.0, scale));
+            record_hole(window_id, &measured, below, hole, pane, parts);
+        }
+    }
+}
+
+struct PageHoleCover {
+    child: AnyElement,
+    pane: Option<gpui::EntityId>,
+    parts: Vec<gpui::EntityId>,
+    below: Option<usize>,
+}
+
+impl gpui::Element for PageHoleCover {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let window_id = window.window_handle().window_id();
+        self.below = OPEN_SLOTS.with_borrow(|open| {
+            open.get(&window_id)
+                .map(|measured| measured.borrow().frames.len())
+        });
+        if self.below.is_some() {
+            let pane = self.pane;
+            let parts = self.parts.clone();
+            window.with_deferred_paint_hook(
+                Rc::new(move |window, start| {
+                    record_covered_surfaces(window, window_id, start, None, pane, &parts);
+                }),
+                |window| {
+                    self.child.prepaint(window, cx);
+                },
+            );
+        } else {
+            self.child.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let start = window.painted_count();
+        self.child.paint(window, cx);
+        let Some(below) = self.below else {
+            return;
+        };
+        record_covered_surfaces(
+            window,
+            window.window_handle().window_id(),
+            start,
+            Some(below),
+            self.pane,
+            &self.parts,
+        );
+    }
+}
+
+pub struct PageHoleShell<E> {
+    shell: E,
+    radius: f32,
+    pane: Option<gpui::EntityId>,
+    parts: Vec<gpui::EntityId>,
+}
+
+pub fn page_hole_shell<E: gpui::Element + Styled>(shell: E, radius: f32) -> PageHoleShell<E> {
+    PageHoleShell {
+        shell,
+        radius,
+        pane: crate::window::panes::drawing_pane(),
+        parts: crate::window::parts::enclosing_parts(),
+    }
+}
+
+impl<E: Styled> Styled for PageHoleShell<E> {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.shell.style()
+    }
+}
+
+impl<E: gpui::InteractiveElement> gpui::InteractiveElement for PageHoleShell<E> {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.shell.interactivity()
+    }
+}
+
+impl<E: gpui::StatefulInteractiveElement> gpui::StatefulInteractiveElement for PageHoleShell<E> {}
+
+impl<E: ParentElement> ParentElement for PageHoleShell<E> {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.shell.extend(elements)
+    }
+}
+
+impl<E: gpui::Element + Styled> gpui::Element for PageHoleShell<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        self.shell.id()
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        self.shell.source_location()
+    }
+
+    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+        self.shell.a11y_role()
+    }
+
+    fn a11y_clickable(&self) -> bool {
+        self.shell.a11y_clickable()
+    }
+
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        self.shell.write_a11y_info(node);
+    }
+
+    fn a11y_synthetic_children(
+        &mut self,
+        prepaint: &mut Self::PrepaintState,
+        builder: &mut gpui::A11ySubtreeBuilder,
+    ) {
+        self.shell.a11y_synthetic_children(prepaint, builder);
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        self.shell.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let style = self.shell.style();
+        let scale = style.scale.unwrap_or(1.0);
+        let (scale_x, scale_y) = style.scale_xy.unwrap_or((1.0, 1.0));
+        let angle = style.rotation.unwrap_or(gpui::Radians(0.0));
+        let radius = self.radius;
+        let pane = self.pane;
+        let parts = self.parts.clone();
+        window.with_transform_xy(
+            bounds.center(),
+            scale * scale_x,
+            scale * scale_y,
+            angle,
+            |window| record_drawn_hole(window, bounds, radius, pane, &parts),
+        );
+        self.shell
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.shell.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
 }
 
 fn has_area(bounds: Bounds<Pixels>) -> bool {
@@ -166,6 +768,10 @@ fn hole_radius(points: f32, ui_scale: f32, paint_scale: f32, device_scale: f32) 
     }
 }
 
+fn float_noise(device_edge: f32) -> f32 {
+    device_edge.abs().max(1.0) * 8.0 * f32::EPSILON
+}
+
 fn covering_frame(bounds: Bounds<Pixels>, scale: f32) -> Option<Rect> {
     let edges = [
         f32::from(bounds.left()) * scale,
@@ -176,13 +782,13 @@ fn covering_frame(bounds: Bounds<Pixels>, scale: f32) -> Option<Rect> {
     if !edges.iter().all(|edge| edge.is_finite()) || edges[2] <= edges[0] || edges[3] <= edges[1] {
         return None;
     }
-    let left = f64::from(edges[0].floor());
-    let top = f64::from(edges[1].floor());
+    let left = f64::from((edges[0] + float_noise(edges[0])).floor());
+    let top = f64::from((edges[1] + float_noise(edges[1])).floor());
     let frame = Rect::new(
         left,
         top,
-        f64::from(edges[2].ceil()) - left,
-        f64::from(edges[3].ceil()) - top,
+        f64::from((edges[2] - float_noise(edges[2])).ceil()) - left,
+        f64::from((edges[3] - float_noise(edges[3])).ceil()) - top,
     );
     (frame.is_valid() && frame.width > 0.0 && frame.height > 0.0).then_some(frame)
 }
@@ -673,6 +1279,57 @@ mod tests {
         assert_eq!(covering_frame(fractional_height, 1.5), None);
         assert!(!has_area(fractional_width));
         assert_eq!(covering_frame(bounds, f32::NAN), None);
+        let device_aligned_with_float_noise = Bounds::from_corners(
+            gpui::point(gpui::px(99.99999), gpui::px(100.00001)),
+            gpui::point(gpui::px(300.00001), gpui::px(199.99999)),
+        );
+        assert_eq!(
+            covering_frame(device_aligned_with_float_noise, 1.5),
+            Some(Rect::new(150.0, 150.0, 300.0, 150.0))
+        );
+    }
+
+    #[test]
+    fn a_shade_darkens_only_the_pages_drawn_beneath_it() {
+        let measured = Measured {
+            frames: vec![
+                (TabId::new("main"), Rect::new(0.0, 0.0, 400.0, 600.0)),
+                (TabId::new("side"), Rect::new(400.4, 0.0, 400.0, 600.0)),
+                (TabId::new("peek"), Rect::new(100.0, 120.0, 600.0, 400.0)),
+            ],
+            shades: vec![(2, 0.25), (1, 0.45)],
+            ..Default::default()
+        };
+        let shades = page_shades(&measured);
+        let shaded = shades
+            .iter()
+            .map(|shade| {
+                (
+                    shade.bounds.origin.x.0,
+                    shade.bounds.size.width.0,
+                    shade.opacity,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shaded,
+            vec![(0, 400, 0.45), (400, 400, 0.25)],
+            "the pages beneath the scrim are shaded at its opacity, the darker of two wins, and the Peek's own page never is"
+        );
+        assert_eq!(shades[0].id, shade_id(&TabId::new("main")));
+        assert_ne!(
+            shades[0].id, shades[1].id,
+            "each page keeps its own shade while its slot moves"
+        );
+    }
+
+    #[test]
+    fn nothing_is_shaded_without_a_scrim() {
+        let measured = Measured {
+            frames: vec![(TabId::new("main"), Rect::new(0.0, 0.0, 400.0, 600.0))],
+            ..Default::default()
+        };
+        assert!(page_shades(&measured).is_empty());
     }
 
     #[test]
@@ -756,6 +1413,496 @@ mod tests {
             holes.iter().map(|hole| hole.frame).collect::<Vec<_>>(),
             vec![Rect::new(250.0, 200.0, 100.0, 50.0)],
             "a panel at (100, 100, 200 × 100) under a half-scale ancestor about (400, 300) draws at (250, 200, 100 × 50)"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProbeShell {
+        Popover,
+        AsymmetricBorder,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ProbeCase {
+        shell: ProbeShell,
+        device_scale: f32,
+        origin: (f32, f32),
+        clips_itself: bool,
+        ancestor_clip: Option<(f32, f32)>,
+    }
+
+    impl ProbeCase {
+        fn popover_at(device_scale: f32) -> Self {
+            ProbeCase {
+                shell: ProbeShell::Popover,
+                device_scale,
+                origin: (100.0, 100.0),
+                clips_itself: false,
+                ancestor_clip: None,
+            }
+        }
+    }
+
+    struct BorderedPanelProbe {
+        host: Arc<dyn crate::UiHost>,
+        case: ProbeCase,
+    }
+
+    impl gpui::Render for BorderedPanelProbe {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let slots = PageSlots::collect(&self.host, &WindowId::new("probe"), window, cx)
+                .expect("the mock host tracks page slots");
+            let palette = crate::look::Look::new(
+                &crate::mock::fresh_state(),
+                "probe",
+                gpui::WindowAppearance::Light,
+            )
+            .p;
+            let case = self.case;
+            let shell = match case.shell {
+                ProbeShell::Popover => crate::primitives::controls::glass_panel(
+                    "bordered-panel",
+                    false,
+                    10.0,
+                    &palette,
+                ),
+                ProbeShell::AsymmetricBorder => page_hole_shell(
+                    div()
+                        .id("bordered-panel")
+                        .rounded(gpui::px(10.0))
+                        .bg(gpui::rgb(0x223344))
+                        .border_color(gpui::rgb(0x556677))
+                        .border_l(gpui::px(3.0))
+                        .border_t(gpui::px(0.5))
+                        .border_r(gpui::px(1.0))
+                        .border_b(gpui::px(2.0)),
+                    10.0,
+                ),
+            };
+            let panel = shell
+                .debug_selector(|| "bordered-panel".into())
+                .absolute()
+                .left(gpui::px(case.origin.0))
+                .top(gpui::px(case.origin.1))
+                .w(gpui::px(200.0))
+                .h(gpui::px(100.0))
+                .when(case.clips_itself, |panel| panel.overflow_hidden());
+            let overlay = match case.ancestor_clip {
+                Some((width, height)) => div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(gpui::px(width))
+                    .h(gpui::px(height))
+                    .overflow_hidden()
+                    .child(panel)
+                    .into_any_element(),
+                None => panel.into_any_element(),
+            };
+            div()
+                .size_full()
+                .relative()
+                .child(slots.measure(&TabId::new("page")))
+                .child(overlay)
+        }
+    }
+
+    fn bordered_panel_holes(
+        cx: &mut gpui::TestAppContext,
+        case: ProbeCase,
+    ) -> (Vec<PageHole>, Bounds<Pixels>) {
+        let mock = crate::mock::MockUiHost::new(Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::default(),
+            ardia_state::IdGen::with_launch("bordered-hole-probe"),
+        )));
+        mock.enable_page_slots();
+        let host: Arc<dyn crate::UiHost> = mock.clone();
+        let window = cx.add_window(|_, _| BorderedPanelProbe { host, case });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(600.0)));
+        visual.simulate_scale_factor_change(case.device_scale);
+        window
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                cx.notify();
+            })
+            .expect("the probe is open");
+        cx.run_until_parked();
+        let laid_out = visual
+            .debug_bounds("bordered-panel")
+            .expect("the probe panel is laid out");
+        (mock.measured_page_holes(), laid_out)
+    }
+
+    fn device_rect(left: f32, top: f32, right: f32, bottom: f32, scale: f32) -> Rect {
+        Rect::new(
+            f64::from(left * scale),
+            f64::from(top * scale),
+            f64::from((right - left) * scale),
+            f64::from((bottom - top) * scale),
+        )
+    }
+
+    #[gpui::test]
+    fn a_bordered_popover_cuts_the_page_under_its_whole_border_at_every_device_scale(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for device_scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            for clips_itself in [false, true] {
+                let case = ProbeCase {
+                    clips_itself,
+                    ..ProbeCase::popover_at(device_scale)
+                };
+                let (holes, _) = bordered_panel_holes(cx, case);
+                assert_eq!(
+                    holes,
+                    vec![PageHole::new(
+                        device_rect(100.0, 100.0, 300.0, 200.0, device_scale),
+                        f64::from(10.0 * device_scale),
+                    )],
+                    "a popover at (100, 100, 200 × 100) paints its border out to its outer edge at {device_scale}× (clips itself: {clips_itself}), so the page window must be cut under all of it"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn an_asymmetric_border_is_cut_out_to_the_shell_outer_edge(cx: &mut gpui::TestAppContext) {
+        for device_scale in [1.0, 1.5, 2.0] {
+            let case = ProbeCase {
+                shell: ProbeShell::AsymmetricBorder,
+                ..ProbeCase::popover_at(device_scale)
+            };
+            let (holes, _) = bordered_panel_holes(cx, case);
+            assert_eq!(
+                holes,
+                vec![PageHole::new(
+                    device_rect(100.0, 100.0, 300.0, 200.0, device_scale),
+                    f64::from(10.0 * device_scale),
+                )],
+                "borders of 3, 0.5, 1 and 2 points all sit inside the shell's outer edge at {device_scale}×"
+            );
+        }
+    }
+
+    fn engine_cuts(holes: &[PageHole], x: i64, y: i64) -> bool {
+        holes.iter().any(|hole| {
+            let (left, top) = (hole.frame.x as i64, hole.frame.y as i64);
+            let (right, bottom) = (
+                (hole.frame.x + hole.frame.width) as i64,
+                (hole.frame.y + hole.frame.height) as i64,
+            );
+            if x < left || x >= right || y < top || y >= bottom {
+                return false;
+            }
+            let corner = (hole.radius.round() as i64).min((right - left).min(bottom - top) / 2);
+            let row = (y - top).min(bottom - 1 - y);
+            let inset = region_row_inset(corner, row);
+            x >= left + inset && x < right - inset
+        })
+    }
+
+    fn cut_exactly_where_the_clipped_shell_shows(whole: Rect, visible: Rect, radius: f64) {
+        let holes = clipped_hole(whole, visible, radius);
+        let unclipped = [PageHole::new(whole, radius)];
+        let (left, top) = (whole.x as i64 - 2, whole.y as i64 - 2);
+        let (right, bottom) = (
+            (whole.x + whole.width) as i64 + 2,
+            (whole.y + whole.height) as i64 + 2,
+        );
+        for y in top..bottom {
+            for x in left..right {
+                let shown = (x as f64) >= visible.x
+                    && (x as f64) < visible.x + visible.width
+                    && (y as f64) >= visible.y
+                    && (y as f64) < visible.y + visible.height
+                    && engine_cuts(&unclipped, x, y);
+                assert_eq!(
+                    engine_cuts(&holes, x, y),
+                    shown,
+                    "pixel ({x}, {y}) of a {whole:?} shell rounded {radius} and clipped to {visible:?}: {holes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_clipped_hole_cuts_exactly_the_rounded_shell_inside_the_clip() {
+        let whole = Rect::new(0.0, 0.0, 300.0, 200.0);
+        for visible in [
+            Rect::new(0.0, 0.0, 260.0, 160.0),
+            Rect::new(0.0, 0.0, 8.0, 160.0),
+            Rect::new(0.0, 0.0, 260.0, 8.0),
+            Rect::new(0.0, 0.0, 299.0, 200.0),
+            Rect::new(0.0, 0.0, 300.0, 199.0),
+            Rect::new(1.0, 1.0, 298.0, 198.0),
+            Rect::new(40.0, 0.0, 260.0, 200.0),
+            Rect::new(0.0, 30.0, 300.0, 170.0),
+            Rect::new(5.0, 5.0, 3.0, 3.0),
+        ] {
+            cut_exactly_where_the_clipped_shell_shows(whole, visible, 12.0);
+            cut_exactly_where_the_clipped_shell_shows(whole, visible, 17.5);
+        }
+        let holes = clipped_hole(whole, Rect::new(0.0, 0.0, 260.0, 160.0), 12.0);
+        assert!(
+            engine_cuts(&holes, 259, 159),
+            "the corner the clip made is cut"
+        );
+        assert!(
+            !engine_cuts(&holes, 0, 0),
+            "the shell's own corner stays round"
+        );
+        assert!(!engine_cuts(&holes, 260, 159) && !engine_cuts(&holes, 259, 160));
+        let narrow = clipped_hole(whole, Rect::new(0.0, 0.0, 8.0, 160.0), 12.0);
+        assert!(
+            !engine_cuts(&narrow, 0, 0),
+            "a narrow right clip keeps the left corner round"
+        );
+        let flat = clipped_hole(whole, Rect::new(0.0, 0.0, 260.0, 8.0), 12.0);
+        assert!(
+            !engine_cuts(&flat, 0, 0),
+            "a flat bottom clip keeps the top corner round"
+        );
+        let nicked = clipped_hole(whole, Rect::new(0.0, 0.0, 299.0, 200.0), 12.0);
+        assert!(
+            !engine_cuts(&nicked, 298, 0),
+            "a clip one pixel into a round corner leaves the page outside that corner"
+        );
+        assert!(engine_cuts(&nicked, 298, 100) && engine_cuts(&nicked, 150, 0));
+        assert_eq!(
+            clipped_hole(whole, whole, 12.0),
+            vec![PageHole::new(whole, 12.0)],
+            "an unclipped shell is one rounded hole"
+        );
+        assert_eq!(
+            clipped_hole(whole, Rect::new(0.0, 0.0, 260.0, 160.0), 0.0),
+            vec![PageHole::new(Rect::new(0.0, 0.0, 260.0, 160.0), 0.0)],
+            "a square shell is one square hole"
+        );
+    }
+
+    fn x11_keeps_cut(holes: &[PageHole], scale: f64, x: i64, y: i64) -> bool {
+        holes.iter().any(|hole| {
+            let left = (hole.frame.x / scale).ceil() as i64;
+            let top = (hole.frame.y / scale).ceil() as i64;
+            let right = ((hole.frame.x + hole.frame.width) / scale).floor() as i64;
+            let bottom = ((hole.frame.y + hole.frame.height) / scale).floor() as i64;
+            x >= left && x < right && y >= top && y < bottom
+        })
+    }
+
+    #[test]
+    fn a_clipped_hole_keeps_every_whole_dip_on_an_x11_page_at_twice_scale() {
+        let whole = Rect::new(20.0, 20.0, 300.0, 200.0);
+        let unclipped = [PageHole::new(whole, 12.0)];
+        for visible in [
+            Rect::new(20.0, 20.0, 260.0, 160.0),
+            Rect::new(20.0, 20.0, 300.0, 9.0),
+            Rect::new(20.0, 31.0, 300.0, 189.0),
+            Rect::new(20.0, 20.0, 8.0, 160.0),
+            Rect::new(41.0, 20.0, 279.0, 200.0),
+            Rect::new(20.0, 20.0, 299.0, 200.0),
+        ] {
+            let holes = clipped_hole(whole, visible, 12.0);
+            for dip_y in 5..115 {
+                for dip_x in 5..165 {
+                    let every_device_pixel_shows = (0..2).all(|dy| {
+                        (0..2).all(|dx| {
+                            let (x, y) = (dip_x * 2 + dx, dip_y * 2 + dy);
+                            (x as f64) >= visible.x
+                                && (x as f64) < visible.x + visible.width
+                                && (y as f64) >= visible.y
+                                && (y as f64) < visible.y + visible.height
+                                && engine_cuts(&unclipped, x, y)
+                        })
+                    });
+                    assert_eq!(
+                        x11_keeps_cut(&holes, 2.0, dip_x, dip_y),
+                        every_device_pixel_shows,
+                        "DIP ({dip_x}, {dip_y}) of a shell clipped to {visible:?} at 2x: {holes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_clipped_hole_rounds_its_corners_to_the_engine_insets() {
+        let holes = clipped_hole(
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            Rect::new(0.0, 0.0, 15.0, 10.0),
+            4.0,
+        );
+        for (x, y) in [
+            (2, 0),
+            (1, 1),
+            (0, 2),
+            (14, 0),
+            (14, 9),
+            (2, 9),
+            (1, 8),
+            (0, 7),
+        ] {
+            assert!(
+                engine_cuts(&holes, x, y),
+                "({x}, {y}) is inside the rounded shell"
+            );
+        }
+        for (x, y) in [(1, 0), (0, 0), (0, 1), (1, 9), (0, 8), (15, 0), (15, 5)] {
+            assert!(
+                !engine_cuts(&holes, x, y),
+                "({x}, {y}) is outside the clipped shell"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn an_ancestor_clip_bounds_the_cut_to_what_is_drawn(cx: &mut gpui::TestAppContext) {
+        for device_scale in [1.0_f32, 1.75, 2.0] {
+            let case = ProbeCase {
+                ancestor_clip: Some((260.0, 160.0)),
+                ..ProbeCase::popover_at(device_scale)
+            };
+            let (holes, _) = bordered_panel_holes(cx, case);
+            let at = |points: f32| (points * device_scale) as i64;
+            let (left, top, right, bottom) = (at(100.0), at(100.0), at(260.0), at(160.0));
+            for (x, y) in [
+                (right - 1, bottom - 1),
+                (right - 1, top),
+                (left, bottom - 1),
+                (left + at(10.0), top),
+                (left, top + at(10.0)),
+            ] {
+                assert!(
+                    engine_cuts(&holes, x, y),
+                    "at {device_scale}× the popover shows at device pixel ({x}, {y}) inside the clip, so the page is cut there: {holes:?}"
+                );
+            }
+            for (x, y) in [
+                (right, bottom - 1),
+                (right - 1, bottom),
+                (left, top),
+                (left - 1, top + at(20.0)),
+            ] {
+                assert!(
+                    !engine_cuts(&holes, x, y),
+                    "at {device_scale}× device pixel ({x}, {y}) is outside the clipped popover, so the page keeps it: {holes:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_popover_at_a_fractional_origin_is_cut_exactly_where_it_is_laid_out(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for device_scale in [1.0, 1.25, 1.5, 1.75, 2.5] {
+            let case = ProbeCase {
+                origin: (100.3, 100.6),
+                ..ProbeCase::popover_at(device_scale)
+            };
+            let (holes, laid_out) = bordered_panel_holes(cx, case);
+            let edges = [
+                f32::from(laid_out.left()) * device_scale,
+                f32::from(laid_out.top()) * device_scale,
+                f32::from(laid_out.right()) * device_scale,
+                f32::from(laid_out.bottom()) * device_scale,
+            ]
+            .map(f32::round);
+            assert_eq!(
+                holes,
+                vec![PageHole::new(
+                    Rect::new(
+                        f64::from(edges[0]),
+                        f64::from(edges[1]),
+                        f64::from(edges[2] - edges[0]),
+                        f64::from(edges[3] - edges[1]),
+                    ),
+                    f64::from(10.0 * device_scale),
+                )],
+                "a popover laid out at {laid_out:?} at {device_scale}× covers those device pixels and no others"
+            );
+        }
+    }
+
+    struct DeferredCoverProbe {
+        host: Arc<dyn crate::UiHost>,
+    }
+
+    impl gpui::Render for DeferredCoverProbe {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let slots = PageSlots::collect(&self.host, &WindowId::new("win"), window, cx)
+                .expect("the probe tracks page slots");
+            let overlay = div()
+                .size_full()
+                .child(gpui::deferred(
+                    div()
+                        .absolute()
+                        .left(gpui::px(40.0))
+                        .top(gpui::px(50.0))
+                        .w(gpui::px(120.0))
+                        .h(gpui::px(40.0))
+                        .bg(gpui::rgb(0x112233))
+                        .child(gpui::deferred(
+                            div()
+                                .absolute()
+                                .left(gpui::px(220.0))
+                                .top(gpui::px(100.0))
+                                .w(gpui::px(80.0))
+                                .h(gpui::px(60.0))
+                                .bg(gpui::rgb(0x445566)),
+                        )),
+                ))
+                .into_any_element();
+            div()
+                .size_full()
+                .relative()
+                .child(slots.measure(&TabId::new("page")))
+                .child(page_hole_cover(overlay))
+        }
+    }
+
+    #[gpui::test]
+    fn deferred_and_nested_deferred_overlays_inside_page_hole_cover_record_holes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mock = crate::mock::MockUiHost::new(Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::default(),
+            ardia_state::IdGen::with_launch("deferred-cover"),
+        )));
+        mock.enable_page_slots();
+        let host: Arc<dyn crate::UiHost> = mock.clone();
+        let window = cx.add_window(|_, _| DeferredCoverProbe { host });
+        let visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(600.0)));
+        visual.simulate_scale_factor_change(1.0);
+        window
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                cx.notify();
+            })
+            .expect("the probe is open");
+        cx.run_until_parked();
+        let frames: Vec<Rect> = mock
+            .measured_page_holes()
+            .into_iter()
+            .map(|hole| hole.frame)
+            .collect();
+        assert!(
+            frames.contains(&Rect::new(40.0, 50.0, 120.0, 40.0)),
+            "deferred overlay surface should produce a page hole, got {frames:?}"
+        );
+        assert!(
+            frames.contains(&Rect::new(260.0, 150.0, 80.0, 60.0)),
+            "nested deferred overlay surface should also produce a page hole, got {frames:?}"
         );
     }
 
@@ -890,6 +2037,87 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overlay_surfaces_merge_what_overlaps_and_keep_separate_badges_apart() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(w), px(h)))
+        };
+        let merged = merged_surfaces(vec![
+            (rect(10.0, 10.0, 40.0, 20.0), px(6.0)),
+            (rect(14.0, 14.0, 8.0, 10.0), px(0.0)),
+            (rect(200.0, 300.0, 40.0, 20.0), px(4.0)),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                (rect(10.0, 10.0, 40.0, 20.0), px(6.0)),
+                (rect(200.0, 300.0, 40.0, 20.0), px(4.0)),
+            ],
+            "a label inside its badge adds nothing, and two badges stay two holes"
+        );
+        let pieces = merged_surfaces(vec![
+            (rect(3.0, 1.0, 34.0, 22.0), px(0.0)),
+            (rect(0.0, 0.0, 40.0, 1.0), px(6.0)),
+            (rect(0.0, 23.0, 40.0, 1.0), px(6.0)),
+            (rect(0.0, 1.0, 3.0, 22.0), px(6.0)),
+            (rect(37.0, 1.0, 3.0, 22.0), px(6.0)),
+        ]);
+        assert_eq!(
+            pieces,
+            vec![(rect(0.0, 0.0, 40.0, 24.0), px(6.0))],
+            "a rounded badge painted as touching pieces is one hole"
+        );
+    }
+
+    #[test]
+    fn a_full_size_wrapper_with_only_a_border_cuts_four_strips_and_leaves_the_page_center() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(w), px(h)))
+        };
+        let strips = vec![
+            (rect(0.0, 0.0, 1000.0, 2.0), px(0.0)),
+            (rect(0.0, 798.0, 1000.0, 2.0), px(0.0)),
+            (rect(0.0, 2.0, 2.0, 796.0), px(0.0)),
+            (rect(998.0, 2.0, 2.0, 796.0), px(0.0)),
+        ];
+        let holes = merged_surfaces(strips.clone());
+        assert_eq!(holes, strips, "each border strip stays its own thin hole");
+        let center = gpui::point(px(500.0), px(400.0));
+        assert!(
+            holes.iter().all(|(bounds, _)| !bounds.contains(&center)),
+            "the page center stays uncovered"
+        );
+    }
+
+    #[test]
+    fn many_separate_badges_keep_the_largest_and_never_span_the_gaps_between_them() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(w), px(h)))
+        };
+        let badges: Vec<(Bounds<Pixels>, Pixels)> = (0..35)
+            .map(|index| {
+                let side = if index >= 32 { 20.0 } else { 12.0 };
+                (rect(index as f32 * 30.0, 0.0, side, side), px(4.0))
+            })
+            .collect();
+        let holes = merged_surfaces(badges.clone());
+        assert_eq!(holes.len(), MAX_SURFACE_HOLES);
+        for (bounds, _) in &holes {
+            assert!(
+                badges.iter().any(|(badge, _)| badge == bounds),
+                "{bounds:?} is one badge, not a box across the gaps"
+            );
+        }
+        for (badge, _) in &badges[32..] {
+            assert!(
+                holes.iter().any(|(bounds, _)| bounds == badge),
+                "the larger badges are kept first"
+            );
+        }
+        let gap = gpui::point(px(20.0), px(6.0));
+        assert!(holes.iter().all(|(bounds, _)| !bounds.contains(&gap)));
+    }
+
     #[gpui::test]
     fn a_hole_drawn_in_a_cached_part_is_measured_again_when_the_part_is_reused(
         cx: &mut gpui::TestAppContext,
@@ -901,7 +2129,7 @@ mod tests {
             OPEN_SLOTS.with_borrow_mut(|open| open.insert(window_id, Rc::clone(&measured)));
             let hole = PageHole::new(Rect::new(10.0, 20.0, 30.0, 40.0), 4.0);
             let hooks = crate::window::parts::collecting_reuse_hooks(|| {
-                record_hole(window_id, &measured, hole, None, &[])
+                record_hole(window_id, &measured, None, hole, None, &[])
             });
             assert_eq!(measured.borrow().holes, vec![(0, hole)]);
             assert_eq!(
@@ -1279,5 +2507,58 @@ mod tests {
             "closing overlays cancels the tab switcher"
         );
         assert_eq!(browser.active(), first, "a cancelled switch stays put");
+    }
+
+    #[test]
+    fn notch_rectangles_do_not_merge_and_dense_overlays_stay_bounded() {
+        let top = Bounds::new(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(20.0), px(19.0)),
+        );
+        let strip = Bounds::new(
+            gpui::point(px(0.0), px(19.0)),
+            gpui::size(px(19.0), px(1.0)),
+        );
+        let kept = merged_surfaces(vec![(top, px(0.0)), (strip, px(0.0))]);
+        assert_eq!(
+            kept.len(),
+            2,
+            "a 1x1 notch must not merge into a 20x20 hole"
+        );
+
+        let exact_bottom = Bounds::new(
+            gpui::point(px(0.0), px(19.0)),
+            gpui::size(px(20.0), px(1.0)),
+        );
+        let joined = merged_surfaces(vec![(top, px(0.0)), (exact_bottom, px(0.0))]);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].0.size, gpui::size(px(20.0), px(20.0)));
+
+        let dense: Vec<Surface> = (0..20_000)
+            .map(|index| {
+                let col = (index % 200) as f32;
+                let row = (index / 200) as f32;
+                (
+                    Bounds::new(
+                        gpui::point(px(col * 10.0), px(row * 10.0)),
+                        gpui::size(px(4.0), px(4.0)),
+                    ),
+                    px(0.0),
+                )
+            })
+            .collect();
+        let budgeted = merged_surfaces(dense);
+        assert_eq!(budgeted.len(), MAX_SURFACE_HOLES);
+
+        let next = f32::from_bits(1.0_f32.to_bits() + 1);
+        let left_piece = Bounds::new(gpui::point(px(0.0), px(0.0)), gpui::size(px(1.0), px(10.0)));
+        let right_piece = Bounds::new(
+            gpui::point(px(next), px(0.0)),
+            gpui::size(px(10.0), px(10.0)),
+        );
+        assert!(
+            !covers_without_gaps(&[left_piece, right_piece]),
+            "a one-ulp positive gap must not pass midpoint coverage"
+        );
     }
 }

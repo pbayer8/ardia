@@ -17,7 +17,7 @@ is what Ardia does for it: how it ships, how it's installed, and the contract th
   unpacks it (`official-plugins.py bundle`: files and folders only, its `plugin.json` must be the pinned name and
   version). The `sign` job signs its Mach-Os inside out with the app's Developer ID and hardened runtime, writes each
   plugin's payload digest into `Info.plist` (`ArdiaBuiltInPlugins`) and the program registry its manifests' `claim`s and
-  the pin's `legacyInstall` make (`ArdiaProgramRegistry`, `packages/plugin-broker/plugins.md` › programs), then signs the app; `verify.sh`
+  the pin's `legacyInstall` make (`ArdiaProgramRegistry`, `spec/plugins-v3.md`), then signs the app; `verify.sh`
   recomputes both on the signed app and checks every Mach-O's signature and runtime flag. The plugins repo never needs the
   signing identity. The release no longer publishes an `ardia-cli-*.tar.gz` of its own.
 - **Linux** has no plugins yet, so the package carries the command for its installer: `official-plugins.py linux-cli
@@ -32,8 +32,8 @@ is what Ardia does for it: how it ships, how it's installed, and the contract th
 
 ## Installing it
 
-On macOS it's the **Command Line** plugin (`packages/plugin-broker/plugins.md` › Built-in plugins, › programs, › Official plugins): a
-fresh profile is offered it in Settings › Plugins and onboarding, and one click installs it through the consent sheet.
+On macOS it's the **Command Line** plugin (`spec/plugins-v3.md`): a
+fresh profile is offered it in Settings › Plugins and onboarding; Install downloads the pinned archive, and turning **Enabled** on in Settings › Plugins activates it.
 Settings › Advanced › Command line has no switch on macOS: it's one line of status ("Not installed." with Open
 Plugins, "On your PATH. It can control Ardia.", or why it isn't on PATH, with Try Again). Once installed it stays: Ardia keeps `~/.local/bin/ardia` linked to its copy in
 `~/Library/Application Support/Ardia/Programs/cli/`, makes a new copy when the app brings a new version (checked against
@@ -42,10 +42,10 @@ the signed digest), and runs its after-update actions once per version (`ardia s
 (the sheet says so), unless you turned control off yourself. An Off you chose, with the control pill's Stop or the switch
 in Settings, stays off across launches; the pill's close button hides the pill without stopping control, and Settings › Advanced › Command line and automation › Show the control pill turns the pill off persistently. When the engine's control server stops itself (it couldn't
 start or listen, or its folder or file check failed), the setting turns off with it and Settings › Advanced shows why, but
-that Off isn't your choice: it is saved as the app's own (`setControlByApp`, an inferred setting), and once an approved plugin that asks for control is active the app asks for control again by itself (one try per launch, so a start that keeps failing doesn't loop), as does enabling or approving Command Line again. The socket is back unless the engine's start fails again. Every write of `cliControl` says whose it is: `setControlByUser` for the Settings switch and the pill's Stop, `setControlByApp` for anything the app decides by itself (a self-stop, the launch retry, Linux's first install), and `controlWriters.test.mjs` fails on any other writer. Counted, never the message:
-`usage_counts.cli_control_self_stop_<cause>` (`policy`, `listen`, `deadline`, `stopped`, `other`), `cli_control_restore_tries_<launch|approval>`, and `cli_control_restored` when the engine then reports the server on.
+that Off isn't your choice: it is saved as the app's own (`setControlByApp`, an inferred setting). Every write of `cliControl` says whose it is: `setControlByUser` for the Settings switch and the pill's Stop, `setControlByApp` for anything the app decides by itself (a self-stop, Linux's first install), and `controlWriters.test.mjs` fails on any other writer. Counted, never the message:
+`usage_counts.cli_control_self_stop_<cause>` (`policy`, `listen`, `deadline`, `stopped`, `other`).
 An install you approved moves to the version this Ardia pins by itself when the new version asks
-for nothing you hadn't approved (`packages/plugin-broker/plugins.md` › Official plugins, #3868), and Command Line's page in Settings ›
+for nothing you hadn't approved (`spec/plugins-v3.md`, #3868), and Command Line's page in Settings ›
 Plugins then says "Updated by itself" and lists what's new. Python 0.4.0 to Bun 0.6.0 is such a move, and so is any later
 pin with the same surface: the same control and `ardia` with the same after-update steps, plus a sandboxed, offline
 `main` that first starts from the Show Status command. Its note says it added that code. The 0.4.0 daemon keeps running
@@ -96,8 +96,9 @@ reaches Ardia two ways (`spec/automation.md`, `spec/control-socket.md`):
   (`params`, if present, an object; `sessionId` naming a session this connection attached), one command per
   (session, id) until its reply, and at most 4096 waiting replies before the connection is closed. Showing a saved
   password still asks for your Mac's login, as it does in the Passwords page, since that check runs in the browser,
-  not in DevTools. Plugin helpers can't read `ArdiaControl.json`: their sandbox denies the app's data folder and
-  LaunchServices (`packages/plugin-broker/plugins.md`, #2857).
+  not in DevTools. Plugins v3 subprocesses (when granted the Subprocesses capability) run with the user account's
+  normal OS access and are not sandboxed from `ArdiaControl.json` or the app's data folder; grant Subprocesses only to
+  trusted plugins (`spec/plugins-v3.md`).
 
   The engine records which tabs the command opened (`Target.createTarget`) for `ardia browse set viewport`'s
   off-screen move and marks off-screen targets `ardiaOffscreen: true` in `Target.getTargets` and
@@ -105,7 +106,7 @@ reaches Ardia two ways (`spec/automation.md`, `spec/control-socket.md`):
   normal close, 5 s after the last connection ends (`state/automation/offscreen.ts`). `ac_cli_control`'s status
   counts commands by domain (`tokenCommands`), sent as `usage_counts.cli_cdp_commands_<domain>`.
 
-  Three methods on the token connection are answered by the engine and never reach a page's DevTools agent
+  Five methods on the token connection are answered by the engine and never reach a page's DevTools agent
   (`ac_cli_page_signals.cc`). Each is taken only on a session attached to a tab (a `page` or `tab` target), so it
   goes through the same inspection checks as that attach: the browser session, an iframe's session and a `targetId`
   parameter are refused, and each answer checks Chrome's DevTools availability policy for the tab again
@@ -124,6 +125,31 @@ reaches Ardia two ways (`spec/automation.md`, `spec/control-socket.md`):
     typing and comparing `frameId` and `documentId` (a new document in the same frame gets a new id) detects a change:
     a mismatch means focus or the document moved. Matching samples don't prove nothing happened in between, since focus
     can leave and come back while the keys are delivered. A frame the policy won't let DevTools inspect is refused.
+  - `Ardia.pageScriptId {documentId?}` → `{scriptId, documentId}`: the V8 `scriptId` (as a string, or `null` when none
+    is installed) of Ardia's internal main-world `page_script.js` on the tab's primary main frame, reported by the
+    renderer over `ACPageHost::NotePageScript` after commit and post-prerender activation (and cleared when the
+    main-world context is released), and `documentId`, the browser's own id for the main frame's current document
+    (`null` when the frame isn't live). Every note names the document it was reported for, and the browser drops a
+    note for any document other than the frame's current, active one, so a note still in flight from the previous page
+    never lands on the next. To pin a script id and a listener lookup to one document, read `pageScriptId`, run
+    `DOMDebugger.getEventListeners`, then call `pageScriptId` again with the `documentId` from the first reply: the
+    call fails with "the page's document changed since documentId was read" when the main frame moved to another
+    document in between, and a `documentId` that isn't a string is refused. The CLI uses it to ignore Ardia's own
+    injected listeners during `DOMDebugger.getEventListeners` checks without leaking anything into page JS. A main
+    frame the policy won't let DevTools inspect is refused. macOS only for now: other platforms return
+    method-not-found until their renderer reports the id.
+  - `Ardia.setLeanMode {enabled}` → `{enabled}`: toggles per-tab lean mode (macOS; returns method-not-found on other
+    platforms so clients fall back) via a session-scoped RAII lease on the tab's `WebContents` (released automatically
+    when the session detaches, the token connection closes or its approval ends). While active,
+    `LeanURLLoaderFactory` blocks only `http`/`https` document image, font, audio, video and track subresources
+    (`kDocumentSubResource`, refreshed live on existing frames via `ArdiaUpdateSubresourceLoaderFactories`) before
+    they hit the network while leaving documents, scripts, stylesheets, fetch/XHR and `data:`/`blob:`/`file:` images
+    untouched. Service Worker subresource fetches (`kServiceWorkerSubResource`) bypass the document factory. Enabling
+    checks Chrome's DevTools policy on the tab and main frame, every blocked request checks the tab's and the
+    requesting frame's policy again (an iframe the administrator keeps from DevTools loads as usual), and a policy
+    change that refuses the tab ends every lease on it at once; releasing a session's lease (`enabled: false`) is allowed
+    even after navigating to a non-inspectable URL, and the reply reports the tab's effective lean state across active
+    session leases.
   - `Ardia.hitTest {x, y, backendNodeId?}` → `{hit, occluded?, blockedBy?, targetInOtherFrame?, hasClickListener,
     listener?, delegated, delegatedTo?, ancestorsChecked}`: hit-tests a point in CSS pixels from the viewport's top left
     in paint order (the node a real click there reaches), says whether `backendNodeId` is that node or holds it (first checking Chrome's DevTools policy for every frame the
@@ -184,8 +210,6 @@ reaches Ardia two ways (`spec/automation.md`, `spec/control-socket.md`):
   wouldn't fit goes out summarized with `truncated: true`, and a decide request that wouldn't fit isn't sent (Ardia uses
   its default). A reader that falls behind loses its oldest events, never a reply or a decide message and never its connection
   in the middle of a line; the next event it gets carries `dropped: <n>`. Details in `spec/control-socket.md` › The 1 MiB line.
-- **The plugin schema.** The command ships a copy of `packages/plugin-broker/plugin.schema.json` for offline `ardia plugins check`.
-  The plugins repository's CI compares its copy with Ardia's published schema.
 - **Release smoke.** `scripts/release/cli-bootstrap-smoke.sh` checks that a fresh profile gets no `ardia` until it installs
   Command Line, and that an installed one gets `ardia` from the signed copy at the pinned version with `ardia tabs`
   answering. `scripts/release/token-smoke.sh` runs `ardia browse` over the real token connection with the app's built-in

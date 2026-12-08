@@ -289,10 +289,17 @@ NSString *CornerName(int corner) {
 
 - (void)backToTabFromMenu:(id)sender { [self backToTab]; }
 
-- (void)backToTab {
+- (void)backToTab { [self backToTabBecause:@"Back to Tab (menu)"]; }
+
+- (void)backToTabFromDoubleClick {
+  [self.view emit:@"pictureInPictureDoubleClickedBack" payload:[(_dragStamp ?: ACPiPStamp.begin) onto:@{}]];
+  [self backToTabBecause:@"Back to Tab (double click)"];
+}
+
+- (void)backToTabBecause:(NSString *)why {
   ACPiPSource *view = self.view;
   if (!view) return;
-  const BOOL fromOtherApp = ActivateApp(@"Back to Tab (menu)");
+  const BOOL fromOtherApp = ActivateApp(why);
   [view emit:@"activateRequest" payload:@{@"reason" : @"pictureInPicture", @"fromOtherApp" : @(fromOtherApp)}];
   [view exitPictureInPicture];
 }
@@ -351,7 +358,9 @@ NSString *CornerName(int corner) {
 }
 
 - (NSScreen *)gestureHome {
-  return _stashedEdge != ArdiaPiPEdgeNone && _stashScreen ? _stashScreen : [self homeScreen];
+  NSScreen *stashScreen = _stashScreen;
+  const BOOL connected = stashScreen && [NSScreen.screens indexOfObjectIdenticalTo:stashScreen] != NSNotFound;
+  return _stashedEdge != ArdiaPiPEdgeNone && connected ? stashScreen : [self homeScreen];
 }
 
 - (void)rescueIfLost {
@@ -378,7 +387,7 @@ NSString *CornerName(int corner) {
 }
 
 - (void)unstash {
-  if (_stashedEdge != ArdiaPiPEdgeNone) [self leaveTuckAt:_stashedEdge on:[self homeScreen].visibleFrame velocity:NSZeroPoint];
+  if (_stashedEdge != ArdiaPiPEdgeNone) [self leaveTuckAt:_stashedEdge on:[self gestureHome].visibleFrame velocity:NSZeroPoint];
 }
 
 - (NSRect)leaveTuckAt:(ArdiaPiPEdge)edge on:(NSRect)visible velocity:(NSPoint)velocity {

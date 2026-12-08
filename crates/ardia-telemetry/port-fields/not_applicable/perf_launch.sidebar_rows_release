@@ -1,1 +1,0 @@
-Measures React Native's deferred rendering of off-screen sidebar rows at launch (state/sidebar/launchRows.ts). GPUI lays out the sidebar list in one pass and defers nothing.

@@ -117,7 +117,7 @@ class AcceptTest(unittest.TestCase):
         before = self.accepted()
         self.declare(lambda declared: declared.update(
             trees=[tree for tree in declared['trees'] if tree != 'scripts/windows/engine'] + ['scripts/windows/engine/src'],
-            files=declared['files'] + ['scripts/windows/engine/ardia-layer-win.patch'],
+            files=declared['files'] + ['scripts/windows/engine/accepted-patches.txt'],
             excluded=['engine/patches/build/tests'], excluded_patterns=[]))
         result = self.accept()
         self.assertNotEqual(result.returncode, 0)
@@ -193,30 +193,29 @@ class AcceptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('chromium-helium-branding.patch', self.accepted()['accepted-patches.txt'].decode().split())
 
-    def test_a_linux_line_series_win_takes_reaches_windows_at_its_place(self):
-        self.edit('scripts/windows/engine/series-win', 'take chromium-linux-page-status.patch\n', '')
+    def test_a_linux_line_that_names_win_reaches_windows_at_its_place(self):
+        self.edit('engine/patches/series', 'chromium chromium-linux-page-status.patch linux,win\n',
+                  'chromium chromium-linux-page-status.patch linux\n')
         result = self.accept()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         without = self.accepted()['accepted-patches.txt'].decode().split()
         self.assertNotIn('chromium-linux-page-status.patch', without)
-        self.edit('scripts/windows/engine/series-win', 'take chromium-linux-wheel-zoom.patch\n',
-                  'take chromium-linux-wheel-zoom.patch\ntake chromium-linux-page-status.patch\n')
+        self.edit('engine/patches/series', 'chromium chromium-linux-page-status.patch linux\n',
+                  'chromium chromium-linux-page-status.patch linux,win\n')
         result = self.accept()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         taken = self.accepted()['accepted-patches.txt'].decode().split()
         self.assertEqual(taken.index('chromium-linux-page-status.patch') + 1, taken.index('chromium-linux-wheel-zoom.patch'))
 
-    def test_a_take_that_names_no_linux_line_is_refused(self):
-        for line, error in (('take chromium-linux-no-such.patch\n', 'names no `chromium` line'),
-                            ('take chromium-helium-branding.patch\n', 'Windows applies already'),
-                            ('take chromium-mac-secure-input-window-focus.patch\n', 'both taken and skipped')):
+    def test_a_skip_or_take_line_in_series_win_is_refused(self):
+        for line in ('skip chromium-embedder-discard-veto.patch\n', 'take chromium-linux-page-status.patch\n'):
             with self.subTest(line=line):
                 before = self.accepted()
-                self.edit('scripts/windows/engine/series-win', 'skip chromium-embedder-discard-veto.patch\n',
-                          'skip chromium-embedder-discard-veto.patch\n' + line)
+                self.edit('scripts/windows/engine/series-win', 'chromium chromium-win-rtl-unittest-domsub.patch\n',
+                          line + 'chromium chromium-win-rtl-unittest-domsub.patch\n')
                 result = self.accept()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error, result.stdout)
+                self.assertIn('expected a `chromium` or `layer` line', result.stdout)
                 self.assertEqual(self.accepted(), before)
                 self.edit('scripts/windows/engine/series-win', line, '')
 
@@ -237,12 +236,12 @@ class SelectorTest(unittest.TestCase):
         import series_win
         cls.build = series_win
 
-    def test_series_lines_take_all_mac_and_win_lines(self):
+    def test_series_lines_take_all_and_win_lines(self):
         text = ''.join(f'chromium {name}.patch {tag}\n'.replace(' all\n', '\n') for name, tag in (
             ('shared', 'all'), ('mac', 'mac'), ('linux', 'linux'), ('win', 'win'), ('desktop', 'linux,win'),
             ('posix', 'mac,linux'), ('every', 'mac,linux,win')))
         self.assertEqual(self.build.series_lines(text, 'series'),
-                         ['shared.patch', 'mac.patch', 'win.patch', 'desktop.patch', 'posix.patch', 'every.patch'])
+                         ['shared.patch', 'win.patch', 'desktop.patch', 'every.patch'])
         self.assertEqual(len(self.build.series_lines(text, 'series', self.build.SERIES_TAGS)), 7)
 
     def test_series_lines_refuse_a_selector_they_cannot_read(self):

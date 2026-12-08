@@ -81,6 +81,7 @@ pub fn activity_fields(name: &str, payload: &Value) -> Vec<&'static str> {
             }
         }
         "pictureInPictureUnstashed" => fields.push("pip_handle_unstashes"),
+        "pictureInPictureDoubleClickedBack" => fields.push("pip_double_click_back_to_tab"),
         "pictureInPictureDragged" => {
             fields.push("pip_drags");
             if flag(payload, "offCursor") {
@@ -260,6 +261,14 @@ mod tests {
         assert_eq!(
             activity_fields("autoPictureInPictureKept", &json!({"appSwitch": true})),
             ["auto_pip_stayed_on_app_switch"]
+        );
+        assert_eq!(
+            activity_fields("pictureInPictureDoubleClickedBack", &json!({})),
+            ["pip_double_click_back_to_tab"]
+        );
+        assert_eq!(
+            activity_fields("pictureInPictureUnstashed", &json!({})),
+            ["pip_handle_unstashes"]
         );
         assert!(activity_fields("anythingElse", &json!({})).is_empty());
         assert_eq!(

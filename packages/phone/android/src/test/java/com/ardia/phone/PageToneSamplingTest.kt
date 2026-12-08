@@ -1,7 +1,14 @@
 package com.ardia.phone
 
+import com.ardia.browser.PageState
 import com.ardia.browser.PageTone
+import com.ardia.browser.ScrollDirection
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -246,5 +253,115 @@ class PageToneSamplingTest {
         assertEquals(1, touchWaits)
         assertEquals(1, discards)
         assertEquals(listOf<PageTone?>(blue), applied)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun oneWayScrollingResamplesAfterEachScrollSettles() = runTest {
+        val states = MutableStateFlow(PageState(isLoading = false, scrollDirection = ScrollDirection.Down, isScrolledToTop = false))
+        val resamples = MutableStateFlow(0L)
+        val scrolls = MutableStateFlow(0L)
+        val red = PageTone(top = 0xFFE53935.toInt(), bottom = 0xFFE53935.toInt())
+        val green = PageTone(top = 0xFF43A047.toInt(), bottom = 0xFF43A047.toInt())
+        val toneAtBand = arrayOf(red, green, blue)
+        var band = 0
+        var captures = 0
+        val applied = ArrayList<PageTone?>()
+        val job = launch {
+            PageToneSampling.observe(states, resamples, scrolls, isPaused = { false }) {
+                PageToneSampling.run(
+                    budgetMillis = 3_500L,
+                    settleMillis = 250L,
+                    isPaused = { false },
+                    isCurrent = { true },
+                    awaitSettled = { true },
+                    capture = {
+                        captures += 1
+                        PageToneSampling.Attempt(tone = toneAtBand[band])
+                    },
+                    awaitRetryAfterTouch = { false },
+                    discard = {},
+                    apply = { applied += it },
+                )
+            }
+        }
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(1, captures)
+        assertEquals(listOf<PageTone?>(red), applied)
+
+        band = 1
+        repeat(5) {
+            scrolls.value += 1
+            advanceTimeBy(50L)
+            runCurrent()
+        }
+        assertEquals(1, captures)
+
+        advanceTimeBy(250L)
+        runCurrent()
+        assertEquals(2, captures)
+        assertEquals(listOf<PageTone?>(red, green), applied)
+
+        band = 2
+        scrolls.value += 1
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(3, captures)
+        assertEquals(listOf<PageTone?>(red, green, blue), applied)
+        job.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun scrollingWhilePausedDoesNotSpamDiscardsAndResamplesWhenUnpaused() = runTest {
+        val states = MutableStateFlow(PageState(isLoading = false, scrollDirection = ScrollDirection.Down, isScrolledToTop = false))
+        val resamples = MutableStateFlow(0L)
+        val scrolls = MutableStateFlow(0L)
+        var paused = false
+        var discards = 0
+        var captures = 0
+        val job = launch {
+            PageToneSampling.observe(states, resamples, scrolls, isPaused = { paused }) {
+                PageToneSampling.run(
+                    budgetMillis = 3_500L,
+                    settleMillis = 250L,
+                    isPaused = { paused },
+                    isCurrent = { true },
+                    awaitSettled = { true },
+                    capture = {
+                        captures += 1
+                        PageToneSampling.Attempt(tone = blue)
+                    },
+                    awaitRetryAfterTouch = { false },
+                    discard = { discards += 1 },
+                    apply = {},
+                )
+            }
+        }
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(1, captures)
+        assertEquals(0, discards)
+
+        paused = true
+        resamples.value += 1
+        runCurrent()
+        assertEquals(1, discards)
+
+        repeat(5) {
+            scrolls.value += 1
+            advanceTimeBy(300L)
+            runCurrent()
+        }
+        assertEquals(1, discards)
+        assertEquals(1, captures)
+
+        paused = false
+        resamples.value += 1
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(2, captures)
+        job.cancel()
     }
 }

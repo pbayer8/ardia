@@ -1,1 +1,0 @@
-Windows only: launch-guard.json is written only by the Windows shell (scripts/windows/engine/src/ardia/win/main.cc).

@@ -8,8 +8,9 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
+use crate::content::web_slot::{PageHoleShell, page_hole_shell};
 use crate::look::Palette;
-use crate::primitives::controls::{ClickHandler, glass_panel, material_layer};
+use crate::primitives::controls::{ClickHandler, material_layer};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::tokens::{
     Curve, HAIRLINE, ShadowLevel, SheetSize, Tween, capsule, duration, line_height, radius, shadow,
@@ -23,14 +24,20 @@ pub fn dialog_scale(appear: f32) -> f32 {
     DIALOG_REST_SCALE + (1.0 - DIALOG_REST_SCALE) * appear
 }
 
-pub fn panel_surface(p: &Palette, corner: f32, level: ShadowLevel) -> gpui::Div {
-    div()
-        .rounded(px(corner))
-        .bg(p.panel)
-        .border(px(HAIRLINE))
-        .border_color(p.panel_border)
-        .shadow(shadows(&level, p.dark))
-        .child(crate::content::web_slot::page_hole(corner))
+pub fn panel_surface(p: &Palette, corner: f32, level: ShadowLevel) -> PageHoleShell<gpui::Div> {
+    page_hole_shell(
+        if p.glass {
+            crate::primitives::glass::liquid_glass_shell(corner, p.glass_panel_tint)
+        } else {
+            div()
+                .rounded(px(corner))
+                .bg(p.panel)
+                .border(px(HAIRLINE))
+                .border_color(p.panel_border)
+                .shadow(shadows(&level, p.dark))
+        },
+        corner,
+    )
 }
 
 struct DialogMotion {
@@ -154,18 +161,30 @@ fn sheet_focus_with_escape(
     surface
 }
 
+type FocusedSurface = Box<dyn FnOnce(&FocusHandle) -> AnyElement>;
+
 #[derive(IntoElement)]
 pub struct SheetFocus {
     id: ElementId,
-    surface: gpui::Stateful<gpui::Div>,
+    surface: FocusedSurface,
     dismiss: Option<DismissHandler>,
 }
 
 impl SheetFocus {
-    pub fn new(id: impl Into<ElementId>, surface: gpui::Stateful<gpui::Div>) -> Self {
+    pub fn new(
+        id: impl Into<ElementId>,
+        surface: impl gpui::InteractiveElement + IntoElement + 'static,
+    ) -> Self {
         SheetFocus {
             id: id.into(),
-            surface,
+            surface: Box::new(move |focus| {
+                surface
+                    .track_focus(focus)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        window.prevent_default()
+                    })
+                    .into_any_element()
+            }),
             dismiss: None,
         }
     }
@@ -179,11 +198,7 @@ impl SheetFocus {
 impl RenderOnce for SheetFocus {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = sheet_focus(&self.id, None, self.dismiss, window, cx);
-        self.surface
-            .track_focus(&focus)
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                window.prevent_default()
-            })
+        (self.surface)(&focus)
     }
 }
 
@@ -195,7 +210,6 @@ pub struct Dialog {
     width: SheetSize,
     pad: f32,
     animated: bool,
-    glass: bool,
     max_height: Option<gpui::Length>,
     backdrop_closes: bool,
     p: Palette,
@@ -211,7 +225,6 @@ impl Dialog {
             width,
             pad: space::XXL,
             animated: false,
-            glass: false,
             max_height: None,
             backdrop_closes: true,
             p: *p,
@@ -232,11 +245,6 @@ impl Dialog {
 
     pub fn animated(mut self, animated: bool) -> Self {
         self.animated = animated;
-        self
-    }
-
-    pub(crate) fn glass(mut self, glass: bool) -> Self {
-        self.glass = glass;
         self
     }
 
@@ -301,14 +309,11 @@ impl RenderOnce for Dialog {
         let key_dismiss = self.on_dismiss;
         let submit = self.on_submit;
         let key_focus = focus.clone();
-        let surface_id =
-            ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "surface".into());
-        let surface = if self.glass {
-            glass_panel(surface_id, true, radius::sheet(), &p)
-        } else {
-            panel_surface(&p, radius::sheet(), shadow::DIALOG).id(surface_id)
-        };
-        let surface = surface
+        let surface = panel_surface(&p, radius::sheet(), shadow::DIALOG)
+            .id(ElementId::NamedChild(
+                std::sync::Arc::new(self.id.clone()),
+                "surface".into(),
+            ))
             .occlude()
             .w(px(self.width.width()))
             .when_some(self.max_height, |this, max| this.max_h(max))
@@ -378,7 +383,7 @@ pub fn dialog_title(
                 .line_height(px(line_height::title()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child(title.into()),
+                .child(crate::i18n::shared(title.into())),
         )
         .when_some(subtitle, |this, subtitle| {
             this.child(
@@ -387,7 +392,7 @@ pub fn dialog_title(
                     .text_size(px(type_size::small()))
                     .line_height(px(line_height::PROSE_SMALL))
                     .text_color(p.text_secondary)
-                    .child(subtitle),
+                    .child(crate::i18n::shared(subtitle)),
             )
         });
     match leading {
@@ -456,21 +461,27 @@ pub fn toast_tint(p: &Palette, corner: f32) -> gpui::Div {
         .border_color(p.popover_border)
 }
 
-pub fn toast_shell(p: &Palette, corner: f32) -> gpui::Div {
-    div()
-        .rounded(px(corner))
-        .border(px(HAIRLINE))
-        .border_color(gpui::transparent_black())
-        .shadow(shadows(&shadow::CARD, p.dark))
-        .relative()
-        .child(crate::content::web_slot::page_hole(corner))
-        .child(material_layer(
-            TOAST_MATERIAL,
-            corner,
-            HAIRLINE,
-            p.surface_dark,
-        ))
-        .child(toast_tint(p, corner))
+pub fn toast_shell(p: &Palette, corner: f32) -> PageHoleShell<gpui::Div> {
+    page_hole_shell(
+        if p.glass {
+            crate::primitives::glass::liquid_glass_shell(corner, p.glass_panel_tint)
+        } else {
+            div()
+                .rounded(px(corner))
+                .border(px(HAIRLINE))
+                .border_color(gpui::transparent_black())
+                .shadow(shadows(&shadow::CARD, p.dark))
+                .relative()
+                .child(material_layer(
+                    TOAST_MATERIAL,
+                    corner,
+                    HAIRLINE,
+                    p.surface_dark,
+                ))
+                .child(toast_tint(p, corner))
+        },
+        corner,
+    )
 }
 
 pub fn toast_glyph(glyph: impl IntoElement) -> gpui::Div {
@@ -490,7 +501,7 @@ pub fn toast_card(
     glyph: Option<Icon>,
     room: Option<f32>,
     actions: Vec<AnyElement>,
-) -> gpui::Div {
+) -> PageHoleShell<gpui::Div> {
     toast_card_lines(
         p,
         title,
@@ -510,7 +521,7 @@ pub fn toast_capsule(
     glyph: Option<AnyElement>,
     room: Option<f32>,
     pressed_hover: Option<gpui::Hsla>,
-) -> gpui::Div {
+) -> PageHoleShell<gpui::Div> {
     let corner = capsule(toast_layout::CAPSULE_HEIGHT);
     toast_shell(p, corner)
         .when_some(pressed_hover, |this, fill| {
@@ -557,7 +568,7 @@ pub fn toast_card_lines(
     room: Option<f32>,
     actions: Vec<AnyElement>,
     title_lines: Option<usize>,
-) -> gpui::Div {
+) -> PageHoleShell<gpui::Div> {
     let two_actions = actions.len() > 1;
     toast_shell(p, radius::panel())
         .max_w(px(toast_width(room, two_actions)))
@@ -705,7 +716,8 @@ mod tests {
         use ardia_state::persistence::session::{LoadOptions, SessionData};
         let state = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0);
         for appearance in [gpui::WindowAppearance::Dark, gpui::WindowAppearance::Light] {
-            let p = crate::look::Look::new(&state, "missing", appearance).p;
+            let mut p = crate::look::Look::new(&state, "missing", appearance).p;
+            p.glass = false;
             let window = cx.add_window(move |_, _| ToastProbe { p });
             gpui::VisualTestContext::from_window(window.into(), cx)
                 .set_composites_visual_effects(true);
@@ -767,6 +779,28 @@ mod tests {
                 edges,
                 vec![(HAIRLINE, HAIRLINE, radius::panel())],
                 "{appearance:?}: one even hairline at the panel radius, as the old Panel drew it, never a second edge thickening the corners"
+            );
+
+            p.glass = true;
+            let glass_window = cx.add_window(move |_, _| ToastProbe { p });
+            gpui::VisualTestContext::from_window(glass_window.into(), cx)
+                .set_composites_liquid_glass(true);
+            let glass_tint = cx
+                .update_window(glass_window.into(), |_, window, cx| {
+                    window.set_background_appearance(gpui::WindowBackgroundAppearance::LiquidGlass);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    window
+                        .rendered_scene()
+                        .liquid_glass_regions
+                        .first()
+                        .map(|region| region.tint)
+                })
+                .expect("the glass probe window is open");
+            assert_eq!(
+                glass_tint,
+                Some(Some(gpui::Rgba::from(p.glass_panel_tint))),
+                "{appearance:?}: liquid glass toast uses the theme's glass panel tint"
             );
         }
     }

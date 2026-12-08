@@ -5,6 +5,28 @@ offsets: `Chromium Framework + 0x318e860`, `Ardia + 0x327180`. Each event also l
 (`crash_images`, `freeze_images`). The dashboard shows a function name instead of the offset wherever that build's
 symbols are published.
 
+## Where a freeze's frames come from
+
+`app_freeze` on the Mac is sampled by `ardia-profile` (`freeze.rs`, `sampler.rs`), not by the interface code:
+
+- A watchdog thread wakes when the main run loop goes busy (`runloop.rs` → `freeze::busy_began`) and sleeps until the
+  busy stretch reaches the 400 ms event floor. It then suspends the main thread up to 3 times, 100 ms apart, reads its
+  registers and walks the frame-pointer chain (24 frames at most). It never allocates or locks while the thread is
+  suspended, and it takes no sample with a debugger attached.
+- The stretch's first sample taken after the stretch began is the one the event keeps, on the `Hang` (`stack`),
+  with `samples` (how many of the 3 landed) and `app_active` (`NSApp.isActive` at the 400 ms mark, from
+  `DidBecomeActive`/`DidResignActive`). Those notifications are delivered by the main thread, so a switch made while
+  it is frozen is only seen once it runs again: `app_active` is the state the freeze began in (the last change the
+  main thread handled), not a live read. A freeze the watchdog could not sample (a debugger was attached, every
+  attempt failed, or it only began watching after the freeze did) says `samples: 0` and has no frames, rather than
+  borrowing another freeze's stack.
+- Addresses are turned into `image + offset` when the `Hang` is built, from the image ranges the sampler read from dyld
+  (the `Ardia` executable, `Chromium Framework`, and the dyld shared cache's start address and length). Only `Ardia`
+  and `Chromium Framework` get a UUID in `freeze_images`; a frame in the shared cache is `system + offset` and the
+  cache's UUID goes in `freeze_system_cache`, because the cache's symbols are not ours to publish.
+- `signature` is `sig_<hash>` of the thread and the top 3 frames in our own images (UUID and offset, so a rebuild
+  makes a new signature). With no own frame, or no sample, it stays `none_main`.
+
 ## How it works
 
 1. **Symbols ship with each build.** `scripts/publish-engine.sh` uploads `ArdiaCore-<key:12>-symbols.tar.xz` and

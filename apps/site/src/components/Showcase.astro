@@ -6,7 +6,7 @@ import Plate from "./Plate.astro";
 import windowShot from "../assets/shots/window.webp";
 
 const fullPage = /\/try\/?$/.test(Astro.url.pathname);
-const demoSrc = `${base}/demo/?embed${fullPage ? "&warm" : ""}`;
+const demoSrc = `${base}/demo/?embed`;
 ---
 
 <section class="showcase" id="demo" aria-label="The app" data-shot="office">
@@ -27,6 +27,9 @@ const demoSrc = `${base}/demo/?embed${fullPage ? "&warm" : ""}`;
               alt="Ardia in light mode with pinned tiles and tabs in the sidebar and Wikipedia open on the right."
               sizes="(max-width: 1440px) 88vw, 1240px"
             />
+            <button type="button" class="btn demo-play" data-demo-play hidden aria-label="Play Ardia walkthrough video">
+              Watch walkthrough
+            </button>
           </div>
           <div class="demo-stage" data-demo-stage>
             <iframe
@@ -34,22 +37,27 @@ const demoSrc = `${base}/demo/?embed${fullPage ? "&warm" : ""}`;
               src={fullPage ? demoSrc : undefined}
               data-src={fullPage ? undefined : demoSrc}
               title="Ardia, live: try the sidebar, split view and the command bar"
-              allow="clipboard-write"
+              allow="clipboard-write; fullscreen"
               loading={fullPage ? "eager" : "lazy"}></iframe>
           </div>
+          <video
+            class="demo-video"
+            data-demo-video
+            data-src={`${base}/release-videos/dia-look.mp4`}
+            poster={`${base}/release-videos/dia-look.jpg`}
+            controls
+            playsinline
+            preload="none"
+            hidden
+            aria-label="Ardia walkthrough showing the sidebar, split view, and command bar"
+          />
         </div>
       </Plate>
       <div class="demo-controls" data-demo-controls hidden>
         <div class="demo-actions">
-          <button type="button" class="btn demo-customize" data-demo-customize data-liquid-glass="light" data-track="demo_customize">
-            <span data-demo-customize-label>Customize it</span>
-          </button>
-          <span class="demo-code" data-demo-code hidden>
-            <DownloadButton location="demo-code" label="Download & copy code" meta="" class="demo-get" />
-          </span>
+          <a class="btn demo-action" href={`${base}/demo/`} data-liquid-glass="light">Open full screen</a>
+          <button type="button" class="btn demo-action" data-demo-video-toggle data-liquid-glass="light">Watch walkthrough</button>
         </div>
-        <code class="demo-code-value" data-demo-code-value hidden></code>
-        <p class="demo-code-line" data-demo-code-line hidden>Downloading copies your setup code. Paste it on Ardia’s first screen to keep these settings.</p>
       </div>
     </figure>
     <aside class="band" aria-label="Download" data-download-band hidden>
@@ -126,6 +134,9 @@ const demoSrc = `${base}/demo/?embed${fullPage ? "&warm" : ""}`;
   .demo[data-live] .demo-cue {
     visibility: visible;
   }
+  .demo[data-video] .demo-cue {
+    visibility: hidden;
+  }
   .demo-cue-swap {
     display: grid;
     color: var(--sun-pale);
@@ -162,27 +173,44 @@ const demoSrc = `${base}/demo/?embed${fullPage ? "&warm" : ""}`;
   .showcase :global(.showcase-plate) {
     padding-top: clamp(50px, 6.5%, 78px);
   }
-  @media (max-width: 640px) {
-    :global(.js) .demo {
-      aspect-ratio: 4 / 5;
-    }
-    :global(.js) .demo-poster {
-      position: absolute;
-      inset: 0;
-      display: flex;
-      align-items: center;
-    }
-  }
-  .demo-stage {
+  .demo-poster,
+  .demo-stage,
+  .demo-video {
     position: absolute;
     inset: 0;
+    width: 100%;
+    height: 100%;
     overflow: hidden;
-    border-radius: calc(14px * var(--demo-scale, 1));
+    border-radius: calc(17.5px * var(--demo-scale, 1));
     box-shadow:
       0 1px 2px rgb(22 19 15 / 0.14),
       0 22px 44px rgb(22 19 15 / 0.2);
+  }
+  .demo-video {
+    z-index: 4;
+    object-fit: cover;
+    background: #1b1a1f;
+  }
+  .demo-video[hidden],
+  .demo-play[hidden] {
+    display: none;
+  }
+  .demo-play {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 3;
+    --h: 46px;
+    padding: 0 22px;
+    cursor: pointer;
+    border: 0;
+  }
+  .demo-stage {
+    z-index: 2;
     opacity: 0;
     pointer-events: none;
+    transition: opacity 260ms var(--ease-out);
   }
   .demo[data-live] .demo-stage {
     opacity: 1;
@@ -190,6 +218,10 @@ const demoSrc = `${base}/demo/?embed${fullPage ? "&warm" : ""}`;
   }
   .demo[data-live] .demo-poster {
     visibility: hidden;
+  }
+  .demo[data-video] .demo-stage {
+    visibility: hidden;
+    pointer-events: none;
   }
   .demo-frame {
     display: block;
@@ -223,64 +255,24 @@ const demoSrc = `${base}/demo/?embed${fullPage ? "&warm" : ""}`;
     display: flex;
     visibility: hidden;
   }
-  .demo-customize {
-    --h: 46px;
+  .demo-action {
+    --h: 44px;
     --btn-bg: transparent;
     --btn-fg: var(--ink);
     --btn-wipe: color-mix(in srgb, var(--ink) 10%, transparent);
     box-shadow: inset 0 0 0 1.5px var(--ink);
-    padding: 0 22px;
+    padding: 0 20px;
     cursor: pointer;
     border: 0;
+    text-decoration: none;
   }
-  .demo-customize[data-lg-ready] {
+  .demo-action[data-lg-ready] {
     --btn-bg: transparent;
     box-shadow: 0 8px 22px rgb(22 19 15 / 0.14);
   }
-  .demo-customize:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-  .demo-customize:disabled::before {
-    transform: translateX(-104%) skewX(-12deg);
-  }
-  .demo-customize:focus-visible {
+  .demo-action:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-  }
-  .demo-code {
-    display: flex;
-  }
-  .demo-code[hidden],
-  .demo-code-value[hidden],
-  .demo-code-line[hidden] {
-    display: none;
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    .demo-code,
-    .demo-code-line {
-      animation: band-in 320ms var(--ease-out) both;
-    }
-  }
-  .demo-code :global(.demo-get) {
-    --h: 46px;
-  }
-  .demo-code-value {
-    max-width: 100%;
-    padding: 11px 14px;
-    border-radius: 4px;
-    box-shadow: inset 0 0 0 1px var(--rule-strong);
-    font-family: var(--mono);
-    font-size: clamp(0.72rem, 0.66rem + 0.3vw, 0.86rem);
-    letter-spacing: 0.01em;
-    overflow-wrap: anywhere;
-    user-select: all;
-  }
-  .demo-code-line {
-    max-width: 46ch;
-    color: var(--ink-2);
-    font-size: var(--t-small);
-    line-height: 1.45;
   }
   .band {
     display: flex;

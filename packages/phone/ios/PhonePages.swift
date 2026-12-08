@@ -85,6 +85,7 @@ final class PhonePages {
     engine.onPrivateBrowsingEnded = { [weak self] in self?.privateBrowsingEnded() }
     engine.onPageScriptController = { [weak self] controller in self?.media?.attach(to: controller) }
     PageLoginSaves.shared.start(engine)
+    PageLoginOffers.shared.start()
     media = makeMedia()
     engine.downloads.onStart = { [weak self] start, webView in self?.downloadStarted(start, in: webView) }
     engine.downloads.onProgress = { [weak self] list in
@@ -128,6 +129,7 @@ final class PhonePages {
     shownPageID = pageID
     engine.show(pageID.flatMap { tabIDs[$0] })
     PageLoginSaves.shared.shownPageChanged(pageID)
+    PageLoginOffers.shared.shownPageChanged(pageID)
   }
 
   func loadHTML(_ pageID: String, html: String, baseURL: String) throws {
@@ -258,6 +260,7 @@ final class PhonePages {
     finds[pageID] = nil
     if let tabID = tabIDs.removeValue(forKey: pageID) {
       PageLoginSaves.shared.forget(tabID)
+      PageLoginOffers.shared.forget(tabID)
       pageIDs[tabID] = nil
       desktopTabs.remove(tabID)
     }

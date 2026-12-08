@@ -4,20 +4,13 @@ use std::time::Duration;
 use ardia_state::ntp_extras::{NtpExtras, RELEASE_NOTES, TelemetryChoice};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_state::{Action, NewTab, TabId, WindowId};
+use ardia_state::{Action, NewTab};
 use gpui::accesskit::{Action as A11yAction, Role};
 use gpui::{AnyWindowHandle, TestAppContext, VisualTestContext, point, px};
-use serde_json::json;
 
 use super::a11y_scenes::{Node, frames, titled, tree};
 use super::support::Browser;
-use crate::plugins::model::{
-    HostAction, PageBarButton, PageBarMatch, PanelContent, PluginHost, PluginNode, SidePanelCard,
-    SidePanelState, SurfaceMount,
-};
 use crate::{OpenWindowTarget, UiHost, open_browser_window};
-
-const NOTES: &str = "notes";
 
 pub(super) fn press(
     cx: &mut TestAppContext,
@@ -58,95 +51,6 @@ pub(super) fn press(
     true
 }
 
-fn notes_form() -> PluginNode {
-    PluginNode::new("Box")
-        .with_child(PluginNode::new("Markdown").with_prop(
-            "markdown",
-            json!("# Release plan\n\nRead [the docs](https://docs.example/plan) first."),
-        ))
-        .with_child(
-            PluginNode::new("Form")
-                .with_prop("onSubmit", json!({ "__handler": "submit" }))
-                .with_prop("submitTitle", json!("Save"))
-                .with_child(
-                    PluginNode::new("Toggle")
-                        .with_prop("id", json!("notify"))
-                        .with_prop("label", json!("Notify me")),
-                )
-                .with_child(
-                    PluginNode::new("Select")
-                        .with_prop("id", json!("frequency"))
-                        .with_prop("title", json!("Frequency"))
-                        .with_prop(
-                            "options",
-                            json!([
-                                { "value": "daily", "title": "Daily" },
-                                { "value": "weekly", "title": "Weekly" }
-                            ]),
-                        ),
-                ),
-        )
-}
-
-struct NotesPlugin;
-
-impl PluginHost for NotesPlugin {
-    fn window_eligible(&self, _: &WindowId) -> bool {
-        true
-    }
-
-    fn surface_tree(&self, _: &str, _: &str) -> Option<PluginNode> {
-        Some(notes_form())
-    }
-
-    fn mount_surface(&self, _: SurfaceMount) {}
-
-    fn unmount_surface(&self, _: &str, _: &str, _: &WindowId) {}
-
-    fn fire(
-        &self,
-        _: &str,
-        _: &str,
-        _: &WindowId,
-        _: &str,
-        _: Vec<serde_json::Value>,
-        _: bool,
-    ) -> bool {
-        false
-    }
-
-    fn open_url(&self, _: &WindowId, _: &str) {}
-
-    fn has_plugin(&self, name: &str) -> bool {
-        name == NOTES
-    }
-
-    fn side_panel(&self, _: &WindowId) -> SidePanelState {
-        SidePanelState {
-            shown: Some(SidePanelCard {
-                plugin: NOTES.into(),
-                panel: "form".into(),
-                generation: 1,
-                title: "Notes Form".into(),
-                icon: "star".into(),
-                content: PanelContent::Surface {
-                    view: "form".into(),
-                },
-            }),
-            retained: Vec::new(),
-        }
-    }
-
-    fn page_bar(&self, _: &WindowId, _: &TabId) -> Option<PageBarMatch> {
-        Some(PageBarMatch {
-            plugin: "Notes".into(),
-            url: "https://example.com/docs/start".into(),
-            at: 0,
-            buttons: vec![PageBarButton::Action(HostAction::Address)],
-        })
-    }
-}
-
 fn address_in_sidebar(browser: &Browser, cx: &mut TestAppContext) {
     browser.act(
         cx,
@@ -155,18 +59,6 @@ fn address_in_sidebar(browser: &Browser, cx: &mut TestAppContext) {
             from_sync: false,
         },
     );
-}
-
-pub fn plugin_surfaces(cx: &mut TestAppContext) -> Vec<Node> {
-    let browser = Browser::open(cx);
-    address_in_sidebar(&browser, cx);
-    let plugins: Arc<dyn PluginHost> = Arc::new(NotesPlugin);
-    browser.host.set_plugins(Some(plugins));
-    browser.redraw(cx);
-    frames(&browser, cx, 400);
-    let nodes = tree(cx, browser.handle.into());
-    browser.host.set_plugins(None);
-    nodes
 }
 
 pub fn frozen_page(cx: &mut TestAppContext) -> Vec<Node> {
@@ -243,7 +135,6 @@ fn ntp_with(cx: &mut TestAppContext, extras: NtpExtras) -> Browser {
         host.stage(|staged| staged.ntp_extras = Some(extras))
     });
     browser.keys(cx, "cmd-t");
-    browser.keys(cx, "escape");
     frames(&browser, cx, 900);
     browser
 }

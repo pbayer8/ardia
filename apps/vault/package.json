@@ -1,0 +1,24 @@
+{
+  "name": "@ardia/vault",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "migrate": "node src/migrate.ts",
+    "test": "node --no-warnings --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "better-auth": "1.7.26",
+    "elysia": "1.4.32",
+    "pg": "8.23.1",
+    "srvx": "1.0.6"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.17",
+    "@types/node": "26.6.5",
+    "@types/pg": "8.23.1"
+  }
+}

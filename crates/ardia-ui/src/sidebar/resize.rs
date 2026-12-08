@@ -56,6 +56,15 @@ thread_local! {
     static GRABS: RefCell<HashMap<String, Grab>> = RefCell::new(HashMap::new());
 }
 
+pub fn cancel(window: &str, gpui_window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+    if cx.active_drag_value::<SidebarResizeDrag>().is_none() {
+        return false;
+    }
+    cx.stop_active_drag(gpui_window);
+    GRABS.with(|grabs| grabs.borrow_mut().remove(window));
+    true
+}
+
 pub(crate) fn forget_window(window: &str) {
     GRABS.with(|grabs| crate::window::forget::drop_window_keys(&mut grabs.borrow_mut(), window));
 }

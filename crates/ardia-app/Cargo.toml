@@ -16,10 +16,13 @@ path = "src/main.rs"
 [dependencies]
 ardia-theme.workspace = true
 ardia-state.workspace = true
+ardia-crypto = { workspace = true, features = ["rustcrypto", "ed25519"] }
+ardia-update-core = { workspace = true, features = ["rustcrypto"] }
 ardia-engine.workspace = true
 ardia-ui.workspace = true
 ardia-telemetry.workspace = true
 ardia-profile.workspace = true
+ardia-shell.workspace = true
 ardia-import-core.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
@@ -37,8 +40,8 @@ url.workspace = true
 base64 = { workspace = true, features = ["std"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp", "jpeg", "gif", "webp"] }
-http_client = { git = "https://github.com/zed-industries/zed", rev = "a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281" }
-reqwest_client = { git = "https://github.com/zed-industries/zed", rev = "a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281" }
+http_client = { git = "https://github.com/longbridge/gpui-fast", rev = "5ac1f03aa1d9a570159c06db4996f35de1e1a1ba" }
+reqwest_client = { git = "https://github.com/longbridge/gpui-fast", rev = "5ac1f03aa1d9a570159c06db4996f35de1e1a1ba" }
 reqwest = { git = "https://github.com/zed-industries/reqwest.git", rev = "33bc764aa15ff7b200bf7c93bd96e24878d53e14", package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["rustls-tls-native-roots"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 sha2.workspace = true
@@ -48,11 +51,15 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha1 = "0.10"
 aes.workspace = true
 cbc = "0.1"
+des = "0.8"
 aes-gcm.workspace = true
 hmac = "0.12"
 hkdf = "0.12"
 md-5 = "0.10"
 libc = "0.2"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
 
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -79,6 +86,8 @@ attached-harness = ["gpui_platform/x11"]
 
 [dev-dependencies]
 tempfile = "3"
+ed25519-dalek = { version = "2", default-features = false }
+proptest = "1"
 ardia-state = { workspace = true, features = ["test-hooks"] }
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
@@ -92,9 +101,6 @@ oo7 = { git = "https://github.com/zed-industries/oo7", rev = "731c1215edb6905876
 async-io = "2"
 futures-lite = "2"
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-jail = { package = "ardia-plugin-jail", path = "../../packages/plugin-broker/crates/jail" }
-
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 raw-window-handle = "0.6"
 
@@ -102,10 +108,10 @@ raw-window-handle = "0.6"
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Storage_EnhancedStorage", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Notifications", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 windows-core = "0.62"
 windows-registry = "0.6"
-windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_CloudFilters", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Storage_CloudFilters", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -126,16 +132,6 @@ path = "tests/hosted_input.rs"
 harness = false
 
 [[test]]
-name = "plugin_offline_page"
-path = "tests/plugin_offline_page.rs"
-harness = false
-
-[[test]]
-name = "plugin_page_files"
-path = "tests/plugin_page_files.rs"
-harness = false
-
-[[test]]
 name = "webkit_native"
 path = "tests/webkit_native.rs"
 harness = false
@@ -143,6 +139,11 @@ harness = false
 [[test]]
 name = "webkit_tab_stores"
 path = "tests/webkit_tab_stores.rs"
+harness = false
+
+[[test]]
+name = "webkit_exit_teardown"
+path = "tests/webkit_exit_teardown.rs"
 harness = false
 
 [[test]]

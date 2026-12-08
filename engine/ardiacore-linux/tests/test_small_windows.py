@@ -40,7 +40,10 @@ class SmallWindowTests(unittest.TestCase):
         self.assertIn('kSmallWindowWidth = 900;', core)
         self.assertIn('kSmallWindowHeight = 640;', core)
         self.assertIn('kSmallWindowLargestShare = 0.8;', core)
-        self.assertIn('size?: [number, number];', (REPO / 'packages/demo-shell/src/windows.ts').read_text())
+        layout = (REPO / 'crates/ardia-theme/src/layout.rs').read_text()
+        self.assertIn('pub const LITTLE_ARDIA_DEFAULT_SIZE: [f32; 2] = [900.0, 640.0];', layout)
+        self.assertIn('pub const LITTLE_ARDIA_MIN_SIZE: [f32; 2] = [420.0, 300.0];', layout)
+        self.assertIn('pub const LITTLE_ARDIA_MAX_SHARE: f32 = 0.8;', layout)
 
     def test_a_small_window_without_a_frame_opens_at_its_size_on_the_openers_display(self):
         frame = self.open.index('requested = linux_window::RequestedFrame(numbers, PrimaryScreenRect(), GlobalScreenCoordinates());')
@@ -80,11 +83,11 @@ class SmallWindowTests(unittest.TestCase):
         self.assertIn('  if (!is_utility()) {\n    for (const char* capability : ardia::linux_window::kSmallWindowCapabilities) capabilities.Append(capability);\n  }', self.host)
         self.assertIn('kSmallWindowCapabilities[] = {"ArdiaShell.smallWindows"}', (LINUX / 'ac_linux_window_lifecycle.h').read_text())
 
-    def test_the_minimum_size_patch_is_linux_only_and_last_in_the_series(self):
+    def test_the_minimum_size_patch_is_for_linux_and_windows_and_last_in_the_series(self):
         steps = [line.split() for line in (PATCHES / 'series').read_text().splitlines() if line.startswith('chromium ')]
         names = [step[1] for step in steps]
         at = names.index('chromium-linux-window-minimum-size.patch')
-        self.assertEqual(steps[at], ['chromium', 'chromium-linux-window-minimum-size.patch', 'linux'])
+        self.assertEqual(steps[at], ['chromium', 'chromium-linux-window-minimum-size.patch', 'linux,win'])
         self.assertGreater(at, names.index('chromium-linux-shell-above-input.patch'))
         self.assertGreater(at, names.index('chromium-linux-unhandled-key.patch'))
         self.assertEqual(names.count('chromium-linux-window-minimum-size.patch'), 1)

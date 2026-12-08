@@ -20,10 +20,36 @@ pub const IDC_SAVE_PAGE: i32 = 35004;
 pub const IDC_EMAIL_PAGE_LOCATION: i32 = 35006;
 pub const IDC_BASIC_PRINT: i32 = 35007;
 pub const IDC_TASK_MANAGER: i32 = 40006;
+pub const IDC_INSTALL_PWA: i32 = 40254;
 pub const IDC_CARET_BROWSING_TOGGLE: i32 = 40260;
 
 pub const RELEASE_NOTES_URL: &str = "https://ardia.dev/release-notes";
 pub const REPORT_PROBLEM_URL: &str = "https://github.com/ardia-browser/ardia/issues/new";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeCommand {
+    App(Command),
+    About,
+    ToggleKeepOnTop,
+    UndoAction,
+    RedoAction,
+    CheckForUpdates,
+}
+
+impl BridgeCommand {
+    fn parse(id: &str) -> Option<Self> {
+        match id {
+            "quit" => Some(Self::App(Command::Quit)),
+            "closeWindow" => Some(Self::App(Command::CloseWindow)),
+            "about" => Some(Self::About),
+            "toggleKeepOnTop" => Some(Self::ToggleKeepOnTop),
+            "undo" | "std:undo:" => Some(Self::UndoAction),
+            "redo" | "std:redo:" => Some(Self::RedoAction),
+            "checkForUpdates" => Some(Self::CheckForUpdates),
+            other => Command::from_key(other).map(Self::App),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
@@ -361,25 +387,54 @@ impl AppCoordinator {
                 .map(|_| CommandOutcome::Ran)
                 .map_err(|e| e.to_string())
         };
-        match command {
-            "quit" | "std:quit:" => {
+        let fallback_command = |parsed: Command| {
+            let spec = parsed.spec();
+            if let Some(key) = spec.toggles {
+                return self.toggle_setting(key);
+            }
+            if let Some(key) = spec.chooses {
+                return self.choose_setting(key, arg);
+            }
+            match ardia_ui::window::command_home::home(parsed) {
+                ardia_ui::window::command_home::CommandHome::Window => {
+                    self.for_ui(run_window.clone(), command, arg)
+                }
+                _ => Err(format!("{command} has no handler here")),
+            }
+        };
+        let Some(parsed) = BridgeCommand::parse(command) else {
+            let Some((parsed, _)) = Command::parse_id(command) else {
+                return Err(format!("{command} isn't a command"));
+            };
+            return fallback_command(parsed);
+        };
+        match parsed {
+            BridgeCommand::App(Command::Quit) => {
                 self.request_quit_from_user();
                 ran
             }
-            "about" => self.show_about(),
-            "std:miniaturizeAll:" => self.arrange_windows(ShellEffect::MinimizeAll),
-            "std:arrangeWindowsInFront:" => self.arrange_windows(ShellEffect::ArrangeInFront),
-            "toggleKeepOnTop" => self.toggle_keep_on_top(run_window),
-            "copyLastFreeze" => {
+            BridgeCommand::About => self.show_about(),
+            BridgeCommand::App(Command::MinimizeAll) => {
+                self.arrange_windows(ShellEffect::MinimizeAll)
+            }
+            BridgeCommand::App(Command::ArrangeInFront) => {
+                self.arrange_windows(ShellEffect::ArrangeInFront)
+            }
+            BridgeCommand::ToggleKeepOnTop => self.toggle_keep_on_top(run_window),
+            BridgeCommand::App(Command::CopyLastFreeze) => {
                 self.copy_text(crate::app_commands::NO_FREEZE_RECORDS.to_owned());
                 ran
             }
-            "videoTour" => self.open_video_tour(run_window),
-            "undo" => {
+            BridgeCommand::App(Command::VideoTour) => self.open_video_tour(run_window),
+            BridgeCommand::UndoAction => {
                 self.undo_or_reopen_closed_tab();
                 ran
             }
-            "openSettings" => {
+            BridgeCommand::RedoAction => {
+                self.redo_or_close_reopened_tab();
+                ran
+            }
+            BridgeCommand::App(Command::OpenSettings) => {
                 let profile = run_window
                     .as_ref()
                     .and_then(|w| state.window(w.as_str()))
@@ -394,15 +449,15 @@ impl AppCoordinator {
                 }
                 ran
             }
-            "importBrowserData" => {
+            BridgeCommand::App(Command::ImportBrowserData) => {
                 self.effect(ShellEffect::OpenUtility(UtilityWindowKind::Import));
                 ran
             }
-            "showOnboarding" => {
+            BridgeCommand::App(Command::ShowOnboarding) => {
                 self.effect(ShellEffect::OpenUtility(UtilityWindowKind::Onboarding));
                 ran
             }
-            "newTab" => {
+            BridgeCommand::App(Command::NewTab) => {
                 let window = need_window()?;
                 let outcome = self
                     .dispatch_action(Action::NewTab {
@@ -423,27 +478,29 @@ impl AppCoordinator {
                 }
                 ran
             }
-            "newWindow" => {
+            BridgeCommand::App(Command::NewWindow) => {
                 self.open_home_window_now(
                     arg.map(ProfileId::new)
                         .filter(|p| state.profile(p.as_str()).is_some()),
                 );
                 ran
             }
-            "newIncognitoWindow" => act(Action::OpenWindow {
+            BridgeCommand::App(Command::NewIncognitoWindow) => act(Action::OpenWindow {
                 kind: WindowKind::Incognito,
                 profile: None,
                 url: None,
                 frame: None,
             }),
-            "newLittleArdia" => act(Action::OpenWindow {
+            BridgeCommand::App(Command::NewLittleArdia) => act(Action::OpenWindow {
                 kind: WindowKind::LittleArdia,
                 profile: arg.map(ProfileId::new),
                 url: None,
                 frame: None,
             }),
-            "toggleOpenLinksInLittleArdia" => self.toggle_setting("openLinksInLittleArdia"),
-            "closeTab" => {
+            BridgeCommand::App(Command::ToggleOpenLinksInLittleArdia) => {
+                self.toggle_setting("openLinksInLittleArdia")
+            }
+            BridgeCommand::App(Command::CloseTab) => {
                 let window = need_window()?;
                 if untargeted
                     && state
@@ -474,7 +531,7 @@ impl AppCoordinator {
                     last_closes_window: !leaves_empty,
                 })
             }
-            "closeAllTabs" => {
+            BridgeCommand::App(Command::CloseAllTabs) => {
                 let window = need_window()?;
                 let tabs: Vec<TabId> = state
                     .view_tabs(window.as_str(), None)
@@ -487,12 +544,12 @@ impl AppCoordinator {
                     last_closes_window: false,
                 })
             }
-            "closeWindow" | "std:closeWindow:" => {
+            BridgeCommand::App(Command::CloseWindow) => {
                 self.request_window_close(need_window()?);
                 ran
             }
-            "reopenClosedTab" => act(Action::ReopenClosed { window }),
-            "reopenClosedWindow" => {
+            BridgeCommand::App(Command::ReopenClosedTab) => act(Action::ReopenClosed { window }),
+            BridgeCommand::App(Command::ReopenClosedWindow) => {
                 let entry = newest_closed_window_in(&state, window.as_ref())
                     .cloned()
                     .ok_or("no window was closed")?;
@@ -501,7 +558,7 @@ impl AppCoordinator {
                     window: None,
                 })
             }
-            "restoreClosed" => {
+            BridgeCommand::App(Command::RestoreClosed) => {
                 let id = EntryId::new(arg.ok_or("which entry?")?);
                 let offered = recently_closed_in(&state, window.as_ref())
                     .iter()
@@ -512,27 +569,27 @@ impl AppCoordinator {
                 }
                 act(Action::RestoreClosed { id, window })
             }
-            "focusCommandBar" => self.for_ui(run_window, command, arg),
-            "toggleSidebar" => act(Action::ToggleSidebar {
+            BridgeCommand::App(Command::FocusCommandBar) => self.for_ui(run_window, command, arg),
+            BridgeCommand::App(Command::ToggleSidebar) => act(Action::ToggleSidebar {
                 window: need_window()?,
             }),
-            "cleanUpTabs" => act(Action::ClearUnpinned {
+            BridgeCommand::App(Command::CleanUpTabs) => act(Action::ClearUnpinned {
                 window: need_window()?,
             }),
-            "undoClearTabs" => {
+            BridgeCommand::App(Command::UndoClearTabs) => {
                 let window = need_window()?;
                 ardia_ui::sidebar::overflow_menu::note_clear_undone();
                 act(Action::UndoClear { window })
             }
-            "nextTab" => act(Action::CycleTab {
+            BridgeCommand::App(Command::NextTab) => act(Action::CycleTab {
                 window: need_window()?,
                 delta: 1,
             }),
-            "previousTab" => act(Action::CycleTab {
+            BridgeCommand::App(Command::PreviousTab) => act(Action::CycleTab {
                 window: need_window()?,
                 delta: -1,
             }),
-            "selectTab" => {
+            BridgeCommand::App(Command::SelectTab) => {
                 let n: usize = arg
                     .and_then(|n| n.parse().ok())
                     .filter(|n| *n > 0)
@@ -542,11 +599,11 @@ impl AppCoordinator {
                     index: Some(n - 1),
                 })
             }
-            "selectLastTab" => act(Action::SelectTabAt {
+            BridgeCommand::App(Command::SelectLastTab) => act(Action::SelectTabAt {
                 window: need_window()?,
                 index: None,
             }),
-            "togglePin" if arg == Some("tile") => {
+            BridgeCommand::App(Command::TogglePin) if arg == Some("tile") => {
                 let tab = need_tab()?;
                 let pinned_row = state
                     .tab(tab.as_str())
@@ -559,16 +616,15 @@ impl AppCoordinator {
                     pin: Some(TabPin::TILE),
                 })
             }
-            "togglePin" | "togglePinnedRow" => {
+            BridgeCommand::App(cmd @ (Command::TogglePin | Command::TogglePinnedRow)) => {
                 let tab = need_tab()?;
                 let current = state.tab(tab.as_str()).and_then(|t| t.pin.clone());
-                let wanted = if command == "togglePin" {
-                    TabPin::TILE
-                } else {
-                    TabPin::Row
+                let wanted = match cmd {
+                    Command::TogglePin => TabPin::TILE,
+                    _ => TabPin::Row,
                 };
                 let pin = match current {
-                    Some(_) if command == "togglePinnedRow" => None,
+                    Some(_) if cmd == Command::TogglePinnedRow => None,
                     Some(pin) if pin.is_tile() == wanted.is_tile() => None,
                     _ => Some(wanted),
                 };
@@ -577,11 +633,11 @@ impl AppCoordinator {
                     pin,
                 })
             }
-            "duplicateTab" => act(Action::DuplicateTab {
+            BridgeCommand::App(Command::DuplicateTab) => act(Action::DuplicateTab {
                 tab: need_tab()?,
                 background: false,
             }),
-            "newGroupWithTabs" => {
+            BridgeCommand::App(Command::NewGroupWithTabs) => {
                 let window = need_window()?;
                 let selected = state
                     .window(window.as_str())
@@ -593,7 +649,7 @@ impl AppCoordinator {
                     pinned: true,
                 })
             }
-            "closeTabGroup" => {
+            BridgeCommand::App(Command::CloseTabGroup) => {
                 let tab = need_tab()?;
                 let group = state
                     .group_of(tab.as_str())
@@ -601,8 +657,10 @@ impl AppCoordinator {
                     .ok_or("the tab isn't in a group")?;
                 act(Action::CloseGroup { group })
             }
-            "returnToPinnedUrl" => act(Action::ReturnToPinnedUrl { tab: need_tab()? }),
-            "moveTabDown" | "moveTabUp" => {
+            BridgeCommand::App(Command::ReturnToPinnedUrl) => {
+                act(Action::ReturnToPinnedUrl { tab: need_tab()? })
+            }
+            BridgeCommand::App(cmd @ (Command::MoveTabDown | Command::MoveTabUp)) => {
                 let window = need_window()?;
                 let tab = need_tab()?;
                 let ids = state
@@ -613,14 +671,13 @@ impl AppCoordinator {
                     .iter()
                     .position(|t| *t == tab)
                     .ok_or("the tab isn't listed")?;
-                let index = if command == "moveTabDown" {
-                    (at + 1).min(ids.len().saturating_sub(1))
-                } else {
-                    at.saturating_sub(1)
+                let index = match cmd {
+                    Command::MoveTabDown => (at + 1).min(ids.len().saturating_sub(1)),
+                    _ => at.saturating_sub(1),
                 };
                 act(Action::MoveTab { tab, window, index })
             }
-            "moveTabToWindow" => {
+            BridgeCommand::App(Command::MoveTabToWindow) => {
                 let tab = need_tab()?;
                 let target = match arg {
                     Some("new") | None => {
@@ -657,7 +714,7 @@ impl AppCoordinator {
                 }
                 ran
             }
-            "mergeAllWindows" => {
+            BridgeCommand::App(Command::MergeAllWindows) => {
                 let target = need_window()?;
                 let moving: Vec<TabId> = state
                     .window_order
@@ -676,22 +733,25 @@ impl AppCoordinator {
                 }
                 ran
             }
-            "switchProfile" => act(Action::SwitchProfile {
+            BridgeCommand::App(Command::SwitchProfile) => act(Action::SwitchProfile {
                 window: need_window()?,
                 profile: ProfileId::new(arg.ok_or("which profile?")?),
             }),
-            "nextProfile" | "previousProfile" => {
+            BridgeCommand::App(cmd @ (Command::NextProfile | Command::PreviousProfile)) => {
                 let window = need_window()?;
                 let current = state
                     .window(window.as_str())
                     .map(|w| w.profile_id.clone())
                     .ok_or("there's no window")?;
-                let step = if command == "nextProfile" { 1 } else { -1 };
+                let step = match cmd {
+                    Command::NextProfile => 1,
+                    _ => -1,
+                };
                 let profile =
                     profile_neighbor(&state, &current, step).ok_or("there's one profile")?;
                 act(Action::SwitchProfile { window, profile })
             }
-            "openSplitPane" | "openSplitPaneBelow"
+            BridgeCommand::App(Command::OpenSplitPane | Command::OpenSplitPaneBelow)
                 if ardia_ui::content::split_view::split_maxed_out(
                     &state,
                     need_window()?.as_str(),
@@ -701,25 +761,35 @@ impl AppCoordinator {
                     &need_window()?,
                 ))
             }
-            "openSplitPane" | "openSplitPaneBelow" => act(Action::OpenSplitPane {
-                window: need_window()?,
-                side: if command == "openSplitPane" {
-                    SplitSide::Right
-                } else {
-                    SplitSide::Bottom
-                },
-                url: None,
-            }),
-            "focusNextPane" | "focusPreviousPane" => act(Action::FocusPane {
-                window: need_window()?,
-                delta: if command == "focusNextPane" { 1 } else { -1 },
-            }),
-            "moveSplitPaneLeft" | "moveSplitPaneRight" | "moveSplitPaneUp"
-            | "moveSplitPaneDown" => {
-                let direction = match command {
-                    "moveSplitPaneLeft" => PaneDirection::Left,
-                    "moveSplitPaneRight" => PaneDirection::Right,
-                    "moveSplitPaneUp" => PaneDirection::Up,
+            BridgeCommand::App(cmd @ (Command::OpenSplitPane | Command::OpenSplitPaneBelow)) => {
+                act(Action::OpenSplitPane {
+                    window: need_window()?,
+                    side: match cmd {
+                        Command::OpenSplitPane => SplitSide::Right,
+                        _ => SplitSide::Bottom,
+                    },
+                    url: None,
+                })
+            }
+            BridgeCommand::App(cmd @ (Command::FocusNextPane | Command::FocusPreviousPane)) => {
+                act(Action::FocusPane {
+                    window: need_window()?,
+                    delta: match cmd {
+                        Command::FocusNextPane => 1,
+                        _ => -1,
+                    },
+                })
+            }
+            BridgeCommand::App(
+                cmd @ (Command::MoveSplitPaneLeft
+                | Command::MoveSplitPaneRight
+                | Command::MoveSplitPaneUp
+                | Command::MoveSplitPaneDown),
+            ) => {
+                let direction = match cmd {
+                    Command::MoveSplitPaneLeft => PaneDirection::Left,
+                    Command::MoveSplitPaneRight => PaneDirection::Right,
+                    Command::MoveSplitPaneUp => PaneDirection::Up,
                     _ => PaneDirection::Down,
                 };
                 act(Action::MovePane {
@@ -727,7 +797,7 @@ impl AppCoordinator {
                     direction,
                 })
             }
-            "setTabLayout" => match arg {
+            BridgeCommand::App(Command::SetTabLayout) => match arg {
                 Some("top") => act(Action::SetTabLayout {
                     window: None,
                     layout: TabLayout::Top,
@@ -746,7 +816,7 @@ impl AppCoordinator {
                 }
                 _ => Err("which layout?".into()),
             },
-            "toggleTabLayout" => {
+            BridgeCommand::App(Command::ToggleTabLayout) => {
                 let current = window.as_ref().map_or(state.settings.tab_layout, |id| {
                     state.tab_layout(id.as_str())
                 });
@@ -759,22 +829,24 @@ impl AppCoordinator {
                     layout,
                 })
             }
-            "toggleSidebarSide" => {
+            BridgeCommand::App(Command::ToggleSidebarSide) => {
                 let side = match state.settings.sidebar_side {
                     ardia_state::model::SidebarSide::Left => "right",
                     ardia_state::model::SidebarSide::Right => "left",
                 };
                 self.choose_setting("sidebarSide", Some(side))
             }
-            "toggleMute" => {
+            BridgeCommand::App(Command::ToggleMute) => {
                 let tab = need_tab()?;
                 for action in ardia_state::mute::toggle(&state, &tab, arg == Some("site")) {
                     act(action)?;
                 }
                 ran
             }
-            "downloads" => self.toggle_popover(need_window()?, Popover::Downloads),
-            "showTimeMachine" => {
+            BridgeCommand::App(Command::Downloads) => {
+                self.toggle_popover(need_window()?, Popover::Downloads)
+            }
+            BridgeCommand::App(Command::ShowTimeMachine) => {
                 if let Some(window) = &window {
                     self.open_internal_page(window, PageKind::TimeMachine)?;
                 } else {
@@ -782,7 +854,7 @@ impl AppCoordinator {
                 }
                 ran
             }
-            "showHistory" => {
+            BridgeCommand::App(Command::ShowHistory) => {
                 let window = need_window()?;
                 self.open_internal_page(&window, PageKind::History)?;
                 ardia_ui::pages::history::request_search_focus(&window);
@@ -790,10 +862,10 @@ impl AppCoordinator {
                 self.wake();
                 ran
             }
-            "manageBookmarks" => self
+            BridgeCommand::App(Command::ManageBookmarks) => self
                 .open_internal_page(&need_window()?, PageKind::Bookmarks)
                 .map(|()| CommandOutcome::Ran),
-            "clearBrowsingData" => {
+            BridgeCommand::App(Command::ClearBrowsingData) => {
                 let window = need_window()?;
                 self.open_internal_page(&window, PageKind::History)?;
                 ardia_ui::pages::history::request_clear_data(&window);
@@ -801,19 +873,19 @@ impl AppCoordinator {
                 self.wake();
                 ran
             }
-            "toggleReader" => {
+            BridgeCommand::App(Command::ToggleReader) => {
                 self.toggle_reader_in(&need_tab()?);
                 ran
             }
-            "captureVisiblePage" => {
+            BridgeCommand::App(Command::CaptureVisiblePage) => {
                 self.capture_visible_page_in(&need_tab()?)?;
                 ran
             }
-            "captureFullPage" => {
+            BridgeCommand::App(Command::CaptureFullPage) => {
                 self.capture_full_page_in(&need_tab()?);
                 ran
             }
-            "openFile" => {
+            BridgeCommand::App(Command::OpenFile) => {
                 if let Some(window) = window.clone() {
                     if state.shown_peek(window.as_str()).is_some() {
                         let animates = state
@@ -835,36 +907,35 @@ impl AppCoordinator {
                 self.choose_files_to_open(window)
                     .map(|()| CommandOutcome::Ran)
             }
-            "reload" => {
+            BridgeCommand::App(Command::Reload) => {
                 self.reload(need_tab()?, false);
                 ran
             }
-            "forceReload" => {
+            BridgeCommand::App(Command::ForceReload) => {
                 self.reload(need_tab()?, true);
                 ran
             }
-            "stop" => {
+            BridgeCommand::App(Command::Stop) => {
                 self.stop_loading(need_tab()?);
                 ran
             }
-            "back" => {
+            BridgeCommand::App(Command::Back) => {
                 self.go_back(need_tab()?);
                 ran
             }
-            "forward" => {
+            BridgeCommand::App(Command::Forward) => {
                 self.go_forward(need_tab()?);
                 ran
             }
-            "inspectElements" | "javaScriptConsole" => {
-                let panel = if command == "inspectElements" {
-                    ardia_ui::DevToolsPanel::Inspect
-                } else {
-                    ardia_ui::DevToolsPanel::Console
+            BridgeCommand::App(cmd @ (Command::InspectElements | Command::JavaScriptConsole)) => {
+                let panel = match cmd {
+                    Command::InspectElements => ardia_ui::DevToolsPanel::Inspect,
+                    _ => ardia_ui::DevToolsPanel::Console,
                 };
                 self.show_devtools_for(&need_tab()?, panel)
                     .map(|()| CommandOutcome::Ran)
             }
-            "devTools" => {
+            BridgeCommand::App(Command::DevTools) => {
                 let tab = need_tab()?;
                 if self.runs_in_webkit(&tab) {
                     return crate::app_commands::show_web_inspector(&tab, InspectorPanel::Show)
@@ -879,11 +950,11 @@ impl AppCoordinator {
                     .map(|()| CommandOutcome::Ran)
                     .map_err(|e| e.to_string())
             }
-            "toggleDevTools" => {
+            BridgeCommand::App(Command::ToggleDevTools) => {
                 self.toggle_devtools(need_tab()?);
                 ran
             }
-            "findInPage" => {
+            BridgeCommand::App(Command::FindInPage) => {
                 need_tab()?;
                 self.for_ui(
                     run_window,
@@ -891,103 +962,101 @@ impl AppCoordinator {
                     aimed_elsewhere.as_ref().map(TabId::as_str),
                 )
             }
-            "findAndReplace" | "useSelectionForFind" => self.for_ui(
-                run_window,
-                command,
-                aimed_elsewhere.as_ref().map(TabId::as_str),
-            ),
-            "findNext" | "findPrevious" => {
+            BridgeCommand::App(Command::FindAndReplace | Command::UseSelectionForFind) => self
+                .for_ui(
+                    run_window,
+                    command,
+                    aimed_elsewhere.as_ref().map(TabId::as_str),
+                ),
+            BridgeCommand::App(cmd @ (Command::FindNext | Command::FindPrevious)) => {
                 let tab = need_tab()?;
                 let query = state
                     .tab(tab.as_str())
                     .map(|t| t.live.find.query.clone())
                     .filter(|query| !query.is_empty())
                     .ok_or("there's nothing to find")?;
-                self.find_in_page(tab, query, command == "findNext");
+                self.find_in_page(tab, query, cmd == Command::FindNext);
                 ran
             }
-            "zoomIn" | "zoomOut" | "zoomReset" if !untargeted => {
-                let direction = match command {
-                    "zoomIn" => 1,
-                    "zoomOut" => -1,
+            BridgeCommand::App(cmd @ (Command::ZoomIn | Command::ZoomOut | Command::ZoomReset))
+                if !untargeted =>
+            {
+                let direction = match cmd {
+                    Command::ZoomIn => 1,
+                    Command::ZoomOut => -1,
                     _ => 0,
                 };
                 self.zoom_step(need_tab()?, direction);
                 ran
             }
-            "print" | "printWithSystemDialog" | "savePage" | "viewSource" => {
-                let page_command = match command {
-                    "print" => PageCommand::Print,
-                    "printWithSystemDialog" => PageCommand::PrintWithSystemDialog,
-                    "savePage" => PageCommand::SavePage,
+            BridgeCommand::App(
+                cmd @ (Command::Print
+                | Command::PrintWithSystemDialog
+                | Command::SavePage
+                | Command::InstallPageAsApp
+                | Command::ViewSource),
+            ) => {
+                let page_command = match cmd {
+                    Command::Print => PageCommand::Print,
+                    Command::PrintWithSystemDialog => PageCommand::PrintWithSystemDialog,
+                    Command::SavePage => PageCommand::SavePage,
+                    Command::InstallPageAsApp => PageCommand::InstallPageAsApp,
                     _ => PageCommand::ViewSource,
                 };
                 self.run_page_command(&need_tab()?, page_command)
                     .map(|()| CommandOutcome::Ran)
             }
-            "emailPageLocation" => self.email_page_location(&need_tab()?),
-            "taskManager" => self.chrome_command(run_window, IDC_TASK_MANAGER),
-            "caretBrowsing" => self.chrome_command(run_window, IDC_CARET_BROWSING_TOGGLE),
-            "cast" => {
-                self.show_cast(need_tab()?);
+            BridgeCommand::App(Command::EmailPageLocation) => {
+                self.email_page_location(&need_tab()?)
+            }
+            BridgeCommand::App(Command::TaskManager) => {
+                self.chrome_command(run_window, IDC_TASK_MANAGER)
+            }
+            BridgeCommand::App(Command::CaretBrowsing) => {
+                self.chrome_command(run_window, IDC_CARET_BROWSING_TOGGLE)
+            }
+            BridgeCommand::App(Command::Cast) => {
+                self.cast_command(ardia_ui::host::CastCommand::Show(need_tab()?));
                 ran
             }
-            "share" => {
+            BridgeCommand::App(Command::Share) => {
                 self.share_tab(need_tab()?);
                 ran
             }
-            "copyUrl" | "copyUrlAsMarkdown" => {
+            BridgeCommand::App(cmd @ (Command::CopyUrl | Command::CopyUrlAsMarkdown)) => {
                 let tab = need_tab()?;
                 let listed = state.tab(tab.as_str()).ok_or("there's no tab")?;
                 if listed.url.is_empty() {
                     return Err("the tab has no address".into());
                 }
-                let text = if command == "copyUrl" {
-                    listed.url.clone()
-                } else {
-                    format!(
+                let text = match cmd {
+                    Command::CopyUrl => listed.url.clone(),
+                    _ => format!(
                         "[{}]({})",
                         listed.display_title().replace(['[', ']'], ""),
                         listed.url
-                    )
+                    ),
                 };
                 self.copy_text(text);
                 ran
             }
-            "copyDiagnostics" => {
+            BridgeCommand::App(Command::CopyDiagnostics) => {
                 self.copy_text(self.diagnostics());
                 ran
             }
-            "releaseNotes" => self.open_release_notes(run_window),
-            "checkForUpdates" => {
+            BridgeCommand::App(Command::ReleaseNotes) => self.open_release_notes(run_window),
+            BridgeCommand::CheckForUpdates => {
                 self.check_for_updates_now();
                 ran
             }
-            "reportProblem" => {
+            BridgeCommand::App(Command::ReportProblem) => {
                 if crate::report::hub().is_some() {
                     return self.for_ui(run_window, command, arg);
                 }
                 self.open_in_tab(REPORT_PROBLEM_URL)?;
                 ran
             }
-            _ => {
-                let Some((parsed, _)) = Command::parse_id(command) else {
-                    return Err(format!("{command} isn't a command"));
-                };
-                let spec = parsed.spec();
-                if let Some(key) = spec.toggles {
-                    return self.toggle_setting(key);
-                }
-                if let Some(key) = spec.chooses {
-                    return self.choose_setting(key, arg);
-                }
-                match ardia_ui::window::command_home::home(parsed) {
-                    ardia_ui::window::command_home::CommandHome::Window => {
-                        self.for_ui(run_window, command, arg)
-                    }
-                    _ => Err(format!("{command} has no handler here")),
-                }
-            }
+            BridgeCommand::App(other) => fallback_command(other),
         }
     }
 
@@ -1086,19 +1155,15 @@ pub mod native {
             .iter()
             .filter_map(|id| tree.get(id.as_str()))
             .map(|node| match node {
-                BookmarkNode::Url { id, title, url, .. } => MenuBookmark {
+                BookmarkNode::Url { id, url, .. } => MenuBookmark {
                     id: id.to_string(),
-                    title: if title.is_empty() {
-                        url.clone()
-                    } else {
-                        title.clone()
-                    },
+                    title: node.label().to_owned(),
                     url: Some(url.clone()),
                     children: None,
                 },
-                BookmarkNode::Folder { id, title, .. } => MenuBookmark {
+                BookmarkNode::Folder { id, .. } => MenuBookmark {
                     id: id.to_string(),
-                    title: title.clone(),
+                    title: node.label().to_owned(),
                     url: None,
                     children: Some(if depth < ardia_state::bookmarks::MAX_BOOKMARK_DEPTH {
                         menu_bookmark_rows(tree, id.as_str(), depth + 1)
@@ -1124,11 +1189,7 @@ pub mod native {
             .nodes()
             .filter_map(|node| match node {
                 BookmarkNode::Url {
-                    id,
-                    title,
-                    url,
-                    added_at,
-                    ..
+                    id, url, added_at, ..
                 } if tree
                     .ancestors(id.as_str())
                     .iter()
@@ -1138,11 +1199,7 @@ pub mod native {
                         *added_at,
                         MenuBookmark {
                             id: id.to_string(),
-                            title: if title.is_empty() {
-                                url.clone()
-                            } else {
-                                title.clone()
-                            },
+                            title: node.label().to_owned(),
                             url: Some(url.clone()),
                             children: None,
                         },
@@ -1353,13 +1410,18 @@ pub mod native {
 
     pub fn route_undo(bar: &mut MenuBar) {
         use ardia_engine::macos::menu::{CommandItem, MenuItem};
-        fn walk(items: &mut [MenuItem]) -> bool {
+        fn walk(items: &mut [MenuItem]) {
             for item in items {
                 match item {
-                    MenuItem::Standard(standard) if standard.action == "undo:" => {
+                    MenuItem::Standard(standard) => {
+                        let command = match standard.action.as_str() {
+                            "undo:" => "undo",
+                            "redo:" => "redo",
+                            _ => continue,
+                        };
                         *item = MenuItem::Command(CommandItem {
                             title: standard.title.clone(),
-                            command: "undo".to_owned(),
+                            command: command.to_owned(),
                             arg: None,
                             shortcut: standard.shortcut.clone(),
                             hidden: standard.hidden,
@@ -1367,22 +1429,14 @@ pub mod native {
                             enabled: true,
                             checked: false,
                         });
-                        return true;
                     }
-                    MenuItem::Submenu(menu) => {
-                        if walk(&mut menu.items) {
-                            return true;
-                        }
-                    }
+                    MenuItem::Submenu(menu) => walk(&mut menu.items),
                     _ => {}
                 }
             }
-            false
         }
         for menu in &mut bar.menus {
-            if walk(&mut menu.items) {
-                return;
-            }
+            walk(&mut menu.items);
         }
     }
 
@@ -1780,6 +1834,46 @@ pub mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn untitled_bookmarks_and_folders_keep_a_name_in_the_bookmarks_menu() {
+        let store = ardia_state::BrowserStore::in_memory(
+            BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("menu-untitled"),
+        );
+        let profile = ardia_state::ProfileId::new(&store.snapshot().settings.default_profile_id);
+        store
+            .dispatch(ardia_state::Action::AddBookmarkAt {
+                profile: profile.clone(),
+                parent: None,
+                index: None,
+                title: "  ".to_owned(),
+                url: "https://solo.example/".to_owned(),
+            })
+            .unwrap();
+        store
+            .dispatch(ardia_state::Action::AddBookmarkFolder {
+                profile,
+                parent: None,
+                title: String::new(),
+                index: None,
+            })
+            .unwrap();
+        let menu = native::menu_bookmarks(&store.snapshot());
+        assert_eq!(menu.recent[0].title, "https://solo.example/");
+        let titles: Vec<&str> = menu.bar.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "https://solo.example/",
+                ardia_state::bookmarks::UNTITLED_FOLDER
+            ]
+        );
+    }
 
     #[test]
     fn check_for_updates_from_the_menu_reaches_the_updater() {

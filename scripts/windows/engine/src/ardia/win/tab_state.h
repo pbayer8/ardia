@@ -2,10 +2,12 @@
 #define ARDIA_WIN_TAB_STATE_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "ardia/win/page_theme.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
@@ -14,6 +16,7 @@
 #include "components/favicon/core/favicon_driver_observer.h"
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/render_widget_host_observer.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "ui/base/page_transition_types.h"
@@ -47,6 +50,8 @@ class TabState : public content::WebContentsObserver,
 
   void Send(std::string_view name, base::DictValue data);
   void NoteNavigation();
+  void SetSampledTheme(std::optional<page_theme::Sample> sample,
+                       content::WeakDocumentPtr document);
 
   void DidStartNavigation(content::NavigationHandle* handle) override;
   void DidFinishNavigation(content::NavigationHandle* handle) override;
@@ -116,6 +121,7 @@ class TabState : public content::WebContentsObserver,
   bool left_by_download_ = false;
   bool navigation_pending_ = false;
   int http_status_ = 0;
+  page_theme::Kept<content::WeakDocumentPtr> sampled_theme_;
   std::vector<raw_ptr<content::RenderWidgetHost>> keys_widgets_;
   base::ScopedObservation<favicon::FaviconDriver,
                           favicon::FaviconDriverObserver>

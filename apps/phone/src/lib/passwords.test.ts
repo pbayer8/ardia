@@ -155,7 +155,8 @@ test("a refresh that fails keeps the known leftover state, and one that reads a 
 
 test("the phones describe in-app filling and their own authentication", () => {
   const ios = passwordsCopy("ios");
-  assert.match(ios.footerOff, /Choose Fill Password in the page menu/);
+  assert.match(ios.footerOff, /password suggestion above the keyboard/);
+  assert.match(ios.footerOff, /choose Fill Password in the page menu/i);
   assert.match(ios.footerOn, /only in Ardia’s tabs, private ones too, after Face ID or your passcode/);
   assert.doesNotMatch(ios.footerOff + ios.footerOn, /Safari|other apps|Settings/);
   assert.equal(ios.autofill, "Fill Passwords from Your Mac");

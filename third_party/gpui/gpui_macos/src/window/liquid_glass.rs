@@ -1,4 +1,8 @@
-use super::{is_macos_version_at_least, visual_effect::set_triangle_path};
+use super::{
+    is_macos_version_at_least,
+    layout_writes::{self, Writer},
+    visual_effect::set_triangle_path,
+};
 use gpui::{
     BackdropAppearance, Bounds, DrawOrder, LiquidGlassRegion, LiquidGlassStyle, Rgba, ScaledPixels,
 };
@@ -1215,6 +1219,7 @@ impl PoolOps<Retained<NSView>, GlassPlacement> for GlassOps<'_> {
             let target = rect(placement.frame);
             if view.frame() != target {
                 mutated = true;
+                layout_writes::record_in_view(Writer::LiquidGlass, view);
                 view.setFrame(target);
             }
         }
@@ -1347,6 +1352,7 @@ impl PoolOps<GroupView, GroupPlacement> for GroupOps<'_> {
             let target = rect(placement.clip);
             if group.clip.frame() != target {
                 mutated = true;
+                layout_writes::record_in_view(Writer::LiquidGlass, &group.clip);
                 group.clip.setFrame(target);
             }
         }
@@ -1369,6 +1375,7 @@ impl PoolOps<GroupView, GroupPlacement> for GroupOps<'_> {
             let target = rect(container_frame);
             if group.container.frame() != target {
                 mutated = true;
+                layout_writes::record_in_view(Writer::LiquidGlass, &group.container);
                 group.container.setFrame(target);
             }
             let translates: Bool =
@@ -1377,12 +1384,14 @@ impl PoolOps<GroupView, GroupPlacement> for GroupOps<'_> {
                 let bounds = group.container.bounds();
                 if group.slot.frame() != bounds {
                     mutated = true;
+                    layout_writes::record_in_view(Writer::LiquidGlass, &group.slot);
                     group.slot.setFrame(bounds);
                 }
             }
         }
         if previous.is_none_or(|previous| previous.bounds[2..4] != placement.bounds[2..4]) {
             mutated = true;
+            layout_writes::record_in_view(Writer::LiquidGlass, &group.slot);
             group.slot.setFrame(group.container.bounds());
         }
         if previous.is_none_or(|previous| previous.alpha != placement.alpha) {
@@ -2169,16 +2178,24 @@ mod tests {
                 .sync(&layout, &fixture.host, &fixture.gpui_view)
         });
         assert_eq!(units.len(), 1);
-        let (_, container) = &units[0];
-        let slot: Retained<NSView> = unsafe { msg_send![&**container, contentView] };
+        let (_, clip) = &units[0];
+        let slot = group_slot(clip);
         let translates: Bool =
             unsafe { msg_send![&*slot, translatesAutoresizingMaskIntoConstraints] };
         assert!(!translates.as_bool());
-        assert_ne!(slot.frame().size.width, 140.);
-        unsafe {
-            let _: () = msg_send![&**container, layoutSubtreeIfNeeded];
-        }
-        assert_eq!(slot.frame().size.width, 140.);
+        let managed_frame = rect([0., 0., 140., 60.]);
+        slot.setFrame(managed_frame);
+        let moved_regions = regions.map(|mut region| {
+            region.bounds.origin.x += ScaledPixels(10.);
+            region
+        });
+        let moved_layout = GlassLayout::new(&moved_regions, [], 2., [0., 0., 400., 300.], None);
+        with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&moved_layout, &fixture.host, &fixture.gpui_view)
+        });
+        assert_eq!(slot.frame(), managed_frame);
         fixture.glass.remove();
     }
 

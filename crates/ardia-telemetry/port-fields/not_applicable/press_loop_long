@@ -1,1 +1,0 @@
-Reports AppKit tracking loops held open by React Native's window drag region (ArdiaCore's windowDragRegion and windowMove loops). GPUI moves windows with AppKit's own performWindowDragWithEvent and runs no such loop.

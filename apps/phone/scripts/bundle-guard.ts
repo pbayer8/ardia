@@ -41,7 +41,7 @@ export const nativePaths = [
   "packages/phone/expo-module.config.json",
   "apps/phone/pnpm-lock.yaml",
   "apps/phone/pnpm-workspace.yaml",
-  "patches",
+  "apps/phone/patches",
 ];
 
 export class BundleRefused extends Error {}

@@ -30,40 +30,6 @@ impl AppCoordinator {
         InternalPage::of(&listed.url)
     }
 
-    pub(crate) fn plugin_page_title(&self, url: &str) -> Option<String> {
-        self.plugin_service()?.app_page_title(url)
-    }
-
-    pub(crate) fn shows_plugin_page(&self, tab: &TabId) -> bool {
-        let state = self.store.snapshot();
-        state.tab(tab.as_str()).is_some_and(|listed| {
-            listed.live.navigation.is_none() && self.plugin_page_title(&listed.url).is_some()
-        })
-    }
-
-    pub(crate) fn show_plugin_page(&self, tab: &TabId, url: &str, title: String) {
-        {
-            let mut bridge = self.bridge.lock();
-            bridge.icon_urls.remove(tab);
-            bridge.favicon_pages.remove(tab);
-            bridge.icon_themes.remove(tab);
-        }
-        self.dispatch_quietly(Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                url: Some(url.to_owned()),
-                title: Some(title),
-                favicon: Some(None),
-                loading: Some(false),
-                progress: Some(0.0),
-                can_go_back: Some(false),
-                can_go_forward: Some(false),
-                icon_theme: Some(None),
-                ..PageUpdate::default()
-            },
-        });
-    }
-
     pub(crate) fn engine_page(&self, tab: &TabId) -> Option<EnginePage> {
         let engine_tab = self.engine_tab(tab)?;
         let info = self.engine()?.tab_info(engine_tab).ok()?;
@@ -147,9 +113,6 @@ impl AppCoordinator {
     }
 
     pub(crate) fn back_from_internal_page(&self, tab: &TabId) -> bool {
-        if self.shows_plugin_page(tab) {
-            return true;
-        }
         if self.internal_page_of(tab).is_none() || self.shows_engine_new_tab(tab) {
             return false;
         }
@@ -160,7 +123,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn reload_internal_page(&self, tab: &TabId) -> bool {
-        self.internal_page_of(tab).is_some() || self.shows_plugin_page(tab)
+        self.internal_page_of(tab).is_some()
     }
 
     pub(crate) fn swallowed_by_internal_page(&self, event: &EngineEvent) -> bool {
@@ -189,7 +152,7 @@ impl AppCoordinator {
         if lands_on_new_tab || self.shows_engine_new_tab(&tab) {
             return false;
         }
-        self.internal_page_of(&tab).is_some() || self.shows_plugin_page(&tab)
+        self.internal_page_of(&tab).is_some()
     }
 
     pub fn open_internal_page(&self, window: &WindowId, kind: PageKind) -> Result<(), String> {

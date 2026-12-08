@@ -19,6 +19,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/types/expected.h"
+#include "build/build_config.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/ardia/ac_password_login_revision.h"
 #include "chrome/browser/password_manager/factories/account_password_store_factory.h"
@@ -68,7 +69,13 @@ bool TestReleaseAfter(Store store) {
 }
 
 bool Synced(const StoredCredential& credential) {
+#if BUILDFLAG(IS_WIN)
+  return !credential.blocked_by_user &&
+         (!credential.password_value.empty() ||
+          !credential.federation_origin.IsValid());
+#else
   return !credential.blocked_by_user && !credential.password_value.empty();
+#endif
 }
 
 size_t JSONBound(const Credentials& profile, const Credentials& account) {
@@ -92,10 +99,14 @@ bool AppendLogin(const StoredCredential& credential, bool first, bool account, s
   bool valid = base::EscapeJSONString(credential.signon_realm, true, &json);
   json += ",\"username\":";
   valid &= base::EscapeJSONString(credential.username_value, true, &json);
-  json += ",\"password\":";
-  std::u16string password = credential.password_value.value();
-  valid &= base::EscapeJSONString(password, true, &json);
-  Cleanse(password);
+  if (credential.password_value.empty()) {
+    json += ",\"passwordless\":true";
+  } else {
+    json += ",\"password\":";
+    std::u16string password = credential.password_value.value();
+    valid &= base::EscapeJSONString(password, true, &json);
+    Cleanse(password);
+  }
   json += ",\"created\":";
   json += base::NumberToString(credential.date_created.is_null()
                                    ? 0.0
@@ -210,6 +221,12 @@ void LoginsRead::Take(Store store, CredentialsOrError result) {
     return;
   }
   if (!result.has_value()) {
+#if BUILDFLAG(IS_WIN)
+    if (result.error().type ==
+        password_manager::PasswordStoreBackendErrorType::kKeychainError) {
+      return Fail("undecryptable");
+    }
+#endif
     return Fail("unreadable");
   }
   (store == Store::kProfile ? profile_ : account_) = std::move(*result);
@@ -261,10 +278,12 @@ void LoginsRead::Send() {
 }
 
 AC_PROFILE_CALL(ac_passwords_logins) {
+#if !BUILDFLAG(IS_WIN)
   if (base::FeatureList::IsEnabled(
           password_manager::features::kSkipUndecryptablePasswords)) {
     return call.TakeReply().Error("partial password reads");
   }
+#endif
   if (base::FeatureList::IsEnabled(
           password_manager::features::kUseProcessBoundPasswordString)) {
     return call.TakeReply().Error("process-bound password strings");

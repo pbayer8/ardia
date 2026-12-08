@@ -157,6 +157,7 @@ impl ReportSheetView {
                 cx,
             )
             .labelled("What happened?")
+            .multiline()
         });
         let contact = cx.new(|cx| TextInput::new("@handle or email, if you'd like a reply", cx));
         let mut subs = Vec::new();
@@ -237,9 +238,15 @@ impl ReportSheetView {
                 p.field_border
             })
             .flex()
-            .when(height > FIELD_HEIGHT, |d| d.items_start().pt(px(6.)))
+            .when(height > FIELD_HEIGHT, |d| d.items_start().py(px(6.)))
             .when(height <= FIELD_HEIGHT, |d| d.items_center())
-            .child(div().flex_1().min_w_0().child(input.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(height > FIELD_HEIGHT, |d| d.h_full())
+                    .child(input.clone()),
+            )
             .into_any_element()
     }
 
@@ -284,7 +291,7 @@ impl ReportSheetView {
                     .text_size(px(crate::primitives::tokens::type_size::title()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text)
-                    .child("Report a Problem"),
+                    .child(crate::i18n::t("Report a Problem")),
             )
             .child(
                 kinds
@@ -417,7 +424,7 @@ impl ReportSheetView {
                         div()
                             .text_size(px(crate::primitives::tokens::type_size::body()))
                             .text_color(p.text_secondary)
-                            .child("Attached"),
+                            .child(crate::i18n::t("Attached")),
                     )
                     .child(
                         div()
@@ -433,7 +440,7 @@ impl ReportSheetView {
                             .text_size(px(crate::primitives::tokens::type_size::body()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.form_accent)
-                            .child("Preview"),
+                            .child(crate::i18n::t("Preview")),
                     )
                     .child(symbol(
                         self.host.as_ref(),
@@ -459,7 +466,7 @@ impl ReportSheetView {
                                 .text_size(px(crate::primitives::tokens::type_size::small()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_secondary)
-                                .child("Sent with this report"),
+                                .child(crate::i18n::t("Sent with this report")),
                         )
                         .children(rows.into_iter().map(|row| {
                             let host = Arc::clone(&self.host);
@@ -508,7 +515,7 @@ impl ReportSheetView {
                                 .text_color(p.accent)
                                 .cursor_pointer()
                                 .on_click(emit(ReportCommand::SetPreview(true)))
-                                .child("Preview everything that's sent"),
+                                .child(crate::i18n::t("Preview everything that's sent")),
                         ),
                 )
             });
@@ -551,7 +558,7 @@ impl ReportSheetView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(crate::primitives::tokens::type_size::body()))
                     .text_color(p.text_secondary)
-                    .child("Contact"),
+                    .child(crate::i18n::t("Contact")),
             )
             .child(div().flex_1().child(Self::field(
                 &self.contact,
@@ -560,7 +567,6 @@ impl ReportSheetView {
                 FIELD_HEIGHT,
             )))
             .children(Self::hint(hint_of(DraftField::Contact), p));
-        let failed = matches!(view.upload, UploadState::Failed { .. });
         let footer = div()
             .mt(px(16.))
             .flex()
@@ -607,7 +613,7 @@ impl ReportSheetView {
             .child(
                 PushButton::new("report-send", send_title(&view.upload), p)
                     .kind(ButtonKind::Primary)
-                    .disabled(!view.may_start_sending() && !failed)
+                    .disabled(!view.may_start_sending())
                     .on_click(emit(ReportCommand::Send)),
             );
         let _ = cx;
@@ -636,14 +642,14 @@ impl ReportSheetView {
         div()
             .flex()
             .flex_col()
-            .child(div().text_size(px(crate::primitives::tokens::type_size::title())).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("What's sent"))
+            .child(div().text_size(px(crate::primitives::tokens::type_size::title())).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(crate::i18n::t("What's sent")))
             .child(
                 div()
                     .mt(px(6.))
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .line_height(px(crate::primitives::tokens::line_height::body()))
                     .text_color(p.text_secondary)
-                    .child("Exactly what leaves your Mac when you press Send. Only the title, description, kind and version go to the public GitHub issue."),
+                    .child(crate::i18n::t("Exactly what leaves your Mac when you press Send. Only the title, description, kind and version go to the public GitHub issue.")),
             )
             .child(
                 div()
@@ -656,12 +662,12 @@ impl ReportSheetView {
                     .border(px(1.))
                     .border_color(p.group_stroke)
                     .p(px(12.))
-                    .child(div().text_size(px(crate::primitives::tokens::type_size::small())).font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child("Report"))
+                    .child(div().text_size(px(crate::primitives::tokens::type_size::small())).font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(crate::i18n::t("Report")))
                     .child(div().text_size(px(crate::primitives::tokens::type_size::small())).font_family(crate::look::mono_font()).text_color(p.text).child(view.payload_preview.clone().unwrap_or_else(|| "…".into())))
-                    .child(div().mt(px(12.)).text_size(px(crate::primitives::tokens::type_size::small())).font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child("Files"))
+                    .child(div().mt(px(12.)).text_size(px(crate::primitives::tokens::type_size::small())).font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(crate::i18n::t("Files")))
                     .map(|d| {
                         if view.files.is_empty() {
-                            d.child(div().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child("None"))
+                            d.child(div().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child(crate::i18n::t("None")))
                         } else {
                             d.children(view.files.iter().map(|f| {
                                 div()
@@ -713,7 +719,7 @@ impl ReportSheetView {
                             .child(symbol(self.host.as_ref(), "checkmark", tokens::SENT_GLYPH, tokens::SENT_ICON, SymbolWeight::Bold, p.on_accent)),
                     )
                     .child(div().mt(px(12.)).text_size(px(crate::primitives::tokens::type_size::large())).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("Sent · {}", sent.id)))
-                    .child(div().mt(px(4.)).text_size(px(crate::primitives::tokens::type_size::body())).text_color(p.text_secondary).child("Thanks. Every report gets read and tracked."))
+                    .child(div().mt(px(4.)).text_size(px(crate::primitives::tokens::type_size::body())).text_color(p.text_secondary).child(crate::i18n::t("Thanks. Every report gets read and tracked.")))
                     .when(sent.issue_url.is_some(), |d| {
                         d.child(
                             div()
@@ -761,7 +767,7 @@ impl ReportSheetView {
                                     .child("You appear to us as ")
                                     .child(div().font_weight(FontWeight::SEMIBOLD).child(sent.name.clone())),
                             )
-                            .child(div().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child("A made-up name. No account, no email.")),
+                            .child(div().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child(crate::i18n::t("A made-up name. No account, no email."))),
                     ),
             )
             .when_some(sent.watch_until, |d, until| {
@@ -858,9 +864,8 @@ impl Render for ReportSheetView {
                         .opacity_group()
                         .with_animation(
                             "report-appear",
-                            Animation::new(Duration::from_millis(APPEAR_MS)).with_easing(|t| {
-                                ardia_theme::motion::ease_out_cubic(f64::from(t)) as f32
-                            }),
+                            Animation::new(Duration::from_millis(APPEAR_MS))
+                                .with_easing(|t| crate::primitives::tokens::Curve::Enter.ease(t)),
                             |d, t| d.opacity(t),
                         ),
                     ),

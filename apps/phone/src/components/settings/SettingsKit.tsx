@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, type GestureResponderEvent, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ScrollViewInstance, type StyleProp, type TextStyle, type ViewInstance } from "react-native";
-import Animated, { FadeIn, FadeOut, LayoutAnimationConfig, useAnimatedStyle, useSharedValue, withSpring } from "react-native-reanimated";
+import { ActivityIndicator, type GestureResponderEvent, Platform, Pressable, RefreshControl, StyleSheet, Text, useWindowDimensions, View, type ScrollViewInstance, type StyleProp, type TextStyle, type ViewInstance } from "react-native";
+import Animated, { FadeIn, FadeOut, LayoutAnimationConfig, runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withSpring } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { isSettingsOpening, rememberSettingsScroll, settingsScroll, useSettingsNav } from "../../state/settings/nav";
 import { MenuTrigger } from "../ui/MenuTrigger";
@@ -59,6 +59,26 @@ export function SettingsPage({ title, onBack, onClose, leading, trailing, childr
   const [heroAway, setHeroAway] = useState(false);
   const titleShown = !heroTitle || heroAway;
   const titleOpacity = useSharedValue(titleShown ? 1 : 0);
+  const sheetScrollTop = frame?.scrollTop ?? null;
+  const tracksSheetScroll = useSharedValue(isSettingsOpening(generation));
+  useEffect(() => {
+    tracksSheetScroll.value = isSettingsOpening(generation);
+  }, [generation, opened, tracksSheetScroll]);
+  const handleScrollY = useCallback(
+    (y: number) => {
+      lastY.current = y;
+      rememberSettingsScroll(title, y, generation);
+      if (y > 0 !== scrolled) setScrolled(y > 0);
+      if (mediumAppBar && (y >= mediumTitleHeight) !== collapsed) setOffset(y);
+      if (heroTitle) setHeroAway(y > settingsLayout.heroScrollThreshold);
+    },
+    [title, generation, scrolled, mediumAppBar, mediumTitleHeight, collapsed, heroTitle],
+  );
+  const onScroll = useAnimatedScrollHandler((event) => {
+    const y = event.contentOffset.y;
+    if (sheetScrollTop && tracksSheetScroll.value) sheetScrollTop.value = y;
+    runOnJS(handleScrollY)(y);
+  });
   useEffect(() => {
     titleOpacity.value = withSpring(titleShown ? 1 : 0, settingsMotion.titleFade);
   }, [titleShown, titleOpacity]);
@@ -114,7 +134,7 @@ export function SettingsPage({ title, onBack, onClose, leading, trailing, childr
         </View>
       )}
       {scroll ? (
-        <ScrollView
+        <Animated.ScrollView
           ref={list}
           bounces={refresh !== undefined}
           overScrollMode={refresh ? "auto" : "never"}
@@ -137,21 +157,12 @@ export function SettingsPage({ title, onBack, onClose, leading, trailing, childr
               />
             ) : undefined
           }
-          {...sheetList}
           onLayout={(event) => {
             sheetList?.onLayout(event);
             viewport.current = event.nativeEvent.layout.height;
           }}
           scrollEventThrottle={16}
-          onScroll={(event) => {
-            if (isSettingsOpening(generation)) sheetList?.onScroll(event);
-            const y = event.nativeEvent.contentOffset.y;
-            lastY.current = y;
-            rememberSettingsScroll(title, y, generation);
-            if (y > 0 !== scrolled) setScrolled(y > 0);
-            if (mediumAppBar && (y >= mediumTitleHeight) !== collapsed) setOffset(y);
-            if (heroTitle) setHeroAway(y > settingsLayout.heroScrollThreshold);
-          }}
+          onScroll={onScroll}
         >
           {material && mediumAppBar ? <MaterialMediumTitle title={title} height={mediumTitleHeight} collapsed={collapsed} /> : null}
           <LayoutAnimationConfig key={design} skipEntering skipExiting>
@@ -159,7 +170,7 @@ export function SettingsPage({ title, onBack, onClose, leading, trailing, childr
               {children}
             </View>
           </LayoutAnimationConfig>
-        </ScrollView>
+        </Animated.ScrollView>
       ) : (
         <View style={[styles.fill, { paddingBottom: insets.bottom }]}>
           <LayoutAnimationConfig key={design} skipEntering skipExiting>

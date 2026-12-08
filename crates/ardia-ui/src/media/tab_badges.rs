@@ -1,5 +1,8 @@
 use ardia_state::tabs::Tab;
-use gpui::{AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, div, rgba};
+use gpui::{
+    AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, div,
+    prelude::FluentBuilder, rgba,
+};
 
 use crate::host_data::CaptureBadge;
 use crate::primitives::icons::{Icon, icon};
@@ -50,17 +53,46 @@ pub fn capture_badge(c: &Chrome, badge: CaptureBadge, size: f32) -> AnyElement {
     }
 }
 
+pub fn capture_frame(c: &Chrome, tab: &Tab) -> crate::sidebar::tab_badge_motion::CaptureFrame {
+    crate::sidebar::tab_badge_motion::capture(
+        c.window.id.as_str(),
+        &tab.id,
+        c.host.tab_capture(&tab.id),
+    )
+}
+
 pub fn with_badges(c: &Chrome, tab: &Tab, size: f32, favicon: AnyElement) -> AnyElement {
-    match c.host.tab_capture(&tab.id) {
+    with_capture_frame(c, tab, size, favicon, capture_frame(c, tab))
+}
+
+pub fn with_capture_frame(
+    c: &Chrome,
+    tab: &Tab,
+    size: f32,
+    favicon: AnyElement,
+    frame: crate::sidebar::tab_badge_motion::CaptureFrame,
+) -> AnyElement {
+    let active = c.host.tab_capture(&tab.id);
+    match frame.badge.filter(|_| frame.visible()) {
         Some(badge) => div()
-            .debug_selector({
+            .when(active.is_some(), |this| {
                 let id = tab.id.clone();
-                move || format!("capture-badge:{}", id.as_str())
+                this.debug_selector(move || format!("capture-badge:{}", id.as_str()))
             })
             .relative()
             .flex_none()
             .child(favicon)
-            .child(capture_badge(c, badge, size))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(frame.presence)
+                    .scale(frame.scale())
+                    .child(capture_badge(c, badge, size)),
+            )
+            .when(frame.moving, |this| {
+                this.child(crate::sidebar::tab_row::frame_pump())
+            })
             .into_any_element(),
         None => favicon,
     }

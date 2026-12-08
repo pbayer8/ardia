@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/release/package.sh <dist> <version> <identity> [--zip-only|--dmg-only]  (the update zip and the signed DMG of <dist>/export/Ardia.app)"
+usage="usage: [ARDIA_ARCH=arm64|x86_64] scripts/release/package.sh <dist> <version> <identity> [--zip-only|--dmg-only]  (the update zip and the signed DMG of <dist>/export/Ardia.app, named Ardia-<version>-x86_64 for the Intel app)"
 dist="${1:?$usage}"
 version="${2:?$usage}"
 identity="${3:?$usage}"
 mode="${4:-all}"
 case "$mode" in all | --zip-only | --dmg-only) ;; *) echo "error: unknown mode $mode ($usage)" >&2; exit 1 ;; esac
 . "$(dirname "$0")/lib.sh"
+stem="$(mac_asset_stem "$version")"
 app="$dist/export/Ardia.app"
-dmg="$dist/Ardia-$version.dmg"
+dmg="$dist/$stem.dmg"
 
 if [ "$mode" != --dmg-only ]; then
   echo "==> Package zip"
-  ditto -c -k --keepParent "$app" "$dist/Ardia-$version.zip"
+  ditto -c -k --keepParent "$app" "$dist/$stem.zip"
 fi
 if [ "$mode" = --zip-only ]; then
   exit 0

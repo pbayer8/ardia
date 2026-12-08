@@ -837,6 +837,13 @@ pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Backg
     }
 }
 
+#[allow(missing_docs)]
+pub fn pattern_backslash(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
+    let mut background = pattern_slash(color, width, interval);
+    background.gradient_angle_or_pattern_height = -background.gradient_angle_or_pattern_height;
+    background
+}
+
 /// Creates a checkerboard pattern background
 pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
     Background {

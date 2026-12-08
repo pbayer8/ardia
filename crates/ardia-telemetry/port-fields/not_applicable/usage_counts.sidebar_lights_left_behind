@@ -1,1 +1,0 @@
-A React Native dock listener missing the final value (useDockLights.ts); GPUI places the window buttons from each frame's layout.

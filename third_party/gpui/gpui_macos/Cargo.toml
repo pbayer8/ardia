@@ -25,7 +25,7 @@ accesskit = { version = "0.24.0", features = ["enumn"] }
 accesskit_macos = "0.26.0"
 anyhow = "1.0.86"
 block2 = "0.6"
-collections = { git = "https://github.com/zed-industries/zed", rev = "a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281", version = "0.1.0" }
+collections = { git = "https://github.com/longbridge/gpui-fast", rev = "5ac1f03aa1d9a570159c06db4996f35de1e1a1ba", version = "0.1.0" }
 core-foundation = "0.10"
 core-foundation-sys = "0.8.6"
 core-graphics = "0.24"
@@ -34,7 +34,7 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "blo
 foreign-types = "0.5"
 futures = "0.3.34"
 gpui_apple = { path = "../gpui_apple" }
-gpui_util = { git = "https://github.com/zed-industries/zed", rev = "a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281" }
+gpui_util = { git = "https://github.com/longbridge/gpui-fast", rev = "5ac1f03aa1d9a570159c06db4996f35de1e1a1ba" }
 image = { version = "0.25.1", default-features = false, features = [ "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp", ] }
 itertools = "0.14.0"
 log = { version = "0.4", default-features = false, features = ["std"] }
@@ -51,7 +51,7 @@ objc2-uniform-type-identifiers = { version = "0.3", default-features = false, fe
 objc2-user-notifications = { version = "0.3", default-features = false, features = [ "std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter", ] }
 parking_lot = "0.12.1"
 raw-window-handle = "0.6"
-scheduler = { git = "https://github.com/zed-industries/zed", rev = "a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281" }
+scheduler = { git = "https://github.com/longbridge/gpui-fast", rev = "5ac1f03aa1d9a570159c06db4996f35de1e1a1ba" }
 semver = { version = "1.0", features = ["serde"] }
 serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
 smallvec = { version = "1.6", features = ["union", "const_new"] }

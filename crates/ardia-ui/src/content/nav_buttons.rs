@@ -10,7 +10,7 @@ use ardia_state::{BrowserState, WindowId};
 use ardia_theme::layout::toolbar;
 use gpui::{
     App, ClickEvent, ElementId, Hsla, IntoElement, MouseButton, ParentElement, RenderOnce,
-    SharedString, Styled, Transformation, Window, div, prelude::*, radians, size, svg,
+    SharedString, Styled, Transformation, Window, canvas, div, prelude::*, radians, size, svg,
 };
 
 use crate::content::load_fill::ease_enter;
@@ -21,6 +21,7 @@ use crate::msg::{Emit, Msg};
 use crate::pages::links::{OpenMode, open_mode_for, open_url};
 use crate::primitives::controls::tooltip;
 use crate::primitives::icons::Icon;
+use crate::window::layout::Rect;
 use crate::window::page_overlays::{HistoryDirection, PaneOverlayMsg, history_items};
 
 pub const STATE_IN: Duration = Duration::from_millis(150);
@@ -275,6 +276,26 @@ fn frame(
         })
 }
 
+fn inert_press(this: gpui::Stateful<gpui::Div>, target: &'static str) -> gpui::Stateful<gpui::Div> {
+    inert_left_and_middle(this, target)
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
+fn inert_left_and_middle(
+    this: gpui::Stateful<gpui::Div>,
+    target: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    this.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+        cx.stop_propagation();
+        if crate::sidebar::header::note_titlebar_press(target, event, window)
+            == crate::sidebar::header::TitlebarGesture::Zoom
+        {
+            window.titlebar_double_click();
+        }
+    })
+    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+}
+
 type PressHandler = Rc<dyn Fn(OpenMode, &mut Window, &mut App)>;
 type MenuHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -283,6 +304,26 @@ struct HistoryButtonState {
     handoff: Option<Instant>,
     pressed: u64,
     long_fired: bool,
+    bounds: Option<Rect>,
+}
+
+fn bounds_probe(state: gpui::Entity<HistoryButtonState>) -> impl IntoElement {
+    canvas(
+        move |bounds, _, cx| {
+            let drawn = Some(Rect::new(
+                crate::scale::points(bounds.origin.x),
+                crate::scale::points(bounds.origin.y),
+                crate::scale::points(bounds.size.width),
+                crate::scale::points(bounds.size.height),
+            ));
+            if state.read(cx).bounds != drawn {
+                state.update(cx, |state, _| state.bounds = drawn);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[derive(IntoElement)]
@@ -387,8 +428,9 @@ impl RenderOnce for HistoryButton {
         };
         frame(self.id, &self.place, &self.ink, enabled, tip.clone())
             .debug_selector(move || self.id.into())
-            .map(|this| gesture.attach(this, state.clone(), reduce, enabled))
+            .map(|this| gesture.attach(this, state.clone(), reduce, enabled, self.id))
             .tooltip(tooltip(tip, &self.p))
+            .child(bounds_probe(state))
             .children(face)
     }
 }
@@ -409,20 +451,24 @@ impl HistoryGesture {
         state: gpui::Entity<HistoryButtonState>,
         reduce: bool,
         enabled: bool,
+        target: &'static str,
     ) -> gpui::Stateful<gpui::Div> {
         let direction = self.direction;
         let menu: MenuHandler = {
             let emit = self.emit.clone();
             let tab = self.tab.id.clone();
             let focus = self.focus.clone();
+            let drawn = state.clone();
             Rc::new(move |window: &mut Window, cx: &mut App| {
                 if let Some(focus) = focus.clone() {
                     emit.send(focus, window, cx);
                 }
+                let anchor = drawn.read(cx).bounds;
                 emit.send(
                     Msg::PaneOverlay(PaneOverlayMsg::ToggleHistory {
                         tab: tab.clone(),
                         direction,
+                        anchor,
                     }),
                     window,
                     cx,
@@ -437,9 +483,7 @@ impl HistoryGesture {
             }
         });
         if !enabled {
-            return this
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
+            return inert_left_and_middle(this, target);
         }
         let press: PressHandler = {
             let emit = self.emit;
@@ -478,60 +522,70 @@ impl HistoryGesture {
         let click_state = state.clone();
         let click = Rc::clone(&press);
         let middle = Rc::clone(&press);
-        this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .capture_any_mouse_down(move |event, window, cx| {
-                if event.button != MouseButton::Left {
-                    return;
-                }
-                let token = press_down.update(cx, |s, _| {
-                    s.pressed += 1;
-                    s.long_fired = false;
-                    s.pressed
-                });
-                let watch = press_down.clone();
-                let fire = Rc::clone(&long_menu);
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor().timer(LONG_PRESS).await;
-                        let _ = cx.update(|window, cx| {
-                            let still = watch.read(cx).pressed == token;
-                            if still {
-                                watch.update(cx, |s, _| s.long_fired = true);
-                                fire(window, cx);
-                            }
-                        });
-                    })
-                    .detach();
-            })
-            .on_mouse_up(MouseButton::Left, {
-                let up = state.clone();
-                move |_, _, cx| {
-                    up.update(cx, |s, _| s.pressed += 1);
-                }
-            })
-            .on_mouse_up_out(MouseButton::Left, {
-                let up = state;
-                move |_, _, cx| {
-                    up.update(cx, |s, _| s.pressed += 1);
-                }
-            })
-            .on_click(move |event: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                let held = click_state.update(cx, |state, _| {
-                    state.pressed += 1;
-                    std::mem::take(&mut state.long_fired)
-                });
-                if held {
-                    return;
-                }
-                let m = event.modifiers();
-                click(open_mode_for(m.platform, m.shift, m.alt, false), window, cx);
-            })
-            .on_mouse_down(MouseButton::Middle, move |event, window, cx| {
-                cx.stop_propagation();
-                let m = event.modifiers;
-                middle(open_mode_for(m.platform, m.shift, m.alt, true), window, cx);
-            })
+        this.on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .capture_any_mouse_down(move |event, window, cx| {
+            if event.button != MouseButton::Left {
+                return;
+            }
+            let token = press_down.update(cx, |s, _| {
+                s.pressed += 1;
+                s.long_fired = false;
+                s.pressed
+            });
+            let watch = press_down.clone();
+            let fire = Rc::clone(&long_menu);
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(LONG_PRESS).await;
+                    let _ = cx.update(|window, cx| {
+                        let still = watch.read(cx).pressed == token;
+                        if still {
+                            watch.update(cx, |s, _| s.long_fired = true);
+                            fire(window, cx);
+                        }
+                    });
+                })
+                .detach();
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let up = state.clone();
+            move |_, _, cx| {
+                up.update(cx, |s, _| s.pressed += 1);
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, {
+            let up = state;
+            move |_, _, cx| {
+                up.update(cx, |s, _| s.pressed += 1);
+            }
+        })
+        .on_click(move |event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            let held = click_state.update(cx, |state, _| {
+                state.pressed += 1;
+                std::mem::take(&mut state.long_fired)
+            });
+            if held {
+                return;
+            }
+            let m = event.modifiers();
+            click(
+                open_mode_for(crate::keybindings::primary_held(&m), m.shift, m.alt, false),
+                window,
+                cx,
+            );
+        })
+        .on_mouse_down(MouseButton::Middle, move |event, window, cx| {
+            cx.stop_propagation();
+            let m = event.modifiers;
+            middle(
+                open_mode_for(crate::keybindings::primary_held(&m), m.shift, m.alt, true),
+                window,
+                cx,
+            );
+        })
     }
 }
 
@@ -644,11 +698,10 @@ impl RenderOnce for ReloadButton {
         let tip = reload_tip(loading, self.hint.clone());
         frame(self.id, &self.place, &self.ink, enabled, tip.clone())
             .debug_selector(move || self.id.into())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(!enabled, |this| {
-                this.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .when(enabled, |this| {
+                this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             })
+            .when(!enabled, |this| inert_press(this, self.id))
             .when_some(self.tab.clone().filter(|_| enabled), |this, tab| {
                 let emit = self.emit.clone();
                 let focus = self.focus.clone();
@@ -665,7 +718,11 @@ impl RenderOnce for ReloadButton {
                         emit.send(focus, window, cx);
                     }
                     let m = event.modifiers();
-                    emit.send(reload_click(&tab, loading, m.platform, m.shift), window, cx);
+                    emit.send(
+                        reload_click(&tab, loading, crate::keybindings::primary_held(&m), m.shift),
+                        window,
+                        cx,
+                    );
                 })
                 .on_mouse_down(MouseButton::Middle, move |event, window, cx| {
                     cx.stop_propagation();
@@ -673,7 +730,12 @@ impl RenderOnce for ReloadButton {
                         middle_emit.send(focus, window, cx);
                     }
                     let m = event.modifiers;
-                    for msg in reload_middle_click(&middle_tab, m.platform, m.shift, m.alt) {
+                    for msg in reload_middle_click(
+                        &middle_tab,
+                        crate::keybindings::primary_held(&m),
+                        m.shift,
+                        m.alt,
+                    ) {
                         middle_emit.send(msg, window, cx);
                     }
                 })

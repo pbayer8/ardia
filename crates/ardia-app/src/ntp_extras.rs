@@ -19,7 +19,6 @@ const MAX_SUGGEST_URL: usize = 2048;
 
 struct Store {
     dir: PathBuf,
-    io_dir: Mutex<PathBuf>,
     extras: Mutex<NtpExtras>,
     retired_release_notes: AtomicBool,
     telemetry_updated: AtomicBool,
@@ -27,10 +26,9 @@ struct Store {
 }
 
 impl Store {
-    fn new(dir: PathBuf, io_dir: PathBuf, extras: NtpExtras) -> Self {
+    fn new(dir: PathBuf, extras: NtpExtras) -> Self {
         Self {
             dir,
-            io_dir: Mutex::new(io_dir),
             extras: Mutex::new(extras),
             retired_release_notes: AtomicBool::new(false),
             telemetry_updated: AtomicBool::new(false),
@@ -38,18 +36,7 @@ impl Store {
         }
     }
 
-    fn for_dir(dir: &Path, bound: Option<&(PathBuf, PathBuf)>, version: &str) -> Self {
-        let io_dir = documents_dir_for(dir, bound);
-        let extras = initial_extras_for_dir(&io_dir, version);
-        Self::new(dir.to_path_buf(), io_dir, extras)
-    }
-
-    fn io_dir(&self) -> PathBuf {
-        self.io_dir.lock().clone()
-    }
-
-    fn refresh_from_preload(&self, io_dir: &Path, fresh: NtpExtras) {
-        *self.io_dir.lock() = io_dir.to_path_buf();
+    fn refresh_from_preload(&self, fresh: NtpExtras) {
         let mut extras = self.extras.lock();
         extras.existing_user = fresh.existing_user;
         if !self.check_in_dismissed.load(Ordering::Acquire) {
@@ -65,22 +52,6 @@ impl Store {
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
-static DOCUMENTS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-
-pub fn bind_documents(dir: &Path, io_dir: &Path) {
-    let _ = DOCUMENTS.set((dir.to_path_buf(), io_dir.to_path_buf()));
-    if let Some(existing) = STORE.get()
-        && existing.dir == dir
-    {
-        *existing.io_dir.lock() = io_dir.to_path_buf();
-    }
-}
-
-fn documents_dir_for(dir: &Path, bound: Option<&(PathBuf, PathBuf)>) -> PathBuf {
-    bound
-        .filter(|(identity, _)| identity == dir)
-        .map_or_else(|| dir.to_path_buf(), |(_, io_dir)| io_dir.clone())
-}
 static NEXT_SUGGEST: AtomicU64 = AtomicU64::new(1);
 
 fn initial_extras_for_dir(dir: &Path, version: &str) -> NtpExtras {
@@ -102,7 +73,10 @@ fn initial_extras_for_dir(dir: &Path, version: &str) -> NtpExtras {
 }
 
 fn store(dir: &Path) -> &'static Store {
-    STORE.get_or_init(|| Store::for_dir(dir, DOCUMENTS.get(), &crate::cli::current_app_version()))
+    STORE.get_or_init(|| {
+        let version = crate::cli::current_app_version();
+        Store::new(dir.to_path_buf(), initial_extras_for_dir(dir, &version))
+    })
 }
 
 pub fn inspect_release_notes_for_launch(
@@ -119,36 +93,22 @@ fn is_release_notes_retired(dir: &Path) -> bool {
         .is_some_and(|s| s.dir == dir && s.retired_release_notes.load(Ordering::Acquire))
 }
 
-pub fn commit_release_notes_for_launch(
-    dir: &Path,
-    io_dir: &Path,
-    doc: &ntp_extras::ReleaseNotesDoc,
-    should_write: impl FnOnce() -> bool,
-    on_saved: impl FnOnce(&ntp_extras::ReleaseNotesDoc),
-) -> Option<ntp_extras::ReleaseNotesDoc> {
-    ntp_extras::commit_release_notes_if(
-        &DataDir::new(io_dir),
-        doc,
-        should_write,
-        || is_release_notes_retired(dir),
-        on_saved,
-    )
+pub fn save_release_notes_for_launch(dir: &Path, doc: &ntp_extras::ReleaseNotesDoc) -> bool {
+    let mut doc = doc.clone();
+    if is_release_notes_retired(dir) {
+        doc.pending = None;
+    }
+    ntp_extras::save_release_notes(&DataDir::new(dir), &doc)
 }
 
-pub fn preload_from_release_notes(
-    dir: &Path,
-    io_dir: &Path,
-    release_notes: &ntp_extras::ReleaseNotesDoc,
-) {
+pub fn preload_from_release_notes(dir: &Path, release_notes: &ntp_extras::ReleaseNotesDoc) {
     let fresh =
-        ntp_extras::ntp_extras_with_release_notes(&DataDir::new(io_dir), release_notes, now_ms());
-    if STORE
-        .set(Store::new(dir.to_path_buf(), io_dir.to_path_buf(), fresh))
-        .is_err()
+        ntp_extras::ntp_extras_with_release_notes(&DataDir::new(dir), release_notes, now_ms());
+    if STORE.set(Store::new(dir.to_path_buf(), fresh)).is_err()
         && let Some(existing) = STORE.get()
         && existing.dir == dir
     {
-        existing.refresh_from_preload(io_dir, fresh);
+        existing.refresh_from_preload(fresh);
     }
 }
 
@@ -185,7 +145,7 @@ pub fn change(dir: &Path, change: NtpExtrasChange) {
     if handled {
         return;
     }
-    let folder = shown.io_dir();
+    let folder = shown.dir.clone();
     let version = crate::cli::current_app_version();
     std::thread::spawn(move || {
         ntp_extras::persist_change(&DataDir::new(&folder), change, now_ms(), &version, || {
@@ -199,36 +159,26 @@ pub fn sharing(dir: &Path) -> bool {
 }
 
 pub fn set_sharing(dir: &Path, on: bool, source: SharingSource, placement: Option<AskPlacement>) {
-    store(dir).set_sharing(on, source, placement);
-}
-
-impl Store {
-    fn set_sharing(
-        &self,
-        on: bool,
-        source: SharingSource,
-        placement: Option<AskPlacement>,
-    ) -> Option<std::thread::JoinHandle<()>> {
-        self.telemetry_updated.store(true, Ordering::Release);
-        {
-            let mut extras = self.extras.lock();
-            extras.telemetry = TelemetryChoice {
-                sharing: on,
-                decided: true,
-                ask_done: true,
-            };
-        }
-        if crate::telemetry::set_sharing(&self.dir, on, source, placement) {
-            return None;
-        }
-        let folder = self.io_dir();
-        let version = crate::cli::current_app_version();
-        Some(std::thread::spawn(move || {
-            ntp_extras::set_sharing(&DataDir::new(&folder), on, now_ms(), &version, || {
-                uuid::Uuid::new_v4().to_string()
-            });
-        }))
+    let shown = store(dir);
+    shown.telemetry_updated.store(true, Ordering::Release);
+    {
+        let mut extras = shown.extras.lock();
+        extras.telemetry = TelemetryChoice {
+            sharing: on,
+            decided: true,
+            ask_done: true,
+        };
     }
+    if crate::telemetry::set_sharing(&shown.dir, on, source, placement) {
+        return;
+    }
+    let folder = shown.dir.clone();
+    let version = crate::cli::current_app_version();
+    std::thread::spawn(move || {
+        ntp_extras::set_sharing(&DataDir::new(&folder), on, now_ms(), &version, || {
+            uuid::Uuid::new_v4().to_string()
+        });
+    });
 }
 
 pub fn suggestion_body(reply: &Value) -> Option<String> {
@@ -419,99 +369,10 @@ mod tests {
         );
     }
 
-    fn quiet_extras() -> NtpExtras {
-        NtpExtras {
-            check_in: false,
-            telemetry: TelemetryChoice::default(),
-            existing_user: false,
-            release_notes: ntp_extras::notes_for("1.0"),
-        }
-    }
-
-    #[test]
-    fn sharing_is_matched_by_the_profiles_folder_and_written_through_the_pinned_one() {
-        let started = crate::telemetry::test_client::start(true);
-        let pinned = tempfile::tempdir().expect("pinned");
-        let live = Store::new(
-            started.client.data_dir().to_path_buf(),
-            pinned.path().to_path_buf(),
-            quiet_extras(),
-        );
-        assert!(
-            live.set_sharing(false, SharingSource::Settings, None)
-                .is_none()
-        );
-        assert!(!started.client.shown().sharing);
-
-        let identity = tempfile::tempdir().expect("identity");
-        let unwatched = Store::new(
-            identity.path().to_path_buf(),
-            pinned.path().to_path_buf(),
-            quiet_extras(),
-        );
-        unwatched
-            .set_sharing(true, SharingSource::Settings, None)
-            .expect("no live client for this folder, so the choice is written")
-            .join()
-            .expect("written");
-        assert!(
-            std::fs::read_dir(pinned.path())
-                .expect("pinned")
-                .next()
-                .is_some()
-        );
-        assert!(
-            std::fs::read_dir(identity.path())
-                .expect("identity")
-                .next()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn a_store_made_before_preload_reads_and_writes_the_bound_documents_folder() {
-        let identity = tempfile::tempdir().expect("identity");
-        let pinned = tempfile::tempdir().expect("pinned");
-        let bound = (identity.path().to_path_buf(), pinned.path().to_path_buf());
-        let early = Store::for_dir(identity.path(), Some(&bound), "0.2.50-nightly.6");
-        assert_eq!(early.io_dir(), pinned.path());
-        early
-            .set_sharing(true, SharingSource::Settings, None)
-            .expect("no live client for this folder, so the choice is written")
-            .join()
-            .expect("written");
-        assert!(
-            std::fs::read_dir(pinned.path())
-                .expect("pinned")
-                .next()
-                .is_some()
-        );
-        assert!(
-            std::fs::read_dir(identity.path())
-                .expect("identity")
-                .next()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn preload_moves_a_store_made_early_onto_the_documents_folder() {
-        let identity = tempfile::tempdir().expect("identity");
-        let pinned = tempfile::tempdir().expect("pinned");
-        let early = Store::new(
-            identity.path().to_path_buf(),
-            identity.path().to_path_buf(),
-            quiet_extras(),
-        );
-        early.refresh_from_preload(pinned.path(), quiet_extras());
-        assert_eq!(early.io_dir(), pinned.path());
-    }
-
     #[test]
     fn store_preload_refreshes_existing_user_without_clobbering_retired_release_notes() {
         let dir = tempfile::tempdir().expect("dir");
         let store = Store::new(
-            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
             NtpExtras {
                 check_in: false,
@@ -525,19 +386,16 @@ mod tests {
             .extras
             .lock()
             .apply(NtpExtrasChange::ReleaseNotesRetired);
-        store.refresh_from_preload(
-            dir.path(),
-            NtpExtras {
-                check_in: true,
-                telemetry: TelemetryChoice {
-                    sharing: true,
-                    decided: true,
-                    ask_done: true,
-                },
-                existing_user: true,
-                release_notes: ntp_extras::notes_for("1.0"),
+        store.refresh_from_preload(NtpExtras {
+            check_in: true,
+            telemetry: TelemetryChoice {
+                sharing: true,
+                decided: true,
+                ask_done: true,
             },
-        );
+            existing_user: true,
+            release_notes: ntp_extras::notes_for("1.0"),
+        });
         let updated = *store.extras.lock();
         assert!(updated.existing_user);
         assert!(updated.check_in);
@@ -562,13 +420,12 @@ mod tests {
 
         let store = Store::new(
             dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
             NtpExtras {
                 existing_user: true,
                 ..incomplete
             },
         );
-        store.refresh_from_preload(dir.path(), incomplete);
+        store.refresh_from_preload(incomplete);
         assert!(!store.extras.lock().existing_user);
 
         std::fs::write(

@@ -16,7 +16,6 @@
 
 #include "ardia/core/ac_content_hooks.h"
 #include "ardia/core/ac_host_visibility.h"
-#include "base/json/json_reader.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -24,7 +23,9 @@
 #include "base/no_destructor.h"
 #include "base/strings/strcat.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/ardia/ac_cli_page_signals.h"
+#include "chrome/browser/ardia/ac_cli_token_command.h"
 #include "chrome/browser/ardia/ac_cli_token_policy_internal.h"
 #include "chrome/browser/devtools/devtools_availability_checker.h"
 #include "chrome/browser/profiles/profile.h"
@@ -34,6 +35,8 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
+
+#include "chrome/browser/ardia/ac_cli_lean_mode.h"
 
 namespace ardia {
 namespace cli_token_policy_internal {
@@ -182,6 +185,7 @@ void TokenClient::Close() {
   ++ClosedTotal();
   outstanding_.clear();
   running_.clear();
+  lean_leases_.clear();
   if (close_) {
     close_.Run();
   }
@@ -253,14 +257,13 @@ bool TokenClient::FilterCommand(std::string& message, std::string* reply) {
                         "ardia: this connection's approval ended");
     return false;
   }
-  std::optional<base::Value> parsed =
-      base::JSONReader::Read(message, base::JSON_PARSE_RFC);
-  if (!parsed || !parsed->is_dict()) {
+  std::optional<base::DictValue> parsed = ReadTokenCommand(message);
+  if (!parsed) {
     *reply = ErrorReply(0, std::string(), kParseError,
                         "ardia: a command must be a JSON object");
     return false;
   }
-  base::DictValue& command = parsed->GetDict();
+  const base::DictValue& command = *parsed;
   const std::string* session_id = command.FindString("sessionId");
   const std::string session = session_id ? *session_id : std::string();
   std::optional<int> id = command.FindInt("id");
@@ -314,11 +317,12 @@ bool TokenClient::FilterCommand(std::string& message, std::string* reply) {
                            reply);
   }
   outstanding_[key] = NeedsResponse(*method) ? *method : std::string();
-  message = base::WriteJson(command).value_or(std::string());
-  if (message.empty()) {
+  std::optional<std::string> canonical = CanonicalTokenCommand(command);
+  if (!canonical) {
     outstanding_.erase(key);
     return false;
   }
+  message = std::move(*canonical);
   if (*method == "Tracing.start") {
     if (!tracing_active()) {
       trace_start_epoch_ = PrivateProfileEpoch();
@@ -349,10 +353,30 @@ bool TokenClient::StartPageSignal(int id,
   const base::DictValue empty;
   const std::pair<std::string, int> key(session, id);
   outstanding_[key] = std::string();
-  running_[key] = RunPageSignal(
+  if (method == "Ardia.setLeanMode") {
+    auto outcome = RunSetLeanMode(params ? *params : empty, contents);
+    if (!outcome.has_value()) {
+      PageSignalAnswered(id, session,
+                         base::unexpected(std::move(outcome.error())));
+      return false;
+    }
+    if (outcome->enabled) {
+      lean_leases_[session] = std::move(outcome->lease);
+    } else {
+      lean_leases_.erase(session);
+    }
+    base::DictValue out;
+    out.Set("enabled", IsLeanModeEnabled(contents));
+    PageSignalAnswered(id, session, std::move(out));
+    return false;
+  }
+  base::ScopedClosureRunner cancel = RunPageSignal(
       method, params ? *params : empty, contents,
       base::BindOnce(&TokenClient::PageSignalAnswered,
                      weak_factory_.GetWeakPtr(), id, session));
+  if (outstanding_.contains(key)) {
+    running_[key] = std::move(cancel);
+  }
   return false;
 }
 

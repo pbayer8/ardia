@@ -2,6 +2,7 @@
 
 #include "chrome/browser/ardia/ac_cli_cdp.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "base/functional/bind.h"
@@ -102,6 +103,7 @@ void CdpSession::Send(std::string_view method,
     return;
   }
   pending_[id] = std::move(done);
+  sink_ready_ = true;
   if (timeout) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
         FROM_HERE,
@@ -116,18 +118,56 @@ void CdpSession::DispatchProtocolMessage(content::DevToolsAgentHost* agent_host,
                                          base::span<const uint8_t> message) {
   const std::string_view text = base::as_string_view(message);
   const bool event = text.starts_with(kEventPrefix);
-  if (!event && text.size() > access_.max_reply_bytes &&
-      text.starts_with(kReplyPrefix)) {
+  if (event && sink_ready_ && !event_sink_) {
+    return;
+  }
+  const bool over_budget =
+      text.size() > access_.max_queued_bytes - std::min(queued_bytes_,
+                                                        access_.max_queued_bytes);
+  if (!event && text.starts_with(kReplyPrefix)) {
     int id = 0;
-    const std::string_view digits = text.substr(kReplyPrefix.size(), 10);
-    const size_t end = digits.find_first_not_of("0123456789");
-    if (base::StringToInt(digits.substr(0, end), &id)) {
-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE, base::BindOnce(&CdpSession::RefuseReply,
-                                    weak_factory_.GetWeakPtr(), id,
-                                    text.size()));
-      return;
+    size_t start = kReplyPrefix.size();
+    while (start < text.size() &&
+           (text[start] == ' ' || text[start] == '\t' ||
+            text[start] == '\r' || text[start] == '\n')) {
+      ++start;
     }
+    size_t pos = start;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9' &&
+           pos - start < 11) {
+      ++pos;
+    }
+    const size_t digits_len = pos - start;
+    size_t after = pos;
+    while (after < text.size() &&
+           (text[after] == ' ' || text[after] == '\t' ||
+            text[after] == '\r' || text[after] == '\n')) {
+      ++after;
+    }
+    if (digits_len > 0 && digits_len <= 10 && after < text.size() &&
+        (text[after] == ',' || text[after] == '}') &&
+        base::StringToInt(text.substr(start, digits_len), &id)) {
+      if (!pending_.contains(id)) {
+        return;
+      }
+      if (text.size() > access_.max_reply_bytes) {
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(&CdpSession::RefuseReply,
+                                      weak_factory_.GetWeakPtr(), id,
+                                      text.size()));
+        return;
+      }
+      if (over_budget) {
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(&CdpSession::RefuseQueued,
+                                      weak_factory_.GetWeakPtr(), id,
+                                      text.size()));
+        return;
+      }
+    }
+  }
+  if (!event && over_budget) {
+    return;
   }
   if (event && queued_events_ >= kMaxQueuedEvents) {
     ++dropped_events_;
@@ -136,7 +176,7 @@ void CdpSession::DispatchProtocolMessage(content::DevToolsAgentHost* agent_host,
   if (event) {
     ++queued_events_;
   }
-  if (event && text.size() > access_.max_event_bytes) {
+  if (event && (over_budget || text.size() > access_.max_event_bytes)) {
     const std::string_view rest = text.substr(kEventPrefix.size());
     const size_t end = rest.find('"');
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -147,6 +187,7 @@ void CdpSession::DispatchProtocolMessage(content::DevToolsAgentHost* agent_host,
                        SessionIdOf(text), text.size()));
     return;
   }
+  queued_bytes_ += text.size();
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&CdpSession::Deliver,
                                 weak_factory_.GetWeakPtr(), std::string(text)));
@@ -161,7 +202,21 @@ void CdpSession::RefuseReply(int id, size_t bytes) {
   pending_.erase(it);
   std::move(done).Run(base::unexpected(
       "the reply is " + base::NumberToString(bytes) +
-      " bytes, over the most a socket line carries; ask for less"));
+      std::string(kCdpReplyOverCap) + "; ask for less"));
+}
+
+void CdpSession::RefuseQueued(int id, size_t bytes) {
+  auto it = pending_.find(id);
+  if (it == pending_.end()) {
+    return;
+  }
+  CdpDone done = std::move(it->second);
+  pending_.erase(it);
+  std::move(done).Run(base::unexpected(
+      "the reply is " + base::NumberToString(bytes) +
+      " bytes and the replies already waiting to be read would go over " +
+      base::NumberToString(access_.max_queued_bytes) +
+      " bytes; ask for less"));
 }
 
 void CdpSession::DeliverCut(std::string method,
@@ -169,11 +224,14 @@ void CdpSession::DeliverCut(std::string method,
                             size_t bytes) {
   queued_events_ = queued_events_ ? queued_events_ - 1 : 0;
   if (event_sink_ && !method.empty() && method.size() <= 128) {
-    event_sink_.Run(method, base::DictValue(), session_id, bytes);
+    event_sink_.Run(method, base::DictValue(), session_id, bytes, true);
+  } else {
+    ++dropped_events_;
   }
 }
 
 void CdpSession::Deliver(std::string message) {
+  queued_bytes_ -= std::min(queued_bytes_, message.size());
   if (message.starts_with(kEventPrefix)) {
     queued_events_ = queued_events_ ? queued_events_ - 1 : 0;
   }
@@ -204,7 +262,8 @@ void CdpSession::Deliver(std::string message) {
   const std::string* session_id = parsed->FindString("sessionId");
   base::DictValue* params = parsed->FindDict("params");
   event_sink_.Run(*method, params ? std::move(*params) : base::DictValue(),
-                  session_id ? *session_id : std::string(), message.size());
+                  session_id ? *session_id : std::string(), message.size(),
+                  false);
 }
 
 void CdpSession::AgentHostClosed(content::DevToolsAgentHost* agent_host) {
@@ -216,12 +275,19 @@ void CdpSession::AgentHostClosed(content::DevToolsAgentHost* agent_host) {
 }
 
 bool CdpSession::MayAttachToURL(const GURL& url, bool is_webui) {
-  return !is_webui && !CliRefusedUrl(url);
+  return !is_webui && !CliRefusedUrl(url) &&
+         (access_.allow_file_pages ||
+          (!url.SchemeIsFile() && !CliPluginRefusedUrl(url)));
 }
 
 bool CdpSession::MayAttachToRenderFrameHost(
     content::RenderFrameHost* render_frame_host) {
-  return !CliFrameRefused(render_frame_host);
+  if (CliFrameRefused(render_frame_host)) {
+    return false;
+  }
+  return access_.allow_file_pages ||
+         (!render_frame_host->GetLastCommittedURL().SchemeIsFile() &&
+          !CliPluginRefusedUrl(render_frame_host->GetLastCommittedURL()));
 }
 
 bool CdpSession::IsTrusted() {

@@ -1,1 +1,0 @@
-Times LaunchServices refused to register the engine's notification helper again after its icon was written, so notifications may keep the old icon

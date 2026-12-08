@@ -175,7 +175,12 @@ fn the_update_button_shows_only_while_an_update_waits(cx: &mut TestAppContext) {
     browser.redraw(cx);
     assert!(browser.bounds(cx, "update-button").is_some());
     browser.click(cx, "update-button");
-    assert!(browser.host.calls().contains(&HostCall::InstallUpdate));
+    assert!(
+        browser
+            .host
+            .calls()
+            .contains(&HostCall::Update(crate::host::UpdateCommand::Install))
+    );
     browser.host.set_pending_update(None);
     browser.redraw(cx);
     assert!(browser.bounds(cx, "update-button").is_none());

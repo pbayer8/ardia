@@ -132,6 +132,18 @@ export function startSyncSources(onInbox: () => void) {
   });
 }
 
+export function flushLocalChange() {
+  if (!localTimer) return;
+  clearTimeout(localTimer);
+  localTimer = null;
+  if (!syncData().status.isEnabled) return;
+  try {
+    sync.localDidChange();
+  } catch {
+    return;
+  }
+}
+
 export function noteLocalChange() {
   if (!syncData().status.isEnabled) return;
   if (localTimer) clearTimeout(localTimer);

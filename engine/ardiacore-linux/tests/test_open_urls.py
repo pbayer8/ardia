@@ -40,6 +40,9 @@ class OpenUrlsTests(unittest.TestCase):
     def test_links_wait_in_order_for_a_listening_window_up_to_a_limit(self):
         self.run_case('pending')
 
+    def test_a_bare_relaunch_of_a_running_ardia_asks_it_for_a_window(self):
+        self.run_case('window')
+
     def test_chromium_asks_ardia_before_it_opens_a_launch_url_at_startup_and_for_a_running_process(self):
         patch = (PATCHES / 'chromium-linux-open-urls.patch').read_text()
         self.assertIn('+      deps += [ "//ardia/linux:open_urls" ]', patch)
@@ -63,6 +66,15 @@ class OpenUrlsTests(unittest.TestCase):
         self.assertIn('launch.has_window = !process_startup && Sink().has_window && Sink().has_window.Run();', take)
         self.assertIn('if (app_library && process_startup) return false;', take)
         self.assertLess(take.index('linux_open_urls::ShellTakesLaunch(launch)'), take.index('Pending().Add('))
+        window = take[take.index('if (app_library && linux_open_urls::ShellOpensWindowFor(launch)) {'):]
+        self.assertLess(window.index('WindowRequested() = true;'), window.index('return true;'))
+        self.assertLess(take.index('ShellOpensWindowFor(launch)'), take.index('linux_open_urls::ShellTakesLaunch(launch)'))
+        self.assertIn('return !Pending().empty() || WindowRequested();', glue)
+        self.assertIn('return std::exchange(WindowRequested(), false);', glue)
+        app_host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        deliver = app_host[app_host.index('  void DeliverOpenUrls() {'):app_host.index('  void TabDestroyed(')]
+        self.assertLess(deliver.index('ardia::TakeLinuxWindowRequest()'), deliver.index('ardia::TakeLinuxOpenUrls()'))
+        self.assertIn('Emit("bridge", base::DictValue().Set("event", "openWindow"));', deliver)
         self.assertIn('if (!url.is_valid()) return false;', take)
         strip = glue[glue.index('base::CommandLine LinuxLaunchWithoutUrls('):glue.index('bool LinuxOpenUrlsPending(')]
         self.assertIn('base::CommandLine launch(command_line.GetProgram());', strip)
@@ -91,9 +103,14 @@ class OpenUrlsTests(unittest.TestCase):
         self.assertIn('kEventCapability[] = "ArdiaShell.onOpenURLs"', core)
         self.assertIn('kListenCall[] = "ArdiaShell.listenForOpenURLs"', core)
         build = (LINUX / 'BUILD.gn').read_text()
-        target = build[build.index('source_set("open_urls") {'):build.index('source_set("devtools_authority") {')]
-        for name in ('ac_linux_launch_urls.cc', 'ac_linux_launch_urls.h', 'ac_linux_open_urls.cc', 'ac_linux_open_urls.h'):
+        target = build[build.index('source_set("open_urls") {'):build.index('source_set("open_urls_core") {')]
+        for name in ('ac_linux_launch_urls.cc', 'ac_linux_launch_urls.h'):
             self.assertIn(f'"{name}"', target)
+        self.assertIn('public_deps = [ ":open_urls_core" ]', target)
+        core_target = build[build.index('source_set("open_urls_core") {'):build.index('source_set("hand_off") {')]
+        for name in ('ac_linux_open_urls.cc', 'ac_linux_open_urls.h'):
+            self.assertIn(f'"{name}"', core_target)
+        self.assertNotIn('deps', core_target)
         self.assertIn('    ":open_urls",', build[build.index('source_set("linux") {'):])
 
 

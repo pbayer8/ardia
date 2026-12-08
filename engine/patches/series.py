@@ -39,6 +39,7 @@ SRC = os.environ.get("CHROMIUM_SRC", os.path.expanduser("~/chromium-build/chromi
 BASE = None
 TARGET_OS = None
 TARGET_CPU = None
+PLATFORMS = ("mac", "linux", "win")
 
 
 class Step:
@@ -115,6 +116,15 @@ def layer_paths(layer):
     return dedupe([(d, True) for d in dirs] + out)
 
 
+def selector_platforms(selector):
+    if selector == "all":
+        return PLATFORMS
+    names = selector.split(",")
+    if len(set(names)) != len(names) or not set(names) <= set(PLATFORMS):
+        return None
+    return tuple(names)
+
+
 def read_series(platform=None):
     platform = platform or TARGET_OS or configuration()['AC_TARGET_OS']
     steps, listed = [], []
@@ -124,11 +134,12 @@ def read_series(platform=None):
             continue
         fields = line.split()
         if len(fields) not in (2, 3) or fields[0] not in ("chromium", "layer"):
-            sys.exit(f"series:{n}: expected `chromium|layer <name> [all|mac|linux]`: {raw.rstrip()}")
+            sys.exit(f"series:{n}: expected `chromium|layer <name> [all|<platform>[,<platform>...]]`: {raw.rstrip()}")
         kind, name = fields[:2]
-        selector = fields[2] if len(fields) == 3 else "all"
-        if selector not in ("all", "mac", "linux"):
-            sys.exit(f"series:{n}: unknown platform {selector}")
+        platforms = selector_platforms(fields[2] if len(fields) == 3 else "all")
+        if platforms is None:
+            sys.exit(f"series:{n}: unknown platform {fields[2]}: all, or one or more of {', '.join(PLATFORMS)} "
+                     "joined by commas")
         if os.path.isabs(name) or ".." in name.split("/"):
             sys.exit(f"series:{n}: name must stay inside the repository: {name}")
         if kind == "chromium":
@@ -136,7 +147,7 @@ def read_series(platform=None):
         step = Step(kind, name, n)
         if kind != "layer" and not os.path.isfile(step.patch):
             sys.exit(f"series:{n}: no such patch {name}")
-        if selector not in ("all", platform):
+        if platform not in platforms:
             continue
         if kind == "layer" and not os.path.isfile(os.path.join(REPO, name, "apply.sh")):
             sys.exit(f"series:{n}: no {name}/apply.sh")
@@ -273,14 +284,39 @@ def cmd_apply(args):
     run([os.path.join(HERE, "build", "game-resource.sh"), "--apply"], HERE, env=dict(os.environ, CHROMIUM_SRC=SRC), check=True)
 
 
+def tracked_in(src, paths):
+    top = subprocess.run(["git", "-C", src, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode or os.path.realpath(top.stdout.strip()) != os.path.realpath(src):
+        return None
+    listed = subprocess.run(["git", "-C", src, "ls-files", "-z", "--", *sorted(paths)], capture_output=True)
+    if listed.returncode:
+        return None
+    return {entry.decode("utf-8", "surrogateescape") for entry in listed.stdout.split(b"\0") if entry}
+
+
+def layer_outputs(steps, src=None):
+    src = SRC if src is None else src
+    patched = {path for s in steps if s.kind == "chromium" for path, is_dir in s.paths() if not is_dir}
+    layered = {path for s in steps if s.kind == "layer" for path, is_dir in s.paths() if not is_dir}
+    only = layered - patched
+    tracked = tracked_in(src, only) if only else set()
+    return set() if tracked is None else only - tracked
+
+
 def cmd_capture_base(args):
     steps = read_series()
     created = set().union(*(s.created() for s in steps))
+    generated = layer_outputs(steps)
     os.makedirs(BASE, exist_ok=True)
     pathlib.Path(BASE, '.ardia-series-target').write_text(json.dumps({'platform': TARGET_OS, 'cpu': TARGET_CPU}, sort_keys=True) + '\n')
+    for path in sorted(generated):
+        target = os.path.join(BASE, path)
+        if os.path.lexists(target) and not (os.path.isdir(target) and not os.path.islink(target)):
+            os.unlink(target)
+            print(f"dropped {path} from the base: a layer makes it, so it has no Chromium original")
     count = 0
     for path, is_dir in touched(steps):
-        if is_dir or path in created:
+        if is_dir or path in created or path in generated:
             continue
         if os.path.exists(os.path.join(BASE, path)) and not args.force:
             continue
@@ -381,6 +417,8 @@ def guard_writes(args):
     if args.command == "apply":
         pathguard.require_tree_writable(SRC, written_rels(), "series.py apply")
     elif args.command == "capture-base":
+        if pathguard.overlaps(BASE, SRC) or pathguard.overlaps(SRC, BASE):
+            sys.exit(f"series.py: {BASE} overlaps {SRC}: use a separate base directory")
         pathguard.require_tree_writable(BASE, written_rels() + [".ardia-series-target"], "series.py capture-base")
     elif args.command == "check" and args.keep:
         if os.path.lexists(args.keep) and os.listdir(args.keep):
@@ -421,6 +459,10 @@ def main():
         command_parser.add_argument("--platform", choices=("mac", "linux"))
         command_parser.add_argument("--cpu", choices=("arm64", "x64"))
     args = parser.parse_args()
+    if getattr(args, "dir", None):
+        args.dir = os.path.realpath(args.dir)
+    if getattr(args, "keep", None):
+        args.keep = os.path.realpath(args.keep)
     global BASE, TARGET_OS, TARGET_CPU, SRC
     try:
         target = configuration(args.platform, args.cpu)

@@ -119,7 +119,7 @@ pub fn selection_popover(
                 tab_id.clone(),
                 SiteAnswer::SearchSelection {
                     text: text.clone(),
-                    platform: modifiers.platform,
+                    platform: crate::keybindings::primary_held(&modifiers),
                     shift: modifiers.shift,
                     alt: modifiers.alt,
                 },

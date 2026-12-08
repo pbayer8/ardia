@@ -22,7 +22,6 @@ pub enum PromptEntry {
         request_id: String,
         origin: String,
         request: Value,
-        asked_document_commits: Option<i32>,
     },
     Password {
         origin: String,
@@ -199,15 +198,6 @@ impl PromptBook {
     }
 
     pub fn external_app(&mut self, tab: &TabId, request: &Value) -> bool {
-        self.external_app_for_document(tab, request, None)
-    }
-
-    pub fn external_app_for_document(
-        &mut self,
-        tab: &TabId,
-        request: &Value,
-        asked_document_commits: Option<i32>,
-    ) -> bool {
         let Some(id) = request
             .get("id")
             .and_then(Value::as_str)
@@ -227,7 +217,6 @@ impl PromptBook {
                 request_id: id.to_owned(),
                 origin,
                 request: request.clone(),
-                asked_document_commits,
             },
         );
         true
@@ -429,50 +418,33 @@ impl PromptBook {
         dropped
     }
 
-    pub(crate) fn held_app_link(&self, page: EngineTabId, id: &str) -> Option<&Value> {
-        self.others
-            .iter()
-            .find_map(|(key, event)| match (key, event.get()) {
-                (
-                    PromptKey::ExternalApp(held),
-                    EngineEvent::ExternalAppRequest { tab, request },
-                ) if *tab == page && held == id => Some(request),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn take_unbound_asks(&mut self, tab: EngineTabId) -> Vec<Counted<EngineEvent>> {
+    pub(crate) fn take_unbound_asks(
+        &mut self,
+        tab: EngineTabId,
+        app_link_still_open: impl Fn(&PromptKey) -> bool,
+    ) -> Vec<Counted<EngineEvent>> {
         self.others
             .extract_if(.., |(key, event)| {
                 event.get().tab() == Some(tab)
-                    && matches!(key, PromptKey::ExternalApp(_) | PromptKey::Permission(_))
+                    && match key {
+                        PromptKey::ExternalApp(_) => app_link_still_open(key),
+                        PromptKey::Permission(_) => true,
+                        _ => false,
+                    }
             })
             .map(|(_, event)| event)
             .collect()
     }
 
-    fn asked_document_commits(&self, tab: &TabId, request_id: &str) -> Option<i32> {
-        self.entries(tab).iter().find_map(|entry| match entry {
-            PromptEntry::ExternalApp {
-                request_id: id,
-                asked_document_commits,
-                ..
-            } if id == request_id => *asked_document_commits,
-            _ => None,
-        })
-    }
-
     pub fn clear_requests(
         &mut self,
         open_asks: &HashSet<String>,
-        still_open: impl Fn(&TabId, &str, RequestKind, Option<i32>) -> bool,
+        still_open: impl Fn(&str) -> bool,
     ) -> Vec<(TabId, String, RequestKind)> {
         let closed: Vec<(TabId, String, RequestKind)> = self
             .requests
             .iter()
-            .filter(|(id, (tab, kind))| {
-                !still_open(tab, id, *kind, self.asked_document_commits(tab, id))
-            })
+            .filter(|(id, _)| !still_open(id))
             .map(|(id, (tab, kind))| (tab.clone(), id.clone(), *kind))
             .collect();
         for (tab, id, _) in &closed {

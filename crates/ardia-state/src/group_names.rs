@@ -212,9 +212,9 @@ pub fn auto_group_name(members: &[Member]) -> String {
     }
 }
 
-pub fn group_label(name: &str, members: &[Member]) -> String {
+pub fn group_label_or_fallback(name: &str, members: &[Member]) -> Option<String> {
     if !name.is_empty() {
-        return name.to_owned();
+        return Some(name.to_owned());
     }
     let loaded: Vec<Member> = members
         .iter()
@@ -225,11 +225,11 @@ pub fn group_label(name: &str, members: &[Member]) -> String {
         })
         .collect();
     let label = auto_group_name(&loaded);
-    if label.is_empty() {
-        "New Group".to_owned()
-    } else {
-        label
-    }
+    (!label.is_empty()).then_some(label)
+}
+
+pub fn group_label(name: &str, members: &[Member]) -> String {
+    group_label_or_fallback(name, members).unwrap_or_else(|| "New Group".to_owned())
 }
 
 #[cfg(test)]

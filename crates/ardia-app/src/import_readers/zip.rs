@@ -14,7 +14,7 @@ pub struct Entry {
     pub name: String,
     method: u16,
     compressed: usize,
-    size: usize,
+    pub(crate) size: usize,
     crc: u32,
     data_offset: usize,
 }

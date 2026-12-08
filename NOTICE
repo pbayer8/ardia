@@ -44,10 +44,6 @@ Ardia builds on and ships third-party software under its own licenses, including
   of ardia.dev's demo and of the pre-Tahoe Mac app; its glass-layer.tsx mount is adapted in
   packages/demo/src/shims/web/liquidGlass.tsx
 - React Native and React Native macOS (MIT)
-- Design-engineering agent skills by Emil Kowalski (MIT, see .agents/skills/emil-design-eng/LICENSE-emilkowalski-skills),
-  https://github.com/emilkowalski/skills: vendored in .agents/skills/
-- GPUI agent skills by cnwzhu (Apache-2.0, see LICENSE.Apache-2.0), https://github.com/cnwzhu/gpui-skills:
-  vendored in .agents/skills/gpui-*
 - Phonon 31M (Apache-2.0), copyright Gradium, https://huggingface.co/gradium/phonon-31m-en, with its voices from
   https://huggingface.co/gradium/phonon-voices (Apache-2.0), run through Gradium's ptts package (MIT or Apache-2.0),
   https://github.com/gradium-ai/xn-ptts: the iPhone's Talk to Me voice, downloaded from

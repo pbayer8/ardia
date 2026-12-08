@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -114,6 +115,15 @@ class LedgerTest(unittest.TestCase):
         expected['b.txt'] = BASE['b.txt'].replace('b line 2\n', 'b line two\n')
         self.assertEqual(self.tree_files(), expected)
 
+    def test_the_step_s_help_says_apply_stops_at_the_first_failure(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(build.__file__)), '04-series.sh')
+        result = subprocess.run(['bash', script, '--help'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        help_text = ' '.join(result.stdout.split())
+        self.assertIn('Stops at the first patch that does not apply', help_text)
+        self.assertIn('not reached', help_text)
+        self.assertNotIn('after trying every one', help_text)
+
     def test_a_failed_patch_stops_apply_and_a_retry_resumes_in_plan_order(self):
         first = self.patch('first.patch', 'a.txt', 'a line 3\n', 'a line three\n')
         second = self.patch('second.patch', 'b.txt', 'b line 9\n', 'b line nine\n')
@@ -121,8 +131,7 @@ class LedgerTest(unittest.TestCase):
         rows, failed = self.apply([first, second])
         self.assertEqual(failed, 1)
         self.assertEqual([r[1] for r in rows], ['FAILED', 'not reached'])
-        skipped = [('skipped.patch', 'skipped (series-win)', 'OS-neutral', '')]
-        self.assertEqual(build.apply_summary(skipped + rows), '0 of 2 patches in, 1 skipped, 1 failed, 1 not reached')
+        self.assertEqual(build.apply_summary(rows), '0 of 2 patches in, 1 failed, 1 not reached')
         self.assertEqual(build.read_ledger(self.tree), [])
         self.assertEqual(self.tree_files()['b.txt'], BASE['b.txt'])
         self.write_tree({'a.txt': BASE['a.txt']})
@@ -130,7 +139,7 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(failed, 0)
         self.assertEqual([r[1] for r in rows], ['clean', 'clean'])
         self.assertEqual([entry[:2] for entry in build.read_ledger(self.tree)], [(0, 'first.patch'), (1, 'second.patch')])
-        self.assertEqual(build.apply_summary(rows), '2 of 2 patches in, 0 skipped')
+        self.assertEqual(build.apply_summary(rows), '2 of 2 patches in')
         rows, failed = self.apply([first, second])
         self.assertEqual([r[1] for r in rows], ['already applied', 'already applied'])
 
@@ -157,6 +166,31 @@ class LedgerTest(unittest.TestCase):
             self.apply([one, two])
         with self.assertRaisesRegex(build.InputError, 'no copy of two.patch'):
             self.rewind([one, two])
+
+    def test_every_windows_engine_call_is_defined_outside_non_windows_guards(self):
+        work = os.path.join(self.scratch, 'ardia-layer')
+        build.prepare_layer(work)
+        calls = set(build.engine_calls(work))
+        defined = set()
+        for rel in build.windows_sources(build.ardia_build_file()):
+            if not rel.endswith('.cc'):
+                continue
+            with open(os.path.join(work, rel), encoding='utf-8') as f:
+                stack = []
+                for line in f:
+                    stripped = line.strip()
+                    if stripped.startswith('#if'):
+                        stack.append(stripped)
+                    elif stripped.startswith('#else') or stripped.startswith('#elif'):
+                        if stack:
+                            stack[-1] = stack[-1] + ' / ' + stripped
+                    elif stripped.startswith('#endif'):
+                        if stack:
+                            stack.pop()
+                    match = re.match(r'^AC_(?:PROFILE|ARGS|ENGINE)_CALL\((ac_\w+)', line)
+                    if match and not any('!BUILDFLAG(IS_WIN)' in guard and '/ #else' not in guard for guard in stack):
+                        defined.add(match.group(1))
+        self.assertEqual(sorted(calls - defined), [])
 
 
 if __name__ == '__main__':

@@ -39,6 +39,32 @@ pub fn google_drive_location(account: &str) -> String {
     format!("{GOOGLE_DRIVE_PREFIX}{account}")
 }
 
+pub const STALE_ICLOUD_DEFAULTS: [&str; 2] = [
+    "Library/Mobile Documents/com~apple~CloudDocs/Ardia Sync",
+    "Library/Mobile Documents/com~apple~CloudDocs/Netnyahoo Sync",
+];
+
+pub fn stale_icloud_default(platform: crate::platform_copy::Platform, path: &str) -> bool {
+    if platform.is_mac() {
+        return false;
+    }
+    let path = path.replace('\\', "/");
+    let path = path.trim_end_matches('/');
+    STALE_ICLOUD_DEFAULTS
+        .iter()
+        .any(|stale| path == *stale || path.ends_with(&format!("/{stale}")))
+}
+
+pub fn chosen_folder(
+    platform: crate::platform_copy::Platform,
+    path: Option<String>,
+    has_sync_data: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    path.filter(|path| {
+        !path.is_empty() && (!stale_icloud_default(platform, path) || has_sync_data(path))
+    })
+}
+
 pub fn google_drive_offered() -> bool {
     cfg!(target_os = "macos")
         && option_env!("ARDIA_GOOGLE_DRIVE_MAC_LAB") == Some("1")
@@ -132,6 +158,7 @@ pub enum PhraseProblem {
     Mismatch,
     NoData,
     Keychain,
+    FolderMissing,
     Unavailable,
 }
 
@@ -308,6 +335,7 @@ pub fn phrase_problem_text(problem: &PhraseProblem, secret_store: &str) -> Strin
         PhraseProblem::Mismatch => "This recovery phrase doesn’t match the synced data in this folder. Check the phrase, or choose the folder your other devices sync to.".to_owned(),
         PhraseProblem::NoData => "There’s no synced data in this folder yet. Choose the folder your other devices sync to, or wait for it to finish downloading.".to_owned(),
         PhraseProblem::Keychain => format!("Couldn’t save the sync key in {secret_store}."),
+        PhraseProblem::FolderMissing => "The sync folder isn’t connected. Reconnect it or wait for it to finish syncing, then try again.".to_owned(),
         PhraseProblem::Unavailable => "Sync isn’t available in this build.".to_owned(),
     }
 }

@@ -132,9 +132,8 @@ impl PluginsStep {
             .collect()
     }
 
-    pub fn primary_title(&self, plugins: &[OfficialPlugin], asking: bool) -> &'static str {
-        let phase = if asking { Phase::Offer } else { self.phase };
-        match phase {
+    pub fn primary_title(&self, plugins: &[OfficialPlugin]) -> &'static str {
+        match self.phase {
             Phase::Working => "Installing…",
             Phase::Offer if !self.picked(plugins).is_empty() => "Install",
             _ => "Continue",
@@ -296,36 +295,6 @@ impl OnboardingWindowView {
         self.skip(false, window, cx);
     }
 
-    pub(crate) fn plugin_consent_request(&self) -> Option<crate::plugins::model::ConsentRequest> {
-        let current = self.plugins_step.current.as_deref()?;
-        if self.plugins_step.phase != Phase::Working || self.flow.step != super::flow::Step::Plugins
-        {
-            return None;
-        }
-        self.host
-            .plugins()?
-            .consent()
-            .filter(|request| request.name == current)
-    }
-
-    pub(crate) fn plugins_consent(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let plugins = self.host.plugins()?;
-        let request = self.plugin_consent_request()?;
-        let p = self.look.p;
-        let key = SharedString::from(format!(
-            "onboarding-plugin-consent:{}:{}",
-            request.id, request.hash
-        ));
-        let view = window.use_keyed_state(key, cx, move |window, cx| {
-            crate::plugins::consent::ConsentView::new(plugins, request, p, window, cx)
-        });
-        Some(view.into_any_element())
-    }
-
     pub(crate) fn plugins_settled(&self) -> bool {
         let plugins = self.official_plugins();
         let nothing = self.plugins_step.phase == Phase::Offer
@@ -339,12 +308,7 @@ impl OnboardingWindowView {
         let ink = self.ink();
         let plugins = self.official_plugins();
         self.plugins_step.note_shown(&plugins);
-        let asking = self.plugin_consent_request().is_some();
-        let phase = if asking {
-            Phase::Offer
-        } else {
-            self.plugins_step.phase
-        };
+        let phase = self.plugins_step.phase;
         let nothing = phase == Phase::Offer
             && !plugins
                 .iter()
@@ -360,9 +324,7 @@ impl OnboardingWindowView {
             .iter()
             .map(|plugin| {
                 if plugin.state == OfficialPluginState::Available
-                    && (self.plugins_step.phase == Phase::Offer
-                        || (asking
-                            && self.plugins_step.current.as_deref() == Some(plugin.name.as_str())))
+                    && self.plugins_step.phase == Phase::Offer
                 {
                     let picked = self.plugins_step.is_picked(plugin);
                     let target = plugin.clone();
@@ -568,12 +530,11 @@ mod tests {
         ];
         let mut step = PluginsStep::default();
         assert_eq!(step.picked(&plugins), vec!["cli".to_owned()]);
-        assert_eq!(step.primary_title(&plugins, false), "Install");
+        assert_eq!(step.primary_title(&plugins), "Install");
         step.toggle(&plugins[0]);
-        assert_eq!(step.primary_title(&plugins, false), "Continue");
+        assert_eq!(step.primary_title(&plugins), "Continue");
         step.phase = Phase::Working;
-        assert_eq!(step.primary_title(&plugins, false), "Installing…");
-        assert_eq!(step.primary_title(&plugins, true), "Continue");
+        assert_eq!(step.primary_title(&plugins), "Installing…");
     }
 
     #[test]

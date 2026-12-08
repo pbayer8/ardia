@@ -56,6 +56,7 @@ typedef NS_ENUM(NSInteger, ArdiaPiPEdge) { ArdiaPiPEdgeNone = 0, ArdiaPiPEdgeLef
 - (void)roundCorners;
 - (CGFloat)cornerRadius;
 - (void)backToTab;
+- (void)backToTabFromDoubleClick;
 - (void)unstash;
 - (NSMenu *)menu;
 - (void)stopMotion;

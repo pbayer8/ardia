@@ -2392,6 +2392,10 @@
     "url": {
      "type": "string",
      "description": "Its search URL, with %s for the query"
+    },
+    "brandColor": {
+     "type": "string",
+     "description": "Optional hex brand colour for Tab-to-search (for example #D97757)"
     }
    },
    "required": [
@@ -2426,6 +2430,10 @@
     "url": {
      "type": "string",
      "description": "Its search URL, with %s for the query"
+    },
+    "brandColor": {
+     "type": "string",
+     "description": "Optional hex brand colour for Tab-to-search, or empty string to clear"
     }
    },
    "required": [
@@ -4963,7 +4971,7 @@
   "name": "devtools.batch",
   "area": "devtools",
   "mutates": true,
-  "description": "Send up to 64 DevTools commands on one session, one after another, and answer every result in order; by default it stops at the first error",
+  "description": "Send up to 64 DevTools commands on one session and answer every result in order; runs one after another and stops at the first error by default, or up to 8 in parallel when parallel is true (which implies stopOnError false); results share one 1 MiB reply, and a result that doesn't fit (or that the engine refuses as too large) comes back as an over_budget error and stops the batch from sending more, though commands already running in parallel still finish",
   "params": {
    "type": "object",
    "properties": {
@@ -4985,6 +4993,10 @@
     "stopOnError": {
      "type": "boolean",
      "description": "Stop at the first command that fails (default true)"
+    },
+    "parallel": {
+     "type": "boolean",
+     "description": "Run up to 8 commands in parallel on this session and answer in order; implies stopOnError false (default false)"
     }
    },
    "required": [
@@ -4993,7 +5005,7 @@
    ],
    "additionalProperties": false
   },
-  "result": "{results: [{result} | {error}], completed, stopped}"
+  "result": "{results: [{result} | {error}], completed, stopped, overBudget}"
  },
  {
   "name": "devtools.detach",
@@ -5065,6 +5077,18 @@
     "occlusion": {
      "type": "boolean",
      "description": "Hit-test elements in view to find covered ones (default true)"
+    },
+    "sinceGen": {
+     "type": "integer",
+     "description": "Return an incremental diff since this snapshotGen when available, falling back to a full snapshot when stale or oversized",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "maxDeltaBytes": {
+     "type": "integer",
+     "description": "Fall back to a full snapshot if the incremental diff would exceed this many bytes (default 262144)",
+     "minimum": 4096,
+     "maximum": 262144
     }
    },
    "required": [
@@ -5072,7 +5096,7 @@
    ],
    "additionalProperties": false
   },
-  "result": "{tab, generation, viewport, scope, modal?, focused?, refs, truncated, counts, occlusion}"
+  "result": "{tab, generation, snapshotGen, frameId?, mainNavSeq, viewport, scope, modal?, focused?, refs?, added?, removed?, changed?, unchanged?, fullRequired?, truncated?, counts?, occlusion?}"
  },
  {
   "name": "tabs.waitSettled",
@@ -5229,7 +5253,7 @@
   "name": "tabs.screenshot",
   "area": "tabs",
   "mutates": false,
-  "description": "A screenshot of the tab's page copied from its compositor surface, which works when the tab isn't on screen, its window is minimized or covered or on another Space, or the screen is locked; the page is asked for a fresh frame first. JPEG (quality 80) unless format is png",
+  "description": "A screenshot of the tab's page copied from its compositor surface, which works when the tab isn't on screen, its window is minimized or covered or on another Space, or the screen is locked. By default it asks the page for a fresh frame first; pass freshFrame false to reuse the active surface on a visible tab whose frame tree has already committed, and maxEdge to downscale on the GPU. JPEG (quality 80) unless format is png or webp",
   "params": {
    "type": "object",
    "properties": {
@@ -5241,13 +5265,14 @@
      "type": "string",
      "enum": [
       "jpeg",
-      "png"
+      "png",
+      "webp"
      ],
      "description": "Image format (default jpeg)"
     },
     "quality": {
      "type": "integer",
-     "description": "JPEG quality (default 80)",
+     "description": "JPEG or WebP quality (default 80)",
      "minimum": 1,
      "maximum": 100
     },
@@ -5288,6 +5313,30 @@
      "minimum": 0.1,
      "maximum": 4,
      "description": "Scale the image (default 1, the screen's pixels)"
+    },
+    "maxEdge": {
+     "type": "integer",
+     "description": "Shrink on the GPU so the longest edge is at most this many pixels (64 to 8192)",
+     "minimum": 64,
+     "maximum": 8192
+    },
+    "freshFrame": {
+     "type": "boolean",
+     "description": "Ask the page for a fresh compositor frame before copying a visible tab; false reuses the active surface only when a frame has already committed for the current frame tree (default true)"
+    },
+    "ref": {
+     "type": "string",
+     "pattern": "^@?e[0-9]{1,9}$",
+     "description": "Crop directly on the GPU to this ref's box from tabs.snapshot (mutually exclusive with clip)"
+    },
+    "marks": {
+     "type": "boolean",
+     "description": "Draw numbered Set-of-Marks boxes onto the copied bitmap with Skia without touching the page DOM, and return their output-scaled boxes"
+    },
+    "ifHashMatches": {
+     "type": "string",
+     "pattern": "^[0-9a-fA-F]{1,64}$",
+     "description": "Skip encoding and return unchanged: true when the post-scale/post-overlay bitmapHash matches this hash"
     }
    },
    "required": [
@@ -5295,6 +5344,6 @@
    ],
    "additionalProperties": false
   },
-  "result": "{tab, data, format, width, height, hidden, freshFrame}"
+  "result": "{tab, data?, format?, unchanged?, bitmapHash?, hash?, boxes?, width, height, hidden, freshFrame}"
  }
 ]

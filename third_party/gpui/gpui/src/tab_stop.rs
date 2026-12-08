@@ -186,6 +186,38 @@ impl TabStopMap {
         self.insertion_history.len()
     }
 
+    pub(crate) fn truncate(&mut self, index: usize) {
+        if self.insertion_history.len() <= index {
+            return;
+        }
+        let opened = self.insertion_history[index..]
+            .iter()
+            .fold(0isize, |opened, operation| match operation {
+                TabStopOperation::Group(_) => opened + 1,
+                TabStopOperation::GroupEnd => opened - 1,
+                TabStopOperation::Insert(_) => opened,
+            });
+        for _ in 0..opened.max(0) {
+            self.current_path.0.pop();
+        }
+        self.insertion_history.truncate(index);
+        self.nodes.retain(|node| node.node_insertion_index < index);
+        self.by_id.clear();
+        for (position, node) in self.nodes.iter().enumerate() {
+            let Some(focus_handle) = self
+                .insertion_history
+                .get(node.node_insertion_index)
+                .and_then(TabStopOperation::focus_handle)
+            else {
+                continue;
+            };
+            let latest = self.by_id.entry(focus_handle.id).or_insert(position);
+            if self.nodes[*latest].node_insertion_index < node.node_insertion_index {
+                *latest = position;
+            }
+        }
+    }
+
     pub(crate) fn tab_stop_count(&self) -> usize {
         self.by_id
             .values()

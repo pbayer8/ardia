@@ -35,3 +35,8 @@ export const manyTabTitle = (index: number) =>
 const LAUNCH_SHEETS = new Set(["spaces", "archive", "settings", "history", "bookmarks", "downloads"]);
 
 export const launchSheetClosesSearch = (args: Pick<LaunchArguments, "opensSettings" | "settingsPage" | "openSheet">): boolean => args.opensSettings || args.settingsPage !== null || (args.openSheet !== null && LAUNCH_SHEETS.has(args.openSheet));
+
+export function whenStarted(starting: Promise<void> | null | void, ready: () => void) {
+  if (starting) void starting.then(ready);
+  else ready();
+}

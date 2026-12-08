@@ -7,10 +7,12 @@ import { browserDatabase, browserDatabaseIsDurable, relaxBrowserDatabase } from 
 import { nativeImportState, type NativeImportState } from "../../platform/legacy";
 import { useBoot } from "./bootState";
 import { launchArguments } from "./launchFlags";
+import { whenStarted } from "./launchRules";
 
 export { useBoot };
 
-let begin: (() => void) | null = null;
+let begin: (() => Promise<void> | null | void) | null = null;
+let starting = false;
 
 const SETTLED_IMPORT_KEY = "legacy.settled";
 const COMPLETED_OUTCOMES: readonly ImportOutcome[] = ["imported", "startedFresh"];
@@ -44,7 +46,7 @@ export function settledWithoutWaiting(native: NativeImportState, completed: Impo
   return null;
 }
 
-export function bootApp(start: () => void) {
+export function bootApp(start: () => Promise<void> | null | void) {
   if (begin) return;
   begin = start;
   listenForLinks();
@@ -69,10 +71,13 @@ async function attempt() {
 }
 
 function finish(outcome: ImportOutcome) {
-  if (useBoot.getState().ready || !begin) return;
-  begin();
-  useBoot.setState({ ready: true, busy: false, outcome });
-  if (!launchArguments().isDemo) rememberImportSettled(outcome);
+  if (useBoot.getState().ready || !begin || starting) return;
+  starting = true;
+  const ready = () => {
+    useBoot.setState({ ready: true, busy: false, outcome });
+    if (!launchArguments().isDemo) rememberImportSettled(outcome);
+  };
+  whenStarted(begin(), ready);
 }
 
 export function retryImport() {

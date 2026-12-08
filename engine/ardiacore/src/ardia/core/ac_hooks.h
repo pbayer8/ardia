@@ -15,6 +15,7 @@
 #include "components/permissions/permission_prompt.h"
 #include "content/public/browser/media_stream_request.h"
 #include "extensions/browser/extension_install_prompt_client.h"
+#include "third_party/blink/public/mojom/choosers/file_chooser.mojom-forward.h"
 #include "ui/base/resource/resource_bundle.h"
 
 class Browser;
@@ -39,8 +40,14 @@ class BrowserCommandController;
 
 namespace content {
 class BrowserContext;
+class FileSelectListener;
+class JavaScriptDialogManager;
 class RenderFrameHost;
 class WeakDocumentPtr;
+}
+
+namespace network {
+class URLLoaderFactoryBuilder;
 }
 
 namespace extensions {
@@ -108,6 +115,7 @@ extern bool (*g_ardia_file_system_restore_prompt)(
 extern bool (*g_ardia_external_protocol_dialog)(
     const GURL& url,
     content::WebContents* web_contents,
+    bool has_user_gesture,
     const std::optional<url::Origin>& initiating_origin,
     content::WeakDocumentPtr initiator_document,
     const std::u16string& program_name);
@@ -192,6 +200,21 @@ void ArdiaReregisterGlobalCommands(content::BrowserContext* context);
 }
 
 void ArdiaAutoPictureInPictureHostVisibilityChanged(
+    content::WebContents* contents);
+
+extern void (*g_ardia_will_create_subresource_url_loader_factory)(
+    content::RenderFrameHost* frame,
+    network::URLLoaderFactoryBuilder& factory_builder);
+
+extern content::JavaScriptDialogManager* (
+    *g_ardia_agent_javascript_dialog_manager)(content::WebContents* source);
+
+extern bool (*g_ardia_agent_file_chooser)(
+    content::RenderFrameHost* render_frame_host,
+    scoped_refptr<content::FileSelectListener>* listener,
+    const blink::mojom::FileChooserParams& params);
+
+extern bool (*g_ardia_agent_suppress_permission_embargo)(
     content::WebContents* contents);
 
 #endif

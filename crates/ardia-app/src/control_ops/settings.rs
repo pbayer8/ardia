@@ -19,6 +19,10 @@ const OWN_METHOD: &[(&str, &str)] = &[
         "search.add, search.update and search.remove",
     ),
     (
+        "customSiteSearches",
+        "search.addSite, search.updateSite and search.removeSite",
+    ),
+    (
         crate::program_control::CONTROL_KEY,
         "nothing: the ardia command can't switch its own control",
     ),
@@ -459,6 +463,9 @@ fn engine_rows(s: &BrowserState) -> Vec<Value> {
                 "custom": e.custom,
                 "default": e.id == effective,
             });
+            if let Some(color) = e.brand_color {
+                row["brandColor"] = json!(color);
+            }
             if e.id == effective
                 && let Some((extension, _)) = &controlling
             {
@@ -513,6 +520,14 @@ fn field<'a>(p: &'a Value, key: &str, was: Option<&'a Value>) -> &'a str {
         .unwrap_or_default()
 }
 
+fn optional_field<'a>(p: &'a Value, key: &str, was: Option<&'a Value>) -> &'a str {
+    match p.get(key) {
+        Some(Value::String(text)) => text.as_str(),
+        Some(_) => "",
+        None => was.and_then(|w| w[key].as_str()).unwrap_or_default(),
+    }
+}
+
 fn write_engine(c: &AppCoordinator, patch: SettingsPatch) -> Result<(), ControlError> {
     c.dispatch_action(Action::UpdateSettings {
         patch,
@@ -524,12 +539,13 @@ fn write_engine(c: &AppCoordinator, patch: SettingsPatch) -> Result<(), ControlE
 
 fn add(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let s = now(c);
-    let patch = ardia_ui::settings::subpages::engine_patch_for(
+    let patch = ardia_ui::settings::subpages::engine_patch_with_color(
         &s.settings,
         None,
         field(p, "name", None),
         field(p, "keyword", None),
         field(p, "url", None),
+        optional_field(p, "brandColor", None),
     )
     .map_err(bad)?;
     let before: std::collections::HashSet<String> = s
@@ -583,12 +599,13 @@ fn update(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> 
     refuse_built_in(&was, "change")?;
     refuse_legacy_engine(&s, &was)?;
     let id = was["id"].as_str().unwrap_or_default().to_owned();
-    let patch = ardia_ui::settings::subpages::engine_patch_for(
+    let patch = ardia_ui::settings::subpages::engine_patch_with_color(
         &s.settings,
         Some(&id),
         field(p, "name", Some(&was)),
         field(p, "keyword", Some(&was)),
         field(p, "url", Some(&was)),
+        optional_field(p, "brandColor", Some(&was)),
     )
     .map_err(bad)?;
     write_engine(c, patch)?;
@@ -608,6 +625,107 @@ fn remove(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> 
     expect(
         !engine_rows(&now(c)).iter().any(|e| e["id"] == id.as_str()),
         "the engine is still there.",
+    )?;
+    Ok(json!({ "ok": true }))
+}
+
+fn site_rows(s: &BrowserState) -> Vec<Value> {
+    s.settings
+        .custom_site_searches
+        .iter()
+        .map(|site| {
+            let mut row = json!({
+                "id": site.id,
+                "name": site.name,
+                "keyword": site.keyword,
+                "url": site.url,
+                "host": site.host(),
+            });
+            if let Some(color) = &site.brand_color {
+                row["brandColor"] = json!(color);
+            }
+            row
+        })
+        .collect()
+}
+
+fn site_of(s: &BrowserState, value: Option<&Value>) -> Result<Value, ControlError> {
+    site_rows(s)
+        .into_iter()
+        .find(|site| value.is_some_and(|v| site["id"] == *v))
+        .ok_or_else(|| {
+            ControlError::new(
+                "no_window",
+                format!("There's no site search {}.", shown(value)),
+            )
+        })
+}
+
+fn sites(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
+    Ok(Value::Array(site_rows(&now(c))))
+}
+
+fn add_site(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
+    let s = now(c);
+    let patch = ardia_ui::settings::subpages::site_search_patch_for(
+        &s.settings,
+        None,
+        field(p, "name", None),
+        field(p, "keyword", None),
+        field(p, "url", None),
+        optional_field(p, "brandColor", None),
+    )
+    .map_err(bad)?;
+    let before: std::collections::HashSet<String> = s
+        .settings
+        .custom_site_searches
+        .iter()
+        .map(|site| site.id.clone())
+        .collect();
+    write_engine(c, patch)?;
+    let after = now(c);
+    let made = after
+        .settings
+        .custom_site_searches
+        .iter()
+        .find(|site| !before.contains(&site.id))
+        .map(|site| site.id.clone());
+    let Some(made) = made else {
+        return Err(didnt("the site search wasn't added."));
+    };
+    site_of(&after, Some(&json!(made)))
+}
+
+fn update_site(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
+    let s = now(c);
+    let was = site_of(&s, p.get("id"))?;
+    let id = was["id"].as_str().unwrap_or_default().to_owned();
+    let patch = ardia_ui::settings::subpages::site_search_patch_for(
+        &s.settings,
+        Some(&id),
+        field(p, "name", Some(&was)),
+        field(p, "keyword", Some(&was)),
+        field(p, "url", Some(&was)),
+        optional_field(p, "brandColor", Some(&was)),
+    )
+    .map_err(bad)?;
+    write_engine(c, patch)?;
+    site_of(&now(c), Some(&json!(id)))
+}
+
+fn remove_site(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
+    let s = now(c);
+    let was = site_of(&s, p.get("id"))?;
+    let id = was["id"].as_str().unwrap_or_default().to_owned();
+    write_engine(
+        c,
+        ardia_ui::settings::subpages::remove_site_search_patch(&s.settings, &id),
+    )?;
+    expect(
+        !site_rows(&now(c))
+            .iter()
+            .any(|site| site["id"] == id.as_str()),
+        "the site search is still there.",
     )?;
     Ok(json!({ "ok": true }))
 }
@@ -692,6 +810,76 @@ pub const METHODS: &[SocketMethod] = &[
         params: || old::params("search.remove"),
         result: "{ok}",
         run: Run::Now(remove),
+        wait: None,
+    },
+    SocketMethod {
+        name: "search.sites",
+        mutates: false,
+        description: "Custom Tab-to-search site shortcuts added in Settings",
+        params: || json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        result: "[{id, name, keyword, url, host, brandColor?}]",
+        run: Run::Now(sites),
+        wait: None,
+    },
+    SocketMethod {
+        name: "search.addSite",
+        mutates: true,
+        description: "Add a Tab-to-search site shortcut without changing the default search engine",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Its name" },
+                    "keyword": { "type": "string", "description": "The shortcut or host for Tab-to-search" },
+                    "url": { "type": "string", "description": "Its search URL, with %s for the query" },
+                    "brandColor": { "type": "string", "description": "Optional hex brand colour for the Tab-to-search pulse" }
+                },
+                "required": ["name", "keyword", "url"],
+                "additionalProperties": false
+            })
+        },
+        result: "site",
+        run: Run::Now(add_site),
+        wait: None,
+    },
+    SocketMethod {
+        name: "search.updateSite",
+        mutates: true,
+        description: "Change a custom Tab-to-search site shortcut",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "A site search id" },
+                    "name": { "type": "string", "description": "Its name" },
+                    "keyword": { "type": "string", "description": "The shortcut or host for Tab-to-search" },
+                    "url": { "type": "string", "description": "Its search URL, with %s for the query" },
+                    "brandColor": { "type": "string", "description": "Optional hex brand colour, or empty string to clear" }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            })
+        },
+        result: "site",
+        run: Run::Now(update_site),
+        wait: None,
+    },
+    SocketMethod {
+        name: "search.removeSite",
+        mutates: true,
+        description: "Remove a custom Tab-to-search site shortcut",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "A site search id" }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            })
+        },
+        result: "{ok}",
+        run: Run::Now(remove_site),
         wait: None,
     },
 ];

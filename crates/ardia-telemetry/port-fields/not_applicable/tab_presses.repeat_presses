@@ -1,1 +1,0 @@
-An NSEvent mouse-down React Native did not deliver as a row press, then a re-press, and the AppKit view class it landed on (packages/shell/ios ContextMenuArea.swift); GPUI hit-tests rows inside its one view.

@@ -1,4 +1,4 @@
-import type { ConnectResult, PhraseCheck, SyncedDevice, SyncedProfile, SyncedView, SyncPhase, SyncStatus } from "../../platform/sync.ts";
+import type { ConnectResult, PhraseCheck, SendState, SyncedDevice, SyncedProfile, SyncedView, SyncPhase, SyncStatus } from "../../platform/sync.ts";
 import { copy } from "../../lib/platformCopy.ts";
 import { syncWords } from "../../lib/sharedWords.ts";
 
@@ -187,9 +187,86 @@ export const receivedToast = (sender: string, count: number) => (count === 1 ? `
 
 export const sentToast = (device: string) => `Sent to ${device}`;
 
+export const sendingToast = (device: string) => `Sending to ${device}…`;
+
 export const couldNotSendToast = (device: string) => `Couldn’t Send to ${device}`;
 
+export const queuedSendToast = (device: string) => `Queued for ${device}`;
+
+export const isSyncQueuedOffline = (phase: SyncPhase) => phase === "offline" || phase === "stalled" || phase === "needsFolderAccess";
+
+export type SendDisposition = "sending" | "sent" | "queued" | "failed";
+
+export function sendDisposition(
+  phase: SyncPhase,
+  isSyncing: boolean,
+  state: SendState | null,
+  isDemo: boolean,
+): SendDisposition {
+  if (isDemo || state === "published") return "sent";
+  if (state === "missingSpace" || state === "oversized") return "failed";
+  if (isSyncQueuedOffline(phase)) return "queued";
+  if (isSyncing) return "sending";
+  return "queued";
+}
+
+export function createSendKey(): string {
+  const bytes = new Uint8Array(16);
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj?.getRandomValues) {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function queuedSendDetail(phase: SyncPhase): string {
+  if (phase === "needsFolderAccess") return "Choose your sync folder to send.";
+  if (phase === "offline") return "Will send when online.";
+  return "Will send when sync catches up.";
+}
+
 export const COULD_NOT_SEND_DETAIL = "Check your connection and try again.";
+
+export function couldNotSendDetail(phase: SyncPhase, state: SendState | null = null): string {
+  if (state === "missingSpace") return "This Space isn’t synced on your Mac anymore.";
+  if (state === "oversized") return "This link is too large for Google Drive sync.";
+  if (phase === "needsFolderAccess") return "Choose your sync folder in Settings and try again.";
+  return COULD_NOT_SEND_DETAIL;
+}
+
+export const sendDedupeKey = (tabId: string, deviceId: string, profileSyncId: string | null | undefined, url: string) =>
+  `${tabId}|${deviceId}|${profileSyncId ?? ""}|${url}`;
+
+export function createSendDedupe(windowMs = 3000) {
+  const recent = new Map<string, number>();
+  const inFlight = new Set<string>();
+  const prune = (now: number) => {
+    for (const [key, at] of recent) {
+      if (now - at >= windowMs) recent.delete(key);
+    }
+  };
+  return {
+    tryStart(key: string, now: number): boolean {
+      prune(now);
+      if (inFlight.has(key)) return false;
+      const last = recent.get(key);
+      if (last !== undefined && now - last < windowMs) return false;
+      inFlight.add(key);
+      return true;
+    },
+    finish(key: string, succeeded: boolean, now: number) {
+      inFlight.delete(key);
+      prune(now);
+      if (succeeded) recent.set(key, now);
+    },
+    size: () => recent.size,
+  };
+}
 
 export const sentDetail = (host: string | null, isPrivate: boolean) => (isPrivate || !host ? null : host);
 

@@ -1,17 +1,36 @@
-Chrome shows its startup window before the Ardia Linux host starts, so the launch environment (ARDIA_BACKGROUND and
-the rest of ac_linux_launch_config.h) is read in BasicStartupComplete instead of waiting for StartLinuxHost.
+Chrome shows its startup window before the Ardia Linux host starts, so the launch environment (ARDIA_BACKGROUND and the
+rest of ac_linux_launch_config.h) is read in BasicStartupComplete instead of waiting for StartLinuxHost.
+PostEarlyInitialization asks the Linux layer about the data folder twice (ac_linux_hand_off_launch.h). Before the
+process singleton, in every launch mode, ardiacore::ClaimArdiaEngine takes <user data dir>/ardia-profile.lock for the
+life of the process when it is free, a lock nothing unlinks; when that lock is held and SingletonLock names no live
+owner yet, it waits up to 3 seconds (never past the holder's tenth second) for the holder to link it or let go, so it
+never makes the singleton ahead of a holder still starting; and then it guards the profile: when its SingletonLock (or
+the ardia-profile-owner record) names a live Ardia here that IsChromeProcess would misjudge, it gives that Ardia's
+SingletonSocket up to 3 seconds to answer and then goes on, except that a launch that couldn't lock the profile (a
+filesystem without flock) is refused there when the socket stayed silent, since Chromium would otherwise take that
+Ardia's singleton. In app-library mode it also takes the folder's ardia-engine.lock for the life of the process when it
+is free. When another engine holds it, the launch goes on, so Chromium's singleton hands it to the running browser as
+stock. A launch that takes the singleton anyway (IsChromeProcess doesn't know a browser named ardia, or the singleton's
+links are gone) reaches ardiacore::HandOffAfterSingleton right after it: if the profile lock or the engine lock is still
+held, or an Ardia that predates the engine lock holds ardia.lock, it keeps the singleton for a short grace unless
+SingletonLock named a live Ardia that is still starting (a restarting Ardia, a settled one or one Chromium killed for
+never answering all get it), then releases it (ChromeProcessSingleton::Cleanup, passed in) itself before it waits longer
+or refuses, and either hands the launch's links to that Ardia over ArdiaControl.sock or, when another Ardia holds the
+profile without holding this launch's data folder, refuses the launch, so the call site never cleans up again and never
+opens a profile a running Ardia holds. Zero from either goes on as stock.
 
 --- a/chrome/app/chrome_main_delegate.cc
 +++ b/chrome/app/chrome_main_delegate.cc
-@@ -44,6 +44,7 @@
+@@ -44,6 +44,8 @@
  
  #if BUILDFLAG(IS_LINUX)
  #include "ardia/core/ac_content_hooks.h"  // nogncheck
++#include "ardia/linux/ac_linux_hand_off_launch.h"  // nogncheck
 +#include "ardia/linux/ac_linux_launch_config.h"  // nogncheck
  #endif
  #include "chrome/common/buildflags.h"
  #include "chrome/common/channel_info.h"
-@@ -860,7 +861,10 @@
+@@ -860,7 +862,10 @@
  ChromeMainDelegate::ChromeMainDelegate(const StartupTimestamps& timestamps) {
    // Record startup metrics in the browser process. For component builds, there
    // is no way to know the type of process (process command line is not yet
@@ -22,7 +41,33 @@ the rest of ac_linux_launch_config.h) is read in BasicStartupComplete instead of
 +  ardiacore::CaptureLinuxLaunchArgs();
 +#endif
  }
-@@ -1211,6 +1215,7 @@
+@@ -897,6 +902,12 @@
+   base::FilePath user_data_dir =
+       base::PathService::CheckedGet(chrome::DIR_USER_DATA);
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (const int ardia_exit_code = ardiacore::ClaimArdiaEngine(user_data_dir)) {
++    return ardia_exit_code;
++  }
++#endif
++
+   // On platforms that support the process rendezvous, acquire the process
+   // singleton. In case of failure, it means there is already a running browser
+   // instance that handled the command-line.
+@@ -922,6 +933,12 @@
+ 
+     return process_singleton_result;
+   }
++#if BUILDFLAG(IS_LINUX)
++  if (const int ardia_exit_code = ardiacore::HandOffAfterSingleton(
++          [] { ChromeProcessSingleton::GetInstance()->Cleanup(); })) {
++    return ardia_exit_code;
++  }
++#endif
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -1211,6 +1228,7 @@
  std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
  #if BUILDFLAG(IS_LINUX)
    g_ardia_restricted_component_extension = &IsArdiaLinuxContentBlocker;

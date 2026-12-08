@@ -1,54 +1,147 @@
 use super::*;
 
-fn is_webui_candidate(url: &str) -> bool {
-    let prefix = |p: &str| {
-        url.len() >= p.len()
-            && url.is_char_boundary(p.len())
-            && url[..p.len()].eq_ignore_ascii_case(p)
-    };
-    prefix("ardia:") || prefix("chrome:") || prefix("about:") || prefix("view-source:")
+fn webui_key(doc: &str) -> Option<String> {
+    matches!(
+        doc.as_bytes().first(),
+        Some(b'a' | b'A' | b'c' | b'C' | b'v' | b'V')
+    )
+    .then(|| crate::omnibox::url::app_url_origin(doc))
+    .flatten()
+    .map(|_| crate::omnibox::url::url_for_display(doc))
 }
 
-pub(crate) fn history_entry_for_home<'a>(
-    history: &'a crate::history::History,
+fn direct_history_match<'a>(
+    history: &'a History,
     home: &str,
+    doc: &str,
+    webui: Option<&str>,
 ) -> Option<&'a crate::history::HistoryEntry> {
     if let Some(entry) = history.get(home) {
         return Some(entry);
     }
-    let stripped = home.split_once('#').map_or(home, |(page, _)| page);
-    if stripped != home
-        && let Some(entry) = history.get(stripped)
+    if !crate::omnibox::suggest::route_of(home).is_empty()
+        && let Some(entry) = history.get(doc)
     {
         return Some(entry);
     }
-    if is_webui_candidate(stripped) {
-        let app = crate::omnibox::url::to_app_url(stripped);
-        if app != stripped
-            && let Some(entry) = history.get(&app)
-        {
+    if let Some(app_key) = webui {
+        if let Some(entry) = history.get(app_key) {
             return Some(entry);
         }
-        let engine = crate::omnibox::url::to_engine_url(&app);
-        if engine != app
-            && engine != stripped
+        let engine = crate::omnibox::url::to_engine_url(doc);
+        if engine != doc
             && let Some(entry) = history.get(&engine)
         {
             return Some(entry);
         }
+        if let Some(rest) = app_key.strip_prefix("ardia://")
+            && let Some(entry) = history.get(&format!("about:{rest}"))
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+struct HistoryFallback<'a> {
+    by_doc: HashMap<&'a str, (usize, &'a crate::history::HistoryEntry)>,
+    by_webui: HashMap<String, (usize, &'a crate::history::HistoryEntry)>,
+}
+
+impl<'a> HistoryFallback<'a> {
+    fn build(history: &'a History) -> Self {
+        let mut by_doc: HashMap<&'a str, (usize, &'a crate::history::HistoryEntry)> =
+            HashMap::new();
+        let mut by_webui: HashMap<String, (usize, &'a crate::history::HistoryEntry)> =
+            HashMap::new();
+        for (index, entry) in history.entries().enumerate() {
+            let bytes = entry.url.as_bytes();
+            if bytes.contains(&b'#') && !crate::omnibox::suggest::route_of(&entry.url).is_empty() {
+                let doc = crate::omnibox::suggest::document_key(&entry.url);
+                by_doc.entry(doc).or_insert((index, entry));
+            }
+            if matches!(bytes.first(), Some(b'a' | b'A' | b'c' | b'C' | b'v' | b'V')) {
+                let doc = crate::omnibox::suggest::document_key(&entry.url);
+                if let Some(key) = webui_key(doc) {
+                    by_webui.entry(key).or_insert((index, entry));
+                }
+            }
+        }
+        Self { by_doc, by_webui }
+    }
+
+    fn find(&self, doc: &str, webui: Option<&str>) -> Option<&'a crate::history::HistoryEntry> {
+        let doc_hit = self.by_doc.get(doc).copied();
+        let webui_hit = webui.and_then(|key| self.by_webui.get(key).copied());
+        match (doc_hit, webui_hit) {
+            (Some((a, ea)), Some((b, eb))) => Some(if a <= b { ea } else { eb }),
+            (Some((_, e)), None) | (None, Some((_, e))) => Some(e),
+            (None, None) => None,
+        }
+    }
+}
+
+pub(crate) struct HistoryPageLookup<'a> {
+    history: &'a History,
+    fallback: Option<HistoryFallback<'a>>,
+}
+
+impl<'a> HistoryPageLookup<'a> {
+    pub(crate) fn new(history: &'a History) -> Self {
+        Self {
+            history,
+            fallback: None,
+        }
+    }
+
+    pub(crate) fn find(&mut self, home: &str) -> Option<&'a crate::history::HistoryEntry> {
+        let doc = crate::omnibox::suggest::document_key(home);
+        let webui = webui_key(doc);
+        if let Some(entry) = direct_history_match(self.history, home, doc, webui.as_deref()) {
+            return Some(entry);
+        }
+        let fallback = self
+            .fallback
+            .get_or_insert_with(|| HistoryFallback::build(self.history));
+        fallback.find(doc, webui.as_deref())
+    }
+}
+
+pub(crate) fn find_history_page<'a>(
+    history: &'a History,
+    home: &str,
+) -> Option<&'a crate::history::HistoryEntry> {
+    let doc = crate::omnibox::suggest::document_key(home);
+    let webui = webui_key(doc);
+    if let Some(entry) = direct_history_match(history, home, doc, webui.as_deref()) {
+        return Some(entry);
+    }
+    if webui.is_some() {
         return history
             .entries()
             .find(|e| crate::tabs::same_page_key(&e.url, home));
     }
-    let home_key = stripped.strip_suffix('/').unwrap_or(stripped);
-    history
-        .entries()
-        .find(|e| e.url.starts_with(home_key) && crate::tabs::same_page_key(&e.url, home))
+    let prefix = doc.as_bytes();
+    let min_len = prefix.len().saturating_add(2);
+    history.entries().find(|e| {
+        let bytes = e.url.as_bytes();
+        bytes.len() >= min_len
+            && matches!(
+                bytes.get(prefix.len()..),
+                Some(
+                    [b'#', b'/', ..]
+                        | [b'#', b'!', b'/', ..]
+                        | [b'/', b'#', b'/', ..]
+                        | [b'/', b'#', b'!', b'/', ..]
+                )
+            )
+            && &bytes[..prefix.len()] == prefix
+    })
 }
 
-pub(crate) fn parked_tab_snapshot(
+pub(crate) fn parked_tab_snapshot_with(
     settings: &crate::settings::Settings,
-    history: Option<&crate::history::History>,
+    mut history: Option<&mut HistoryPageLookup<'_>>,
     tab: &Tab,
     group_id: Option<String>,
     include_restore_from: bool,
@@ -58,7 +151,7 @@ pub(crate) fn parked_tab_snapshot(
         pin_homes::away_from_home(tab) && pin_homes::reopens_at_pinned_url(settings, tab)
     });
     if let Some(home) = home {
-        let seen = history.and_then(|h| history_entry_for_home(h, home));
+        let seen = history.as_mut().and_then(|lookup| lookup.find(home));
         snapshot.url = home.to_owned();
         if let Some(seen) = seen {
             snapshot.title = seen.title.clone();
@@ -499,7 +592,10 @@ impl Tx<'_> {
                     .filter(|g| g.tab_ids.contains(&t.id))
                     .max_by_key(|g| groups::depth(&self.s.groups, g.id.as_str()))
             };
-            let history = self.s.history_of(&profile).map(Arc::as_ref);
+            let mut history_lookup = self
+                .s
+                .history_of(&profile)
+                .map(|h| HistoryPageLookup::new(h));
             let own: Vec<&Arc<Tab>> = w
                 .tab_ids
                 .iter()
@@ -515,7 +611,13 @@ impl Tx<'_> {
                     } else {
                         innermost(t).map(|g| g.pin_key().to_owned())
                     };
-                    parked_tab_snapshot(&self.s.settings, history, t, group_id, true)
+                    parked_tab_snapshot_with(
+                        &self.s.settings,
+                        history_lookup.as_mut(),
+                        t,
+                        group_id,
+                        true,
+                    )
                 })
                 .collect();
             let pane_keys: HashMap<&TabId, &str> = own
@@ -862,15 +964,15 @@ impl Tx<'_> {
         if !made.is_empty()
             && let Some(current) = self.s.windows.get(window).map(|w| w.tab_ids.clone())
         {
-            let pinned_members = groups::pinned_group_members(&self.s.groups);
+            let group_index = groups::group_index_arc(&self.s.groups);
             let existing_set: HashSet<&TabId> = current.iter().collect();
             let lane_key = |id: &TabId| {
                 let rank = self
                     .s
                     .tabs
                     .get(id)
-                    .map_or(2, |t| section_rank(t, &pinned_members));
-                let group = groups::innermost_group_of(&self.s.groups, id.as_str());
+                    .map_or(2, |t| section_rank(t, &group_index.pinned));
+                let group = group_index.innermost.get(id).cloned();
                 (rank, group)
             };
             let mut placed: HashSet<TabId> = HashSet::with_capacity(made.len());

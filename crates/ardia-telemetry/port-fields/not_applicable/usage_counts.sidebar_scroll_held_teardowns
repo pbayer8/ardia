@@ -1,1 +1,0 @@
-Counted the old app holding a faded hover card's React Native views until the sidebar list stopped scrolling, because tearing them down mid-scroll cost layout. GPUI drops a faded card's elements with no teardown cost, and keeping it rendered would leave an invisible panel that takes clicks, so there is nothing to hold.

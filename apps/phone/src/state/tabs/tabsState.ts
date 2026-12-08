@@ -259,6 +259,16 @@ export function closeAllTabs(data: TabsData, now: number): TabsChange {
   return { ...archived, endedPages: [...privates.endedPages, ...archived.endedPages] };
 }
 
+export function forgetAllTabs(data: TabsData): TabsChange {
+  return {
+    data: { ...data, open: [], privates: [], selectedId: null, undo: [], archive: data.archive ? [] : null, archivedCount: 0 },
+    put: [],
+    remove: data.open.map((t) => t.id),
+    endedPages: [...data.privates, ...data.open].map((t) => t.id),
+    clearArchived: true,
+  };
+}
+
 function unarchive(data: TabsData, restored: BrowserTab[]): TabsData {
   const ids = new Set(restored.map((t) => t.id));
   const known = data.archive?.filter((t) => ids.has(t.id)).length ?? restored.length;

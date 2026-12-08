@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ardia_theme::{GrainTexture, GrainTile};
 use gpui::{
     BackdropAppearance, BackdropGradient, BackdropGradients, BackdropLayerSpec, Bounds, Corners,
     IntoElement, Pixels, RenderImage, Rgba, Styled, canvas, point, px, size,
@@ -10,6 +11,7 @@ use crate::window::backdrop::sample_gradient;
 
 pub const RASTER_LONG_SIDE: f32 = 128.0;
 pub const RASTER_BORDER: u32 = 1;
+pub const MAX_GRAIN_PIXELS: f32 = 4096.0;
 const DEGENERATE_GRADIENT_LENGTH: f32 = 1e-9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,6 +19,20 @@ pub struct FallbackBackdrop {
     pub spec: BackdropLayerSpec,
     pub gradients: BackdropGradients,
     pub active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GrainKey {
+    pub texture: GrainTexture,
+    pub dark: bool,
+    pub side: u32,
+}
+
+#[derive(Clone)]
+pub struct GrainPaint {
+    pub image: Arc<RenderImage>,
+    pub points: f32,
+    pub opacity: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -152,6 +168,85 @@ impl FallbackBackdrop {
             crate::content::drag_card::bgra_from_rgba(self.raster(size)),
         )]))
     }
+
+    pub fn grain_texture(&self) -> GrainTexture {
+        crate::primitives::theme_bridge::theme_grain(self.spec.grain_texture)
+    }
+
+    pub fn grain_opacity(&self) -> f32 {
+        ardia_theme::grain::film_grain_opacity(self.spec.grain_intensity)
+            * self.overlay_opacity().clamp(0.0, 1.0)
+    }
+
+    pub fn grain_key(&self, scale_factor: f32) -> Option<GrainKey> {
+        if self.grain_opacity() <= 0.0 {
+            return None;
+        }
+        let texture = self.grain_texture();
+        Some(GrainKey {
+            texture,
+            dark: self.dark(),
+            side: grain_side(texture, scale_factor),
+        })
+    }
+}
+
+pub fn grain_side(texture: GrainTexture, scale_factor: f32) -> u32 {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (texture.points() * scale)
+        .round()
+        .clamp(1.0, MAX_GRAIN_PIXELS) as u32
+}
+
+pub fn grain_raster(key: GrainKey) -> RgbaImage {
+    let tile = GrainTile::get(key.texture);
+    let pivot = if key.dark { tile.dark_pivot() } else { 0 };
+    let side = key.side.max(1) as usize;
+    RgbaImage::from_fn(key.side.max(1), key.side.max(1), |x, y| {
+        let texel = |at: u32| at as usize * tile.side / side;
+        let alpha = tile.alpha[texel(y) * tile.side + texel(x)];
+        let lit = if key.dark {
+            alpha.saturating_sub(pivot)
+        } else {
+            0
+        };
+        let straight = if alpha == 0 {
+            0
+        } else {
+            ((u32::from(lit) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8
+        };
+        image::Rgba([straight, straight, straight, alpha])
+    })
+}
+
+pub fn grain_image(key: GrainKey) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new([image::Frame::new(
+        crate::content::drag_card::bgra_from_rgba(grain_raster(key)),
+    )]))
+}
+
+pub fn grain_tiles(frame: Bounds<Pixels>, points: f32) -> Vec<Bounds<Pixels>> {
+    if !points.is_finite() || points <= 0.0 {
+        return Vec::new();
+    }
+    let count = |side: Pixels| (f32::from(side).max(0.0) / points).ceil() as usize;
+    let (columns, rows) = (count(frame.size.width), count(frame.size.height));
+    (0..rows)
+        .flat_map(|row| (0..columns).map(move |column| (column, row)))
+        .map(|(column, row)| {
+            Bounds::new(
+                point(
+                    frame.origin.x + px(column as f32 * points),
+                    frame.origin.y + px(row as f32 * points),
+                ),
+                size(px(points), px(points)),
+            )
+        })
+        .collect()
 }
 
 pub fn image_bounds(frame: Bounds<Pixels>, interior: [u32; 2]) -> Bounds<Pixels> {
@@ -172,7 +267,7 @@ pub fn image_bounds(frame: Bounds<Pixels>, interior: [u32; 2]) -> Bounds<Pixels>
     )
 }
 
-pub fn element(image: Arc<RenderImage>) -> impl IntoElement {
+pub fn element(image: Arc<RenderImage>, grain: Option<GrainPaint>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |frame, (), window, _| {
@@ -185,6 +280,116 @@ pub fn element(image: Arc<RenderImage>) -> impl IntoElement {
             {
                 log::warn!("the window backdrop could not paint: {error:#}");
             }
+            let Some(grain) = grain else {
+                return;
+            };
+            window.with_opacity(Some(grain.opacity), false, |window| {
+                for tile in grain_tiles(frame, grain.points) {
+                    if let Err(error) = window.paint_image(
+                        frame,
+                        tile,
+                        Corners::default(),
+                        Arc::clone(&grain.image),
+                        0,
+                        false,
+                    ) {
+                        log::warn!("the window backdrop grain could not paint: {error:#}");
+                        return;
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+#[derive(Clone)]
+pub struct PanelFallback {
+    pub image: Arc<RenderImage>,
+    pub grain: Option<GrainPaint>,
+}
+
+pub fn centered_grain_tiles(frame: Bounds<Pixels>, points: f32) -> Vec<Bounds<Pixels>> {
+    if !points.is_finite() || points <= 0.0 {
+        return Vec::new();
+    }
+    let lead = |side: Pixels| {
+        let side = f32::from(side).max(0.0);
+        let leftover = side - (side / points).floor() * points;
+        (points - leftover) / 2.0
+    };
+    let (lead_x, lead_y) = (lead(frame.size.width), lead(frame.size.height));
+    let start = point(frame.origin.x - px(lead_x), frame.origin.y - px(lead_y));
+    grain_tiles(
+        Bounds::new(
+            start,
+            size(
+                frame.size.width + px(lead_x),
+                frame.size.height + px(lead_y),
+            ),
+        ),
+        points,
+    )
+}
+
+pub fn tile_corners(
+    frame: Bounds<Pixels>,
+    tile: Bounds<Pixels>,
+    radius: Pixels,
+) -> Corners<Pixels> {
+    let left = tile.origin.x <= frame.origin.x;
+    let top = tile.origin.y <= frame.origin.y;
+    let right = tile.right() >= frame.right();
+    let bottom = tile.bottom() >= frame.bottom();
+    let at = |touches: bool| if touches { radius } else { Pixels::ZERO };
+    Corners {
+        top_left: at(top && left),
+        top_right: at(top && right),
+        bottom_right: at(bottom && right),
+        bottom_left: at(bottom && left),
+    }
+}
+
+pub fn panel_element(fallback: PanelFallback, radius: f32) -> impl IntoElement {
+    let radius = crate::scale::px(radius.max(0.0));
+    canvas(
+        |_, _, _| {},
+        move |frame, (), window, _| {
+            let viewport = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size());
+            let raster = fallback.image.size(0);
+            let interior = [raster.width.0, raster.height.0]
+                .map(|side| (side.max(0) as u32).saturating_sub(2 * RASTER_BORDER));
+            if let Err(error) = window.paint_image(
+                frame,
+                image_bounds(viewport, interior),
+                Corners::all(radius),
+                Arc::clone(&fallback.image),
+                0,
+                false,
+            ) {
+                log::warn!("the floating sidebar backdrop could not paint: {error:#}");
+            }
+            let Some(grain) = fallback.grain.as_ref() else {
+                return;
+            };
+            window.with_opacity(Some(grain.opacity), false, |window| {
+                for tile in centered_grain_tiles(frame, grain.points) {
+                    if let Err(error) = window.paint_image(
+                        frame,
+                        tile,
+                        tile_corners(frame, tile, radius),
+                        Arc::clone(&grain.image),
+                        0,
+                        false,
+                    ) {
+                        log::warn!("the floating sidebar grain could not paint: {error:#}");
+                        return;
+                    }
+                }
+            });
         },
     )
     .absolute()
@@ -572,6 +777,164 @@ mod tests {
         );
         assert!(edge_uv > 0.5 / texels);
         assert_eq!(painted.intersect(&frame), frame);
+    }
+
+    fn grainy(appearance: BackdropAppearance, intensity: f32) -> FallbackBackdrop {
+        FallbackBackdrop {
+            spec: BackdropLayerSpec {
+                grain_intensity: intensity,
+                grain_texture: gpui::GrainTexture::Grain,
+                ..clear_spec(appearance)
+            },
+            gradients: BackdropGradients::default(),
+            active: true,
+        }
+    }
+
+    fn composite(channel: f32, pixel: image::Rgba<u8>, opacity: f32) -> f32 {
+        let unit = |byte: u8| f32::from(byte) / 255.0;
+        let alpha = unit(pixel.0[3]) * opacity;
+        unit(pixel.0[0]) * alpha + channel * (1.0 - alpha)
+    }
+
+    #[test]
+    fn grain_paints_only_when_the_theme_asks_for_it() {
+        for appearance in [BackdropAppearance::Light, BackdropAppearance::Dark] {
+            assert_eq!(grainy(appearance, 0.0).grain_key(2.0), None);
+            let key = grainy(appearance, 0.6).grain_key(2.0).expect("a grain");
+            assert_eq!(key.texture, GrainTexture::Grain);
+            assert_eq!(key.dark, appearance != BackdropAppearance::Light);
+            assert!((grainy(appearance, 0.6).grain_opacity() - 0.6).abs() < 1e-6);
+        }
+        let inactive = FallbackBackdrop {
+            spec: BackdropLayerSpec {
+                inactive_opacity: 0.5,
+                ..grainy(BackdropAppearance::Dark, 0.6).spec
+            },
+            active: false,
+            ..grainy(BackdropAppearance::Dark, 0.6)
+        };
+        assert!((inactive.grain_opacity() - 0.3).abs() < 1e-6);
+        assert_eq!(
+            grainy(BackdropAppearance::Dark, f32::NAN).grain_key(2.0),
+            None
+        );
+    }
+
+    #[test]
+    fn every_platform_texture_paints_its_own_theme_tile() {
+        let named = [
+            (gpui::GrainTexture::Film, GrainTexture::Film),
+            (gpui::GrainTexture::Grain, GrainTexture::Grain),
+            (gpui::GrainTexture::Sand, GrainTexture::Sand),
+            (gpui::GrainTexture::Denim, GrainTexture::Denim),
+            (gpui::GrainTexture::Tweed, GrainTexture::Tweed),
+        ];
+        for (platform, theme) in named {
+            let backdrop = FallbackBackdrop {
+                spec: BackdropLayerSpec {
+                    grain_texture: platform,
+                    ..grainy(BackdropAppearance::Light, 1.0).spec
+                },
+                ..grainy(BackdropAppearance::Light, 1.0)
+            };
+            assert_eq!(backdrop.grain_texture(), theme);
+        }
+    }
+
+    #[test]
+    fn the_grain_tile_samples_the_theme_texture_one_to_one_on_device_pixels() {
+        let tile = GrainTile::get(GrainTexture::Grain);
+        assert_eq!(grain_side(GrainTexture::Grain, 2.0), 128);
+        assert_eq!(grain_side(GrainTexture::Grain, 1.0), 64);
+        assert_eq!(grain_side(GrainTexture::Film, 1.0), 128);
+        assert_eq!(grain_side(GrainTexture::Grain, 1.25), 80);
+        assert_eq!(grain_side(GrainTexture::Grain, f32::NAN), 64);
+        let retina = grain_raster(GrainKey {
+            texture: GrainTexture::Grain,
+            dark: false,
+            side: 128,
+        });
+        assert_eq!(retina.dimensions(), (128, 128));
+        for (x, y, pixel) in retina.enumerate_pixels() {
+            assert_eq!(pixel.0[3], tile.alpha_at(x as i64, y as i64));
+        }
+        let standard = grain_raster(GrainKey {
+            texture: GrainTexture::Grain,
+            dark: false,
+            side: 64,
+        });
+        for (x, y, pixel) in standard.enumerate_pixels() {
+            assert_eq!(pixel.0[3], tile.alpha_at(2 * x as i64, 2 * y as i64));
+        }
+    }
+
+    #[test]
+    fn light_grain_darkens_and_dark_grain_lifts_like_the_native_layer() {
+        for texture in GrainTexture::ALL {
+            let tile = GrainTile::get(texture);
+            let raster = |dark| {
+                grain_raster(GrainKey {
+                    texture,
+                    dark,
+                    side: tile.side as u32,
+                })
+            };
+            let (light, dark) = (raster(false), raster(true));
+            assert!(
+                light.pixels().all(|pixel| pixel.0[..3] == [0, 0, 0]),
+                "{texture:?} light grain is pure black darkening"
+            );
+            assert!(light.pixels().any(|pixel| pixel.0[3] > 0));
+            assert!(
+                dark.pixels().any(|pixel| pixel.0[0] > 0),
+                "{texture:?} dark grain carries luminous highlights"
+            );
+            for (pixel, alpha) in light.pixels().zip(tile.alpha.iter()) {
+                assert_eq!(pixel.0[3], *alpha);
+            }
+            for opacity in [0.2_f32, 0.8] {
+                for (index, (shown_dark, shown_light)) in
+                    dark.pixels().zip(light.pixels()).enumerate()
+                {
+                    let alpha = tile.alpha[index];
+                    let want_dark = tile.composite_channel(0.15, alpha, opacity, true);
+                    let want_light = tile.composite_channel(0.85, alpha, opacity, false);
+                    assert!(
+                        (composite(0.15, *shown_dark, opacity) - want_dark).abs() < 2.0 / 255.0,
+                        "{texture:?} dark texel {index}"
+                    );
+                    assert!(
+                        (composite(0.85, *shown_light, opacity) - want_light).abs() < 1e-5,
+                        "{texture:?} light texel {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grain_tiles_repeat_at_their_point_size_and_never_stretch() {
+        let frame = Bounds::new(point(px(0.0), px(0.0)), size(px(1000.0), px(130.0)));
+        let tiles = grain_tiles(frame, 64.0);
+        assert_eq!(tiles.len(), 16 * 3);
+        assert!(
+            tiles
+                .iter()
+                .all(|tile| tile.size == size(px(64.0), px(64.0)))
+        );
+        assert_eq!(tiles[0].origin, frame.origin);
+        assert_eq!(tiles[1].origin, point(px(64.0), px(0.0)));
+        assert_eq!(tiles[16].origin, point(px(0.0), px(64.0)));
+        let reach = tiles.iter().fold([0.0_f32; 2], |reach, tile| {
+            [
+                reach[0].max(f32::from(tile.right())),
+                reach[1].max(f32::from(tile.bottom())),
+            ]
+        });
+        assert!(reach[0] >= 1000.0 && reach[1] >= 130.0);
+        assert!(grain_tiles(frame, 0.0).is_empty());
+        assert!(grain_tiles(frame, f32::NAN).is_empty());
     }
 
     #[test]

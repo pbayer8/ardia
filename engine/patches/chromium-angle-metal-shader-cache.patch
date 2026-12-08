@@ -5,7 +5,7 @@ prebuilt Metal shader cache again, so the GPU process doesn't compile those shad
 
 --- a/chrome/BUILD.gn
 +++ b/chrome/BUILD.gn
-@@ -1070,6 +1070,8 @@
+@@ -1094,6 +1094,8 @@
  
    bundle_data("chrome_framework_resources") {
      sources = [

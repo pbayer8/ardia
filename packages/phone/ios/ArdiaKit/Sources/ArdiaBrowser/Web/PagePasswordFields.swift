@@ -1,11 +1,18 @@
 import Foundation
 import WebKit
 
+public enum PagePasswordFillMode: String, Sendable, Equatable {
+  case pair
+  case password
+  case username
+}
+
 @MainActor
 public enum PagePasswordFields {
   public static let world = WKContentWorld.world(name: "ArdiaPasswordFields")
   public static let reportHandler = "ardiaLoginReport"
   public static var onReport: (@MainActor (_ webView: WKWebView, _ sender: String, _ body: Any) -> Void)?
+  public static var onFocusReport: (@MainActor (_ webView: WKWebView, _ sender: String, _ body: Any) -> Void)?
   private static let reporting = NSHashTable<WKUserContentController>.weakObjects()
 
   public static func install(on controller: WKUserContentController) {
@@ -17,18 +24,27 @@ public enum PagePasswordFields {
     controller.addUserScript(WKUserScript(source: tracker, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world))
   }
 
-  public static func prepare(in webView: WKWebView, origin: String, nonce: String) async -> Bool {
+  public static func prepare(in webView: WKWebView, origin: String, nonce: String) async -> PagePasswordFillMode? {
     await withCheckedContinuation { continuation in
-      let reply = PagePasswordReply { continuation.resume(returning: $0) }
+      let reply = PagePasswordModeReply { continuation.resume(returning: $0) }
       reply.expire()
       webView.callAsyncJavaScript(prepareScript, arguments: ["origin": origin, "nonce": nonce], in: nil, in: world) { result in
-        MainActor.assumeIsolated { reply.finish((try? result.get()) as? Bool == true) }
+        MainActor.assumeIsolated {
+          let raw = (try? result.get()) as? String
+          reply.finish(raw.flatMap(PagePasswordFillMode.init(rawValue:)))
+        }
       }
     }
   }
 
   public static func dispatch(in webView: WKWebView, origin: String, nonce: String, username: String, password: String, completion: @escaping @MainActor (Bool) -> Void) {
     webView.callAsyncJavaScript(commitScript, arguments: ["origin": origin, "nonce": nonce, "username": username, "password": password], in: nil, in: world) { result in
+      MainActor.assumeIsolated { completion((try? result.get()) as? Bool == true) }
+    }
+  }
+
+  public static func dispatchUsername(in webView: WKWebView, origin: String, nonce: String, username: String, completion: @escaping @MainActor (Bool) -> Void) {
+    webView.callAsyncJavaScript(commitUsernameScript, arguments: ["origin": origin, "nonce": nonce, "username": username], in: nil, in: world) { result in
       MainActor.assumeIsolated { completion((try? result.get()) as? Bool == true) }
     }
   }
@@ -56,11 +72,15 @@ public enum PagePasswordFields {
   }
 
   public static let prepareScript = #"""
-  return globalThis.__ardiaPasswordFields?.prepare(origin, nonce) === true;
+  return globalThis.__ardiaPasswordFields?.prepare(origin, nonce) ?? null;
   """#
 
   public static let commitScript = #"""
   return globalThis.__ardiaPasswordFields?.commit(origin, nonce, username, password) === true;
+  """#
+
+  public static let commitUsernameScript = #"""
+  return globalThis.__ardiaPasswordFields?.commitUsername(origin, nonce, username) === true;
   """#
 
   public static let armScript = #"""
@@ -90,7 +110,12 @@ public enum PagePasswordFields {
   (() => {
     if (window.top !== window || Object.getOwnPropertyDescriptor(globalThis, "__ardiaPasswordFields")) return;
     const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    const postReport = globalThis.webkit?.messageHandlers?.ardiaLoginReport;
+    const report = message => {
+      try { postReport?.postMessage(message); } catch {}
+    };
     let focused = null;
+    let offered = null;
     let pending = null;
     const autocomplete = node => node.autocomplete.toLowerCase().split(/\s+/);
     const editable = node => {
@@ -107,6 +132,15 @@ public enum PagePasswordFields {
     const usernameInput = node => editable(node) && (node.type === "text" || node.type === "email" || node.type === "tel");
     const passwordInput = node => editable(node) && node.type === "password";
     const field = node => usernameInput(node) || passwordInput(node);
+    const identifierHint = /^(?:user(?:name)?|login|email|identifier|account)$/i;
+    const loginIdentifierInput = node => {
+      if (!usernameInput(node)) return false;
+      if (node.type === "email") return true;
+      if (autocomplete(node).some(token => token === "username" || token === "email" || token === "webauthn")) return true;
+      const name = node.getAttribute("name") || "";
+      const id = node.getAttribute("id") || "";
+      return identifierHint.test(name) || identifierHint.test(id);
+    };
     const safeOrigin = origin => typeof origin === "string" && origin.length <= 2048 && location.protocol === "https:" && location.origin === origin && globalThis.origin === origin;
     const destination = (form, origin) => {
       if (form === null) return "";
@@ -130,63 +164,136 @@ public enum PagePasswordFields {
       return JSON.stringify(actions);
     };
     const focusMatches = node => document.activeElement === node || focused === node && (document.activeElement === document.body || document.activeElement === document.documentElement);
-    const pair = node => {
+    const targetFields = node => {
       if (!field(node)) return null;
       const inputs = document.querySelectorAll("input");
       if (inputs.length > 2000) return null;
       const same = Array.from(inputs).filter(input => input.form === node.form);
       const usernames = same.filter(usernameInput);
       const passwords = same.filter(passwordInput);
-      if (usernames.length !== 1 || passwords.length !== 1 || node !== usernames[0] && node !== passwords[0]) return null;
-      return { username: usernames[0], password: passwords[0], form: node.form };
+      if (usernames.length === 1 && passwords.length === 1 && (node === usernames[0] || node === passwords[0])) {
+        return { mode: "pair", username: usernames[0], password: passwords[0], form: node.form };
+      }
+      if (passwords.length === 1 && usernames.length === 0 && node === passwords[0]) {
+        return { mode: "password", username: null, password: passwords[0], form: node.form };
+      }
+      if (passwords.length === 0 && usernames.length === 1 && node === usernames[0] && loginIdentifierInput(usernames[0])) {
+        return { mode: "username", username: usernames[0], password: null, form: node.form };
+      }
+      return null;
+    };
+    const reportFocus = fields => {
+      const hasOffer = fields !== null;
+      const hadOffer = offered !== null;
+      offered = fields;
+      if (hasOffer) {
+        report({ kind: "focus" });
+      } else if (hadOffer) {
+        report({ kind: "blur" });
+      }
+    };
+    const focusField = node => {
+      focused = field(node) ? node : null;
+      if (!focused || location.protocol !== "https:") return reportFocus(null);
+      const fields = targetFields(focused);
+      if (!fields || destination(fields.form, location.origin) === null) return reportFocus(null);
+      reportFocus(fields);
     };
     document.addEventListener("focusin", event => {
       if (!event.isTrusted) return;
-      focused = field(event.target) ? event.target : null;
+      focusField(event.target);
+    }, true);
+    document.addEventListener("pointerdown", event => {
+      if (!event.isTrusted || !(event.target instanceof HTMLInputElement) || event.target !== document.activeElement) return;
+      focusField(event.target);
+    }, true);
+    document.addEventListener("focusout", event => {
+      if (!event.isTrusted || !offered) return;
+      const current = offered;
+      if (event.target !== current.username && event.target !== current.password) return;
+      setTimeout(() => {
+        if (offered !== current) return;
+        const active = document.activeElement;
+        if ((current.username && active === current.username) || (current.password && active === current.password)) return;
+        reportFocus(null);
+      }, 0);
     }, true);
     window.addEventListener("blur", () => {
-      if (document.activeElement instanceof HTMLIFrameElement) focused = null;
+      if (document.activeElement instanceof HTMLIFrameElement) {
+        focused = null;
+        reportFocus(null);
+      }
     }, true);
-    window.addEventListener("pagehide", () => { pending = null; focused = null; }, true);
+    window.addEventListener("pagehide", () => {
+      pending = null;
+      focused = null;
+      reportFocus(null);
+    }, true);
     const prepare = (origin, nonce) => {
       pending = null;
-      if (!safeOrigin(origin) || typeof nonce !== "string" || nonce.length !== 36) return false;
+      if (!safeOrigin(origin) || typeof nonce !== "string" || nonce.length !== 36) return null;
       const active = document.activeElement;
       const selected = field(active) ? active : focused;
-      if (!selected || !focusMatches(selected)) return false;
-      const fields = pair(selected);
-      if (!fields) return false;
+      if (!selected || !focusMatches(selected)) return null;
+      const fields = targetFields(selected);
+      if (!fields) return null;
       const action = destination(fields.form, origin);
-      if (action === null) return false;
-      pending = { ...fields, document, selected, origin, nonce, action, usernameValue: value.get.call(fields.username), passwordValue: value.get.call(fields.password), expires: performance.now() + 120000 };
-      return true;
+      if (action === null) return null;
+      pending = {
+        ...fields,
+        document,
+        selected,
+        origin,
+        nonce,
+        action,
+        usernameValue: fields.username ? value.get.call(fields.username) : null,
+        passwordValue: fields.password ? value.get.call(fields.password) : null,
+        expires: performance.now() + 120000
+      };
+      return fields.mode;
     };
-    const commit = (origin, nonce, username, password) => {
-      const saved = pending;
-      pending = null;
-      if (!saved || saved.nonce !== nonce || saved.origin !== origin || saved.document !== document || performance.now() > saved.expires || !safeOrigin(origin) || typeof username !== "string" || typeof password !== "string") return false;
-      if (!focusMatches(saved.selected) || !usernameInput(saved.username) || !passwordInput(saved.password) || saved.username.form !== saved.form || saved.password.form !== saved.form || destination(saved.form, origin) !== saved.action) return false;
-      const fields = pair(saved.selected);
-      if (!fields || fields.username !== saved.username || fields.password !== saved.password || fields.form !== saved.form || value.get.call(saved.username) !== saved.usernameValue || value.get.call(saved.password) !== saved.passwordValue) return false;
-      for (const [input, text] of [[saved.username, username], [saved.password, password]]) {
+    const commitTargets = (saved, targets) => {
+      for (const [input, text] of targets) {
         const probe = input.cloneNode(false);
         value.set.call(probe, text);
         if (value.get.call(probe) !== text) return false;
       }
-      value.set.call(saved.username, username);
-      value.set.call(saved.password, password);
-      for (const input of [saved.username, saved.password]) {
+      for (const [input, text] of targets) value.set.call(input, text);
+      for (const [input] of targets) {
         input.dispatchEvent(new Event("input", { bubbles: true }));
         input.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      return saved.username.isConnected && saved.password.isConnected && value.get.call(saved.username) === username && value.get.call(saved.password) === password;
+      offered = null;
+      return targets.every(([input, text]) => input.isConnected && value.get.call(input) === text);
+    };
+    const commit = (origin, nonce, username, password) => {
+      const saved = pending;
+      pending = null;
+      if (!saved || (saved.mode !== "pair" && saved.mode !== "password") || saved.nonce !== nonce || saved.origin !== origin || saved.document !== document || performance.now() > saved.expires || !safeOrigin(origin) || typeof password !== "string") return false;
+      if (saved.mode === "pair" && typeof username !== "string") return false;
+      if (!focusMatches(saved.selected) || !passwordInput(saved.password) || saved.password.form !== saved.form || destination(saved.form, origin) !== saved.action) return false;
+      if (saved.username && (!usernameInput(saved.username) || saved.username.form !== saved.form)) return false;
+      const fields = targetFields(saved.selected);
+      if (!fields || fields.mode !== saved.mode || fields.username !== saved.username || fields.password !== saved.password || fields.form !== saved.form) return false;
+      if (saved.username && value.get.call(saved.username) !== saved.usernameValue) return false;
+      if (value.get.call(saved.password) !== saved.passwordValue) return false;
+      const targets = saved.username ? [[saved.username, username], [saved.password, password]] : [[saved.password, password]];
+      return commitTargets(saved, targets);
+    };
+    const commitUsername = (origin, nonce, username) => {
+      const saved = pending;
+      pending = null;
+      if (!saved || saved.mode !== "username" || !saved.username || saved.nonce !== nonce || saved.origin !== origin || saved.document !== document || performance.now() > saved.expires || !safeOrigin(origin) || typeof username !== "string" || username.length === 0) return false;
+      if (!focusMatches(saved.selected) || !loginIdentifierInput(saved.username) || saved.username.form !== saved.form || destination(saved.form, origin) !== saved.action) return false;
+      const fields = targetFields(saved.selected);
+      if (!fields || fields.mode !== "username" || fields.username !== saved.username || fields.password !== null || fields.form !== saved.form || value.get.call(saved.username) !== saved.usernameValue) return false;
+      return commitTargets(saved, [[saved.username, username]]);
     };
     const clear = nonce => { if (pending?.nonce === nonce) pending = null; };
     const connected = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected").get;
     const ownerDocument = Object.getOwnPropertyDescriptor(Node.prototype, "ownerDocument").get;
     const formControls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get;
     const encoder = new TextEncoder();
-    const postReport = globalThis.webkit?.messageHandlers?.ardiaLoginReport;
     let armed = null;
     let reported = null;
     let watching = null;
@@ -203,9 +310,6 @@ public enum PagePasswordFields {
       return bytes;
     };
     const refusedInUsername = /(?!\u200d)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Cn}]/u;
-    const report = message => {
-      try { postReport?.postMessage(message); } catch {}
-    };
     const controlsOf = form => {
       if (form === null) {
         const inputs = document.querySelectorAll("input");
@@ -264,7 +368,7 @@ public enum PagePasswordFields {
     };
     const hasLoginForm = () => Array.from(document.querySelectorAll("input[type=password]")).some(input => displayed(input) && notCode(input));
     window.addEventListener("pagehide", disarm, true);
-    Object.defineProperty(globalThis, "__ardiaPasswordFields", { value: Object.freeze({ prepare, commit, clear, arm, disarm, hasLoginForm }), writable: false, configurable: false });
+    Object.defineProperty(globalThis, "__ardiaPasswordFields", { value: Object.freeze({ prepare, commit, commitUsername, clear, arm, disarm, hasLoginForm }), writable: false, configurable: false });
   })();
   """#
 }
@@ -274,7 +378,38 @@ final class PageLoginReports: NSObject, WKScriptMessageHandler {
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
     let sender = message.frameInfo.securityOrigin
     guard message.frameInfo.isMainFrame, message.world.name == PagePasswordFields.world.name, let webView = message.webView, sender.protocol == "https" else { return }
-    PagePasswordFields.onReport?(webView, "https://\(sender.host)\(sender.port == 0 ? "" : ":\(sender.port)")", message.body)
+    let origin = "https://\(sender.host)\(sender.port == 0 ? "" : ":\(sender.port)")"
+    if let fields = message.body as? [String: Any], let kind = fields["kind"] as? String, kind == "focus" || kind == "blur" {
+      PagePasswordFields.onFocusReport?(webView, origin, message.body)
+      return
+    }
+    PagePasswordFields.onReport?(webView, origin, message.body)
+  }
+}
+
+@MainActor
+private final class PagePasswordModeReply {
+  private var answer: ((PagePasswordFillMode?) -> Void)?
+  private var timer: Task<Void, Never>?
+
+  init(_ answer: @escaping (PagePasswordFillMode?) -> Void) {
+    self.answer = answer
+  }
+
+  func expire() {
+    timer = Task { [self] in
+      try? await Task.sleep(for: .seconds(5))
+      guard !Task.isCancelled else { return }
+      finish(nil)
+    }
+  }
+
+  func finish(_ value: PagePasswordFillMode?) {
+    let waiting = answer
+    answer = nil
+    timer?.cancel()
+    timer = nil
+    waiting?(value)
   }
 }
 

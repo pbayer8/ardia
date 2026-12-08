@@ -23,10 +23,10 @@ pub fn cast_source_entries(c: &Chrome, tab: &TabId) -> Vec<MenuEntry> {
     let source = |key: &'static str, title: &'static str, on: bool, screen: bool| {
         MenuItem::new(key, title)
             .checked(on)
-            .msg(Msg::CastSource {
+            .msg(Msg::Cast(crate::host::CastCommand::Source {
                 tab: tab.clone(),
                 screen,
-            })
+            }))
             .entry()
     };
     vec![
@@ -85,14 +85,14 @@ pub fn cast_routes_entries(c: &Chrome) -> Vec<MenuEntry> {
                 format!("Stop Casting to {}", route.sink),
             )
             .symbol("stop.circle")
-            .msg(Msg::StopCastRoute(route.id))
+            .msg(Msg::Cast(crate::host::CastCommand::StopRoute(route.id)))
             .entry()
         })
         .collect();
     out.push(MenuEntry::Separator);
     let mut open = MenuItem::new("open", "Cast…").symbol("tv.and.mediabox");
     match c.active {
-        Some(tab) => open = open.msg(Msg::Cast(tab.id.clone())),
+        Some(tab) => open = open.msg(Msg::Cast(crate::host::CastCommand::Show(tab.id.clone()))),
         None => open = open.enabled(false),
     }
     out.push(open.entry());

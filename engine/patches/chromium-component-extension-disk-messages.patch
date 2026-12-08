@@ -16,7 +16,7 @@
  #include "extensions/common/extension_id.h"
  #include "extensions/common/extension_l10n_util.h"
  #include "extensions/common/extension_set.h"
-@@ -753,8 +755,18 @@
+@@ -754,8 +756,18 @@
      paths_to_load.push_back(imported_extension->path());
    }
  

@@ -252,7 +252,7 @@ final class StageEmergence {
 
   private func unfold(card: Span<CGRect>, field: Span<CGRect>, radius: Span<CGFloat>) {
     let needed = card.to.width > card.from.width ? (field.to.width - card.from.width) / (card.to.width - card.from.width) : 0
-    let deepenAt = Motion.stageOpenWiden.time(toReach: needed)
+    let deepenAt = min(Motion.stageOpenWiden.time(toReach: needed), 0.02)
     Self.group(on: fieldLens, [
       Self.spring("bounds.size.width", field.from.width, field.to.width, on: Motion.stageOpenWiden),
       Self.spring("position.x", field.from.midX, field.to.midX, on: Motion.stageOpenWiden),
@@ -270,7 +270,7 @@ final class StageEmergence {
     let shadowFade = CABasicAnimation(keyPath: "opacity")
     shadowFade.fromValue = 0
     shadowFade.toValue = 1
-    shadowFade.beginTime = deepenAt + Motion.stageDeepen.duration
+    shadowFade.beginTime = deepenAt + 0.06
     shadowFade.duration = Motion.stageShadowIn.duration
     shadowFade.timingFunction = Motion.stageShadowIn.stageTimingFunction
     shadowFade.fillMode = .backwards

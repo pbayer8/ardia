@@ -95,6 +95,22 @@ export function liveLift(keyboard: number, safeBottom: number, hasLanded: boolea
   return restsWithoutKeyboard ? Math.max(keyboard, safeBottom) : keyboard;
 }
 
+export const TRAY_ARRIVAL = { response: 0.3, dampingFraction: 0.9, rise: 36, scale: 0.94 } as const;
+
+export type TrayArrivalPose = { opacity: number; rise: number; scale: number };
+
+export function trayArrivalPose(arrival: number, reduceMotion: boolean): TrayArrivalPose {
+  "worklet";
+  const shown = Math.min(Math.max(arrival, 0), 1);
+  if (reduceMotion) return { opacity: shown, rise: 0, scale: 1 };
+  return { opacity: shown, rise: (1 - arrival) * TRAY_ARRIVAL.rise, scale: TRAY_ARRIVAL.scale + (1 - TRAY_ARRIVAL.scale) * arrival };
+}
+
+export function trayArrivalOrigin(trayHeight: number): ["50%", number, 0] {
+  "worklet";
+  return ["50%", trayHeight, 0];
+}
+
 export function trayOffset(lift: number, drag: number, rise: number, trayHeight: number, cornerRadius: number): number {
   "worklet";
   const clamped = Math.min(Math.max(rise, 0), 1);

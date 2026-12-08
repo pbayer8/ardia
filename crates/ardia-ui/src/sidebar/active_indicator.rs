@@ -1,0 +1,594 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use ardia_state::{GroupId, TabId};
+use ardia_theme::motion::CubicBezier;
+
+use crate::sidebar::motion_clock;
+
+pub const GLIDE_MS: u64 = 165;
+pub const GLIDE_CURVE: CubicBezier = CubicBezier::EMIL_EASE_OUT;
+
+#[derive(Clone, Debug)]
+struct VerticalState {
+    active: TabId,
+    group: Option<GroupId>,
+    same_group: bool,
+    from_top: f32,
+    from_left: f32,
+    from_width: f32,
+    to_top: f32,
+    to_left: f32,
+    to_width: f32,
+    started: Option<Instant>,
+    owned: bool,
+    settled_tab: Option<TabId>,
+    last_frame: Option<VerticalGlide>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VerticalGlide {
+    pub top: f32,
+    pub left: f32,
+    pub width: f32,
+    pub moving: bool,
+    pub in_group: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StripState {
+    active: TabId,
+    group: Option<GroupId>,
+    same_group: bool,
+    from_x: f32,
+    from_w: f32,
+    to_x: f32,
+    to_w: f32,
+    started: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StripGlide {
+    pub x: f32,
+    pub width: f32,
+    pub in_group: bool,
+}
+
+thread_local! {
+    static VERTICAL: RefCell<HashMap<String, HashMap<String, VerticalState>>> = RefCell::new(HashMap::new());
+    static STRIP: RefCell<HashMap<String, StripState>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn forget_window(window: &str) {
+    VERTICAL.with(|m| {
+        m.borrow_mut().remove(window);
+    });
+    STRIP.with(|m| {
+        m.borrow_mut().remove(window);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
+    vec![
+        (
+            "active_indicator::VERTICAL",
+            VERTICAL.with(|m| m.borrow().get(window).map_or(0, HashMap::len)),
+        ),
+        (
+            "active_indicator::STRIP",
+            STRIP.with(|m| usize::from(m.borrow().contains_key(window))),
+        ),
+    ]
+}
+
+fn progress(started: Instant, now: Instant) -> Option<f32> {
+    let dur = Duration::from_millis(GLIDE_MS);
+    let elapsed = now.saturating_duration_since(started);
+    if elapsed >= dur {
+        None
+    } else {
+        let t = elapsed.as_secs_f64() / dur.as_secs_f64();
+        Some(GLIDE_CURVE.ease(t.clamp(0.0, 1.0)) as f32)
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+pub fn update_vertical(
+    window: &str,
+    profile: &str,
+    active: &TabId,
+    group: Option<GroupId>,
+    rect: Option<(f32, f32, f32)>,
+    allow_start: bool,
+    allow_paint: bool,
+) -> Option<VerticalGlide> {
+    let now = motion_clock::now();
+    let cant_paint = motion_clock::still() || !allow_paint;
+    let cant_start = cant_paint || !allow_start;
+    VERTICAL.with(|cell| {
+        let mut windows = cell.borrow_mut();
+        if cant_paint {
+            if let Some((top, left, width)) = rect {
+                let profiles = if let Some(p) = windows.get_mut(window) {
+                    p
+                } else {
+                    windows.entry(window.to_owned()).or_default()
+                };
+                if let Some(state) = profiles.get_mut(profile) {
+                    let was_owned = state.owned;
+                    state.started = None;
+                    state.owned = false;
+                    state.last_frame = None;
+                    if was_owned && &state.active == active {
+                        state.settled_tab = Some(active.clone());
+                    } else if &state.active != active {
+                        state.settled_tab = None;
+                    }
+                    state.active = active.clone();
+                    state.group = group;
+                    state.same_group = false;
+                    state.from_top = top;
+                    state.from_left = left;
+                    state.from_width = width;
+                    state.to_top = top;
+                    state.to_left = left;
+                    state.to_width = width;
+                } else {
+                    profiles.insert(
+                        profile.to_owned(),
+                        VerticalState {
+                            active: active.clone(),
+                            group,
+                            same_group: false,
+                            from_top: top,
+                            from_left: left,
+                            from_width: width,
+                            to_top: top,
+                            to_left: left,
+                            to_width: width,
+                            started: None,
+                            owned: false,
+                            settled_tab: None,
+                            last_frame: None,
+                        },
+                    );
+                }
+            } else if let Some(profiles) = windows.get_mut(window) {
+                profiles.remove(profile);
+            }
+            return None;
+        }
+        let profiles = if let Some(p) = windows.get_mut(window) {
+            p
+        } else {
+            let (top, left, width) = rect?;
+            let p = windows.entry(window.to_owned()).or_default();
+            p.insert(
+                profile.to_owned(),
+                VerticalState {
+                    active: active.clone(),
+                    group,
+                    same_group: false,
+                    from_top: top,
+                    from_left: left,
+                    from_width: width,
+                    to_top: top,
+                    to_left: left,
+                    to_width: width,
+                    started: None,
+                    owned: false,
+                    settled_tab: None,
+                    last_frame: None,
+                },
+            );
+            return None;
+        };
+        let Some(state) = profiles.get_mut(profile) else {
+            let (top, left, width) = rect?;
+            profiles.insert(
+                profile.to_owned(),
+                VerticalState {
+                    active: active.clone(),
+                    group,
+                    same_group: false,
+                    from_top: top,
+                    from_left: left,
+                    from_width: width,
+                    to_top: top,
+                    to_left: left,
+                    to_width: width,
+                    started: None,
+                    owned: false,
+                    settled_tab: None,
+                    last_frame: None,
+                },
+            );
+            return None;
+        };
+        if &state.active != active {
+            let Some((top, left, width)) = rect else {
+                profiles.remove(profile);
+                return None;
+            };
+            let was_moving = state.started.and_then(|at| progress(at, now));
+            let (cur_top, cur_left, cur_width) =
+                was_moving.map_or((state.to_top, state.to_left, state.to_width), |t| {
+                    (
+                        lerp(state.from_top, state.to_top, t),
+                        lerp(state.from_left, state.to_left, t),
+                        lerp(state.from_width, state.to_width, t),
+                    )
+                });
+            let was_cross = was_moving.is_some() && !state.same_group;
+            state.same_group = !was_cross && group.is_some() && state.group == group;
+            state.active = active.clone();
+            state.group = group;
+            state.to_top = top;
+            state.to_left = left;
+            state.to_width = width;
+            state.settled_tab = None;
+            let moved = (cur_top - top).abs() > 1.0 || (cur_left - left).abs() > 1.0;
+            if cant_start || !moved {
+                state.from_top = top;
+                state.from_left = left;
+                state.from_width = width;
+                state.started = None;
+                state.owned = false;
+                state.same_group = false;
+                state.last_frame = None;
+                return None;
+            }
+            state.from_top = cur_top;
+            state.from_left = cur_left;
+            state.from_width = cur_width;
+            state.started = Some(now);
+            state.owned = true;
+        } else if let Some((top, left, width)) = rect {
+            if state.group != group {
+                state.group = group;
+                state.same_group = false;
+            }
+            let scroll_shift = top - state.to_top;
+            if scroll_shift.abs() > 0.1 {
+                state.from_top += scroll_shift;
+                state.to_top = top;
+            }
+            let x_shift = left - state.to_left;
+            if x_shift.abs() > 0.1 {
+                state.from_left += x_shift;
+                state.to_left = left;
+            }
+            state.to_width = width;
+        } else {
+            let was_owned = state.owned;
+            state.started = None;
+            state.owned = false;
+            state.same_group = false;
+            state.last_frame = None;
+            if was_owned {
+                state.settled_tab = Some(state.active.clone());
+            }
+            return None;
+        }
+        if !state.owned {
+            state.last_frame = None;
+            return None;
+        }
+        let frame = if let Some(t) = state.started.and_then(|at| progress(at, now)) {
+            VerticalGlide {
+                top: lerp(state.from_top, state.to_top, t),
+                left: lerp(state.from_left, state.to_left, t),
+                width: lerp(state.from_width, state.to_width, t),
+                moving: true,
+                in_group: state.same_group,
+            }
+        } else {
+            state.started = None;
+            state.same_group = state.group.is_some();
+            VerticalGlide {
+                top: state.to_top,
+                left: state.to_left,
+                width: state.to_width,
+                moving: false,
+                in_group: state.group.is_some(),
+            }
+        };
+        state.last_frame = Some(frame);
+        Some(frame)
+    })
+}
+
+pub fn current_vertical_glide(window: &str, profile: &str) -> Option<VerticalGlide> {
+    if motion_clock::still() {
+        return None;
+    }
+    VERTICAL.with(|cell| cell.borrow().get(window)?.get(profile)?.last_frame)
+}
+
+pub fn take_vertical_settled(window: &str, profile: &str, tab: &TabId) -> bool {
+    VERTICAL.with(|cell| {
+        let mut windows = cell.borrow_mut();
+        let Some(state) = windows.get_mut(window).and_then(|p| p.get_mut(profile)) else {
+            return false;
+        };
+        if state.settled_tab.as_ref() == Some(tab) {
+            state.settled_tab = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub fn vertical_in_motion(window: &str) -> bool {
+    if motion_clock::still() {
+        return false;
+    }
+    let now = motion_clock::now();
+    VERTICAL.with(|cell| {
+        cell.borrow().get(window).is_some_and(|profiles| {
+            profiles
+                .values()
+                .any(|state| state.started.and_then(|at| progress(at, now)).is_some())
+        })
+    })
+}
+
+pub fn vertical_gliding_to(window: &str, profile: &str, tab: &TabId) -> bool {
+    if motion_clock::still() {
+        return false;
+    }
+    VERTICAL.with(|cell| {
+        cell.borrow()
+            .get(window)
+            .and_then(|profiles| profiles.get(profile))
+            .is_some_and(|state| &state.active == tab && state.owned)
+    })
+}
+
+pub fn update_strip(
+    window: &str,
+    active: &TabId,
+    group: Option<GroupId>,
+    span: Option<(f32, f32)>,
+    allow_glide: bool,
+) -> Option<StripGlide> {
+    let now = motion_clock::now();
+    let still = motion_clock::still() || !allow_glide;
+    STRIP.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let Some((x, width)) = span else {
+            map.remove(window);
+            return None;
+        };
+        let Some(state) = map.get_mut(window) else {
+            map.insert(
+                window.to_owned(),
+                StripState {
+                    active: active.clone(),
+                    group,
+                    same_group: false,
+                    from_x: x,
+                    from_w: width,
+                    to_x: x,
+                    to_w: width,
+                    started: None,
+                },
+            );
+            return None;
+        };
+        if &state.active != active {
+            let was_moving = state.started.and_then(|at| progress(at, now));
+            let (cur_x, cur_w) = was_moving.map_or((state.to_x, state.to_w), |t| {
+                (
+                    lerp(state.from_x, state.to_x, t),
+                    lerp(state.from_w, state.to_w, t),
+                )
+            });
+            let was_cross = was_moving.is_some() && !state.same_group;
+            state.same_group = !was_cross && group.is_some() && state.group == group;
+            state.active = active.clone();
+            state.group = group;
+            state.to_x = x;
+            state.to_w = width;
+            let moved = (cur_x - x).abs() > 1.0 || (cur_w - width).abs() > 1.0;
+            if still || !moved {
+                state.from_x = x;
+                state.from_w = width;
+                state.started = None;
+                state.same_group = false;
+                return None;
+            }
+            state.from_x = cur_x;
+            state.from_w = cur_w;
+            state.started = Some(now);
+        } else {
+            if state.group != group {
+                state.group = group;
+                state.same_group = false;
+            }
+            state.to_x = x;
+            state.to_w = width;
+        }
+        if still {
+            state.started = None;
+            state.same_group = false;
+            return None;
+        }
+        let Some(t) = state.started.and_then(|at| progress(at, now)) else {
+            state.started = None;
+            state.same_group = false;
+            return None;
+        };
+        Some(StripGlide {
+            x: lerp(state.from_x, state.to_x, t),
+            width: lerp(state.from_w, state.to_w, t),
+            in_group: state.same_group,
+        })
+    })
+}
+
+pub fn strip_gliding_to(window: &str, tab: &TabId) -> bool {
+    if motion_clock::still() {
+        return false;
+    }
+    let now = motion_clock::now();
+    STRIP.with(|cell| {
+        cell.borrow().get(window).is_some_and(|state| {
+            &state.active == tab && state.started.and_then(|at| progress(at, now)).is_some()
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_indicator_glides_and_retargets_mid_flight() {
+        motion_clock::step_by_hand();
+        let win = "glide-test-v";
+        let prof = "default";
+        let a = TabId::from("a");
+        let b = TabId::from("b");
+        let c = TabId::from("c");
+        forget_window(win);
+
+        assert_eq!(
+            update_vertical(win, prof, &a, None, Some((100.0, 10.0, 200.0)), true, true),
+            None
+        );
+        let group = GroupId::new("g1");
+        let started = update_vertical(
+            win,
+            prof,
+            &b,
+            Some(group.clone()),
+            Some((168.0, 10.0, 200.0)),
+            true,
+            true,
+        )
+        .expect("glide starts");
+        assert!(started.moving);
+        assert!(!started.in_group);
+        assert!((started.top - 100.0).abs() < 1.0);
+        assert!(vertical_gliding_to(win, prof, &b));
+        assert!(current_vertical_glide(win, prof).is_some());
+
+        motion_clock::advance(Duration::from_millis(60));
+        let mid = update_vertical(
+            win,
+            prof,
+            &b,
+            Some(group.clone()),
+            Some((168.0, 10.0, 200.0)),
+            true,
+            true,
+        )
+        .expect("mid glide");
+        assert!(mid.top > 100.0 && mid.top < 168.0);
+        assert!(!mid.in_group);
+
+        let retargeted = update_vertical(
+            win,
+            prof,
+            &c,
+            Some(group.clone()),
+            Some((236.0, 10.0, 200.0)),
+            true,
+            true,
+        )
+        .expect("retargeted");
+        assert!((retargeted.top - mid.top).abs() < 0.5);
+        assert!(!retargeted.in_group);
+
+        motion_clock::advance(Duration::from_millis(GLIDE_MS));
+        assert_eq!(current_vertical_glide(win, prof), Some(retargeted));
+        let settled = update_vertical(
+            win,
+            prof,
+            &c,
+            Some(group.clone()),
+            Some((236.0, 10.0, 200.0)),
+            true,
+            true,
+        )
+        .expect("settled");
+        assert!(!settled.moving);
+        assert!(settled.in_group);
+        assert!((settled.top - 236.0).abs() < 0.1);
+        assert!(!vertical_in_motion(win));
+        assert!(vertical_gliding_to(win, prof, &c));
+        assert!(current_vertical_glide(win, prof).is_some());
+        assert!(!take_vertical_settled(win, prof, &c));
+
+        let intra = update_vertical(
+            win,
+            prof,
+            &b,
+            Some(group.clone()),
+            Some((168.0, 10.0, 200.0)),
+            true,
+            true,
+        )
+        .expect("intra-group glide");
+        assert!(intra.moving);
+        assert!(intra.in_group);
+
+        assert_eq!(
+            update_vertical(win, prof, &b, Some(group), None, true, true),
+            None
+        );
+        assert!(!vertical_gliding_to(win, prof, &b));
+        assert!(take_vertical_settled(win, prof, &b));
+        assert!(!take_vertical_settled(win, prof, &b));
+
+        forget_window(win);
+        motion_clock::run_freely();
+    }
+
+    #[test]
+    fn strip_indicator_glides_x_and_width_without_overshoot() {
+        motion_clock::step_by_hand();
+        let win = "glide-test-h";
+        let a = TabId::from("a");
+        let b = TabId::from("b");
+        let c = TabId::from("c");
+        let g = GroupId::new("g1");
+        forget_window(win);
+
+        assert_eq!(update_strip(win, &a, None, Some((20.0, 140.0)), true), None);
+        let started =
+            update_strip(win, &b, Some(g.clone()), Some((180.0, 200.0)), true).expect("starts");
+        assert!(!started.in_group);
+        assert!((started.x - 20.0).abs() < 1.0);
+        assert!((started.width - 140.0).abs() < 1.0);
+
+        motion_clock::advance(Duration::from_millis(GLIDE_MS / 2));
+        let mid = update_strip(win, &b, Some(g.clone()), Some((180.0, 200.0)), true).expect("mid");
+        assert!(mid.x > 20.0 && mid.x < 180.0);
+        assert!(mid.width > 140.0 && mid.width < 200.0);
+
+        motion_clock::advance(Duration::from_millis(GLIDE_MS));
+        assert_eq!(
+            update_strip(win, &b, Some(g.clone()), Some((180.0, 200.0)), true),
+            None
+        );
+
+        let intra =
+            update_strip(win, &c, Some(g.clone()), Some((390.0, 160.0)), true).expect("intra");
+        assert!(intra.in_group);
+        assert!((intra.x - 180.0).abs() < 1.0);
+
+        assert_eq!(update_strip(win, &c, Some(g), None, false), None);
+        assert_eq!(update_strip(win, &a, None, Some((20.0, 140.0)), true), None);
+
+        forget_window(win);
+        motion_clock::run_freely();
+    }
+}

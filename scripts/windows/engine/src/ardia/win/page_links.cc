@@ -10,6 +10,7 @@
 #include "ardia/win/host.h"
 #include "ardia/win/main.h"
 #include "ardia/win/page_links_internal.h"
+#include "ardia/win/page_theme.h"
 #include "ardia/win/tab_calls.h"
 #include "ardia/win/tab_state.h"
 #include "base/containers/span.h"
@@ -17,8 +18,10 @@
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/location.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
@@ -268,6 +271,10 @@ std::string PageLinks::ConfigJson() {
 }
 
 void PageLinks::Heard(int context, const std::string& payload) {
+  if (payload.size() > kLongestMessage) {
+    NoteReportForTest(std::string(), std::string(), "too large");
+    return;
+  }
   auto found = contexts_.find(context);
   content::RenderFrameHost* frame =
       found == contexts_.end() ? nullptr
@@ -291,6 +298,42 @@ void PageLinks::Heard(int context, const std::string& payload) {
     PeekLink(*data, context, frame->IsInPrimaryMainFrame());
   } else if (*kind == "newTabLink") {
     NoteNewTabLink(*data);
+  } else if (*kind == "theme" && frame->IsInPrimaryMainFrame()) {
+    const base::Value* color = data->Find("color");
+    const base::Value* source = data->Find("source");
+    const bool cleared =
+        color && color->is_none() && source && source->is_none();
+    std::optional<std::optional<page_theme::Sample>> report =
+        page_theme::ReadReport(data->FindString("color"),
+                               data->FindString("source"), cleared);
+    TabState* tab = TabState::FromWebContents(&GetWebContents());
+    if (report && tab) {
+      tab->SetSampledTheme(std::move(*report), frame->GetWeakDocumentPtr());
+    }
+  }
+}
+
+void PageLinks::ResampleTheme() {
+  if (theme_resample_pending_) {
+    return;
+  }
+  theme_resample_pending_ = true;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&PageLinks::ResampleThemeNow,
+                                weak_factory_.GetWeakPtr()));
+}
+
+void PageLinks::ResampleThemeNow() {
+  theme_resample_pending_ = false;
+  const std::string main_token = GetWebContents()
+                                     .GetPrimaryMainFrame()
+                                     ->GetDevToolsFrameToken()
+                                     .ToString();
+  for (const auto& entry : contexts_) {
+    if (entry.second.frame_token == main_token) {
+      Evaluate(entry.first,
+               "globalThis.ardiaTheme && globalThis.ardiaTheme.resample();");
+    }
   }
 }
 

@@ -1,18 +1,21 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::scale::px;
 use ardia_state::windows::{Popover, WindowKind};
 use ardia_theme::layout::{lights, sidebar};
 use gpui::{
-    AnyElement, App, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, MouseButton, ParentElement, Pixels, SharedString, Styled, TextRun,
-    Window, div, prelude::*,
+    AnyElement, App, ClickEvent, DispatchPhase, Element, ElementId, FontWeight, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, SharedString, Styled, TextRun, Window, div, prelude::*,
 };
 
 use crate::content::find_bar::with_shortcut;
 use crate::content::nav_buttons::{HistoryButton, NavPlace, ReloadButton, back_msgs, history_of};
 use crate::keybindings::hint;
 use crate::msg::{MenuTarget, Msg};
+use crate::primitives::a11y::Accessible;
 use crate::primitives::controls::{IconButton, progress_ring, tooltip};
 use crate::primitives::icons::{Icon, icon};
 use crate::window::chrome::Chrome;
@@ -26,6 +29,7 @@ pub const INDICATOR_HEIGHT: f32 = 34.0;
 pub const NAME_LIFT: f32 = 1.5;
 pub const INDICATOR_PAD: f32 = 9.0;
 pub const INDICATOR_ICON_WIDTH: f32 = 32.0;
+pub const INDICATOR_ICON_MIN_WIDTH: f32 = 26.0;
 pub const INDICATOR_RADIUS: f32 = 10.0;
 pub fn indicator_font() -> f32 {
     crate::primitives::tokens::type_size::body()
@@ -41,7 +45,8 @@ pub const TOOLS_PLATE: f32 = 32.0;
 pub const TOOLS_BUTTON: f32 = 30.0;
 pub const TOOLS_GLYPH: f32 = 15.0;
 pub const TOOLS_EDGE: f32 = sidebar::INSET + 1.0;
-pub const TOOLS_TOGGLE_X: f32 = 70.75 + 27.0;
+pub const TOOLS_TOGGLE_X: f32 = 70.75 + 32.0;
+pub const NAV_LEFT_WITHOUT_TOGGLE: f32 = 70.75 + 27.0 - TOOLS_PITCH;
 pub const FULL_SCREEN_TOGGLE_X: f32 = 29.0;
 
 pub fn toggle_x(window_full_screen: bool) -> f32 {
@@ -65,8 +70,11 @@ pub enum IndicatorShape {
 }
 
 pub fn indicator_shape(room: f32, text_width: f32, wanted: bool) -> IndicatorShape {
-    if !wanted || room < INDICATOR_ICON_WIDTH {
+    if !wanted || room < INDICATOR_ICON_MIN_WIDTH {
         return IndicatorShape::Hidden;
+    }
+    if room < INDICATOR_ICON_WIDTH {
+        return IndicatorShape::Icon;
     }
     let name_room = room - 2.0 * INDICATOR_PAD;
     if text_width <= name_room || name_room >= sidebar::PROFILE_NAME_MIN_TRUNCATED {
@@ -92,9 +100,50 @@ pub fn has_downloads(c: &Chrome) -> bool {
             .is_empty()
 }
 
+fn arc_row_y(c: &Chrome) -> f32 {
+    lights::ARC_CENTER[1]
+        + crate::window::layout::caption_row_height(true, c.window.is_full_screen())
+}
+
+fn header_menu(c: &Chrome) -> bool {
+    crate::window::caption_buttons::header_menu(
+        c.layout,
+        crate::window::caption_buttons::platform(),
+        c.window.is_full_screen(),
+    )
+}
+
+fn menu_in_caption_row(c: &Chrome) -> bool {
+    crate::window::layout::caption_row_height(true, c.window.is_full_screen()) > 0.0
+}
+
+fn nav_width(c: &Chrome) -> f32 {
+    let menu_in_nav = header_menu(c) && !menu_in_caption_row(c);
+    c.layout.sidebar_width - if menu_in_nav { TOOLS_PITCH } else { 0.0 }
+}
+
+fn header_menu_button(c: &Chrome, center: [f32; 2]) -> Option<AnyElement> {
+    header_menu(c).then(|| {
+        crate::window::caption_buttons::HeaderMenu {
+            emit: c.emit.clone(),
+            p: *c.p,
+            look: crate::window::caption_buttons::MenuLook {
+                icon: Icon::LineThree,
+                size: TOOLS_PLATE,
+                height: TOOLS_PLATE,
+                radius: TOOLS_RADIUS,
+                glyph: TOOLS_GLYPH,
+            },
+            center,
+            origin: [c.layout.sidebar.map_or(0.0, |rect| rect.x), 0.0],
+        }
+        .into_any_element()
+    })
+}
+
 fn lights_y(c: &Chrome) -> f32 {
     if c.layout.sidebar_shows_address() {
-        lights::ARC_CENTER[1]
+        arc_row_y(c)
     } else {
         lights::center(c.layout.frame.inset, c.state.settings.compact_toolbar)[1]
     }
@@ -104,14 +153,6 @@ pub fn move_window_natively(window: &gpui::Window) {
     hand_window_drag_to_system(window, gpui::Window::start_window_move);
 }
 
-pub fn native_window_drag(this: gpui::Div) -> gpui::Div {
-    this.on_mouse_down(MouseButton::Left, |event, window, _| {
-        if event.click_count < 2 {
-            hand_window_drag_to_system(window, |_| {});
-        }
-    })
-}
-
 pub fn hand_window_drag_to_system(window: &gpui::Window, start: impl FnOnce(&gpui::Window)) {
     if !window.is_fullscreen() {
         ardia_telemetry::counts::count("window_drags_native");
@@ -119,36 +160,155 @@ pub fn hand_window_drag_to_system(window: &gpui::Window, start: impl FnOnce(&gpu
     start(window);
 }
 
+pub const EMPTY_BAR: &str = "empty-bar";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitlebarGesture {
+    Drag,
+    Zoom,
+    Rest,
+}
+
+pub fn titlebar_gesture(
+    previous: Option<gpui::PressMark>,
+    press: gpui::PressMark,
+) -> TitlebarGesture {
+    let continues = previous.is_some_and(|previous| {
+        previous.target == press.target
+            && previous.serial.wrapping_add(1) == press.serial
+            && previous.clicks + 1 == press.clicks
+    });
+    match (continues, press.clicks) {
+        (true, 2) => TitlebarGesture::Zoom,
+        (true, _) => TitlebarGesture::Rest,
+        (false, _) => TitlebarGesture::Drag,
+    }
+}
+
+pub fn note_titlebar_press(
+    target: &'static str,
+    event: &gpui::MouseDownEvent,
+    window: &mut gpui::Window,
+) -> TitlebarGesture {
+    let previous = window.mark_press(target, event.click_count);
+    let press = gpui::PressMark {
+        serial: window.mouse_down_serial(),
+        clicks: event.click_count,
+        target,
+    };
+    titlebar_gesture(previous, press)
+}
+
+pub fn titlebar_press(event: &gpui::MouseDownEvent, window: &mut gpui::Window) {
+    match note_titlebar_press(EMPTY_BAR, event, window) {
+        TitlebarGesture::Zoom => window.titlebar_double_click(),
+        TitlebarGesture::Drag => move_window_natively(window),
+        TitlebarGesture::Rest => {}
+    }
+}
+
 pub fn window_drag(this: gpui::Div) -> gpui::Div {
     this.on_mouse_down(MouseButton::Left, |event, window, _| {
-        if event.click_count >= 2 {
-            window.titlebar_double_click();
-        } else {
-            move_window_natively(window);
-        }
+        titlebar_press(event, window)
     })
 }
 
-pub fn native_drag_areas(platform: ardia_state::shortcuts::Platform) -> bool {
-    platform == ardia_state::shortcuts::Platform::Windows
+pub const PRESS_DRAG_SLOP: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug)]
+struct HeldPress {
+    at: [f32; 2],
+    dragged: bool,
+    released: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct PressToDrag(Rc<Cell<Option<HeldPress>>>);
+
+impl PressToDrag {
+    pub fn press(&self, event: &MouseDownEvent) {
+        let (x, y) = crate::scale::logical_point(event.position);
+        self.0.set(Some(HeldPress {
+            at: [x, y],
+            dragged: false,
+            released: false,
+        }));
+    }
+
+    pub fn moved(&self, event: &MouseMoveEvent, window: &Window) {
+        let Some(held) = self.0.get() else {
+            return;
+        };
+        if held.released || event.pressed_button != Some(MouseButton::Left) {
+            self.0.set(None);
+            return;
+        }
+        let (x, y) = crate::scale::logical_point(event.position);
+        if held.dragged || (x - held.at[0]).hypot(y - held.at[1]) < PRESS_DRAG_SLOP {
+            return;
+        }
+        self.0.set(Some(HeldPress {
+            dragged: true,
+            ..held
+        }));
+        move_window_natively(window);
+    }
+
+    fn released(&self) {
+        if let Some(held) = self.0.get() {
+            self.0.set(Some(HeldPress {
+                released: true,
+                ..held
+            }));
+        }
+    }
+
+    pub fn is_click(&self, event: &ClickEvent) -> bool {
+        let held = self.0.take();
+        !(matches!(event, ClickEvent::Mouse(_)) && held.is_some_and(|held| held.dragged))
+    }
+
+    pub fn watch(&self) -> impl IntoElement + use<> {
+        let press = self.clone();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                window.on_mouse_event({
+                    let press = press.clone();
+                    move |event: &MouseMoveEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble {
+                            press.moved(event, window);
+                        }
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        press.released();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+}
+
+pub fn frame_window_drag(this: gpui::Div) -> gpui::Div {
+    this.on_mouse_down(MouseButton::Left, |_, window, _| {
+        move_window_natively(window)
+    })
 }
 
 pub fn frame_drag_strips(
     strips: Vec<crate::window::layout::FrameDragStrip>,
 ) -> Vec<gpui::AnyElement> {
-    let native = native_drag_areas(ardia_state::shortcuts::Platform::current());
     strips
         .into_iter()
         .map(|strip| {
             let id = strip.id;
-            let base = if native {
-                native_window_drag(div())
-            } else {
-                window_drag(div())
-            };
-            base.id(id)
+            frame_window_drag(div())
+                .id(id)
                 .debug_selector(move || id.into())
-                .window_control_area(gpui::WindowControlArea::Drag)
                 .absolute()
                 .left(px(strip.rect.x))
                 .top(px(strip.rect.y))
@@ -259,7 +419,9 @@ fn indicator_plate(c: &Chrome, id: &'static str, incognito: bool) -> gpui::State
         .items_center()
         .justify_center()
         .when(incognito, |this| {
-            this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            this.a11y(crate::primitives::a11y::Role::Group, "Incognito")
+                .tooltip(tooltip("Incognito".into(), c.p))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         })
@@ -294,7 +456,11 @@ fn indicator_plate(c: &Chrome, id: &'static str, incognito: bool) -> gpui::State
 }
 
 pub fn indicator_wanted(c: &Chrome) -> bool {
-    c.window.kind == WindowKind::Incognito || c.state.profile_order.len() >= 2
+    matches!(
+        crate::content::toolbar::incognito_cue_placement(c),
+        crate::content::toolbar::IncognitoCuePlacement::SidebarHeader
+            | crate::content::toolbar::IncognitoCuePlacement::TabStrip
+    ) || (c.window.kind != WindowKind::Incognito && c.state.profile_order.len() >= 2)
 }
 
 pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
@@ -328,8 +494,16 @@ pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
         .into_any_element();
     let glyph = indicator_plate(c, "profile-indicator-icon", incognito)
         .debug_selector(|| "profile-indicator-icon".into())
-        .w(px(INDICATOR_ICON_WIDTH))
-        .child(icon(Icon::Person, 14., color))
+        .w(px(INDICATOR_ICON_WIDTH.min(room)))
+        .child(icon(
+            if incognito {
+                Icon::Incognito
+            } else {
+                Icon::Person
+            },
+            14.,
+            color,
+        ))
         .into_any_element();
     ByFit {
         text: name,
@@ -339,6 +513,26 @@ pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
         glyph: Some(glyph),
     }
     .into_any_element()
+}
+
+fn toggle_downloads_panel(
+    emit: &crate::msg::Emit,
+    window_id: &ardia_state::WindowId,
+    open: bool,
+    pressed: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if pressed && crate::popovers::downloads::click_closed_panel(window_id) {
+        ardia_telemetry::counts::count("downloads_panel_closes_button");
+        return;
+    }
+    ardia_telemetry::counts::count(if open {
+        "downloads_panel_closes_button"
+    } else {
+        "downloads_panel_opens_button"
+    });
+    emit.send(Msg::command("downloads"), window, cx);
 }
 
 pub fn downloads_button(c: &Chrome) -> AnyElement {
@@ -371,18 +565,8 @@ pub fn downloads_button(c: &Chrome) -> AnyElement {
             let emit = c.emit.clone();
             let window_id = c.window.id.clone();
             move |event, window, cx| {
-                if matches!(event, gpui::ClickEvent::Mouse(_))
-                    && crate::popovers::downloads::click_closed_panel(&window_id)
-                {
-                    ardia_telemetry::counts::count("downloads_panel_closes_button");
-                    return;
-                }
-                ardia_telemetry::counts::count(if open {
-                    "downloads_panel_closes_button"
-                } else {
-                    "downloads_panel_opens_button"
-                });
-                emit.send(Msg::command("downloads"), window, cx);
+                let pressed = matches!(event, gpui::ClickEvent::Mouse(_));
+                toggle_downloads_panel(&emit, &window_id, open, pressed, window, cx);
             }
         })
         .on_mouse_down(MouseButton::Right, {
@@ -400,6 +584,25 @@ pub fn downloads_button(c: &Chrome) -> AnyElement {
             !open && !matches!(c.ui.menu, Some((MenuTarget::DownloadsButton, _))),
             |this| this.tooltip(tooltip(tip, c.p)),
         )
+        .when_some(
+            crate::pages::downloads::newest_draggable_download(c.state, &c.window.id),
+            |this, newest| {
+                crate::primitives::file_drag::drags_file_privately(
+                    this,
+                    &newest.path,
+                    newest.file,
+                    c.host
+                        .file_icon(&newest.path, crate::primitives::file_drag::FILE_DRAG_ICON),
+                )
+            },
+        )
+        .on_drop({
+            let emit = c.emit.clone();
+            let window_id = c.window.id.clone();
+            move |_: &crate::primitives::file_drag::PrivateFileDrag, window, cx| {
+                toggle_downloads_panel(&emit, &window_id, open, true, window, cx);
+            }
+        })
         .child(icon(
             Icon::ArrowDownCircle,
             DOWNLOADS_GLYPH,
@@ -431,15 +634,20 @@ pub enum HeaderButton {
     Reload,
 }
 
-pub fn nav_buttons_fitting(width: f32, toggle: bool, toggle_x: f32) -> (Vec<HeaderButton>, f32) {
-    let span = width
-        - TOOLS_EDGE
-        - TOOLS_BUTTON / 2.0
-        - if toggle {
-            toggle_x
-        } else {
-            toggle_x - TOOLS_PITCH
-        };
+fn nav_left_bound(toggle: bool, window_full_screen: bool) -> f32 {
+    match (toggle, window_full_screen) {
+        (true, _) => toggle_x(window_full_screen),
+        (false, true) => FULL_SCREEN_TOGGLE_X - TOOLS_PITCH,
+        (false, false) => NAV_LEFT_WITHOUT_TOGGLE,
+    }
+}
+
+pub fn nav_buttons_fitting(
+    width: f32,
+    toggle: bool,
+    window_full_screen: bool,
+) -> (Vec<HeaderButton>, f32) {
+    let span = width - TOOLS_EDGE - TOOLS_BUTTON / 2.0 - nav_left_bound(toggle, window_full_screen);
     let count = (span / TOOLS_BUTTON).floor().clamp(0.0, 3.0) as usize;
     let all = [
         HeaderButton::Back,
@@ -454,32 +662,121 @@ pub fn nav_buttons_fitting(width: f32, toggle: bool, toggle_x: f32) -> (Vec<Head
     (all[..count].to_vec(), step)
 }
 
-fn header_tools(c: &Chrome) -> Vec<AnyElement> {
+fn shows_arc_toggle(c: &Chrome) -> bool {
+    c.state.settings.show_sidebar_button
+        && !minimal_parts_hidden(c)
+        && !ardia_theme::theme_look::hides("sidebarButton")
+}
+
+fn arc_lights_hidden(c: &Chrome) -> bool {
+    use crate::window::caption_buttons::{Spot, placement, platform};
+    let platform = platform();
+    if platform == ardia_state::shortcuts::Platform::Linux {
+        let placed = placement(
+            platform,
+            Spot::of(c.layout),
+            false,
+            c.window.is_full_screen(),
+        );
+        return placed.caption_row || placed.spot.is_empty();
+    }
+    c.window.is_full_screen() && !crate::sidebar::app_menu::shown_on(platform)
+}
+
+pub fn nav_plate(step: f32, back_from_toggle: Option<f32>) -> f32 {
+    let plate = TOOLS_PLATE.min(step);
+    back_from_toggle.map_or(plate, |distance| plate.min(2.0 * distance - TOOLS_PLATE))
+}
+
+fn nav_last_center(width: f32) -> f32 {
+    width - TOOLS_EDGE - TOOLS_BUTTON / 2.0
+}
+
+struct ArcNav {
+    toggle: bool,
+    at: f32,
+    buttons: Vec<HeaderButton>,
+    step: f32,
+    plate: f32,
+}
+
+fn arc_incognito_left(toggle: bool, at: f32) -> f32 {
+    if toggle {
+        (at + TOOLS_PLATE / 2.0 + 6.0).max(INDICATOR_X)
+    } else {
+        INDICATOR_X
+    }
+}
+
+fn nav_buttons_fitting_from(width: f32, left_bound: f32) -> (Vec<HeaderButton>, f32) {
+    let span = (width - TOOLS_EDGE - left_bound).max(0.0);
+    let count = (span / TOOLS_PLATE).floor().clamp(0.0, 3.0) as usize;
+    let all = [
+        HeaderButton::Back,
+        HeaderButton::Forward,
+        HeaderButton::Reload,
+    ];
+    let step = if count > 1 {
+        TOOLS_PITCH.min((span - TOOLS_PLATE) / (count - 1) as f32)
+    } else {
+        TOOLS_PITCH
+    };
+    (all[..count].to_vec(), step)
+}
+
+fn arc_nav_layout(c: &Chrome, show_incognito: bool) -> ArcNav {
+    let width = nav_width(c);
+    let toggle = shows_arc_toggle(c);
+    let full_screen = arc_lights_hidden(c);
+    let at = toggle_x(full_screen);
+    let (buttons, step) = if show_incognito {
+        let left = arc_incognito_left(toggle, at);
+        nav_buttons_fitting_from(width, left + INDICATOR_ICON_WIDTH + 6.0)
+    } else {
+        nav_buttons_fitting(width, toggle, full_screen)
+    };
+    let back_from_toggle = (toggle && !show_incognito && !buttons.is_empty())
+        .then(|| nav_last_center(width) - (buttons.len() - 1) as f32 * step - at);
+    ArcNav {
+        toggle,
+        at,
+        plate: nav_plate(step, back_from_toggle),
+        buttons,
+        step,
+    }
+}
+
+fn header_tools(c: &Chrome, show_incognito: bool) -> Vec<AnyElement> {
     let p = c.p;
     let width = c.layout.sidebar_width;
     let minimal = minimal_parts_hidden(c);
-    let toggle = c.state.settings.show_sidebar_button
-        && !minimal
-        && !ardia_theme::theme_look::hides("sidebarButton");
+    let ArcNav {
+        toggle,
+        at,
+        buttons,
+        step,
+        plate,
+    } = arc_nav_layout(c, show_incognito);
     let right = c.layout.trailing;
-    let at = toggle_x(
-        c.window.is_full_screen()
-            && !crate::sidebar::app_menu::shown_on(ardia_state::shortcuts::Platform::current()),
-    );
-    let (buttons, step) = nav_buttons_fitting(width, toggle, at);
-    let last = width - TOOLS_EDGE - TOOLS_BUTTON / 2.0;
-    let plate = TOOLS_PLATE.min(step);
-    let y = lights::ARC_CENTER[1];
-    let place = |center| NavPlace {
+    let last = nav_last_center(nav_width(c));
+    let y = arc_row_y(c);
+    let place = |center, plate| NavPlace {
         left: center - plate / 2.0,
         top: y - plate / 2.0,
         button: plate,
         radius: TOOLS_RADIUS,
         glyph: TOOLS_GLYPH,
     };
-    let mut out = Vec::new();
+    let menu_y = if menu_in_caption_row(c) {
+        lights::ARC_CENTER[1]
+    } else {
+        y
+    };
+    let mut out: Vec<AnyElement> = header_menu_button(c, [nav_last_center(width), menu_y])
+        .into_iter()
+        .collect();
     if toggle {
-        let toggle_place = place(at);
+        let toggle_place = place(at, TOOLS_PLATE);
         out.push(
             div()
                 .debug_selector(|| "arc-sidebar-toggle".into())
@@ -496,7 +793,7 @@ fn header_tools(c: &Chrome) -> Vec<AnyElement> {
                         },
                         p,
                     )
-                    .square(plate, TOOLS_RADIUS)
+                    .square(TOOLS_PLATE, TOOLS_RADIUS)
                     .glyph(TOOLS_GLYPH)
                     .tooltip(
                         with_shortcut("Hide Tabs", hint(c.state, "toggleSidebar")),
@@ -518,7 +815,7 @@ fn header_tools(c: &Chrome) -> Vec<AnyElement> {
     let ink = crate::content::toolbar::ink_for(c, None);
     let count = buttons.len();
     for (index, button) in buttons.into_iter().enumerate() {
-        let place = place(last - (count - 1 - index) as f32 * step);
+        let place = place(last - (count - 1 - index) as f32 * step, plate);
         let element = match button {
             HeaderButton::Back | HeaderButton::Forward => {
                 let (id, direction, command) = if button == HeaderButton::Back {
@@ -582,16 +879,52 @@ pub fn header(c: &Chrome) -> AnyElement {
             }
         });
     if arc {
-        return base.children(header_tools(c)).into_any_element();
+        let show_incognito = crate::content::toolbar::incognito_cue_placement(c)
+            == crate::content::toolbar::IncognitoCuePlacement::SidebarHeader;
+        let ArcNav {
+            toggle: has_toggle,
+            at,
+            buttons,
+            step,
+            plate,
+        } = arc_nav_layout(c, show_incognito);
+        let left = arc_incognito_left(has_toggle, at);
+        let has_nav = c.active.is_some()
+            && !minimal_parts_hidden(c)
+            && !ardia_theme::theme_look::hides("navButtons")
+            && !buttons.is_empty();
+        let right_bound = if has_nav {
+            nav_last_center(nav_width(c)) - (buttons.len() - 1) as f32 * step - plate / 2.0 - 6.0
+        } else {
+            nav_width(c) - HEADER_RIGHT
+        };
+        let room = (right_bound - left).max(0.0);
+        return base
+            .children(header_tools(c, show_incognito))
+            .when(show_incognito, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(arc_row_y(c) - INDICATOR_HEIGHT / 2.0))
+                        .child(profile_indicator(c, room)),
+                )
+            })
+            .into_any_element();
     }
     let profile_shown = !ardia_theme::theme_look::hides("profile");
     let centred = c.window.is_full_screen();
     let sides = if centred { 2.0 } else { 1.0 };
+    let menu_room = if header_menu(c) {
+        TOOLS_PLATE + DOWNLOADS_GAP
+    } else {
+        0.0
+    };
     let buttons_room = if centred {
         centred_indicator_room(c.layout.sidebar_width, downloads_here)
     } else {
         indicator_room(c.layout.sidebar_width, downloads_here)
-    };
+    } - menu_room;
     let fit = crate::sidebar::update_button::fit_for(
         buttons_room,
         sides * crate::sidebar::update_button::slot(c, crate::sidebar::update_button::Fit::Label),
@@ -630,6 +963,20 @@ pub fn header(c: &Chrome) -> AnyElement {
             )
         })
         .when(downloads_here, |this| this.child(downloads_button(c)))
+        .when(header_menu(c), |this| {
+            this.child(
+                div()
+                    .flex_none()
+                    .relative()
+                    .ml(px(DOWNLOADS_GAP))
+                    .w(px(TOOLS_PLATE))
+                    .h(px(DOWNLOADS_SIZE))
+                    .children(header_menu_button(
+                        c,
+                        [TOOLS_PLATE / 2.0, DOWNLOADS_SIZE / 2.0],
+                    )),
+            )
+        })
         .into_any_element()
 }
 
@@ -660,8 +1007,24 @@ mod tests {
 
     #[test]
     fn the_indicator_hides_without_room_or_a_second_profile() {
-        assert_eq!(indicator_shape(31.0, 10.0, true), IndicatorShape::Hidden);
+        assert_eq!(indicator_shape(25.0, 10.0, true), IndicatorShape::Hidden);
         assert_eq!(indicator_shape(300.0, 10.0, false), IndicatorShape::Hidden);
+    }
+
+    #[test]
+    fn the_icon_narrows_to_fit_before_the_indicator_hides() {
+        assert_eq!(indicator_shape(31.0, 10.0, true), IndicatorShape::Icon);
+        assert_eq!(indicator_shape(26.0, 60.0, true), IndicatorShape::Icon);
+    }
+
+    #[test]
+    fn the_incognito_icon_fits_beside_the_sidebar_button_in_the_narrowest_sidebar() {
+        let width = ardia_theme::layout::SIDEBAR_MIN_WIDTH;
+        let left = arc_incognito_left(true, TOOLS_TOGGLE_X);
+        let (buttons, _) = nav_buttons_fitting_from(width, left + INDICATOR_ICON_WIDTH + 6.0);
+        assert!(buttons.is_empty());
+        let room = width - HEADER_RIGHT - left;
+        assert_eq!(indicator_shape(room, 60.0, true), IndicatorShape::Icon);
     }
 
     #[test]
@@ -671,28 +1034,55 @@ mod tests {
 
     #[test]
     fn header_tools_fit_three_buttons_in_a_wide_sidebar() {
-        let (buttons, step) = nav_buttons_fitting(240.0, true, TOOLS_TOGGLE_X);
+        let (buttons, step) = nav_buttons_fitting(240.0, true, false);
         assert_eq!(buttons.len(), 3);
         assert_eq!(step, 35.0);
-        let (narrow, _) = nav_buttons_fitting(160.0, true, TOOLS_TOGGLE_X);
+        let (narrow, _) = nav_buttons_fitting(160.0, true, false);
         assert_eq!(narrow, vec![HeaderButton::Back]);
-        let (without_toggle, _) = nav_buttons_fitting(160.0, false, TOOLS_TOGGLE_X);
+        let (without_toggle, _) = nav_buttons_fitting(160.0, false, false);
         assert_eq!(without_toggle.len(), 2);
     }
 
     #[test]
-    fn only_windows_leaves_frame_drags_and_their_double_clicks_to_the_system_caption() {
-        use ardia_state::shortcuts::Platform;
-        assert!(native_drag_areas(Platform::Windows));
-        assert!(!native_drag_areas(Platform::Linux));
-        assert!(!native_drag_areas(Platform::Mac));
+    fn a_hidden_sidebar_button_leaves_reload_its_room() {
+        let (buttons, _) = nav_buttons_fitting(180.0, false, false);
+        assert_eq!(
+            buttons,
+            vec![
+                HeaderButton::Back,
+                HeaderButton::Forward,
+                HeaderButton::Reload
+            ]
+        );
+        let (full_screen, _) = nav_buttons_fitting(120.0, false, true);
+        assert_eq!(full_screen.len(), 3);
+    }
+
+    #[test]
+    fn the_sidebar_button_keeps_its_plate_and_back_stays_clear_of_it() {
+        for width in (150..=320).map(|w| w as f32) {
+            let (buttons, step) = nav_buttons_fitting(width, true, false);
+            if buttons.is_empty() {
+                continue;
+            }
+            let back = nav_last_center(width) - (buttons.len() - 1) as f32 * step;
+            let plate = nav_plate(step, Some(back - TOOLS_TOGGLE_X));
+            assert!(
+                back - plate / 2.0 >= TOOLS_TOGGLE_X + TOOLS_PLATE / 2.0 - 0.001,
+                "back plate overlaps the sidebar button at {width}pt"
+            );
+            assert!(plate <= step, "nav plates overlap at {width}pt");
+        }
+        let (_, step) = nav_buttons_fitting(190.0, true, false);
+        let back = nav_last_center(190.0) - step;
+        assert_eq!(nav_plate(step, Some(back - TOOLS_TOGGLE_X)), 30.25);
     }
 
     #[test]
     fn the_sidebar_toggle_moves_into_the_lights_gap_in_full_screen() {
-        assert_eq!(toggle_x(false), 97.75);
+        assert_eq!(toggle_x(false), 102.75);
         assert_eq!(toggle_x(true), 29.0);
-        let (full, _) = nav_buttons_fitting(160.0, true, toggle_x(true));
+        let (full, _) = nav_buttons_fitting(160.0, true, true);
         assert_eq!(full.len(), 3);
     }
 }

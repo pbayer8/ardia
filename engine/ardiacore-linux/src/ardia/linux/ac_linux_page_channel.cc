@@ -2,8 +2,10 @@
 
 #include <utility>
 
+#include "ardia/core/ac_content_hooks.h"
 #include "ardia/linux/ac_linux_autoplay.h"
 #include "ardia/linux/ac_linux_page_evaluation.h"
+#include "chrome/browser/ardia/ac_cli_page_signals.h"
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
@@ -328,6 +330,16 @@ void LinuxPageChannel::PushOptions() {
     Call(frame, "peekConfig", main ? main_peek : peek);
     if (main) Call(frame, "selectionPopover", popover);
   });
+}
+
+void LinuxPageChannel::NotePageScript(const blink::DocumentToken& document,
+                                      int32_t script_id) {
+  content::RenderFrameHost& frame = receivers_.CurrentTargetFrame();
+  if (frame.GetParentOrOuterDocument() || !frame.IsActive() ||
+      !content::ArdiaIsCurrentDocument(&frame, document.value())) {
+    return;
+  }
+  ardia::SetDocumentPageScriptId(&frame, script_id);
 }
 
 void LinuxPageChannel::Post(const std::string& kind, const std::string& json) {

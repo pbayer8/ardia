@@ -117,7 +117,7 @@ class RegistryTests(unittest.TestCase):
         for line in (ROOT / "BUILD.gn").read_text().splitlines():
             if "{" in line:
                 contexts.append(line.strip())
-            if "frameworks" in line or "ldflags" in line:
+            if re.search(r"\b(?:frameworks|ldflags)\s*[+]?=", line):
                 self.assertIn("if (is_mac) {", contexts)
             if "}" in line:
                 contexts.pop()

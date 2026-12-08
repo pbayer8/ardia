@@ -113,7 +113,7 @@ pub fn read_state(dir: &Path) -> DailyState {
 
 fn save_state(client: &Client, state: &DailyState) -> bool {
     client
-        .write_under_profile(|| write_state(client.io_dir(), state))
+        .write_under_profile(|| write_state(client.data_dir(), state))
         .unwrap_or(false)
 }
 
@@ -183,7 +183,7 @@ pub fn send_daily_ping(
     channel: Option<&str>,
     now: i64,
 ) -> DailyResult {
-    let dir = client.io_dir();
+    let dir = client.data_dir();
     let info = client.info();
     let today = utc_day(now);
     let mut state = read_state(dir);

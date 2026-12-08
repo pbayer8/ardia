@@ -1,4 +1,4 @@
-# The order Ardia's changes go into the Chromium tree (docs/engine-build.md › "The patch series").
+# The order Ardia's changes go into the Chromium tree (spec/engine/build.md › "The patch series").
 #
 #   chromium <patch>  a patch to chromium/src, after Helium's series and substitutions (step 4)
 #   layer <dir>       our own files, copied in by <dir>/apply.sh (engine/<layer>/src mirrors chromium/src)
@@ -7,10 +7,10 @@
 # One concern per patch, named for it; a new patch goes where it belongs, not where its name sorts.
 
 chromium chromium-helium-branding.patch
-chromium chromium-helium-branding-mac.patch mac
+chromium chromium-helium-branding-mac.patch mac,win
 chromium chromium-helium-branding-linux.patch linux
 chromium chromium-browser-tests-without-background-mode-mac.patch mac
-chromium chromium-browser-tests-without-background-mode-linux-win.patch linux
+chromium chromium-browser-tests-without-background-mode-linux-win.patch linux,win
 chromium chromium-private-profile-browser-lifetime.patch
 chromium chromium-tab-strip-colors-without-active-tab.patch
 chromium chromium-cef-carryover-mac.patch mac
@@ -19,6 +19,7 @@ chromium chromium-device-chooser-hook.patch
 chromium chromium-media-access-hook.patch
 chromium chromium-cast-dialog-hook.patch
 chromium chromium-side-panel-hook.patch
+chromium chromium-page-prompt-hooks.patch
 chromium chromium-ntp-promo-without-side-panel.patch
 chromium chromium-storage-pressure-bubble-without-browser-view.patch
 chromium chromium-remoting-dialog-without-browser-view.patch
@@ -31,19 +32,23 @@ chromium chromium-global-trace-id-64bit.patch
 chromium chromium-drag-start-event-id.patch
 chromium chromium-devtools-control-token.patch
 chromium chromium-drag-always-ends.patch
+chromium chromium-widget-presentation-callback.patch
+chromium chromium-copy-popup-output-scale.patch mac,linux
 chromium chromium-capture-wake-lock-awake-only.patch
 chromium chromium-fullscreen-ignores-own-capture.patch
 chromium chromium-device-emulation-size-reset.patch
 chromium chromium-devtools-find-detach-keeps-selection.patch
 chromium chromium-extension-install-prompt-hook.patch
-chromium chromium-linux-action-popup-hook.patch linux
-chromium chromium-linux-settings-overrides.patch linux
+chromium chromium-action-popup-hook.patch
+chromium chromium-linux-settings-overrides.patch linux,win
 chromium chromium-linux-native-messaging-hosts.patch linux
-chromium chromium-linux-extension-keybindings.patch linux
+chromium chromium-linux-extension-keybindings.patch linux,win
 chromium chromium-webstore-direct.patch
 chromium chromium-extension-updates.patch
 chromium chromium-component-updater-security-only.patch
+chromium chromium-linux-widevine-component.patch linux
 chromium chromium-no-clear-data-on-exit-flag.patch
+chromium chromium-captive-portal.patch
 chromium chromium-extension-omaha-attributes.patch
 chromium chromium-extension-management-policy-hook.patch
 chromium chromium-extension-sync-installer-hook.patch
@@ -54,6 +59,7 @@ chromium chromium-tpm-metrics-off.patch
 chromium chromium-component-extension-restricted-urls.patch
 chromium chromium-component-extension-disk-messages.patch
 chromium chromium-helium-ublock-off.patch
+chromium chromium-component-loader-parsed-manifest.patch linux
 chromium chromium-helium-onboarding-off.patch
 chromium chromium-helium-services-page-off.patch
 chromium chromium-helium-behavior-switches-off.patch
@@ -82,33 +88,33 @@ chromium chromium-window-docked-devtools.patch
 chromium chromium-window-hosted.patch
 chromium chromium-window-hosted-mac.patch mac
 chromium chromium-mac-secure-input-window-focus.patch mac
-chromium chromium-linux-document-close.patch linux
-chromium chromium-linux-devtools-authority.patch linux
+chromium chromium-linux-document-close.patch linux,win
+chromium chromium-linux-devtools-authority.patch linux,win
 chromium chromium-extension-installed-bubble.patch
 chromium chromium-pip-overlay-window.patch
 chromium chromium-tab-sharing-capturer.patch
 chromium chromium-desktop-capture-window-audio.patch
-chromium chromium-video-super-resolution.patch mac
+chromium chromium-video-super-resolution.patch mac,win
 chromium chromium-keep-old-frame-on-swap.patch mac
 chromium chromium-keep-compositor-on-occlusion.patch mac
 chromium chromium-mac-async-root-frame-sink-teardown.patch mac
-chromium chromium-windowless-page-screen-rects.patch mac
+chromium chromium-windowless-page-screen-rects.patch mac,win
 chromium chromium-mac-soft-navigation-time-origin.patch mac
 chromium chromium-freeze-spares-live-connections.patch
 chromium chromium-memory-saver-pinned-tabs.patch
-chromium chromium-embedder-discard-veto.patch mac
+chromium chromium-embedder-discard-veto.patch mac,win
 chromium chromium-mac-discard-keeps-pagehide.patch mac
 chromium chromium-profile-acquired-hook.patch mac
 chromium chromium-temporary-tab-restore-hook.patch
 chromium chromium-hosted-browsers-no-session-service.patch
 chromium chromium-favicon-peek-without-recovery.patch
 chromium chromium-auto-pip-global-switch.patch
-chromium chromium-linux-auto-pip.patch linux
-chromium chromium-linux-pip-placement.patch linux
-chromium chromium-linux-page-status.patch linux
-chromium chromium-linux-wheel-zoom.patch linux
-chromium chromium-linux-private-links.patch linux
-chromium chromium-linux-devtools-open-tab.patch linux
+chromium chromium-linux-auto-pip.patch linux,win
+chromium chromium-linux-pip-placement.patch linux,win
+chromium chromium-linux-page-status.patch linux,win
+chromium chromium-linux-wheel-zoom.patch linux,win
+chromium chromium-linux-private-links.patch linux,win
+chromium chromium-linux-devtools-open-tab.patch linux,win
 chromium chromium-media-session-main-frame-handler.patch
 chromium chromium-pip-user-agent-ignores-page-opt-out.patch
 chromium chromium-widevine-without-cdm.patch
@@ -127,35 +133,39 @@ chromium chromium-mac-passkey-configured-cached.patch mac
 chromium chromium-ardia-layer.patch mac
 chromium chromium-session-ending-hook.patch mac
 chromium chromium-ardia-linux-layer.patch linux
-chromium chromium-linux-background-windows.patch linux
+chromium chromium-linux-background-windows.patch linux,win
 chromium chromium-linux-launch-config.patch linux
-chromium chromium-linux-companion-browsers.patch linux
-chromium chromium-linux-page-agent.patch linux
-chromium chromium-linux-page-prompts.patch linux
-chromium chromium-linux-navigation-hold-hook.patch linux
+chromium chromium-linux-companion-browsers.patch linux,win
+chromium chromium-linux-page-agent.patch linux,win
+chromium chromium-linux-page-prompts.patch linux,win
+chromium chromium-linux-navigation-hold-hook.patch linux,win
 chromium chromium-linux-autoplay-policy.patch linux
-chromium chromium-linux-web-store-uninstall.patch linux
-chromium chromium-linux-media-player-pip.patch linux
-chromium chromium-linux-shell-above-input.patch linux
+chromium chromium-linux-web-store-uninstall.patch linux,win
+chromium chromium-linux-media-player-pip.patch linux,win
+chromium chromium-linux-shell-above-input.patch linux,win
 chromium chromium-linux-branding.patch linux
 chromium chromium-linux-wayland-cursor-fallback.patch linux
-chromium chromium-linux-pip-in-window.patch linux
+chromium chromium-linux-pip-in-window.patch linux,win
 chromium chromium-linux-glass-compositing.patch linux
 chromium chromium-linux-open-urls.patch linux
-chromium chromium-linux-thin-scroll-bars.patch linux
-chromium chromium-linux-unhandled-key.patch linux
-chromium chromium-linux-window-minimum-size.patch linux
+chromium chromium-linux-thin-scroll-bars.patch linux,win
+chromium chromium-linux-unhandled-key.patch linux,win
+chromium chromium-linux-window-minimum-size.patch linux,win
 chromium chromium-linux-frameless-utility-windows.patch linux
 chromium chromium-linux-window-state.patch linux
 chromium chromium-linux-borderless-frame.patch linux
-chromium chromium-linux-geolocation.patch linux
+chromium chromium-linux-geolocation.patch linux,win
 chromium chromium-linux-ime-password-copies.patch linux
 chromium chromium-linux-floating-windows.patch linux
 chromium chromium-linux-hosted-browser-windows.patch linux
+chromium chromium-linux-wayland-hosted-pages.patch linux
 
+chromium chromium-blink-page-snapshot.patch
+chromium chromium-agent-tab-interceptors.patch
+chromium chromium-lean-mode-loader-hook.patch
 chromium chromium-page-window-drag-listeners.patch mac
 
 layer engine/chromium
 layer engine/ardiacore mac
-layer engine/ardiacore-desktop linux
+layer engine/ardiacore-desktop linux,win
 layer engine/ardiacore-linux linux

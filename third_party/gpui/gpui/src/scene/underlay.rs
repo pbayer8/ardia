@@ -126,6 +126,135 @@ impl Scene {
         Some((color, shown))
     }
 
+    pub(super) fn uniform_paint_beneath(
+        &self,
+        below: DrawOrder,
+        glass: &LiquidGlassRegion,
+    ) -> Option<(Rgba, Bounds<ScaledPixels>)> {
+        let visible = glass.visible_bounds();
+        if visible.is_empty() {
+            return None;
+        }
+        let mut quads = self
+            .quads
+            .iter()
+            .enumerate()
+            .filter(|(_, quad)| {
+                quad.order <= below
+                    && !is_invisible(quad)
+                    && clipped(quad.bounds, quad.content_mask.bounds).intersects(&visible)
+            })
+            .collect::<Vec<_>>();
+        quads.sort_by_key(|(index, quad)| (quad.order, *index));
+        let base_at = quads.iter().rposition(|(_, quad)| {
+            quad.background.tag == BackgroundTag::Solid
+                && quad.background.solid.a >= 1.
+                && fills_uniformly(quad, visible)
+                && border_clear_of(quad, visible)
+        })?;
+        let base_quad = quads[base_at].1;
+        let base = base_quad.order;
+        let mut color = Rgba::from(base_quad.background.as_solid()?);
+        for (_, quad) in &quads[base_at + 1..] {
+            if !(fills_uniformly(quad, visible) && border_clear_of(quad, visible)) {
+                return None;
+            }
+            color = color.blend(Rgba::from(quad.background.as_solid()?));
+        }
+        color.a = 1.;
+        let within = |order: DrawOrder, bounds: Bounds<ScaledPixels>| {
+            order <= below && bounds.intersects(&visible)
+        };
+        let reaches =
+            |order: DrawOrder, bounds: Bounds<ScaledPixels>| order >= base && within(order, bounds);
+        let shadows = self.shadows.iter().any(|shadow| {
+            !shadow.color.is_transparent()
+                && shadow.order > base
+                && within(
+                    shadow.order,
+                    clipped(shadow.bounds, shadow.content_mask.bounds),
+                )
+                && !knockout_holds(shadow, glass)
+                && !self.drops_from_its_own_glass(shadow)
+        });
+        let natives = self
+            .natives_beneath(Some(below), visible)
+            .iter()
+            .any(|(order, _)| *order >= base)
+            || self.native_views.iter().any(|view| {
+                view.order >= base
+                    && view.order < below
+                    && clipped(view.bounds, view.content_mask.bounds).intersects(&visible)
+            })
+            || self.native_holes.iter().any(|(order, hole)| {
+                *order >= base && *order <= below && hole.intersects(&visible)
+            });
+        let paths = self.paths.iter().any(|path| {
+            !path.paint.color.is_transparent()
+                && reaches(
+                    path.order,
+                    clipped(path.bounds, path.paint.content_mask.bounds),
+                )
+        });
+        let underlines = self.underlines.iter().any(|underline| {
+            !underline.color.is_transparent()
+                && reaches(
+                    underline.order,
+                    clipped(underline.bounds, underline.content_mask.bounds),
+                )
+        });
+        let monochrome = self.monochrome_sprites.iter().any(|sprite| {
+            let drawn = if sprite.animation == SpriteAnimationId::NONE {
+                sprite.transformation.transform_bounds(sprite.bounds)
+            } else {
+                sprite.content_mask.bounds
+            };
+            !sprite.color.is_transparent()
+                && reaches(sprite.order, clipped(drawn, sprite.content_mask.bounds))
+        });
+        let subpixel = self.subpixel_sprites.iter().any(|sprite| {
+            !sprite.color.is_transparent()
+                && reaches(
+                    sprite.order,
+                    clipped(
+                        sprite.transformation.transform_bounds(sprite.bounds),
+                        sprite.content_mask.bounds,
+                    ),
+                )
+        });
+        let polychrome = self.polychrome_sprites.iter().any(|sprite| {
+            sprite.opacity > 0.
+                && reaches(
+                    sprite.order,
+                    clipped(sprite.bounds, sprite.content_mask.bounds),
+                )
+        });
+        let surfaces = self.surfaces.iter().any(|surface| {
+            reaches(
+                surface.order,
+                clipped(surface.bounds, surface.content_mask.bounds),
+            )
+        });
+        let groups = self.groups.iter().any(|group| {
+            group.alpha > 0.
+                && reaches(group.order, group.bounds)
+                && group.content.borrow().paints_within(visible)
+        });
+        (!(shadows
+            || natives
+            || paths
+            || underlines
+            || monochrome
+            || subpixel
+            || polychrome
+            || surfaces
+            || groups))
+            .then_some((
+                color,
+                clipped(base_quad.bounds, base_quad.content_mask.bounds),
+            ))
+    }
+
     pub(super) fn underlay_steps(
         &self,
         below: Option<DrawOrder>,
@@ -215,7 +344,7 @@ impl Scene {
         let mut steps = Vec::new();
         let beneath_open = self.layer_stack.last().map_or(0, |open| open + 1);
         let ranges = self
-            .layers
+            .pending_layers
             .iter()
             .take(beneath_open)
             .flat_map(|layer| layer.primitives.iter().cloned().flatten());
@@ -270,10 +399,11 @@ impl Scene {
                         });
                     }
                 }
-                PaintOperation::StartLayer
+                PaintOperation::StartLayer(_)
                 | PaintOperation::EndLayer
                 | PaintOperation::StartGroup(_)
-                | PaintOperation::EndGroup => {}
+                | PaintOperation::EndGroup
+                | PaintOperation::FastRoundedClip(_) => {}
             }
         }
         steps
@@ -281,6 +411,47 @@ impl Scene {
 }
 
 impl Scene {
+    fn drops_from_its_own_glass(&self, shadow: &Shadow) -> bool {
+        let Some(knockout) = shadow.knocked_out_box() else {
+            return false;
+        };
+        let same = |painted: &Shadow| {
+            painted.bounds == shadow.bounds
+                && painted.shape_bounds == shadow.shape_bounds
+                && painted.knockout == shadow.knockout
+                && painted.color == shadow.color
+                && painted.blur_radius == shadow.blur_radius
+        };
+        let Some(at) = self.paint_operations.iter().position(|operation| {
+            matches!(operation, PaintOperation::Primitive(Primitive::Shadow(painted)) if same(painted))
+        }) else {
+            return false;
+        };
+        let quantum = knockout_quantum().0;
+        let near = |a: ScaledPixels, b: ScaledPixels| (a.0 - b.0).abs() <= quantum;
+        self.paint_operations[at..]
+            .iter()
+            .find(|operation| !matches!(operation, PaintOperation::Primitive(Primitive::Shadow(_))))
+            .is_some_and(|operation| match operation {
+                PaintOperation::LiquidGlass(owner) => {
+                    owner.triangle.is_none()
+                        && near(owner.bounds.left(), knockout.left())
+                        && near(owner.bounds.top(), knockout.top())
+                        && near(owner.bounds.right(), knockout.right())
+                        && near(owner.bounds.bottom(), knockout.bottom())
+                        && [
+                            shadow.shape_corner_radii.top_left,
+                            shadow.shape_corner_radii.top_right,
+                            shadow.shape_corner_radii.bottom_right,
+                            shadow.shape_corner_radii.bottom_left,
+                        ]
+                        .iter()
+                        .all(|radius| near(*radius, owner.corner_radius))
+                }
+                _ => false,
+            })
+    }
+
     pub(super) fn paints_within(&self, visible: Bounds<ScaledPixels>) -> bool {
         let shows = |bounds: Bounds<ScaledPixels>, mask: Bounds<ScaledPixels>| {
             clipped(bounds, mask).intersects(&visible)
@@ -1187,6 +1358,118 @@ fn clipped(bounds: Bounds<ScaledPixels>, mask: Bounds<ScaledPixels>) -> Bounds<S
     bounds.intersect(&mask)
 }
 
+fn knockout_quantum() -> ScaledPixels {
+    ScaledPixels(1. / super::SHADOW_KNOCKOUT_UNITS_PER_PIXEL)
+}
+
+fn knockout_holds(shadow: &Shadow, glass: &LiquidGlassRegion) -> bool {
+    let Some(knockout) = shadow.knocked_out_box() else {
+        return false;
+    };
+    let knockout = knockout.dilate(knockout_quantum());
+    let shape = glass.bounds;
+    if shape.left() < knockout.left()
+        || shape.top() < knockout.top()
+        || shape.right() > knockout.right()
+        || shape.bottom() > knockout.bottom()
+    {
+        return false;
+    }
+    let glass_radius = if glass.triangle.is_some() {
+        0.
+    } else {
+        glass
+            .corner_radius
+            .0
+            .clamp(0., shape.size.width.0.min(shape.size.height.0) / 2.)
+    };
+    let radii = shadow.shape_corner_radii;
+    [
+        (
+            radii.top_left.0,
+            knockout.left().0,
+            knockout.top().0,
+            shape.left().0,
+            shape.top().0,
+            1.,
+            1.,
+        ),
+        (
+            radii.top_right.0,
+            knockout.right().0,
+            knockout.top().0,
+            shape.right().0,
+            shape.top().0,
+            -1.,
+            1.,
+        ),
+        (
+            radii.bottom_right.0,
+            knockout.right().0,
+            knockout.bottom().0,
+            shape.right().0,
+            shape.bottom().0,
+            -1.,
+            -1.,
+        ),
+        (
+            radii.bottom_left.0,
+            knockout.left().0,
+            knockout.bottom().0,
+            shape.left().0,
+            shape.bottom().0,
+            1.,
+            -1.,
+        ),
+    ]
+    .into_iter()
+    .all(
+        |(radius, outer_x, outer_y, inner_x, inner_y, toward_x, toward_y)| {
+            let radius = radius.clamp(0., knockout.size.width.0.min(knockout.size.height.0) / 2.);
+            if glass_radius >= radius {
+                return true;
+            }
+            let center_x = outer_x + toward_x * radius;
+            let center_y = outer_y + toward_y * radius;
+            let corner_x = inner_x + toward_x * glass_radius;
+            let corner_y = inner_y + toward_y * glass_radius;
+            let in_corner =
+                (corner_x - center_x) * toward_x < 0. && (corner_y - center_y) * toward_y < 0.;
+            let reach = radius - glass_radius;
+            !in_corner
+                || (corner_x - center_x).powi(2) + (corner_y - center_y).powi(2) <= reach * reach
+        },
+    )
+}
+
+fn fills_uniformly(quad: &Quad, visible: Bounds<ScaledPixels>) -> bool {
+    quad.background.tag == BackgroundTag::Solid
+        && encloses(quad.content_mask.bounds, visible)
+        && rounded_contains(quad.bounds, quad.corner_radii, visible)
+}
+
+fn border_clear_of(quad: &Quad, visible: Bounds<ScaledPixels>) -> bool {
+    let border = quad.border_widths;
+    if quad.border_color.is_transparent()
+        || [border.top, border.right, border.bottom, border.left]
+            .iter()
+            .all(|width| width.0 <= 0.)
+    {
+        return true;
+    }
+    let inner = Bounds::from_corners(
+        point(
+            quad.bounds.left() + border.left,
+            quad.bounds.top() + border.top,
+        ),
+        point(
+            quad.bounds.right() - border.right,
+            quad.bounds.bottom() - border.bottom,
+        ),
+    );
+    !inner.is_empty() && rounded_contains(inner, quad.corner_radii, visible)
+}
+
 fn is_invisible(quad: &Quad) -> bool {
     let border = quad.border_widths;
     let no_border = quad.border_color.is_transparent()
@@ -1329,7 +1612,7 @@ mod tests {
         scene.insert_liquid_glass(first);
         scene.insert_primitive(quad(target, hsla(0., 0., 0., 1.)));
         let begin = scene.len();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_liquid_glass_with_fallback(
             glass(2, target, 0.5),
             vec![quad(target, hsla(0., 0., 1., 0.5)).into()],
@@ -1354,7 +1637,7 @@ mod tests {
         let first = glass(1, bounds(0., 80.), 1.);
         scene.insert_liquid_glass(first);
         let begin = scene.len();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_liquid_glass_with_fallback(
             glass(2, target, 0.5),
             vec![quad(target, hsla(0., 0., 1., 0.5)).into()],

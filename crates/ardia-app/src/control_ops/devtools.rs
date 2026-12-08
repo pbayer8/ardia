@@ -2,8 +2,10 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use crate::control_scope::PerScope;
+use futures::StreamExt as _;
 use serde_json::{Map, Value, json};
 
+use super::source_maps::safe_whole;
 use super::tab_engine::{engine_failure, engine_tab};
 use super::table::{Done, Run, SocketMethod};
 use super::targets::{STOPPED, Serving, tab_of};
@@ -11,6 +13,30 @@ use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
 pub const MAX_BATCH: usize = 64;
+const MAX_PARALLEL_BATCH: usize = 8;
+const BATCH_ENVELOPE_BYTES: usize = 4 * 1024;
+const DROPPED_ENTRY_BYTES: usize = 384;
+pub const BATCH_REPLY_BYTES: usize = crate::control_protocol::LINE_BYTE_LIMIT
+    - BATCH_ENVELOPE_BYTES
+    - MAX_BATCH * DROPPED_ENTRY_BYTES;
+const OVER_BUDGET: &str = "This command ran, but its result didn't fit in the batch's 1 MiB reply, so it was left out; the batch sent no command after this one, though commands already running in parallel still finished. Send it on its own or ask for less.";
+const REPLY_TOO_LARGE: &str = "reply_too_large";
+const TOO_LARGE_IN_BATCH: &str = "This command ran, but its result was over the most a socket line carries, so it was left out; the batch sent no command after this one, though commands already running in parallel still finished. Ask for less.";
+
+enum BatchFailure {
+    Failed(String),
+    TooLarge,
+}
+
+pub(crate) fn size_refusal(reply: &Value) -> Option<String> {
+    (reply.get("refused").and_then(Value::as_str) == Some(REPLY_TOO_LARGE)).then(|| {
+        reply
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("The reply is over the most a socket line carries; ask for less.")
+            .to_owned()
+    })
+}
 
 static EPOCH: PerScope<u64> = PerScope::new();
 
@@ -223,6 +249,10 @@ struct Command {
     session_id: Option<String>,
 }
 
+fn normalized_timeout_ms(value: &Value) -> Value {
+    safe_whole(Some(value)).map_or_else(|| value.clone(), |n| json!(n))
+}
+
 fn send_args(connection: u64, session: i64, command: &Command, timeout: Option<&Value>) -> Value {
     let mut args = Map::new();
     args.insert("session".into(), json!(session));
@@ -235,7 +265,7 @@ fn send_args(connection: u64, session: i64, command: &Command, timeout: Option<&
         args.insert("sessionId".into(), json!(child));
     }
     if let Some(timeout) = timeout {
-        args.insert("timeoutMs".into(), timeout.clone());
+        args.insert("timeoutMs".into(), normalized_timeout_ms(timeout));
     }
     Value::Object(args)
 }
@@ -275,7 +305,15 @@ fn send(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let args = send_args(connection, session, &command, params.get("timeoutMs"));
     let reply = devtools_send(engine.as_ref(), &owned.profile, &args, write);
     c.spawn(async move {
-        done(reply.await.map_err(engine_failure));
+        done(
+            reply
+                .await
+                .map_err(engine_failure)
+                .and_then(|reply| match size_refusal(&reply) {
+                    Some(message) => Err(ControlError::new(REPLY_TOO_LARGE, message)),
+                    None => Ok(reply),
+                }),
+        );
     });
 }
 
@@ -313,13 +351,84 @@ fn batch_commands(params: &Value) -> Result<Vec<Command>, ControlError> {
         .collect()
 }
 
+fn batch_mode(params: &Value) -> Result<(bool, bool), ControlError> {
+    let parallel = params.get("parallel") == Some(&Value::Bool(true));
+    if parallel && params.get("stopOnError") == Some(&Value::Bool(true)) {
+        return Err(ControlError::new(
+            "bad_request",
+            "parallel and stopOnError cannot both be true.",
+        ));
+    }
+    let stop_on_error = !parallel && params.get("stopOnError") != Some(&Value::Bool(false));
+    Ok((parallel, stop_on_error))
+}
+
+fn batch_entry(outcome: Result<Value, BatchFailure>) -> Value {
+    match outcome {
+        Ok(reply) => reply,
+        Err(BatchFailure::Failed(message)) => json!({ "error": { "message": message } }),
+        Err(BatchFailure::TooLarge) => {
+            json!({ "error": { "code": "over_budget", "message": TOO_LARGE_IN_BATCH } })
+        }
+    }
+}
+
+struct BatchBudget {
+    left: usize,
+    exhausted: bool,
+}
+
+impl BatchBudget {
+    fn new() -> Self {
+        Self {
+            left: BATCH_REPLY_BYTES,
+            exhausted: false,
+        }
+    }
+
+    fn admit(&mut self, entry: Value) -> Value {
+        if entry["error"]["code"] == "over_budget" {
+            self.exhausted = true;
+        }
+        let size = entry.to_string().len() + 1;
+        if size <= self.left {
+            self.left -= size;
+            return entry;
+        }
+        self.exhausted = true;
+        json!({ "error": { "code": "over_budget", "message": OVER_BUDGET } })
+    }
+}
+
+async fn batch_send(
+    engine: &dyn ardia_engine::BrowserEngine,
+    connection: u64,
+    session: i64,
+    command: &Command,
+    write: crate::request_ticket::WriteToken,
+) -> Result<Value, BatchFailure> {
+    let owned = owned_session(connection, session)
+        .map_err(|problem| BatchFailure::Failed(problem.message))?;
+    let args = send_args(connection, session, command, None);
+    let reply = devtools_send(engine, &owned.profile, &args, write)
+        .await
+        .map_err(|problem| BatchFailure::Failed(problem.to_string()))?;
+    match size_refusal(&reply) {
+        Some(_) => Err(BatchFailure::TooLarge),
+        None => Ok(reply),
+    }
+}
+
 fn batch(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let commands = match batch_commands(&params) {
         Ok(commands) => commands,
         Err(problem) => return done(Err(problem)),
     };
     let session = session_of(&params);
-    let stop_on_error = params.get("stopOnError") != Some(&Value::Bool(false));
+    let (parallel, stop_on_error) = match batch_mode(&params) {
+        Ok(mode) => mode,
+        Err(problem) => return done(Err(problem)),
+    };
     let Some(engine) = c.engine() else {
         return done(Err(ControlError::new("failed", STOPPED)));
     };
@@ -327,39 +436,75 @@ fn batch(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     c.spawn(async move {
         let total = commands.len();
         let mut results = Vec::new();
-        for command in &commands {
-            let write = match serving
+        let mut budget = BatchBudget::new();
+        if parallel {
+            if let Err(problem) = serving
                 .still()
                 .and_then(|_| crate::request_ticket::admit_write())
             {
-                Ok(write) => write,
-                Err(problem) if results.is_empty() => return done(Err(problem)),
-                Err(_) => break,
-            };
-            let outcome = match owned_session(connection, session) {
-                Err(problem) => Err(problem.message),
-                Ok(owned) => {
-                    let args = send_args(connection, session, command, None);
-                    devtools_send(engine.as_ref(), &owned.profile, &args, write)
-                        .await
-                        .map_err(|problem| problem.to_string())
-                }
-            };
-            match outcome {
-                Ok(reply) => results.push(reply),
-                Err(message) => {
-                    results.push(json!({ "error": { "message": message } }));
-                    if stop_on_error {
-                        break;
+                return done(Err(problem));
+            }
+            let serving = &serving;
+            let engine = engine.as_ref();
+            let halted = std::cell::Cell::new(false);
+            let halted = &halted;
+            let mut outcomes: Vec<Option<Value>> = vec![None; total];
+            let mut finished = futures::stream::iter(commands.iter().enumerate())
+                .map(|(index, command)| {
+                    let write = if halted.get() {
+                        None
+                    } else {
+                        let admitted = serving
+                            .still()
+                            .and_then(|_| crate::request_ticket::admit_write());
+                        halted.set(admitted.is_err());
+                        admitted.ok()
+                    };
+                    async move {
+                        let write = write?;
+                        Some((
+                            index,
+                            batch_send(engine, connection, session, command, write).await,
+                        ))
                     }
+                })
+                .buffer_unordered(MAX_PARALLEL_BATCH);
+            while let Some(outcome) = finished.next().await {
+                if let Some((index, outcome)) = outcome {
+                    outcomes[index] = Some(budget.admit(batch_entry(outcome)));
+                    if budget.exhausted {
+                        halted.set(true);
+                    }
+                }
+            }
+            results.extend(outcomes.into_iter().map_while(|entry| entry));
+        } else {
+            for command in &commands {
+                let write = match serving
+                    .still()
+                    .and_then(|_| crate::request_ticket::admit_write())
+                {
+                    Ok(write) => write,
+                    Err(problem) if results.is_empty() => return done(Err(problem)),
+                    Err(_) => break,
+                };
+                let outcome =
+                    batch_send(engine.as_ref(), connection, session, command, write).await;
+                let failed = outcome.is_err();
+                results.push(budget.admit(batch_entry(outcome)));
+                if budget.exhausted || (failed && stop_on_error) {
+                    break;
                 }
             }
         }
         let completed = results.iter().filter(|r| r.get("result").is_some()).count();
         let stopped = results.len() < total;
-        done(Ok(
-            json!({ "results": results, "completed": completed, "stopped": stopped }),
-        ))
+        done(Ok(json!({
+            "results": results,
+            "completed": completed,
+            "stopped": stopped,
+            "overBudget": budget.exhausted,
+        })))
     });
 }
 
@@ -688,15 +833,16 @@ pub const METHODS: &[SocketMethod] = &[
     SocketMethod {
         name: "devtools.batch",
         mutates: true,
-        description: "Send up to 64 DevTools commands on one session, one after another, and answer every result in order; by default it stops at the first error",
+        description: "Send up to 64 DevTools commands on one session and answer every result in order; runs one after another and stops at the first error by default, or up to 8 in parallel when parallel is true (which implies stopOnError false); results share one 1 MiB reply, and a result that doesn't fit (or that the engine refuses as too large) comes back as an over_budget error and stops the batch from sending more, though commands already running in parallel still finish",
         params: || {
             json!({ "type": "object", "properties": {
                 "session": session_param(),
                 "commands": { "type": "array", "minItems": 1, "maxItems": MAX_BATCH, "items": { "type": "object" }, "description": "[{method, params?, sessionId?}]" },
-                "stopOnError": { "type": "boolean", "description": "Stop at the first command that fails (default true)" }
+                "stopOnError": { "type": "boolean", "description": "Stop at the first command that fails (default true)" },
+                "parallel": { "type": "boolean", "description": "Run up to 8 commands in parallel on this session and answer in order; implies stopOnError false (default false)" }
             }, "required": ["session", "commands"], "additionalProperties": false })
         },
-        result: "{results: [{result} | {error}], completed, stopped}",
+        result: "{results: [{result} | {error}], completed, stopped, overBudget}",
         run: Run::Later(batch),
         wait: SEND_WAIT,
     },
@@ -784,6 +930,50 @@ mod tests {
             not_object.as_deref(),
             Some("commands[0] must be {method, params?, sessionId?}.")
         );
+        let dropped = BatchBudget::new().admit(json!({ "result": "x".repeat(BATCH_REPLY_BYTES) }));
+        assert!(dropped.to_string().len() < DROPPED_ENTRY_BYTES, "{dropped}");
+        let refused = batch_entry(Err(BatchFailure::TooLarge));
+        assert!(refused.to_string().len() < DROPPED_ENTRY_BYTES, "{refused}");
+        let mut stopped = BatchBudget::new();
+        assert_eq!(stopped.admit(refused.clone()), refused);
+        assert!(stopped.exhausted);
+        let mut budget = BatchBudget::new();
+        let small = json!({ "result": { "ok": true } });
+        assert_eq!(budget.admit(small.clone()), small);
+        assert!(!budget.exhausted);
+        let big = json!({ "result": "x".repeat(BATCH_REPLY_BYTES) });
+        assert_eq!(budget.admit(big)["error"]["code"], "over_budget");
+        assert!(budget.exhausted);
+        assert_eq!(budget.admit(small.clone()), small);
+        const {
+            assert!(
+                BATCH_REPLY_BYTES + MAX_BATCH * DROPPED_ENTRY_BYTES + BATCH_ENVELOPE_BYTES
+                    <= crate::control_protocol::LINE_BYTE_LIMIT
+            )
+        };
+        assert_eq!(batch_mode(&json!({})).ok(), Some((false, true)));
+        assert_eq!(
+            batch_mode(&json!({ "parallel": true })).ok(),
+            Some((true, false))
+        );
+        assert_eq!(
+            batch_mode(&json!({ "parallel": true, "stopOnError": false })).ok(),
+            Some((true, false))
+        );
+        assert_eq!(
+            batch_mode(&json!({ "parallel": true, "stopOnError": true }))
+                .err()
+                .map(|e| e.code),
+            Some("bad_request")
+        );
+        let cmd = Command {
+            method: "Page.captureScreenshot".into(),
+            params: None,
+            session_id: None,
+        };
+        let args = send_args(7, 42, &cmd, Some(&json!(1.0)));
+        assert_eq!(args["timeoutMs"], json!(1));
+        assert!(args["timeoutMs"].is_i64());
     }
 
     #[test]

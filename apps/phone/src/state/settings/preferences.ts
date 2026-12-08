@@ -43,6 +43,7 @@ export type Preferences = {
   miniPlayer: boolean;
   miniPlayerEverySpace: boolean;
   mediaSkipSeconds: MediaSkipSeconds;
+  clearsDataOnExit: boolean;
 };
 
 export type MediaSkipSeconds = 10 | 15 | 30;
@@ -68,7 +69,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   searchSuggestions: true,
   searchEngineId: "google",
   collapsesBottomBar: null,
-  autoOpensKeyboard: true,
+  autoOpensKeyboard: false,
   hasFinishedOnboarding: false,
   archiveCardShown: false,
   tabSwipeHintShown: false,
@@ -92,6 +93,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   miniPlayer: true,
   miniPlayerEverySpace: false,
   mediaSkipSeconds: 15,
+  clearsDataOnExit: false,
 };
 
 export const PREFERENCE_KEYS: Record<keyof Preferences, string> = {
@@ -126,6 +128,7 @@ export const PREFERENCE_KEYS: Record<keyof Preferences, string> = {
   miniPlayer: "media.miniPlayer",
   miniPlayerEverySpace: "media.miniPlayerEverySpace",
   mediaSkipSeconds: "media.skipSeconds",
+  clearsDataOnExit: "privacy.clearDataOnExit",
 };
 
 const oneOf =
@@ -190,6 +193,7 @@ const PARSERS: { [K in keyof Preferences]: (raw: string) => Preferences[K] | und
   miniPlayer: flag,
   miniPlayerEverySpace: flag,
   mediaSkipSeconds: (raw) => MEDIA_SKIP_CHOICES.find((choice) => String(choice) === raw),
+  clearsDataOnExit: flag,
 };
 
 export const acceptsPreference = (name: keyof Preferences, raw: string) => PARSERS[name](raw) !== undefined;

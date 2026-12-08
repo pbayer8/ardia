@@ -1,5 +1,7 @@
+import { FilledTonalButton, Host, RNHostView, Row as ComposeRow, Spacer, Text as ComposeText } from "@expo/ui/jetpack-compose";
+import { fillMaxSize, testID, weight, width } from "@expo/ui/jetpack-compose/modifiers";
 import { Children, type ReactNode } from "react";
-import { ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { GesturePressable as Pressable } from "../ui/GesturePressable";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { withAlpha } from "../../lib/color";
@@ -97,19 +99,22 @@ export function MaterialPageMenuItems({ tabId, model, onTranslate, onFind = show
   const devices = useSendTargets(tabId);
   const offersSummary = usePageSummariesEnabled() && canSummarizePages();
   const tab = useTab(tabId);
+  const actions: PageAction[] = [
+    { icon: "docPlaintext", title: "Reader", onPress: showReader },
+    { icon: iconRoles.copyLink, title: actionWords.copyLink, onPress: copyCurrentLink },
+    { icon: iconRoles.share, title: actionWords.share, onPress: shareCurrentPage },
+  ];
   return (
     <>
       {large ? (
         <Group>
-          <ListRow icon="docPlaintext" title="Reader" enabled={model.tiles} onPress={showReader} />
-          <ListRow icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={model.tiles} onPress={copyCurrentLink} />
-          <ListRow icon={iconRoles.share} title={actionWords.share} enabled={model.tiles} onPress={shareCurrentPage} />
+          {actions.map((action) => <ListRow key={action.title} {...action} enabled={model.tiles} />)}
         </Group>
+      ) : Platform.OS === "android" ? (
+        <NativePageActions actions={actions} enabled={model.tiles} />
       ) : (
         <View testID="materialPageMenuActions" style={styles.actions}>
-          <TonalButton icon="docPlaintext" title="Reader" enabled={model.tiles} onPress={showReader} />
-          <TonalButton icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={model.tiles} onPress={copyCurrentLink} />
-          <TonalButton icon={iconRoles.share} title={actionWords.share} enabled={model.tiles} onPress={shareCurrentPage} />
+          {actions.map((action) => <TonalButton key={action.title} {...action} enabled={model.tiles} />)}
         </View>
       )}
       <Groups>
@@ -162,7 +167,7 @@ function MenuHeader({ tabId, model }: { tabId: string; model: MenuModel }) {
         ripple={ripple}
         onPress={editPageQuery}
         style={styles.titleRow}
-        lineHeight={materialType.bodyMedium.lineHeight}
+        lineHeight={feedback ? materialType.titleMedium.lineHeight : materialType.bodyMedium.lineHeight}
         lines={pageMenuCards.addressLines}
         leading={address?.pageUrl && !address.isPrivate ? (
           <Favicon iconUrl={address.iconUrl} pageUrl={address.pageUrl} size={materialSize.icon} />
@@ -170,7 +175,7 @@ function MenuHeader({ tabId, model }: { tabId: string; model: MenuModel }) {
           <Symbol name={address?.isPrivate ? "eyes" : "magnifyingglass"} size={materialSize.icon} color={scheme.onSurfaceVariant} />
         )}
       >
-        <Animated.Text key={shown} entering={TITLE_IN} exiting={TITLE_OUT} numberOfLines={feedback ? 1 : undefined} style={[feedback ? materialType.titleMedium : materialType.bodyMedium, { color: feedback ? scheme.primary : scheme.onSurface }]}>
+        <Animated.Text key={shown} entering={TITLE_IN} exiting={TITLE_OUT} numberOfLines={1} ellipsizeMode="tail" style={[feedback ? materialType.titleMedium : materialType.bodyMedium, { color: feedback ? scheme.primary : scheme.onSurface }]}>
           {shown}
         </Animated.Text>
       </AddressButton>
@@ -194,7 +199,45 @@ function IconButton({ icon, label, enabled, selected, onPress }: { icon: SymbolN
   return <MaterialIconButton testID={`materialMenuIcon:${label}`} icon={icon} label={label} enabled={enabled} selected={selected} onPress={onPress} />;
 }
 
-function TonalButton({ icon, title, enabled, onPress }: { icon: SymbolName; title: string; enabled: boolean; onPress: () => void }) {
+type PageAction = { icon: SymbolName; title: string; onPress: () => void };
+
+function NativePageActions({ actions, enabled }: { actions: PageAction[]; enabled: boolean }) {
+  const { scheme, dark } = useMaterialTheme();
+  const colors = {
+    containerColor: scheme.secondaryContainer,
+    contentColor: scheme.onSecondaryContainer,
+    disabledContainerColor: withAlpha(scheme.onSurface, MATERIAL_STATE.disabledContainer),
+    disabledContentColor: withAlpha(scheme.onSurface, MATERIAL_STATE.disabledContent),
+  };
+  return (
+    <View testID="materialPageMenuActions" style={styles.nativeActions}>
+      <Host colorScheme={dark ? "dark" : "light"} style={styles.actionHost}>
+        <ComposeRow modifiers={[fillMaxSize()]} horizontalArrangement={{ spacedBy: 8 }} verticalAlignment="center">
+          {actions.map(({ icon, title, onPress }) => (
+            <FilledTonalButton
+              key={title}
+              enabled={enabled}
+              onClick={onPress}
+              colors={colors}
+              contentPadding={{ start: 8, end: 8 }}
+              modifiers={[weight(1), testID(`materialMenuAction:${title}`)]}
+            >
+              <RNHostView matchContents>
+                <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
+                  <Symbol name={icon} size={18} color={enabled ? colors.contentColor : colors.disabledContentColor} />
+                </View>
+              </RNHostView>
+              <Spacer modifiers={[width(6)]} />
+              <ComposeText style={{ typography: "labelLarge" }} maxLines={1} overflow="ellipsis">{title}</ComposeText>
+            </FilledTonalButton>
+          ))}
+        </ComposeRow>
+      </Host>
+    </View>
+  );
+}
+
+function TonalButton({ icon, title, enabled, onPress }: PageAction & { enabled: boolean }) {
   const { scheme } = useMaterialTheme();
   const ripple = useMaterialRipple();
   const ink = enabled ? scheme.onSecondaryContainer : withAlpha(scheme.onSurface, MATERIAL_STATE.disabledContent);
@@ -325,6 +368,8 @@ const styles = StyleSheet.create({
   titleRow: { flexDirection: "row", alignItems: "center", gap: 16, minHeight: materialSize.listItemOneLine, paddingHorizontal: 24, paddingVertical: space.s },
   nav: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingHorizontal: 12, minHeight: materialSize.touchTarget + 8 },
   actions: { flexDirection: "row", gap: 8, paddingHorizontal: 16, paddingVertical: 8 },
+  nativeActions: { paddingHorizontal: 16, paddingVertical: 4 },
+  actionHost: { height: materialSize.touchTarget },
   tonal: { flexGrow: 1, flexShrink: 1, height: TONAL_BUTTON_HEIGHT, borderRadius: materialShape.full, overflow: "hidden", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 10 },
   tonalLabel: { flexShrink: 1 },
   row: { flexDirection: "row", alignItems: "center", gap: 16, minHeight: materialSize.listItemOneLine, paddingLeft: 16, paddingRight: 16, paddingVertical: 8 },

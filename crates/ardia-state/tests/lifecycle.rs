@@ -1,2122 +1,1525 @@
 mod common;
 
-use ardia_state::actions::{Action, ActionError, NewTab, PageUpdate, Topics};
-use ardia_state::model::{Orientation, PageKind, SidebarSide, TabLayout, TabPin};
+use ardia_state::actions::{Action, ActionError, GroupPatch, NewTab, Outcome, PageUpdate, Topics};
+use ardia_state::ids::{EntryId, ProfileId, SplitId};
+use ardia_state::model::{LiveItem, Orientation, PageKind, SidebarSide, TabLayout, TabPin};
+use ardia_state::persistence::session::{LoadOptions, session_from_doc};
 use ardia_state::settings::{AfterClosingTab, NewTabPosition, SettingsPatch};
 use ardia_state::splits::SplitSide;
-use ardia_state::windows::WindowKind;
-use ardia_state::{TabId, WindowId};
+use ardia_state::state::BrowserState;
+use ardia_state::tabs::Tab;
+use ardia_state::windows::{BrowserWindow, WindowKind};
+use ardia_state::{GroupId, TabId, WindowId};
 use common::{World, check_invariants, reloaded};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+fn ids(tabs: &[&TabId]) -> Vec<TabId> {
+    tabs.iter().map(|t| (*t).clone()).collect()
+}
+
+fn counted(out: &Outcome, field: &str) -> u64 {
+    let f = |(n, c): &(&'static str, u64)| (*n == field).then_some(*c);
+    out.counts.iter().filter_map(f).sum()
+}
+
+struct Env {
+    w: World,
+    win: WindowId,
+}
+
+impl Env {
+    fn new() -> Self {
+        let mut w = World::new();
+        let win = w.open();
+        Self { w, win }
+    }
+
+    fn with_top_app(keep: bool) -> (Self, TabId) {
+        let mut e = Self::new();
+        let app = e.tab("app.com");
+        e.pin(&app, TabPin::TILE);
+        e.set_url(&app, "https://app.com/inbox");
+        e.set("keepTopAppsRunning", keep);
+        (e, app)
+    }
+
+    fn s(&self) -> &BrowserState {
+        &self.w.state
+    }
+
+    fn win(&self) -> &BrowserWindow {
+        &self.s().windows[&self.win]
+    }
+
+    fn tab_of(&self, tab: &TabId) -> &Tab {
+        &self.s().tabs[tab]
+    }
+
+    fn act(&mut self, action: Action) -> Outcome {
+        self.w.act(action)
+    }
+
+    fn open_win(&mut self, kind: WindowKind, profile: Option<ProfileId>, url: &str) -> WindowId {
+        let a = Action::OpenWindow {
+            kind,
+            profile,
+            url: Some(url.into()),
+            frame: None,
+        };
+        self.act(a).window.unwrap()
+    }
+
+    fn tab(&mut self, url: &str) -> TabId {
+        let win = self.win.clone();
+        self.w.open_tab(&win, url)
+    }
+
+    fn tabs<const N: usize>(&mut self, urls: [&str; N]) -> [TabId; N] {
+        urls.map(|u| self.tab(u))
+    }
+
+    fn active(&self) -> TabId {
+        self.w.active(&self.win)
+    }
+
+    fn order(&self) -> Vec<TabId> {
+        self.w.order(&self.win)
+    }
+
+    fn assert_urls(&self, expected: &[&str]) {
+        self.assert_win_urls(&self.win, expected);
+    }
+
+    fn assert_win_urls(&self, win: &WindowId, expected: &[&str]) {
+        let fmt = |s: &&str| {
+            if s.is_empty() {
+                String::new()
+            } else {
+                format!("https://{s}")
+            }
+        };
+        assert_eq!(
+            self.w.urls(win),
+            expected.iter().map(fmt).collect::<Vec<_>>()
+        );
+    }
+
+    fn index_of(&self, tab: &TabId) -> usize {
+        self.order().iter().position(|t| t == tab).unwrap()
+    }
+
+    fn blank(&self) -> TabId {
+        self.order()
+            .into_iter()
+            .find(|t| self.tab_of(t).url.is_empty())
+            .unwrap()
+    }
+
+    fn activate(&mut self, tab: &TabId) {
+        self.act(Action::ActivateTab { tab: tab.clone() });
+    }
+
+    fn navigate(&mut self, tab: &TabId, input: &str) {
+        let (tab, input) = (tab.clone(), input.into());
+        self.act(Action::Navigate { tab, input });
+    }
+
+    fn set_page(&mut self, tab: &TabId, f: impl FnOnce(&mut PageUpdate)) -> Outcome {
+        let mut update = PageUpdate::default();
+        f(&mut update);
+        self.act(Action::UpdatePage {
+            tab: tab.clone(),
+            update,
+        })
+    }
+
+    fn set_url(&mut self, tab: &TabId, url: &str) -> Outcome {
+        self.set_page(tab, |u| u.url = Some(url.into()))
+    }
+
+    fn pin(&mut self, tab: &TabId, pin: TabPin) {
+        self.act(Action::SetPin {
+            tab: tab.clone(),
+            pin: Some(pin),
+        });
+    }
+
+    fn set<V: serde::Serialize>(&mut self, key: &str, value: V) -> Outcome {
+        self.patch(SettingsPatch::new().set(key, value))
+    }
+
+    fn patch(&mut self, patch: SettingsPatch) -> Outcome {
+        let a = Action::UpdateSettings {
+            patch,
+            from_sync: false,
+        };
+        self.act(a)
+    }
+
+    fn toggle_sidebar(&mut self, win: &WindowId) {
+        let window = win.clone();
+        self.act(Action::ToggleSidebar { window });
+    }
+
+    fn set_layout(&mut self, win: Option<&WindowId>, layout: TabLayout) {
+        let window = win.cloned();
+        self.act(Action::SetTabLayout { window, layout });
+    }
+
+    fn group(&mut self, tabs: &[&TabId], name: &str) -> GroupId {
+        let (tabs, name) = (ids(tabs), name.into());
+        self.act(Action::CreateGroup { tabs, name }).group.unwrap()
+    }
+
+    fn collapse(&mut self, group: &GroupId) {
+        let patch = GroupPatch {
+            collapsed: Some(true),
+            ..Default::default()
+        };
+        let group = group.clone();
+        self.act(Action::UpdateGroup { group, patch });
+    }
+
+    fn split(&mut self, tabs: &[&TabId], orientation: Orientation) -> SplitId {
+        let a = Action::SplitTabs {
+            tabs: ids(tabs),
+            orientation,
+        };
+        self.act(a).split.unwrap()
+    }
+
+    fn profile(&mut self, name: &str) -> ProfileId {
+        let (name, color, icon) = (name.into(), None, None);
+        let a = Action::CreateProfile { name, color, icon };
+        self.act(a).profile.unwrap()
+    }
+
+    fn switch(&mut self, win: &WindowId, profile: &ProfileId) {
+        let (window, profile) = (win.clone(), profile.clone());
+        self.act(Action::SwitchProfile { window, profile });
+    }
+
+    fn sleep(&mut self, tabs: &[&TabId]) {
+        self.act(Action::SleepTabs { tabs: ids(tabs) });
+    }
+
+    fn cycle(&mut self, delta: i32) -> Outcome {
+        let window = self.win.clone();
+        self.act(Action::CycleTab { window, delta })
+    }
+
+    fn step(&mut self, delta: i32) -> TabId {
+        self.cycle(delta);
+        self.active()
+    }
+
+    fn select(&mut self, index: usize) -> TabId {
+        let (window, index) = (self.win.clone(), Some(index));
+        self.act(Action::SelectTabAt { window, index });
+        self.active()
+    }
+
+    fn peek(&mut self, url: &str, source: Option<&TabId>) -> TabId {
+        let (window, url, source) = (self.win.clone(), url.into(), source.cloned());
+        let a = Action::OpenPeek {
+            window,
+            url,
+            source,
+        };
+        self.act(a).tab.unwrap()
+    }
+
+    fn promote_little(&mut self, win: &WindowId) {
+        let window = win.clone();
+        self.act(Action::PromoteLittleArdia { window });
+    }
+
+    fn reopen(&mut self, win: Option<&WindowId>) {
+        let window = win.cloned();
+        self.act(Action::ReopenClosed { window });
+    }
+
+    fn close_win(&mut self, win: &WindowId) {
+        let window = win.clone();
+        self.act(Action::CloseWindow { window });
+    }
+
+    fn close(&mut self, tabs: &[&TabId], last_closes_window: bool) -> Outcome {
+        let tabs = ids(tabs);
+        let a = Action::CloseTabs {
+            tabs,
+            last_closes_window,
+        };
+        self.act(a)
+    }
+
+    fn visit(&mut self, profile: &ProfileId, url: &str, title: &str) {
+        let (profile, url, title, favicon) = (profile.clone(), url.into(), title.into(), None);
+        let a = Action::RecordVisit {
+            profile,
+            url,
+            title,
+            favicon,
+        };
+        self.act(a);
+    }
+
+    fn invalid(&mut self, action: Action) {
+        assert!(matches!(
+            self.w.try_act(action),
+            Err(ActionError::Invalid(_))
+        ));
+    }
+
+    fn reload_with(&self, mutate: impl FnOnce(&mut Value)) -> Env {
+        let mut doc = self.s().to_session_value();
+        mutate(&mut doc);
+        let obj = doc.as_object().unwrap().clone();
+        let (data, _) = session_from_doc(obj, LoadOptions::default());
+        let w = World::from_state(BrowserState::from_session(data, self.w.now));
+        Env {
+            w,
+            win: self.win.clone(),
+        }
+    }
+
+    fn check(&self) {
+        check_invariants(self.s());
+    }
+}
 
 #[test]
-fn a_new_window_opens_one_blank_active_tab() {
-    let mut w = World::new();
-    let win = w.open();
-    let window = &w.state.windows[&win];
-    assert_eq!(window.kind, WindowKind::Main);
-    assert_eq!(window.tab_ids.len(), 1);
-    assert_eq!(w.active_url(&win), "");
-    assert_eq!(w.state.focus_order[0], win);
-    assert_eq!(w.state.last_profile_id.as_ref(), Some(&w.default_profile()));
-    check_invariants(&w.state);
+fn new_window_and_last_tab_closing_lifecycle() {
+    let mut e = Env::new();
+    assert_eq!(e.win().kind, WindowKind::Main);
+    assert_eq!(e.win().tab_ids.len(), 1);
+    assert_eq!(e.w.active_url(&e.win), "");
+    assert_eq!(e.s().focus_order[0], e.win);
+    assert_eq!(e.s().last_profile_id.as_ref(), Some(&e.w.default_profile()));
+    e.check();
+
+    let only = e.active();
+    e.navigate(&only, "example.com");
+    e.close(&[&only], false);
+    assert!(e.s().windows.contains_key(&e.win));
+    e.assert_urls(&[""]);
+    assert_eq!(e.s().closed.tabs.len(), 1);
+    let blank = e.active();
+    e.navigate(&blank, "example.org");
+    assert_eq!(e.close(&[&blank], true).closed_windows, vec![e.win.clone()]);
+    assert!(e.s().windows.is_empty() && e.s().closed.windows.len() == 1);
+    e.reopen(None);
+    let back = e.s().window_order[0].clone();
+    e.assert_win_urls(&back, &["example.org"]);
+    e.check();
+
+    let mut e = Env::new();
+    let two = e.w.open();
+    let moving = e.w.active(&two);
+    e.navigate(&moving, "moving.com");
+    assert_eq!(e.tab_of(&moving).url, "https://moving.com");
+    let (tab, window) = (moving.clone(), e.win.clone());
+    let a = Action::MoveTab {
+        tab,
+        window,
+        index: 0,
+    };
+    e.act(a);
+    assert!(!e.s().windows.contains_key(&two));
+    assert_eq!(e.tab_of(&moving).window_id, e.win);
+    assert_eq!(e.active(), moving);
+    e.check();
 }
 
 #[test]
 fn new_tabs_follow_the_position_setting_and_their_opener() {
-    let mut w = World::new();
-    let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    assert_eq!(w.urls(&win), ["", "https://a.com", "https://b.com"]);
-    assert_eq!(w.active(&win), b);
-    let c1 = w.open_child(&win, &a, "c1.com", true);
-    let c2 = w.open_child(&win, &a, "c2.com", true);
-    assert_eq!(w.order(&win)[1..4], [a.clone(), c1.clone(), c2]);
-    assert_eq!(w.active(&win), b, "background links keep the current tab");
-    let front = w.open_child(&win, &a, "front.com", false);
-    assert_eq!(
-        w.order(&win)[2],
-        front,
-        "a foreground link opens right after its opener"
-    );
-    assert_eq!(w.active(&win), front);
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("newTabPosition", NewTabPosition::Top),
-        from_sync: false,
-    });
-    let top = w.open_tab(&win, "top.com");
-    assert_eq!(w.order(&win)[0], top);
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("newTabPosition", NewTabPosition::NextToCurrent),
-        from_sync: false,
-    });
-    w.act(Action::ActivateTab { tab: c1.clone() });
-    let next = w.open_tab(&win, "next.com");
-    let order = w.order(&win);
-    assert_eq!(
-        order[order.iter().position(|t| *t == c1).unwrap() + 1],
-        next
-    );
-    check_invariants(&w.state);
+    let mut e = Env::new();
+    let [a, b] = e.tabs(["a.com", "b.com"]);
+    e.assert_urls(&["", "a.com", "b.com"]);
+    assert_eq!(e.active(), b);
+    let win = e.win.clone();
+    let c1 = e.w.open_child(&win, &a, "c1.com", true);
+    let c2 = e.w.open_child(&win, &a, "c2.com", true);
+    assert_eq!(e.order()[1..4], [a.clone(), c1.clone(), c2]);
+    assert_eq!(e.active(), b);
+    let front = e.w.open_child(&win, &a, "front.com", false);
+    assert_eq!(e.order()[2], front);
+    assert_eq!(e.active(), front);
+    e.set("newTabPosition", NewTabPosition::Top);
+    let top = e.tab("top.com");
+    assert_eq!(e.order()[0], top);
+    e.set("newTabPosition", NewTabPosition::NextToCurrent);
+    e.activate(&c1);
+    let next = e.tab("next.com");
+    assert_eq!(e.order()[e.index_of(&c1) + 1], next);
+    e.check();
 }
 
 #[test]
 fn typed_text_becomes_a_search_or_an_address() {
-    let mut w = World::new();
-    let win = w.open();
-    let t = w.open_tab(&win, "rust borrow checker");
-    assert!(
-        w.state.tabs[&t]
-            .url
-            .starts_with("https://www.google.com/search?q=rust"),
-        "{}",
-        w.state.tabs[&t].url
-    );
-    let searched = w.state.tabs[&t].url.clone();
-    w.act(Action::Navigate {
-        tab: t.clone(),
-        input: "example.com/path".into(),
-    });
+    let mut e = Env::new();
+    let t = e.tab("rust borrow checker");
+    let searched = e.tab_of(&t).url.clone();
+    assert!(searched.starts_with("https://www.google.com/search?q=rust"));
+    e.navigate(&t, "example.com/path");
+    let tab = e.tab_of(&t);
+    assert_eq!(tab.url, searched);
     assert_eq!(
-        w.state.tabs[&t].url, searched,
-        "the address changes when the page commits"
-    );
-    assert_eq!(
-        w.state.tabs[&t].live.navigation.as_deref(),
+        tab.live.navigation.as_deref(),
         Some("https://example.com/path")
     );
-    assert_eq!(w.state.tabs[&t].page.kind, PageKind::Loaded);
-    w.act(Action::UpdatePage {
-        tab: t.clone(),
-        update: PageUpdate {
-            url: Some("https://example.com/path".into()),
-            ..PageUpdate::default()
-        },
+    assert_eq!(tab.page.kind, PageKind::Loaded);
+    e.set_url(&t, "https://example.com/path");
+    assert_eq!(e.tab_of(&t).url, "https://example.com/path");
+    assert_eq!(e.tab_of(&t).live.navigation, None);
+    e.invalid(Action::Navigate {
+        tab: t,
+        input: "   ".into(),
     });
-    assert_eq!(w.state.tabs[&t].url, "https://example.com/path");
-    assert_eq!(w.state.tabs[&t].live.navigation, None);
-    assert!(matches!(
-        w.try_act(Action::Navigate {
-            tab: t,
-            input: "   ".into()
-        }),
-        Err(ActionError::Invalid(_))
-    ));
 }
 
 #[test]
-fn closing_the_active_tab_follows_after_closing_tab() {
-    let mut w = World::new();
-    let win = w.open();
-    let first = w.active(&win);
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    w.act(Action::ActivateTab { tab: a.clone() });
-    w.act(Action::ActivateTab { tab: c.clone() });
-    w.close(&[&c]);
-    assert_eq!(w.active(&win), a, "previously active is the default");
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("afterClosingTab", AfterClosingTab::TabAbove),
-        from_sync: false,
-    });
-    w.act(Action::ActivateTab { tab: b.clone() });
-    w.close(&[&b]);
-    assert_eq!(w.active(&win), a);
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("afterClosingTab", AfterClosingTab::TabBelow),
-        from_sync: false,
-    });
-    w.close(&[&a]);
-    assert_eq!(w.active(&win), first, "nothing below falls back to above");
-    check_invariants(&w.state);
-}
+fn closing_the_active_tab_follows_after_closing_tab_and_counts_wakes() {
+    let mut e = Env::new();
+    let first = e.active();
+    let [a, b, c] = e.tabs(["a.com", "b.com", "c.com"]);
+    e.activate(&a);
+    e.activate(&c);
+    e.close(&[&c], false);
+    assert_eq!(e.active(), a);
+    e.set("afterClosingTab", AfterClosingTab::TabAbove);
+    e.activate(&b);
+    e.close(&[&b], false);
+    assert_eq!(e.active(), a);
+    e.set("afterClosingTab", AfterClosingTab::TabBelow);
+    e.close(&[&a], false);
+    assert_eq!(e.active(), first);
 
-#[test]
-fn the_last_tab_either_closes_the_window_or_leaves_a_blank_one() {
-    let mut w = World::new();
-    let win = w.open();
-    let only = w.active(&win);
-    w.act(Action::Navigate {
-        tab: only.clone(),
-        input: "example.com".into(),
-    });
-    w.close(&[&only]);
-    assert!(w.state.windows.contains_key(&win));
-    assert_eq!(w.urls(&win), [""]);
-    assert_eq!(w.state.closed.tabs.len(), 1);
-    let blank = w.active(&win);
-    w.act(Action::Navigate {
-        tab: blank.clone(),
-        input: "example.org".into(),
-    });
-    let out = w.act(Action::CloseTabs {
-        tabs: vec![blank],
-        last_closes_window: true,
-    });
-    assert_eq!(out.closed_windows, vec![win]);
-    assert!(w.state.windows.is_empty());
-    assert_eq!(w.state.closed.windows.len(), 1);
-    w.act(Action::ReopenClosed { window: None });
-    let back = w.state.window_order[0].clone();
-    assert_eq!(w.urls(&back), ["https://example.org"]);
-    check_invariants(&w.state);
+    let [d, f] = e.tabs(["d.com", "f.com"]);
+    e.activate(&f);
+    e.activate(&d);
+    e.sleep(&[&f]);
+    assert!(e.tab_of(&f).page.is_asleep());
+    assert_eq!(
+        counted(&e.close(&[&d], false), "closes_woke_sleeping_tab"),
+        1
+    );
+    assert_eq!(e.active(), f);
+    let g = e.tab("g.com");
+    e.activate(&g);
+    e.activate(&f);
+    assert_eq!(
+        counted(&e.close(&[&f], false), "closes_woke_sleeping_tab"),
+        0
+    );
+    assert_eq!(e.active(), g);
+    e.check();
 }
 
 #[test]
 fn closing_a_pinned_tab_unloads_it_and_returns_home() {
-    let mut w = World::new();
-    let win = w.open();
-    let mail = w.open_tab(&win, "mail.com");
-    w.act(Action::SetPin {
-        tab: mail.clone(),
-        pin: Some(TabPin::TILE),
-    });
-    assert_eq!(w.order(&win)[0], mail, "pins move above regular tabs");
+    let mut e = Env::new();
+    let mail = e.tab("mail.com");
+    e.pin(&mail, TabPin::TILE);
+    assert_eq!(e.order()[0], mail);
     assert_eq!(
-        w.state.tabs[&mail].pinned_url.as_deref(),
+        e.tab_of(&mail).pinned_url.as_deref(),
         Some("https://mail.com")
     );
-    w.act(Action::UpdatePage {
-        tab: mail.clone(),
-        update: PageUpdate {
-            url: Some("https://mail.com/inbox/42".into()),
-            ..PageUpdate::default()
-        },
-    });
-    w.close(&[&mail]);
-    let tab = &w.state.tabs[&mail];
-    assert!(tab.page.is_asleep());
-    assert_eq!(tab.url, "https://mail.com");
-    assert_ne!(w.active(&win), mail);
-    assert!(w.state.closed.tabs[0].pinned_tile);
-    assert_eq!(w.state.closed.tabs[0].tab.url, "https://mail.com/inbox/42");
-    w.act(Action::ReturnToPinnedUrl { tab: mail.clone() });
-    assert_eq!(w.state.tabs[&mail].page.kind, PageKind::Loaded);
-    check_invariants(&w.state);
+    e.set_url(&mail, "https://mail.com/inbox/42");
+    e.close(&[&mail], false);
+    let tab = e.tab_of(&mail);
+    assert!(tab.page.is_asleep() && tab.url == "https://mail.com" && e.active() != mail);
+    let ct = &e.s().closed.tabs[0];
+    assert!(ct.pinned_tile && ct.tab.url == "https://mail.com/inbox/42");
+    e.act(Action::ReturnToPinnedUrl { tab: mail.clone() });
+    assert_eq!(e.tab_of(&mail).page.kind, PageKind::Loaded);
+    e.check();
 }
 
 #[test]
-fn reopening_a_closed_tab_puts_it_back_where_it_was() {
-    let mut w = World::new();
-    let win = w.open();
-    let _a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let _c = w.open_tab(&win, "c.com");
-    w.act(Action::SetMuted {
+fn reopening_closed_tabs_restores_position_mute_and_group_slot() {
+    let mut e = Env::new();
+    let win = e.win.clone();
+    let [_a, b, _c] = e.tabs(["a.com", "b.com", "c.com"]);
+    e.act(Action::SetMuted {
         tab: b.clone(),
         muted: true,
     });
-    w.close(&[&b]);
-    assert_eq!(w.urls(&win), ["", "https://a.com", "https://c.com"]);
-    w.act(Action::ReopenClosed {
-        window: Some(win.clone()),
-    });
-    assert_eq!(
-        w.urls(&win),
-        ["", "https://a.com", "https://b.com", "https://c.com"]
-    );
-    let back = w.active(&win);
-    assert!(w.state.tabs[&back].muted);
-    assert_eq!(
-        w.state.tabs[&back].page.wake.as_deref(),
-        Some(format!("restore:{b}").as_str())
-    );
-    assert!(w.state.closed.tabs.is_empty());
-    assert!(matches!(
-        w.try_act(Action::ReopenClosed { window: None }),
-        Err(ActionError::Invalid(_))
-    ));
-    check_invariants(&w.state);
-}
+    e.close(&[&b], false);
+    e.assert_urls(&["", "a.com", "c.com"]);
+    e.reopen(Some(&win));
+    e.assert_urls(&["", "a.com", "b.com", "c.com"]);
+    let back = e.active();
+    let wake = format!("restore:{b}");
+    assert!(e.tab_of(&back).muted);
+    assert_eq!(e.tab_of(&back).page.wake.as_deref(), Some(wake.as_str()));
+    assert!(e.s().closed.tabs.is_empty());
+    e.invalid(Action::ReopenClosed { window: None });
+    e.check();
 
-#[test]
-fn reopening_a_tab_closed_from_a_group_puts_it_back_in_its_place_in_the_group() {
     for closed in 0..3 {
-        let mut w = World::new();
-        let win = w.open();
-        w.open_tab(&win, "x.com");
-        let members = [
-            w.open_tab(&win, "a.com"),
-            w.open_tab(&win, "b.com"),
-            w.open_tab(&win, "c.com"),
-        ];
-        w.open_tab(&win, "y.com");
-        w.act(Action::CreateGroup {
-            tabs: members.to_vec(),
-            name: "G".into(),
-        });
-        let group = w.state.groups.keys().next().cloned().expect("a group");
-        let before = w.order(&win);
-        w.close(&[&members[closed]]);
-        assert_eq!(w.state.groups[&group].tab_ids.len(), 2);
-        w.act(Action::ReopenClosed {
-            window: Some(win.clone()),
-        });
-        let back = w.active(&win);
-        let swap = |ids: &[TabId]| {
-            ids.iter()
-                .map(|id| {
-                    if *id == members[closed] {
-                        back.clone()
-                    } else {
-                        id.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
+        let mut e = Env::new();
+        let win = e.win.clone();
+        e.tab("x.com");
+        let m = e.tabs(["a.com", "b.com", "c.com"]);
+        e.tab("y.com");
+        let group = e.group(&[&m[0], &m[1], &m[2]], "G");
+        let before = e.order();
+        e.close(&[&m[closed]], false);
+        assert_eq!(e.s().groups[&group].tab_ids.len(), 2);
+        e.reopen(Some(&win));
+        let back = e.active();
+        let rep = |id: &TabId| {
+            if *id == m[closed] {
+                back.clone()
+            } else {
+                id.clone()
+            }
         };
-        assert_eq!(
-            w.state.groups[&group].tab_ids,
-            swap(&members),
-            "group order after reopening member {closed}"
-        );
-        assert_eq!(
-            w.order(&win),
-            swap(&before),
-            "window order after reopening member {closed}"
-        );
-        check_invariants(&w.state);
+        let swap = |xs: &[TabId]| xs.iter().map(rep).collect::<Vec<_>>();
+        assert_eq!(e.s().groups[&group].tab_ids, swap(&m), "{closed}");
+        assert_eq!(e.order(), swap(&before), "{closed}");
+        e.check();
     }
 }
 
 #[test]
 fn closing_a_window_saves_it_and_parks_its_pins_for_the_next_one() {
-    let mut w = World::new();
-    let win = w.open();
-    let pin = w.open_tab(&win, "pinned.com");
-    w.act(Action::SetPin {
-        tab: pin,
-        pin: Some(TabPin::TILE),
-    });
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    w.act(Action::CreateGroup {
-        tabs: vec![a, b],
-        name: "Work".into(),
-    });
-    w.act(Action::CloseWindow {
-        window: win.clone(),
-    });
-    let closed = &w.state.closed.windows[0];
-    assert_eq!(
-        closed
-            .tabs
-            .iter()
-            .map(|t| t.snapshot.url.as_str())
-            .collect::<Vec<_>>(),
-        ["", "https://a.com", "https://b.com"]
-    );
+    let mut e = Env::new();
+    let [pin, a, b] = e.tabs(["pinned.com", "a.com", "b.com"]);
+    e.pin(&pin, TabPin::TILE);
+    e.group(&[&a, &b], "Work");
+    let win = e.win.clone();
+    e.close_win(&win);
+    let closed = &e.s().closed.windows[0];
+    let urls: Vec<&str> = closed
+        .tabs
+        .iter()
+        .map(|t| t.snapshot.url.as_str())
+        .collect();
+    assert_eq!(urls, ["", "https://a.com", "https://b.com"]);
     assert_eq!(closed.groups.len(), 1);
     assert_eq!(closed.groups[0].tab_indexes, [1, 2]);
-    let profile = w.default_profile();
-    assert_eq!(w.state.persisted.parked_pins[&profile].tabs.len(), 1);
-    let next = w.open();
-    assert!(w.state.persisted.parked_pins.is_empty());
-    assert_eq!(w.urls(&next), ["https://pinned.com", ""]);
-    let adopted = &w.state.tabs[&w.order(&next)[0]];
-    assert!(adopted.page.is_asleep());
-    assert!(adopted.is_pinned());
-    w.act(Action::ReopenClosed { window: Some(next) });
-    let restored = w.state.window_order.last().unwrap().clone();
-    assert_eq!(
-        w.urls(&restored),
-        ["https://pinned.com", "", "https://a.com", "https://b.com"]
-    );
-    let group = w
-        .state
-        .groups
-        .values()
-        .find(|g| g.window_id == restored)
-        .expect("the group came back");
-    assert_eq!(group.name, "Work");
-    assert_eq!(group.tab_ids.len(), 2);
-    check_invariants(&w.state);
+    let profile = e.w.default_profile();
+    assert_eq!(e.s().persisted.parked_pins[&profile].tabs.len(), 1);
+    let next = e.w.open();
+    assert!(e.s().persisted.parked_pins.is_empty());
+    e.assert_win_urls(&next, &["pinned.com", ""]);
+    let adopted = e.tab_of(&e.w.order(&next)[0]);
+    assert!(adopted.page.is_asleep() && adopted.is_pinned());
+    e.reopen(Some(&next));
+    let restored = e.s().window_order.last().unwrap().clone();
+    e.assert_win_urls(&restored, &["pinned.com", "", "a.com", "b.com"]);
+    let groups = &e.s().groups;
+    let g = groups.values().find(|g| g.window_id == restored).unwrap();
+    assert_eq!(g.name, "Work");
+    assert_eq!(g.tab_ids.len(), 2);
+    e.check();
 }
 
 #[test]
 fn splits_hold_two_to_three_panes_and_dissolve_below_two() {
-    let mut w = World::new();
-    let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let _x = w.open_tab(&win, "x.com");
-    let b = w.open_tab(&win, "b.com");
-    let split = w
-        .act(Action::SplitTabs {
-            tabs: vec![a.clone(), b.clone()],
-            orientation: Orientation::Horizontal,
-        })
-        .split
-        .unwrap();
-    let order = w.order(&win);
-    let ia = order.iter().position(|t| *t == a).unwrap();
-    assert_eq!(order[ia + 1], b, "split panes sit side by side");
-    w.act(Action::OpenSplitPane {
-        window: win.clone(),
-        side: SplitSide::Right,
-        url: Some("c.com".into()),
-    });
-    assert_eq!(w.state.splits[&split].pane_count(), 3);
-    assert!(matches!(
-        w.try_act(Action::OpenSplitPane {
-            window: win.clone(),
-            side: SplitSide::Right,
-            url: None
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    let active = w.active(&win);
-    w.act(Action::FocusPane {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_ne!(w.active(&win), active);
-    w.close(&[&a]);
-    assert_eq!(w.state.splits[&split].pane_count(), 2);
-    check_invariants(&w.state);
-    let panes = w.state.splits[&split].tab_ids();
-    w.act(Action::RemoveFromSplit {
-        tab: panes[0].clone(),
-    });
-    assert!(w.state.splits.is_empty());
-    assert!(matches!(
-        w.try_act(Action::SplitTabs {
-            tabs: vec![b],
-            orientation: Orientation::Vertical
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    check_invariants(&w.state);
+    let mut e = Env::new();
+    let [a, _x, b] = e.tabs(["a.com", "x.com", "b.com"]);
+    let split = e.split(&[&a, &b], Orientation::Horizontal);
+    assert_eq!(e.order()[e.index_of(&a) + 1], b);
+    let open_pane = |e: &mut Env, url: Option<&str>| {
+        let (window, side, url) = (e.win.clone(), SplitSide::Right, url.map(Into::into));
+        Action::OpenSplitPane { window, side, url }
+    };
+    let a1 = open_pane(&mut e, Some("c.com"));
+    e.act(a1);
+    assert_eq!(e.s().splits[&split].pane_count(), 3);
+    let a2 = open_pane(&mut e, None);
+    e.invalid(a2);
+    let (active, window) = (e.active(), e.win.clone());
+    e.act(Action::FocusPane { window, delta: 1 });
+    assert_ne!(e.active(), active);
+    e.close(&[&a], false);
+    assert_eq!(e.s().splits[&split].pane_count(), 2);
+    e.check();
+    let tab = e.s().splits[&split].tab_ids()[0].clone();
+    e.act(Action::RemoveFromSplit { tab });
+    assert!(e.s().splits.is_empty());
+    let (tabs, orientation) = (vec![b], Orientation::Vertical);
+    e.invalid(Action::SplitTabs { tabs, orientation });
+    e.check();
 }
 
 #[test]
-fn groups_gather_tabs_and_come_back_from_recently_closed() {
-    let mut w = World::new();
-    let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    let group = w
-        .act(Action::CreateGroup {
-            tabs: vec![a.clone(), c.clone()],
-            name: " Reading ".into(),
-        })
-        .group
-        .unwrap();
-    assert_eq!(w.state.groups[&group].name, "Reading");
-    let order = w.order(&win);
-    let ia = order.iter().position(|t| *t == a).unwrap();
-    assert_eq!(order[ia + 1], c, "grouped tabs are pulled together");
-    w.act(Action::AddToGroup {
-        group: group.clone(),
-        tabs: vec![b.clone()],
-    });
-    assert_eq!(w.state.groups[&group].tab_ids.len(), 3);
-    w.act(Action::RemoveFromGroups { tabs: vec![b] });
-    assert_eq!(w.state.groups[&group].tab_ids, [a.clone(), c]);
-    w.act(Action::CloseGroup { group });
-    assert!(w.state.groups.is_empty());
-    assert!(!w.state.tabs.contains_key(&a));
-    assert_eq!(w.state.closed.groups.len(), 1);
-    w.act(Action::ReopenClosed {
-        window: Some(win.clone()),
-    });
-    let back = w.state.groups.values().next().expect("the group is back");
+fn groups_gather_tabs_and_reopen_flat_or_nested_trees() {
+    let mut e = Env::new();
+    let win = e.win.clone();
+    let [a, b, c] = e.tabs(["a.com", "b.com", "c.com"]);
+    let group = e.group(&[&a, &c], " Reading ");
+    assert_eq!(e.s().groups[&group].name, "Reading");
+    assert_eq!(e.order()[e.index_of(&a) + 1], c);
+    let (g_id, tabs) = (group.clone(), vec![b.clone()]);
+    e.act(Action::AddToGroup { group: g_id, tabs });
+    assert_eq!(e.s().groups[&group].tab_ids.len(), 3);
+    e.act(Action::RemoveFromGroups { tabs: vec![b] });
+    assert_eq!(e.s().groups[&group].tab_ids, [a.clone(), c]);
+    e.act(Action::CloseGroup { group });
+    assert!(e.s().groups.is_empty() && !e.s().tabs.contains_key(&a));
+    assert_eq!(e.s().closed.groups.len(), 1);
+    e.reopen(Some(&win));
+    let back = e.s().groups.values().next().unwrap();
     assert_eq!(back.name, "Reading");
     assert_eq!(back.tab_ids.len(), 2);
-    w.act(Action::Ungroup {
-        group: back.id.clone(),
-    });
-    assert!(w.state.groups.is_empty());
-    check_invariants(&w.state);
+    let group = back.id.clone();
+    e.act(Action::Ungroup { group });
+    assert!(e.s().groups.is_empty());
+    e.check();
+
+    for close_outer in [true, false] {
+        let mut e = Env::new();
+        let win = e.win.clone();
+        let [a, b, c, d] = e.tabs(["a.com", "b.com", "c.com", "d.com"]);
+        let all = [&a, &b, &c, &d];
+        let outer = e.group(if close_outer { &all } else { &all[1..3] }, "Outer");
+        let inner = e.group(&[&b, &c], "Inner");
+        assert_eq!(e.s().groups[&inner].parent_id.as_ref(), Some(&outer));
+        if close_outer {
+            e.collapse(&inner);
+        }
+        let group = if close_outer { outer } else { inner };
+        e.act(Action::CloseGroup { group });
+        assert!(e.s().groups.is_empty());
+        let entry = e.s().closed.groups.last().unwrap();
+        assert_eq!(entry.group.name, "Outer");
+        if close_outer {
+            assert_eq!(entry.nested.len(), 1);
+        }
+        e.reopen(Some(&win));
+        let groups = &e.s().groups;
+        let root = groups.values().find(|g| g.parent_id.is_none()).unwrap();
+        let child = groups.values().find(|g| g.parent_id.is_some()).unwrap();
+        assert_eq!(child.parent_id.as_ref(), Some(&root.id));
+        assert!(root.name == "Outer" && child.name == "Inner");
+        assert!(child.collapsed == close_outer && child.tab_ids.len() == 2);
+        assert_eq!(root.tab_ids.len(), if close_outer { 4 } else { 2 });
+        e.check();
+    }
 }
 
 #[test]
 fn profiles_switch_per_window_and_deleting_one_moves_windows_away() {
-    let mut w = World::new();
-    let win = w.open();
-    let home = w.active(&win);
-    let work = w
-        .act(Action::CreateProfile {
-            name: "Work".into(),
-            color: None,
-            icon: None,
-        })
-        .profile
-        .unwrap();
-    assert!(matches!(
-        w.try_act(Action::CreateProfile {
-            name: "  ".into(),
-            color: None,
-            icon: None
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    w.act(Action::SwitchProfile {
-        window: win.clone(),
-        profile: work.clone(),
-    });
-    assert_eq!(w.state.windows[&win].profile_id, work);
-    let work_tab = w.active(&win);
+    let mut e = Env::new();
+    let win = e.win.clone();
+    let home = e.active();
+    let work = e.profile("Work");
+    let (name, color, icon) = ("  ".into(), None, None);
+    e.invalid(Action::CreateProfile { name, color, icon });
+    e.switch(&win, &work);
+    let work_tab = e.active();
+    assert_eq!(e.win().profile_id, work);
+    assert_eq!(e.tab_of(&work_tab).profile_id, work);
     assert_ne!(work_tab, home);
-    assert_eq!(w.state.tabs[&work_tab].profile_id, work);
-    assert_eq!(w.state.last_active_profile(), work);
-    let default = w.default_profile();
-    w.act(Action::SwitchProfile {
-        window: win.clone(),
-        profile: default.clone(),
-    });
-    assert_eq!(
-        w.active(&win),
-        home,
-        "each profile keeps its own active tab"
+    assert_eq!(e.s().last_active_profile(), work);
+    let default = e.w.default_profile();
+    e.switch(&win, &default);
+    assert_eq!(e.active(), home);
+    e.switch(&win, &work);
+    e.act(Action::DeleteProfile { profile: work });
+    assert_eq!(e.win().profile_id, default);
+    assert!(!e.s().tabs.contains_key(&work_tab));
+    e.invalid(Action::DeleteProfile { profile: default });
+    e.check();
+}
+
+#[test]
+fn auto_hide_and_tab_layout_settings_manage_window_overrides() {
+    let mut e = Env::new();
+    let win = e.win.clone();
+    assert!(!e.s().settings.auto_hide_tabs);
+    e.toggle_sidebar(&win);
+    assert_eq!(e.win().auto_hide_tabs, Some(true));
+    assert!(!e.s().sidebar_shown(win.as_str()));
+    let patch = SettingsPatch::new()
+        .set("tabLayout", TabLayout::Sidebar)
+        .set("autoHideTabs", false)
+        .set("appearance", "dark");
+    e.patch(patch);
+    assert_eq!(e.win().auto_hide_tabs, Some(true));
+    assert!(!e.s().sidebar_shown(win.as_str()));
+    e.set("autoHideTabs", true);
+    assert_eq!(e.win().auto_hide_tabs, None);
+    assert!(e.s().auto_hides_tabs(win.as_str()));
+    assert!(e.set("autoHideTabs", true).changes.is_empty());
+    assert!(e.set("sidebarWidth", "wide").changes.is_empty());
+
+    let check_layout = |e: &Env, ov: Option<TabLayout>, eff: TabLayout| {
+        assert_eq!(e.win().tab_layout, ov);
+        assert_eq!(e.s().tab_layout(e.win.as_str()), eff);
+    };
+    assert_eq!(e.s().settings.tab_layout, TabLayout::Sidebar);
+    e.set_layout(Some(&win), TabLayout::Top);
+    check_layout(&e, Some(TabLayout::Top), TabLayout::Top);
+    e.set_layout(None, TabLayout::Sidebar);
+    check_layout(&e, None, TabLayout::Sidebar);
+    e.set_layout(Some(&win), TabLayout::Top);
+    assert!(e.set("tabLayout", "diagonal").changes.is_empty());
+    check_layout(&e, Some(TabLayout::Top), TabLayout::Top);
+    let patch = SettingsPatch::new()
+        .set("tabLayout", TabLayout::Sidebar)
+        .set("sidebarSide", SidebarSide::Right);
+    e.patch(patch);
+    check_layout(&e, None, TabLayout::Sidebar);
+    assert_eq!(e.s().sidebar_side(win.as_str()), SidebarSide::Right);
+}
+
+#[test]
+fn global_setting_writes_clear_overrides_of_closed_windows() {
+    let reopen_after = |ov: fn(&mut Env, &WindowId), global: fn(&mut Env)| {
+        let mut e = Env::new();
+        let gone = e.w.open();
+        e.w.open_tab(&gone, "a.com");
+        ov(&mut e, &gone);
+        e.close_win(&gone);
+        let id = e.s().closed.windows.last().unwrap().id.clone();
+        global(&mut e);
+        let a = Action::RestoreClosed { id, window: None };
+        let back = e.act(a).window.unwrap();
+        (e, back)
+    };
+    let (e, back) = reopen_after(
+        |e, g| e.set_layout(Some(g), TabLayout::Top),
+        |e| e.set_layout(None, TabLayout::Sidebar),
     );
-    w.act(Action::SwitchProfile {
-        window: win.clone(),
-        profile: work.clone(),
-    });
-    w.act(Action::DeleteProfile { profile: work });
-    assert_eq!(w.state.windows[&win].profile_id, default);
-    assert!(!w.state.tabs.contains_key(&work_tab));
-    assert!(matches!(
-        w.try_act(Action::DeleteProfile { profile: default }),
-        Err(ActionError::Invalid(_))
-    ));
-    check_invariants(&w.state);
-}
+    assert_eq!(e.s().windows[&back].tab_layout, None);
+    assert_eq!(e.s().tab_layout(back.as_str()), TabLayout::Sidebar);
 
-#[test]
-fn turning_auto_hide_on_everywhere_drops_window_overrides() {
-    let mut w = World::new();
-    let win = w.open();
-    w.act(Action::ToggleSidebar {
-        window: win.clone(),
-    });
-    assert_eq!(w.state.windows[&win].auto_hide_tabs, Some(true));
-    assert!(!w.state.sidebar_shown(win.as_str()));
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("autoHideTabs", true),
-        from_sync: false,
-    });
-    assert_eq!(w.state.windows[&win].auto_hide_tabs, None);
-    assert!(w.state.auto_hides_tabs(win.as_str()));
-    let out = w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("autoHideTabs", true),
-        from_sync: false,
-    });
-    assert!(
-        out.changes.is_empty(),
-        "setting a value it already has changes nothing"
+    let (e, back) = reopen_after(
+        |e, g| {
+            e.toggle_sidebar(g);
+            assert_eq!(e.s().windows[g].auto_hide_tabs, Some(true));
+        },
+        |e| {
+            e.set("autoHideTabs", true);
+            e.set("autoHideTabs", false);
+        },
     );
-    let rejected = w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("sidebarWidth", "wide"),
-        from_sync: false,
-    });
-    assert!(rejected.changes.is_empty());
+    assert_eq!(e.s().windows[&back].auto_hide_tabs, None);
+    assert!(e.s().sidebar_shown(back.as_str()));
 }
 
 #[test]
-fn resending_the_global_auto_hide_value_keeps_a_window_hidden_by_hand() {
-    let mut w = World::new();
-    let win = w.open();
-    assert!(!w.state.settings.auto_hide_tabs);
-    w.act(Action::ToggleSidebar {
-        window: win.clone(),
-    });
-    assert_eq!(w.state.windows[&win].auto_hide_tabs, Some(true));
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new()
-            .set("tabLayout", TabLayout::Sidebar)
-            .set("autoHideTabs", false)
-            .set("appearance", "dark"),
-        from_sync: false,
-    });
-    assert_eq!(w.state.windows[&win].auto_hide_tabs, Some(true));
-    assert!(!w.state.sidebar_shown(win.as_str()));
-}
-
-#[test]
-fn setting_global_tab_layout_clears_per_window_overrides_even_when_setting_matches() {
-    let mut w = World::new();
-    let win = w.open();
-    assert_eq!(w.state.settings.tab_layout, TabLayout::Sidebar);
-    w.act(Action::SetTabLayout {
-        window: Some(win.clone()),
-        layout: TabLayout::Top,
-    });
-    assert_eq!(w.state.windows[&win].tab_layout, Some(TabLayout::Top));
-    assert_eq!(w.state.tab_layout(win.as_str()), TabLayout::Top);
-
-    w.act(Action::SetTabLayout {
-        window: None,
-        layout: TabLayout::Sidebar,
-    });
-    assert_eq!(w.state.windows[&win].tab_layout, None);
-    assert_eq!(w.state.tab_layout(win.as_str()), TabLayout::Sidebar);
-
-    w.act(Action::SetTabLayout {
-        window: Some(win.clone()),
-        layout: TabLayout::Top,
-    });
-    assert_eq!(w.state.tab_layout(win.as_str()), TabLayout::Top);
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new()
-            .set("tabLayout", TabLayout::Sidebar)
-            .set("sidebarSide", SidebarSide::Right),
-        from_sync: false,
-    });
-    assert_eq!(w.state.windows[&win].tab_layout, None);
-    assert_eq!(w.state.tab_layout(win.as_str()), TabLayout::Sidebar);
-    assert_eq!(w.state.sidebar_side(win.as_str()), SidebarSide::Right);
-}
-
-#[test]
-fn a_rejected_tab_layout_write_keeps_window_overrides() {
-    let mut w = World::new();
-    let win = w.open();
-    w.act(Action::SetTabLayout {
-        window: Some(win.clone()),
-        layout: TabLayout::Top,
-    });
-    let out = w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("tabLayout", "diagonal"),
-        from_sync: false,
-    });
-    assert_eq!(w.state.windows[&win].tab_layout, Some(TabLayout::Top));
-    assert_eq!(w.state.tab_layout(win.as_str()), TabLayout::Top);
-    assert!(out.changes.is_empty(), "a rejected write changes nothing");
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("tabLayout", TabLayout::Sidebar),
-        from_sync: false,
-    });
-    assert_eq!(w.state.windows[&win].tab_layout, None);
-}
-
-fn close_window_entry(w: &mut World, window: &ardia_state::WindowId) -> ardia_state::EntryId {
-    w.act(Action::CloseWindow {
+fn clearing_unpinned_tabs_and_undo_invalidation() {
+    let mut e = Env::new();
+    let [pin, music, _a, current] = e.tabs(["pinned.com", "music.com", "a.com", "current.com"]);
+    e.pin(&pin, TabPin::Row);
+    e.set_page(&music, |u| u.audible = Some(true));
+    let window = e.win.clone();
+    e.act(Action::ClearUnpinned {
         window: window.clone(),
     });
-    w.state
-        .closed
-        .windows
-        .last()
-        .map(|c| c.id.clone())
-        .expect("a closed window entry")
+    e.assert_urls(&["pinned.com", "music.com", "current.com"]);
+    assert_eq!(e.active(), current);
+    e.act(Action::UndoClear {
+        window: window.clone(),
+    });
+    e.assert_urls(&["pinned.com", "music.com", "a.com", "current.com"]);
+    assert!(e.s().closed.tabs.is_empty());
+    e.invalid(Action::UndoClear { window });
+    e.check();
+
+    for by_pin in [true, false] {
+        let mut e = Env::new();
+        let [_a, _b, current] = e.tabs(["a.com", "b.com", "current.com"]);
+        let window = e.win.clone();
+        e.act(Action::ClearUnpinned {
+            window: window.clone(),
+        });
+        assert!(ardia_state::closed::can_undo_clear(e.s(), &window));
+        if by_pin {
+            e.pin(&current, TabPin::Row);
+        } else {
+            e.act(Action::ClearRecentlyClosed { window: None });
+        }
+        assert!(!ardia_state::closed::can_undo_clear(e.s(), &window));
+        let before = e.order();
+        e.invalid(Action::UndoClear { window });
+        assert_eq!(e.order(), before);
+    }
 }
 
 #[test]
-fn a_global_tab_layout_write_clears_the_override_of_a_closed_window() {
-    let mut w = World::new();
-    let _keep = w.open();
-    let gone = w.open();
-    w.open_tab(&gone, "a.com");
-    w.act(Action::SetTabLayout {
-        window: Some(gone.clone()),
-        layout: TabLayout::Top,
+fn peeks_float_over_the_page_until_promoted_or_source_changes() {
+    let mut e = Env::new();
+    let source = e.tab("source.com");
+    let peek = e.peek("peek.com", Some(&source));
+    assert!(e.tab_of(&peek).live.peek && !e.order().contains(&peek));
+    assert!(!e.s().session_json().contains("peek.com"));
+    e.check();
+    let window = e.win.clone();
+    e.act(Action::PromotePeek {
+        window: window.clone(),
     });
-    let entry = close_window_entry(&mut w, &gone);
-    w.act(Action::SetTabLayout {
-        window: None,
-        layout: TabLayout::Sidebar,
+    assert_eq!(e.order()[e.index_of(&source) + 1], peek);
+    assert_eq!(e.active(), peek);
+    assert!(e.win().chrome.peek.is_none());
+    e.peek("again.com", None);
+    e.act(Action::ClosePeek {
+        window: window.clone(),
     });
-    let back = w
-        .act(Action::RestoreClosed {
-            id: entry,
-            window: None,
-        })
-        .window
-        .expect("the reopened window");
-    assert_eq!(w.state.windows[&back].tab_layout, None);
-    assert_eq!(w.state.tab_layout(back.as_str()), TabLayout::Sidebar);
+    assert!(e.s().tabs.values().all(|t| !t.live.peek));
+
+    let [a, b] = e.tabs(["a.com", "b.com"]);
+    e.activate(&a);
+    let peek = e.peek("peek.com", None);
+    assert!(e.s().shown_peek(e.win.as_str()).is_some());
+    e.activate(&b);
+    assert!(e.s().shown_peek(e.win.as_str()).is_none());
+    e.set_url(&a, "https://a.com#section");
+    assert!(e.s().tabs.contains_key(&peek));
+    e.set_url(&peek, "https://peek.com/next");
+    assert!(e.s().tabs.contains_key(&peek));
+    e.set_url(&a, "https://a.com/elsewhere");
+    assert!(!e.s().tabs.contains_key(&peek));
+    e.activate(&a);
+    let again = e.peek("peek.com", None);
+    e.close(&[&a], false);
+    assert!(!e.s().tabs.contains_key(&again) && e.win().chrome.peek.is_none());
+    let (url, source) = ("x.com".into(), Some(TabId::new("tab-elsewhere")));
+    e.invalid(Action::OpenPeek {
+        window,
+        url,
+        source,
+    });
+    e.check();
 }
 
 #[test]
-fn a_global_auto_hide_change_clears_the_override_of_a_closed_window() {
-    let mut w = World::new();
-    let _keep = w.open();
-    let gone = w.open();
-    w.open_tab(&gone, "a.com");
-    w.act(Action::ToggleSidebar {
-        window: gone.clone(),
-    });
-    assert_eq!(w.state.windows[&gone].auto_hide_tabs, Some(true));
-    let entry = close_window_entry(&mut w, &gone);
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("autoHideTabs", true),
-        from_sync: false,
-    });
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("autoHideTabs", false),
-        from_sync: false,
-    });
-    let back = w
-        .act(Action::RestoreClosed {
-            id: entry,
-            window: None,
-        })
-        .window
-        .expect("the reopened window");
-    assert_eq!(w.state.windows[&back].auto_hide_tabs, None);
-    assert!(w.state.sidebar_shown(back.as_str()));
-}
+fn little_ardia_promotes_and_reopens_its_pages() {
+    let mut e = Env::new();
+    let little = e.open_win(WindowKind::LittleArdia, None, "link.com");
+    assert!(!e.s().session_json().contains("link.com"));
+    let page = e.w.active(&little);
+    e.promote_little(&little);
+    assert!(!e.s().windows.contains_key(&little));
+    assert_eq!(e.tab_of(&page).window_id, e.win);
+    assert_eq!(e.active(), page);
+    assert_eq!(e.s().focus_order[0], e.win);
 
-#[test]
-fn clearing_unpinned_tabs_keeps_the_current_and_playing_ones_and_undoes() {
-    let mut w = World::new();
-    let win = w.open();
-    let pin = w.open_tab(&win, "pinned.com");
-    w.act(Action::SetPin {
-        tab: pin,
-        pin: Some(TabPin::Row),
-    });
-    let music = w.open_tab(&win, "music.com");
-    w.act(Action::UpdatePage {
-        tab: music,
-        update: PageUpdate {
-            audible: Some(true),
-            ..PageUpdate::default()
-        },
-    });
-    let _a = w.open_tab(&win, "a.com");
-    let current = w.open_tab(&win, "current.com");
-    w.act(Action::ClearUnpinned {
-        window: win.clone(),
-    });
-    assert_eq!(
-        w.urls(&win),
-        [
-            "https://pinned.com",
-            "https://music.com",
-            "https://current.com"
-        ]
-    );
-    assert_eq!(w.active(&win), current);
-    w.act(Action::UndoClear {
-        window: win.clone(),
-    });
-    assert_eq!(
-        w.urls(&win),
-        [
-            "https://pinned.com",
-            "https://music.com",
-            "https://a.com",
-            "https://current.com"
-        ],
-        "blank tabs aren't worth bringing back"
-    );
-    assert!(
-        w.state.closed.tabs.is_empty(),
-        "undo takes the entries back out of recently closed"
-    );
-    assert!(matches!(
-        w.try_act(Action::UndoClear {
-            window: win.clone()
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    check_invariants(&w.state);
-}
+    let little2 = e.open_win(WindowKind::LittleArdia, None, "first.com");
+    let shown = e.w.open_tab(&little2, "shown.com");
+    assert!(e.w.active(&little2) == shown && e.w.order(&little2)[0] != shown);
+    e.promote_little(&little2);
+    assert_eq!(e.tab_of(&shown).window_id, e.win);
+    assert_eq!(e.active(), shown);
 
-#[test]
-fn a_clear_stays_undoable_until_the_window_changes_or_its_entries_go() {
-    let mut w = World::new();
-    let win = w.open();
-    let _a = w.open_tab(&win, "a.com");
-    let _b = w.open_tab(&win, "b.com");
-    let current = w.open_tab(&win, "current.com");
-    w.act(Action::ClearUnpinned {
-        window: win.clone(),
-    });
-    assert!(ardia_state::closed::can_undo_clear(&w.state, &win));
-    w.act(Action::SetPin {
-        tab: current,
-        pin: Some(TabPin::Row),
-    });
-    assert!(
-        !ardia_state::closed::can_undo_clear(&w.state, &win),
-        "pinning a tab after the clear changes the window"
-    );
-    let before = w.order(&win);
-    assert!(matches!(
-        w.try_act(Action::UndoClear {
-            window: win.clone()
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    assert_eq!(
-        w.order(&win),
-        before,
-        "Undo Clear doesn't apply once it can't"
-    );
-    let mut w = World::new();
-    let win = w.open();
-    let _a = w.open_tab(&win, "a.com");
-    let _current = w.open_tab(&win, "current.com");
-    w.act(Action::ClearUnpinned {
-        window: win.clone(),
-    });
-    assert!(ardia_state::closed::can_undo_clear(&w.state, &win));
-    w.act(Action::ClearRecentlyClosed { window: None });
-    assert!(!ardia_state::closed::can_undo_clear(&w.state, &win));
-}
-
-#[test]
-fn peeks_float_over_the_page_until_promoted() {
-    let mut w = World::new();
-    let win = w.open();
-    let source = w.open_tab(&win, "source.com");
-    let peek = w
-        .act(Action::OpenPeek {
-            window: win.clone(),
-            url: "peek.com".into(),
-            source: Some(source.clone()),
-        })
-        .tab
-        .unwrap();
-    assert!(w.state.tabs[&peek].live.peek);
-    assert!(!w.order(&win).contains(&peek));
-    assert!(
-        !w.state.session_json().contains("peek.com"),
-        "a peek is never saved"
-    );
-    check_invariants(&w.state);
-    w.act(Action::PromotePeek {
-        window: win.clone(),
-    });
-    let order = w.order(&win);
-    assert_eq!(
-        order[order.iter().position(|t| *t == source).unwrap() + 1],
-        peek
-    );
-    assert_eq!(w.active(&win), peek);
-    assert!(w.state.windows[&win].chrome.peek.is_none());
-    w.act(Action::OpenPeek {
-        window: win.clone(),
-        url: "again.com".into(),
-        source: None,
-    });
-    w.act(Action::ClosePeek {
-        window: win.clone(),
-    });
-    assert!(w.state.tabs.values().all(|t| !t.live.peek));
-    check_invariants(&w.state);
-}
-
-#[test]
-fn little_ardia_moves_its_page_into_a_main_window() {
-    let mut w = World::new();
-    let main = w.open();
-    let little = w
-        .act(Action::OpenWindow {
-            kind: WindowKind::LittleArdia,
-            profile: None,
-            url: Some("link.com".into()),
-            frame: None,
-        })
-        .window
-        .unwrap();
-    assert!(
-        !w.state.session_json().contains("link.com"),
-        "Little Ardia isn't saved"
-    );
-    let page = w.active(&little);
-    w.act(Action::PromoteLittleArdia {
-        window: little.clone(),
-    });
-    assert!(!w.state.windows.contains_key(&little));
-    assert_eq!(w.state.tabs[&page].window_id, main);
-    assert_eq!(w.active(&main), page);
-    assert_eq!(w.state.focus_order[0], main);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn little_ardia_switched_to_another_profile_opens_in_ardia_in_that_profile() {
-    let mut w = World::new();
-    let main = w.open();
-    let work = w
-        .act(Action::CreateProfile {
-            name: "Work".into(),
-            color: None,
-            icon: None,
-        })
-        .profile
-        .unwrap();
-    let little = w
-        .act(Action::OpenWindow {
-            kind: WindowKind::LittleArdia,
-            profile: Some(w.default_profile()),
-            url: Some("link.com".into()),
-            frame: None,
-        })
-        .window
-        .unwrap();
-    let closed_before = w.state.closed.tabs.len();
-    w.act(Action::SwitchProfile {
-        window: little.clone(),
-        profile: work.clone(),
-    });
-    let page = w.active(&little);
-    assert_eq!(w.state.windows[&little].tab_ids, vec![page.clone()]);
-    assert_eq!(w.state.tabs[&page].profile_id, work);
-    assert_eq!(w.state.tabs[&page].url, "https://link.com");
-    assert_eq!(w.state.closed.tabs.len(), closed_before);
-    w.act(Action::PromoteLittleArdia {
-        window: little.clone(),
-    });
-    assert!(!w.state.windows.contains_key(&little));
-    assert_eq!(w.state.tabs[&page].window_id, main);
-    assert_eq!(w.state.windows[&main].profile_id, work);
-    assert_eq!(w.active(&main), page);
-    assert_eq!(w.state.focus_order[0], main);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn little_ardia_switching_profile_keeps_the_page_as_it_was_and_records_the_tabs_it_hid() {
-    let mut w = World::new();
-    w.open();
-    let work = w
-        .act(Action::CreateProfile {
-            name: "Work".into(),
-            color: None,
-            icon: None,
-        })
-        .profile
-        .unwrap();
-    let little = w
-        .act(Action::OpenWindow {
-            kind: WindowKind::LittleArdia,
-            profile: None,
-            url: Some("link.com".into()),
-            frame: None,
-        })
-        .window
-        .unwrap();
-    w.act(Action::UpdatePage {
-        tab: w.active(&little),
-        update: PageUpdate {
-            url: Some("data:text/html,<h1>hi there</h1>".into()),
-            title: Some("hi there".into()),
-            favicon: Some(Some("https://link.com/favicon.ico".into())),
-            ..PageUpdate::default()
-        },
-    });
-    let before = w.state.tabs[&w.active(&little)].clone();
-    assert_eq!(before.url, "data:text/html,<h1>hi there</h1>");
-    let hidden = w
-        .act(Action::NewTab {
-            window: little.clone(),
-            tab: NewTab {
-                url: Some("hidden.com".into()),
-                background: true,
-                ..NewTab::default()
-            },
-        })
-        .tab
-        .unwrap();
-    let hidden_url = w.state.tabs[&hidden].url.clone();
-    let closed_before = w.state.closed.tabs.len();
-    w.act(Action::SwitchProfile {
-        window: little.clone(),
-        profile: work.clone(),
-    });
-    let page = w.state.tabs[&w.active(&little)].clone();
-    assert_eq!(w.state.windows[&little].tab_ids, vec![page.id.clone()]);
-    assert_eq!(page.profile_id, work);
-    assert_eq!(page.url, before.url);
-    assert_eq!(page.title, before.title);
-    assert_eq!(page.favicon, before.favicon);
-    let recorded: Vec<&str> = w.state.closed.tabs[closed_before..]
-        .iter()
-        .map(|c| c.tab.url.as_str())
-        .collect();
-    assert_eq!(recorded, vec![hidden_url.as_str()]);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn little_ardia_opens_the_page_it_shows_in_ardia_not_its_first_tab() {
-    let mut w = World::new();
-    let main = w.open();
-    let little = w
-        .act(Action::OpenWindow {
-            kind: WindowKind::LittleArdia,
-            profile: None,
-            url: Some("first.com".into()),
-            frame: None,
-        })
-        .window
-        .unwrap();
-    let shown = w.open_tab(&little, "shown.com");
-    assert_eq!(w.active(&little), shown);
-    assert_ne!(w.order(&little)[0], shown);
-    w.act(Action::PromoteLittleArdia {
-        window: little.clone(),
-    });
-    assert_eq!(w.state.tabs[&shown].window_id, main);
-    assert_eq!(w.active(&main), shown);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn closed_little_ardia_tabs_reopen_in_little_ardia() {
-    let mut w = World::new();
-    w.open();
-    let little = w
-        .act(Action::OpenWindow {
-            kind: WindowKind::LittleArdia,
-            profile: None,
-            url: Some("link.com".into()),
-            frame: None,
-        })
-        .window
-        .unwrap();
-    let page = w.active(&little);
-    w.act(Action::CloseTabs {
-        tabs: vec![page],
-        last_closes_window: false,
-    });
-    assert!(
-        !w.state.windows.contains_key(&little),
-        "Little Ardia closes with its page"
-    );
-    w.act(Action::ReopenClosed { window: None });
-    let back = w
-        .state
-        .windows
+    let little3 = e.open_win(WindowKind::LittleArdia, None, "reopen.com");
+    let page = e.w.active(&little3);
+    e.close(&[&page], false);
+    assert!(!e.s().windows.contains_key(&little3));
+    e.reopen(None);
+    let wins = &e.s().windows;
+    let back = wins
         .values()
-        .find(|win| win.kind == WindowKind::LittleArdia)
-        .expect("reopened in Little Ardia");
-    assert_eq!(w.state.tabs[&back.tab_ids[0]].url, "https://link.com");
-    check_invariants(&w.state);
+        .find(|w| w.kind == WindowKind::LittleArdia)
+        .unwrap();
+    assert_eq!(e.tab_of(&back.tab_ids[0]).url, "https://reopen.com");
+    e.check();
+}
+
+#[test]
+fn little_ardia_profile_switching_promotes_and_preserves_page() {
+    for with_hidden in [false, true] {
+        let mut e = Env::new();
+        let work = e.profile("Work");
+        let prof = (!with_hidden).then(|| e.w.default_profile());
+        let little = e.open_win(WindowKind::LittleArdia, prof, "link.com");
+        let mut hidden_url = None;
+        if with_hidden {
+            let active = e.w.active(&little);
+            e.set_page(&active, |u| {
+                u.url = Some("data:text/html,<h1>hi there</h1>".into());
+                u.title = Some("hi there".into());
+                u.favicon = Some(Some("https://link.com/favicon.ico".into()));
+            });
+            let (url, background) = (Some("hidden.com".into()), true);
+            let tab = NewTab {
+                url,
+                background,
+                ..Default::default()
+            };
+            let window = little.clone();
+            let hidden = e.act(Action::NewTab { window, tab }).tab.unwrap();
+            hidden_url = Some(e.tab_of(&hidden).url.clone());
+        }
+        let before = e.tab_of(&e.w.active(&little)).clone();
+        let closed_before = e.s().closed.tabs.len();
+        e.switch(&little, &work);
+        let page = e.tab_of(&e.w.active(&little)).clone();
+        assert_eq!(e.s().windows[&little].tab_ids, vec![page.id.clone()]);
+        assert!(page.profile_id == work && page.url == before.url);
+        assert!(page.title == before.title && page.favicon == before.favicon);
+        let slice = &e.s().closed.tabs[closed_before..];
+        let rec: Vec<&str> = slice.iter().map(|c| c.tab.url.as_str()).collect();
+        assert_eq!(rec, hidden_url.as_deref().into_iter().collect::<Vec<_>>());
+        if !with_hidden {
+            e.promote_little(&little);
+            assert!(!e.s().windows.contains_key(&little));
+            assert_eq!(e.tab_of(&page.id).window_id, e.win);
+            assert_eq!(e.win().profile_id, work);
+            assert_eq!(e.active(), page.id);
+            assert_eq!(e.s().focus_order[0], e.win);
+        }
+        e.check();
+    }
 }
 
 #[test]
 fn incognito_windows_stay_private() {
-    let mut w = World::new();
-    let main = w.open();
-    let private = w
-        .act(Action::OpenWindow {
-            kind: WindowKind::Incognito,
-            profile: None,
-            url: Some("secret.com".into()),
-            frame: None,
-        })
-        .window
-        .unwrap();
-    let window = &w.state.windows[&private];
-    assert!(window.profile_id.is_incognito());
-    assert_eq!(window.profile_id.incognito_original(), w.default_profile());
-    let tab = w.active(&private);
-    assert!(matches!(
-        w.try_act(Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::TILE)
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    assert!(matches!(
-        w.try_act(Action::MoveTab {
-            tab: tab.clone(),
-            window: main,
-            index: 0
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    let profile = w.state.tabs[&tab].profile_id.clone();
-    let history_before = w.state.history.clone();
-    w.act(Action::RecordVisit {
-        profile,
-        url: "https://secret.com".into(),
-        title: "Secret".into(),
-        favicon: None,
+    let mut e = Env::new();
+    let private = e.open_win(WindowKind::Incognito, None, "secret.com");
+    let profile = e.s().windows[&private].profile_id.clone();
+    assert!(profile.is_incognito() && profile.incognito_original() == e.w.default_profile());
+    let tab = e.w.active(&private);
+    let (pin, window) = (Some(TabPin::TILE), e.win.clone());
+    e.invalid(Action::SetPin {
+        tab: tab.clone(),
+        pin,
     });
-    assert_eq!(w.state.history, history_before);
-    w.close(&[&tab]);
-    assert!(!w.state.session_json().contains("secret.com"));
-    assert_eq!(w.state.last_profile_id.as_ref(), Some(&w.default_profile()));
-    check_invariants(&w.state);
-}
-
-#[test]
-fn moving_a_tab_between_windows_closes_the_emptied_one() {
-    let mut w = World::new();
-    let one = w.open();
-    let two = w.open();
-    let moving = w.active(&two);
-    w.act(Action::Navigate {
-        tab: moving.clone(),
-        input: "moving.com".into(),
-    });
-    assert_eq!(
-        w.state.tabs[&moving].url, "https://moving.com",
-        "a blank tab takes the typed address at once"
-    );
-    w.act(Action::MoveTab {
-        tab: moving.clone(),
-        window: one.clone(),
+    e.invalid(Action::MoveTab {
+        tab: tab.clone(),
+        window,
         index: 0,
     });
-    assert!(!w.state.windows.contains_key(&two));
-    assert_eq!(w.state.tabs[&moving].window_id, one);
-    assert_eq!(w.active(&one), moving);
-    check_invariants(&w.state);
+    let history_before = e.s().history.clone();
+    e.visit(&profile, "https://secret.com", "Secret");
+    assert_eq!(e.s().history, history_before);
+    e.close(&[&tab], false);
+    assert!(!e.s().session_json().contains("secret.com"));
+    assert_eq!(e.s().last_profile_id.as_ref(), Some(&e.w.default_profile()));
+    e.check();
 }
 
 #[test]
-fn page_updates_are_cosmetic_unless_the_address_changes() {
-    let mut w = World::new();
-    let win = w.open();
-    let t = w.open_tab(&win, "a.com");
-    let title = w.act(Action::UpdatePage {
-        tab: t.clone(),
-        update: PageUpdate {
-            title: Some("A".into()),
-            ..PageUpdate::default()
-        },
+fn page_updates_fullscreen_and_forgetting_pages() {
+    let mut e = Env::new();
+    let t = e.tab("a.com");
+    let title = e.set_page(&t, |u| u.title = Some("A".into()));
+    assert!(title.changes.persists_session() && title.changes.cosmetic_only);
+    let progress = e.set_page(&t, |u| {
+        u.progress = Some(0.5);
+        u.loading = Some(true);
     });
-    assert!(title.changes.persists_session());
-    assert!(title.changes.cosmetic_only);
-    let progress = w.act(Action::UpdatePage {
-        tab: t.clone(),
-        update: PageUpdate {
-            progress: Some(0.5),
-            loading: Some(true),
-            ..PageUpdate::default()
-        },
-    });
-    assert!(!progress.changes.persists_session());
-    assert!(progress.changes.topics.contains(Topics::LIVE));
+    assert!(!progress.changes.persists_session() && progress.changes.topics.contains(Topics::LIVE));
     assert_eq!(progress.changes.tabs, std::slice::from_ref(&t));
-    let moved = w.act(Action::UpdatePage {
-        tab: t.clone(),
-        update: PageUpdate {
-            url: Some("https://b.com".into()),
-            ..PageUpdate::default()
-        },
+    assert!(!e.set_url(&t, "https://b.com").changes.cosmetic_only);
+    let find = Default::default();
+    assert!(
+        !e.act(Action::SetFind { tab: t, find })
+            .changes
+            .persists_session()
+    );
+
+    let video = e.tab("video.com");
+    let fs = |e: &Env| e.s().fullscreen_tab(e.win.as_str()).map(|t| t.id.clone());
+    assert_eq!(fs(&e), None);
+    e.set_page(&video, |u| u.fullscreen = Some(true));
+    assert_eq!(fs(&e), Some(video.clone()));
+    let [loaded, asleep, shown] = e.tabs(["loaded.com", "asleep.com", "shown.com"]);
+    assert_eq!(e.active(), shown);
+    assert_eq!(fs(&e), None);
+    e.set_page(&video, |u| u.fullscreen = Some(false));
+    assert!(!e.tab_of(&video).live.fullscreen);
+
+    e.sleep(&[&asleep]);
+    assert_eq!(e.tab_of(&loaded).page.kind, PageKind::Loaded);
+    e.act(Action::ForgetPages {
+        tabs: ids(&[&loaded, &asleep]),
     });
-    assert!(!moved.changes.cosmetic_only);
-    let found = w.act(Action::SetFind {
-        tab: t,
-        find: Default::default(),
-    });
-    assert!(!found.changes.persists_session());
+    assert_eq!(e.tab_of(&loaded).page.kind, PageKind::Idle);
+    assert_eq!(e.tab_of(&asleep).page.kind, PageKind::Asleep);
+    assert_eq!(e.active(), shown);
+    e.check();
 }
 
 #[test]
 fn failed_actions_leave_the_state_untouched() {
-    let mut w = World::new();
-    let win = w.open();
-    let before = w.state.session_json();
-    let ghost = ardia_state::ids::TabId::new("tab-ghost");
-    let ghost_window = ardia_state::ids::WindowId::new("w-ghost");
-    let failures = [
-        Action::ActivateTab { tab: ghost.clone() },
-        Action::CloseWindow {
-            window: ghost_window.clone(),
-        },
-        Action::NewTab {
-            window: ghost_window,
-            tab: NewTab::default(),
-        },
-        Action::SetZoom {
-            tab: w.active(&win),
-            zoom: f64::NAN,
-        },
-        Action::SetZoom {
-            tab: w.active(&win),
-            zoom: 9.0,
-        },
-        Action::SplitTabs {
-            tabs: vec![w.active(&win), ghost],
-            orientation: Orientation::Horizontal,
-        },
-        Action::SwitchProfile {
-            window: win.clone(),
-            profile: ardia_state::ids::ProfileId::new("nobody"),
-        },
-        Action::RestoreClosed {
-            id: ardia_state::ids::EntryId::new("ct-none"),
-            window: None,
-        },
-        Action::UndoClear {
-            window: win.clone(),
-        },
-    ];
-    for action in failures {
+    use Action::*;
+    let mut e = Env::new();
+    let before = e.s().session_json();
+    let g = TabId::new("tab-ghost");
+    let gw = WindowId::new("w-ghost");
+    let a = e.active();
+    let w = e.win.clone();
+    let mut reject = |action: Action| {
         let shown = format!("{action:?}");
-        assert!(w.try_act(action).is_err(), "{shown} should fail");
-        assert_eq!(w.state.session_json(), before, "{shown} changed the state");
-    }
+        assert!(e.w.try_act(action).is_err(), "{shown}");
+        assert_eq!(e.s().session_json(), before, "{shown}");
+    };
+    reject(ActivateTab { tab: g.clone() });
+    reject(CloseWindow { window: gw.clone() });
+    reject(NewTab {
+        window: gw,
+        tab: Default::default(),
+    });
+    reject(SetZoom {
+        tab: a.clone(),
+        zoom: f64::NAN,
+    });
+    reject(SetZoom {
+        tab: a.clone(),
+        zoom: 9.0,
+    });
+    reject(SplitTabs {
+        tabs: vec![a, g],
+        orientation: Orientation::Horizontal,
+    });
+    reject(SwitchProfile {
+        window: w.clone(),
+        profile: ProfileId::new("nobody"),
+    });
+    reject(RestoreClosed {
+        id: EntryId::new("ct-none"),
+        window: None,
+    });
+    reject(UndoClear { window: w });
 }
 
 #[test]
 fn reducers_are_deterministic_and_saved_sessions_reload_identically() {
     let run = || {
-        let mut w = World::new();
-        let win = w.open();
-        let a = w.open_tab(&win, "a.com");
-        let b = w.open_tab(&win, "b.com");
-        w.act(Action::SetPin {
-            tab: a,
-            pin: Some(TabPin::TILE),
-        });
-        w.act(Action::CreateGroup {
-            tabs: vec![b.clone()],
-            name: "G".into(),
-        });
-        let c = w.open_tab(&win, "c.com");
-        w.act(Action::SplitTabs {
-            tabs: vec![b, c.clone()],
-            orientation: Orientation::Vertical,
-        });
-        w.act(Action::RenameTab {
+        let mut e = Env::new();
+        let [a, b] = e.tabs(["a.com", "b.com"]);
+        e.pin(&a, TabPin::TILE);
+        e.group(&[&b], "G");
+        let c = e.tab("c.com");
+        e.split(&[&b, &c], Orientation::Vertical);
+        let title = Some("Line\nbreak".into());
+        e.act(Action::RenameTab {
             tab: c.clone(),
-            title: Some("Line\nbreak".into()),
+            title,
         });
-        w.close(&[&c]);
-        w.state
+        e.close(&[&c], false);
+        e.w.state
     };
     let one = run();
-    let two = run();
-    assert_eq!(one.session_json(), two.session_json());
+    assert_eq!(one.session_json(), run().session_json());
     let again = reloaded(&one, common::T0 + 60_000);
     check_invariants(&again);
     let focused = &one.windows[&one.focus_order[0]];
     let shown = focused.active_tab_ids[&focused.profile_id].clone();
     assert_eq!(again.tabs[&shown].last_active_at, common::T0 + 60_000);
     let mut expected = one.clone();
-    let tabs = std::sync::Arc::make_mut(&mut expected.tabs);
-    let tab = std::sync::Arc::make_mut(tabs.get_mut(&shown).expect("the shown tab"));
-    tab.last_active_at = common::T0 + 60_000;
+    let tabs = Arc::make_mut(&mut expected.tabs);
+    Arc::make_mut(tabs.get_mut(&shown).unwrap()).last_active_at = common::T0 + 60_000;
     assert_eq!(again.session_json(), expected.session_json());
 }
 
 #[test]
-fn closing_a_nested_group_tree_and_reopening_brings_the_tree_back() {
-    let mut w = World::new();
-    let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    let d = w.open_tab(&win, "d.com");
-    let outer = w
-        .act(Action::CreateGroup {
-            tabs: vec![a, b.clone(), c.clone(), d],
-            name: "Outer".into(),
-        })
-        .group
-        .unwrap();
-    let inner = w
-        .act(Action::CreateGroup {
-            tabs: vec![b, c],
-            name: "Inner".into(),
-        })
-        .group
-        .unwrap();
-    assert_eq!(w.state.groups[&inner].parent_id.as_ref(), Some(&outer));
-    w.act(Action::UpdateGroup {
-        group: inner,
-        patch: ardia_state::actions::GroupPatch {
-            collapsed: Some(true),
-            ..Default::default()
-        },
-    });
-    w.act(Action::CloseGroup { group: outer });
-    assert!(w.state.groups.is_empty());
-    assert_eq!(w.state.closed.groups.last().unwrap().nested.len(), 1);
-    w.act(Action::ReopenClosed {
-        window: Some(win.clone()),
-    });
-    let root = w
-        .state
-        .groups
-        .values()
-        .find(|g| g.parent_id.is_none())
-        .expect("a root");
-    let child = w
-        .state
-        .groups
-        .values()
-        .find(|g| g.parent_id.is_some())
-        .expect("a child");
-    assert_eq!(child.parent_id.as_ref(), Some(&root.id));
-    assert_eq!(
-        (root.name.as_str(), child.name.as_str()),
-        ("Outer", "Inner")
-    );
-    assert!(child.collapsed);
-    assert_eq!(root.tab_ids.len(), 4);
-    assert_eq!(child.tab_ids.len(), 2);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn closing_a_group_that_fills_its_parent_closes_the_parent_too() {
-    let mut w = World::new();
-    let win = w.open();
-    let _a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    w.act(Action::CreateGroup {
-        tabs: vec![b.clone(), c.clone()],
-        name: "Outer".into(),
-    });
-    let inner = w
-        .act(Action::CreateGroup {
-            tabs: vec![b, c],
-            name: "Inner".into(),
-        })
-        .group
-        .unwrap();
-    w.act(Action::CloseGroup { group: inner });
-    assert!(w.state.groups.is_empty(), "no empty Outer is left");
-    let entry = w.state.closed.groups.last().unwrap();
-    assert_eq!(entry.group.name, "Outer");
-    w.act(Action::ReopenClosed { window: Some(win) });
-    let root = w
-        .state
-        .groups
-        .values()
-        .find(|g| g.parent_id.is_none())
-        .unwrap();
-    let child = w
-        .state
-        .groups
-        .values()
-        .find(|g| g.parent_id.is_some())
-        .unwrap();
-    assert_eq!(
-        (root.name.as_str(), child.name.as_str()),
-        ("Outer", "Inner")
-    );
-    assert_eq!(child.tab_ids.len(), 2);
-    check_invariants(&w.state);
-}
-
-#[test]
 fn deleting_a_profile_forgets_everything_it_closed() {
-    let mut w = World::new();
-    let home = w.open();
-    let work = w
-        .act(Action::CreateProfile {
-            name: "Work".into(),
-            color: None,
-            icon: None,
-        })
-        .profile
-        .unwrap();
-    let mixed = w.open();
-    w.open_tab(&mixed, "personal.com");
-    w.act(Action::SwitchProfile {
-        window: mixed.clone(),
+    let mut e = Env::new();
+    let home = e.win.clone();
+    let work = e.profile("Work");
+    let mixed = e.w.open();
+    e.w.open_tab(&mixed, "personal.com");
+    e.switch(&mixed, &work);
+    let first = e.w.active(&mixed);
+    e.navigate(&first, "work-one.com");
+    let second = e.w.open_tab(&mixed, "work-two.com");
+    e.group(&[&second], "W");
+    e.visit(&work, "https://work-one.com/", "One");
+    e.close_win(&mixed);
+    let cw = e.s().closed.windows.last().unwrap();
+    assert!(cw.tabs.iter().any(|t| t.snapshot.profile_id == work));
+    e.switch(&home, &work);
+    let gone = e.tab("gone.com");
+    e.close(&[&gone], false);
+    e.act(Action::DeleteProfile {
         profile: work.clone(),
     });
-    let first = w.active(&mixed);
-    w.act(Action::Navigate {
-        tab: first,
-        input: "work-one.com".into(),
-    });
-    let second = w.open_tab(&mixed, "work-two.com");
-    w.act(Action::CreateGroup {
-        tabs: vec![second],
-        name: "W".into(),
-    });
-    w.act(Action::RecordVisit {
-        profile: work.clone(),
-        url: "https://work-one.com/".into(),
-        title: "One".into(),
-        favicon: None,
-    });
-    w.act(Action::CloseWindow { window: mixed });
-    let closed = w.state.closed.windows.last().unwrap().clone();
-    assert!(closed.tabs.iter().any(|t| t.snapshot.profile_id == work));
-    w.act(Action::SwitchProfile {
-        window: home.clone(),
-        profile: work.clone(),
-    });
-    let gone = w.open_tab(&home, "gone.com");
-    w.close(&[&gone]);
-    w.act(Action::DeleteProfile {
-        profile: work.clone(),
-    });
-    assert!(w.state.closed.tabs.iter().all(|c| c.tab.profile_id != work));
-    let kept = w
-        .state
-        .closed
-        .windows
-        .last()
-        .expect("the personal tabs stay reopenable");
+    let s = e.s();
+    assert!(s.closed.tabs.iter().all(|c| c.tab.profile_id != work));
+    let kept = s.closed.windows.last().unwrap();
+    let n = kept.tabs.len();
     assert!(kept.tabs.iter().all(|t| t.snapshot.profile_id != work));
     assert!(
         kept.groups
             .iter()
-            .all(|g| g.tab_indexes.iter().all(|i| *i < kept.tabs.len()))
+            .all(|g| g.tab_indexes.iter().all(|&i| i < n))
     );
     assert!(
-        w.state.history.values().all(|h| {
+        s.history.values().all(|h| {
             h.get("https://work-one.com/").is_none()
                 && h.tab_visits().all(|(_, visit)| visit.profile != work)
                 && h.layout_snapshots(&work).next().is_none()
         }),
         "a deleted profile's history goes with it"
     );
+    let orphans = &s.persisted.orphaned_profile_data;
+    assert!(orphans.iter().any(|p| p == work.as_str()));
+    e.reopen(None);
+    let tabs = &e.s().tabs;
     assert!(
-        w.state
-            .persisted
-            .orphaned_profile_data
-            .iter()
-            .any(|e| e == work.as_str())
-    );
-    w.act(Action::ReopenClosed { window: None });
-    assert!(
-        w.state
-            .tabs
-            .values()
+        tabs.values()
             .all(|t| t.profile_id != work && !t.url.contains("work-"))
     );
-    check_invariants(&w.state);
+    e.check();
 }
 
 #[test]
-fn keeping_top_apps_running_switches_away_instead_of_unloading() {
-    for keep in [true, false] {
-        let mut w = World::new();
-        let win = w.open();
-        let app = w.open_tab(&win, "app.com");
-        let other = w.open_tab(&win, "other.com");
-        w.act(Action::SetPin {
-            tab: app.clone(),
-            pin: Some(TabPin::TILE),
-        });
-        w.act(Action::UpdatePage {
-            tab: app.clone(),
-            update: PageUpdate {
-                url: Some("https://app.com/inbox".into()),
-                ..PageUpdate::default()
-            },
-        });
-        w.act(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("keepTopAppsRunning", keep),
-            from_sync: false,
-        });
-        w.act(Action::ActivateTab { tab: app.clone() });
-        let closed = w.state.closed.tabs.len();
-        w.close(&[&app]);
-        assert_eq!(w.active(&win), other, "the regular tab comes forward");
-        assert_eq!(w.state.tabs[&app].page.kind == PageKind::Asleep, !keep);
-        assert_eq!(w.state.closed.tabs.len(), closed + usize::from(!keep));
-        check_invariants(&w.state);
-    }
-}
-
-#[test]
-fn a_peek_ends_with_its_source_page_but_survives_a_fragment_change() {
-    let mut w = World::new();
-    let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    w.act(Action::ActivateTab { tab: a.clone() });
-    let peek = w
-        .act(Action::OpenPeek {
-            window: win.clone(),
-            url: "peek.com".into(),
-            source: None,
-        })
-        .tab
-        .unwrap();
-    assert!(w.state.shown_peek(win.as_str()).is_some());
-    w.act(Action::ActivateTab { tab: b });
-    assert!(
-        w.state.shown_peek(win.as_str()).is_none(),
-        "a peek shows with its own tab only"
-    );
-    w.act(Action::UpdatePage {
-        tab: a.clone(),
-        update: PageUpdate {
-            url: Some("https://a.com#section".into()),
-            ..PageUpdate::default()
-        },
-    });
-    assert!(w.state.tabs.contains_key(&peek));
-    w.act(Action::UpdatePage {
-        tab: peek.clone(),
-        update: PageUpdate {
-            url: Some("https://peek.com/next".into()),
-            ..PageUpdate::default()
-        },
-    });
-    assert!(
-        w.state.tabs.contains_key(&peek),
-        "the peek may browse on its own"
-    );
-    w.act(Action::UpdatePage {
-        tab: a.clone(),
-        update: PageUpdate {
-            url: Some("https://a.com/elsewhere".into()),
-            ..PageUpdate::default()
-        },
-    });
-    assert!(!w.state.tabs.contains_key(&peek));
-    w.act(Action::ActivateTab { tab: a.clone() });
-    let again = w
-        .act(Action::OpenPeek {
-            window: win.clone(),
-            url: "peek.com".into(),
-            source: None,
-        })
-        .tab
-        .unwrap();
-    w.close(&[&a]);
-    assert!(!w.state.tabs.contains_key(&again));
-    assert!(w.state.windows[&win].chrome.peek.is_none());
-    assert!(matches!(
-        w.try_act(Action::OpenPeek {
-            window: win.clone(),
-            url: "x.com".into(),
-            source: Some(ardia_state::ids::TabId::new("tab-elsewhere")),
-        }),
-        Err(ActionError::Invalid(_))
-    ));
-    check_invariants(&w.state);
-}
-
-#[test]
-fn the_last_window_reopens_from_the_dock_unless_launch_skips_restoring() {
-    let mut w = World::new();
-    let win = w.open();
-    let only = w.active(&win);
-    w.act(Action::Navigate {
-        tab: only,
-        input: "kept.com".into(),
-    });
-    w.act(Action::CloseWindow { window: win });
-    assert!(w.state.closed.windows.last().unwrap().last_window);
-    let mut skipped = w.state.to_session_value();
-    skipped["settings"]["restoreSession"] = serde_json::json!(false);
-    let (data, _) = ardia_state::persistence::session::session_from_doc(
-        skipped.as_object().unwrap().clone(),
-        ardia_state::persistence::session::LoadOptions::default(),
-    );
-    let mut fresh = World::from_state(ardia_state::state::BrowserState::from_session(data, w.now));
-    assert!(fresh.state.closed.windows.iter().all(|c| !c.last_window));
+fn session_reload_handles_dock_reopen_cycles_and_collapsed_group_rows() {
+    let mut e = Env::new();
+    let only = e.active();
+    e.navigate(&only, "kept.com");
+    let win = e.win.clone();
+    e.close_win(&win);
+    assert!(e.s().closed.windows.last().unwrap().last_window);
+    let mut fresh = e.reload_with(|doc| doc["settings"]["restoreSession"] = json!(false));
+    assert!(fresh.s().closed.windows.iter().all(|c| !c.last_window));
     fresh.act(Action::OpenLastWindowOrNew);
-    let opened = fresh.state.window_order[0].clone();
-    assert_eq!(
-        fresh.urls(&opened),
-        [""],
-        "a launch without restoring starts fresh"
-    );
-    w.act(Action::OpenLastWindowOrNew);
-    let back = w.state.window_order[0].clone();
-    assert_eq!(w.urls(&back), ["https://kept.com"]);
-    let focused = w.act(Action::OpenLastWindowOrNew).window.unwrap();
-    assert_eq!(focused, back, "with a window open it is just focused");
-    check_invariants(&w.state);
-}
+    let opened = fresh.s().window_order[0].clone();
+    fresh.assert_win_urls(&opened, &[""]);
+    e.act(Action::OpenLastWindowOrNew);
+    let back = e.s().window_order[0].clone();
+    e.assert_win_urls(&back, &["kept.com"]);
+    assert_eq!(e.act(Action::OpenLastWindowOrNew).window.unwrap(), back);
+    e.check();
 
-#[test]
-fn a_saved_group_cycle_neither_hangs_nor_survives_loading() {
-    let mut w = World::new();
-    let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let one = w
-        .act(Action::CreateGroup {
-            tabs: vec![a.clone(), b.clone()],
-            name: "One".into(),
-        })
-        .group
-        .unwrap();
-    let two = w
-        .act(Action::CreateGroup {
-            tabs: vec![a, b],
-            name: "Two".into(),
-        })
-        .group
-        .unwrap();
-    let mut doc = w.state.to_session_value();
-    for group in doc["groups"].as_array_mut().unwrap() {
-        let parent = if group["id"] == serde_json::json!(one.as_str()) {
-            two.as_str()
-        } else {
-            one.as_str()
-        };
-        group["parentId"] = serde_json::json!(parent);
-    }
-    let (data, _) = ardia_state::persistence::session::session_from_doc(
-        doc.as_object().unwrap().clone(),
-        ardia_state::persistence::session::LoadOptions::default(),
-    );
-    let mut looped = World::from_state(ardia_state::state::BrowserState::from_session(data, w.now));
-    check_invariants(&looped.state);
-    let any = looped.state.groups.keys().next().cloned().unwrap();
+    let mut e = Env::new();
+    let [a, b] = e.tabs(["a.com", "b.com"]);
+    let one = e.group(&[&a, &b], "One");
+    let two = e.group(&[&a, &b], "Two");
+    let mut looped = e.reload_with(|doc| {
+        for g in doc["groups"].as_array_mut().unwrap() {
+            let p = if g["id"] == one.as_str() {
+                two.as_str()
+            } else {
+                one.as_str()
+            };
+            g["parentId"] = json!(p);
+        }
+    });
+    looped.check();
+    let any = looped.s().groups.keys().next().cloned().unwrap();
     looped.act(Action::CloseGroup { group: any });
-    check_invariants(&looped.state);
-}
+    looped.check();
 
-#[test]
-fn only_a_shown_page_holds_its_window_full_screen() {
-    let mut w = World::new();
-    let win = w.open();
-    let video = w.open_tab(&win, "video.com");
-    assert!(w.state.fullscreen_tab(win.as_str()).is_none());
-    w.act(Action::UpdatePage {
-        tab: video.clone(),
-        update: PageUpdate {
-            fullscreen: Some(true),
-            ..PageUpdate::default()
-        },
-    });
-    assert_eq!(
-        w.state.fullscreen_tab(win.as_str()).map(|t| t.id.clone()),
-        Some(video.clone())
-    );
-    let other = w.open_tab(&win, "other.com");
-    assert_eq!(w.active(&win), other);
-    assert!(w.state.fullscreen_tab(win.as_str()).is_none());
-    w.act(Action::UpdatePage {
-        tab: video.clone(),
-        update: PageUpdate {
-            fullscreen: Some(false),
-            ..PageUpdate::default()
-        },
-    });
-    assert!(!w.state.tabs[&video].live.fullscreen);
-}
-
-fn world_with_running_top_app(keep: bool) -> (World, WindowId, TabId) {
-    let mut w = World::new();
-    let win = w.open();
-    let app = w.open_tab(&win, "app.com");
-    w.act(Action::SetPin {
-        tab: app.clone(),
-        pin: Some(TabPin::TILE),
-    });
-    w.act(Action::UpdatePage {
-        tab: app.clone(),
-        update: PageUpdate {
-            url: Some("https://app.com/inbox".into()),
-            ..PageUpdate::default()
-        },
-    });
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("keepTopAppsRunning", keep),
-        from_sync: false,
-    });
-    (w, win, app)
-}
-
-fn blank_of(w: &World, win: &WindowId) -> TabId {
-    w.order(win)
-        .into_iter()
-        .find(|t| w.state.tabs[t].url.is_empty())
-        .unwrap()
-}
-
-#[test]
-fn closing_a_tab_never_lands_on_a_kept_top_app() {
-    for keep in [true, false] {
-        let (mut w, win, app) = world_with_running_top_app(keep);
-        let blank = blank_of(&w, &win);
-        let page = w.open_tab(&win, "page.com");
-        w.close(&[&blank]);
-        w.act(Action::ActivateTab { tab: page.clone() });
-        assert!(w.state.tabs[&app].page.has_page());
-        w.close(&[&page]);
-        let active = w.active(&win);
-        if keep {
-            assert_ne!(active, app, "a kept Top App is never the successor");
-            assert_eq!(w.active_url(&win), "", "a fresh card comes forward instead");
-        } else {
-            assert_eq!(active, app);
+    let mut e = Env::new();
+    let [a, b, c] = e.tabs(["a.com", "b.com", "c.com"]);
+    let group = e.group(&[&a, &b], "G");
+    e.activate(&a);
+    let mut loaded = e.reload_with(|doc| {
+        for g in doc["groups"].as_array_mut().unwrap() {
+            g["collapsed"] = json!(true);
+            g.as_object_mut().unwrap().remove("shownTabIds");
         }
-        check_invariants(&w.state);
-    }
+    });
+    assert_eq!(loaded.active(), a);
+    let shown = Some(std::slice::from_ref(&a));
+    assert_eq!(loaded.s().groups[&group].shown_tab_ids.as_deref(), shown);
+    loaded.activate(&c);
+    assert_eq!(loaded.s().groups[&group].shown_tab_ids.as_deref(), shown);
+    loaded.check();
 }
 
 #[test]
-fn closing_the_empty_card_beside_kept_top_apps_closes_the_window() {
+fn top_apps_keep_running_switch_away_and_avoid_successor_landing() {
     for keep in [true, false] {
-        let (mut w, win, app) = world_with_running_top_app(keep);
-        let blank = blank_of(&w, &win);
-        w.act(Action::ActivateTab { tab: blank.clone() });
-        w.act(Action::CloseTabs {
-            tabs: vec![blank],
-            last_closes_window: true,
-        });
-        assert_eq!(w.state.windows.contains_key(&win), !keep);
+        let n = u64::from(keep);
+        let (mut e, app) = Env::with_top_app(keep);
+        let other = e.tab("other.com");
+        e.activate(&app);
+        let closed = e.s().closed.tabs.len();
+        let out = e.close(&[&app], false);
+        assert_eq!(e.active(), other);
+        assert_eq!(e.tab_of(&app).page.kind == PageKind::Asleep, !keep);
+        assert_eq!(e.s().closed.tabs.len(), closed + usize::from(!keep));
+        assert_eq!(counted(&out, "top_app_closes_kept_running"), n);
+        e.check();
+
+        for last_closes in [false, true] {
+            if last_closes && !keep {
+                continue;
+            }
+            let (mut e, app) = Env::with_top_app(keep);
+            let blank = e.blank();
+            let page = e.tab("page.com");
+            e.close(&[&blank], false);
+            e.activate(&page);
+            assert!(e.tab_of(&app).page.has_page());
+            e.close(&[&page], last_closes);
+            assert!(e.s().windows.contains_key(&e.win));
+            if keep {
+                assert!(e.active() != app && e.w.active_url(&e.win).is_empty());
+            } else {
+                assert_eq!(e.active(), app);
+            }
+            e.check();
+        }
+
+        let (mut e, app) = Env::with_top_app(keep);
+        let blank = e.blank();
+        e.activate(&blank);
+        let out = e.close(&[&blank], true);
+        assert_eq!(e.s().windows.contains_key(&e.win), !keep);
+        assert_eq!(counted(&out, "top_app_windows_closed_from_new_tab"), n);
         if !keep {
-            assert_eq!(w.active(&win), app);
+            assert_eq!(e.active(), app);
         }
-        check_invariants(&w.state);
+        e.check();
     }
+
+    let (mut e, app) = Env::with_top_app(true);
+    let other = e.tab("other.com");
+    e.activate(&other);
+    assert!(e.tab_of(&app).page.has_page());
+    let closed = e.s().closed.tabs.len();
+    e.act(Action::UnloadTopApp { tab: app.clone() });
+    assert_eq!(e.tab_of(&app).page.kind, PageKind::Asleep);
+    assert!(e.tab_of(&app).is_pinned() && e.s().closed.tabs.len() == closed + 1);
+    assert_eq!(e.active(), other);
+    e.check();
 }
 
 #[test]
-fn closing_a_real_page_beside_kept_top_apps_keeps_the_window() {
-    let (mut w, win, _) = world_with_running_top_app(true);
-    let blank = blank_of(&w, &win);
-    let page = w.open_tab(&win, "page.com");
-    w.close(&[&blank]);
-    w.act(Action::ActivateTab { tab: page.clone() });
-    w.act(Action::CloseTabs {
-        tabs: vec![page],
-        last_closes_window: true,
-    });
-    assert!(w.state.windows.contains_key(&win));
-    assert_eq!(w.active_url(&win), "");
-    check_invariants(&w.state);
-}
+fn cycling_and_shortcuts_handle_splits_sleeping_tabs_and_tiles() {
+    let split_env = || {
+        let mut e = Env::new();
+        let first = e.order()[0].clone();
+        let [a, b, c] = e.tabs(["a.com", "b.com", "c.com"]);
+        e.split(&[&a, &b], Orientation::Horizontal);
+        (e, first, a, b, c)
+    };
+    let (mut e, first, a, b, c) = split_env();
+    e.activate(&first);
+    let hit = e.step(1);
+    assert!(hit == a || hit == b);
+    assert_eq!(e.step(1), c);
+    assert_eq!(e.select(2), c);
+    e.check();
 
-#[test]
-fn unloading_a_kept_top_app_closes_its_page_even_with_top_apps_kept() {
-    let (mut w, win, app) = world_with_running_top_app(true);
-    let other = w.open_tab(&win, "other.com");
-    w.act(Action::ActivateTab { tab: other.clone() });
-    assert!(w.state.tabs[&app].page.has_page());
-    let closed = w.state.closed.tabs.len();
-    w.act(Action::UnloadTopApp { tab: app.clone() });
-    assert_eq!(w.state.tabs[&app].page.kind, PageKind::Asleep);
-    assert!(w.state.tabs[&app].is_pinned(), "the tile stays");
-    assert_eq!(w.state.closed.tabs.len(), closed + 1);
-    assert_eq!(w.active(&win), other);
-    check_invariants(&w.state);
-}
+    for sleep_both in [false, true] {
+        let (mut e, first, a, b, c) = split_env();
+        e.activate(&a);
+        e.activate(&b);
+        e.activate(&first);
+        let targets: &[&TabId] = if sleep_both { &[&a, &b] } else { &[&b] };
+        e.sleep(targets);
+        assert!(e.tab_of(&b).page.is_asleep() && e.tab_of(&a).page.is_asleep() == sleep_both);
+        let hit = e.step(1);
+        assert!(hit == b && hit != c);
+        e.check();
+    }
 
-#[test]
-fn forgetting_pages_leaves_loaded_tabs_idle_and_others_alone() {
-    let mut w = World::new();
-    let win = w.open();
-    let loaded = w.open_tab(&win, "loaded.com");
-    let asleep = w.open_tab(&win, "asleep.com");
-    let shown = w.open_tab(&win, "shown.com");
-    w.act(Action::SleepTabs {
-        tabs: vec![asleep.clone()],
-    });
-    assert_eq!(w.state.tabs[&loaded].page.kind, PageKind::Loaded);
-    w.act(Action::ForgetPages {
-        tabs: vec![loaded.clone(), asleep.clone()],
-    });
-    assert_eq!(w.state.tabs[&loaded].page.kind, PageKind::Idle);
-    assert_eq!(w.state.tabs[&asleep].page.kind, PageKind::Asleep);
-    assert_eq!(w.active(&win), shown);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn next_tab_and_numbered_tabs_count_a_split_as_one_row() {
-    let mut w = World::new();
-    let win = w.open();
-    let first = w.order(&win)[0].clone();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    w.act(Action::SplitTabs {
-        tabs: vec![a.clone(), b.clone()],
-        orientation: Orientation::Horizontal,
-    });
-    w.act(Action::ActivateTab { tab: first });
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    let in_split = w.active(&win);
-    assert!(in_split == a || in_split == b);
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(w.active(&win), c, "the split is one stop");
-    w.act(Action::SelectTabAt {
-        window: win.clone(),
-        index: Some(2),
-    });
-    assert_eq!(
-        w.active(&win),
-        c,
-        "the third row is the tab after the split"
-    );
-    check_invariants(&w.state);
-}
-
-#[test]
-fn next_tab_stops_on_the_newest_pane_of_a_split_even_a_sleeping_one() {
-    let mut w = World::new();
-    let win = w.open();
-    let first = w.order(&win)[0].clone();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    w.act(Action::SplitTabs {
-        tabs: vec![a.clone(), b.clone()],
-        orientation: Orientation::Horizontal,
-    });
-    w.act(Action::ActivateTab { tab: a.clone() });
-    w.act(Action::ActivateTab { tab: b.clone() });
-    w.act(Action::ActivateTab { tab: first });
-    w.act(Action::SleepTabs {
-        tabs: vec![b.clone()],
-    });
-    assert!(w.state.tabs[&b].page.is_asleep());
-    assert!(!w.state.tabs[&a].page.is_asleep());
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(
-        w.active(&win),
-        b,
-        "the newest pane is the stop, as a click on the row would pick"
-    );
-    check_invariants(&w.state);
-}
-
-#[test]
-fn a_tile_split_with_a_regular_tab_keeps_two_shortcut_stops() {
-    let mut w = World::new();
-    let win = w.open();
-    let tile = w.open_tab(&win, "tile.com");
-    let regular = w.open_tab(&win, "regular.com");
-    let other = w.open_tab(&win, "other.com");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: Some(TabPin::TILE),
-    });
-    w.act(Action::SplitTabs {
-        tabs: vec![tile.clone(), regular.clone()],
-        orientation: Orientation::Horizontal,
-    });
-    let rows = w.order(&win).len();
-    let mut picked = Vec::new();
-    for index in 0..rows {
-        w.act(Action::SelectTabAt {
-            window: win.clone(),
-            index: Some(index),
-        });
-        let active = w.active(&win);
-        if !picked.contains(&active) {
-            picked.push(active);
+    let mut e = Env::new();
+    let [tile, regular, other] = e.tabs(["tile.com", "regular.com", "other.com"]);
+    e.pin(&tile, TabPin::TILE);
+    e.split(&[&tile, &regular], Orientation::Horizontal);
+    let rows = e.order().len();
+    let mut visit = |step: fn(&mut Env, usize) -> TabId| {
+        let mut seen = Vec::new();
+        for i in 0..rows {
+            let active = step(&mut e, i);
+            if !seen.contains(&active) {
+                seen.push(active);
+            }
         }
-    }
-    assert_eq!(picked.len(), rows, "every sidebar entry is its own stop");
-    let mut cycled = Vec::new();
-    for _ in 0..rows {
-        w.act(Action::CycleTab {
-            window: win.clone(),
-            delta: 1,
-        });
-        let active = w.active(&win);
-        if !cycled.contains(&active) {
-            cycled.push(active);
-        }
-    }
+        seen
+    };
+    assert_eq!(visit(|e, i| e.select(i)).len(), rows);
+    let cycled = visit(|e, _| e.step(1));
     assert_eq!(cycled.len(), rows);
     assert!(cycled.contains(&tile) && cycled.contains(&regular) && cycled.contains(&other));
-    check_invariants(&w.state);
+    e.check();
+
+    let mut e = Env::new();
+    let first = e.order()[0].clone();
+    let [a, _b] = e.tabs(["a.com", "b.com"]);
+    e.activate(&first);
+    e.sleep(&[&a]);
+    assert_eq!(e.cycle(1).counts, [("tab_steps_to_unloaded", 1)]);
+    assert_eq!(e.active(), a);
+    assert!(e.cycle(1).counts.is_empty());
+    e.check();
 }
 
 #[test]
-fn next_tab_stops_on_a_split_whose_panes_both_sleep() {
-    let mut w = World::new();
-    let win = w.open();
-    let first = w.order(&win)[0].clone();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    w.act(Action::SplitTabs {
-        tabs: vec![a.clone(), b.clone()],
-        orientation: Orientation::Horizontal,
-    });
-    w.act(Action::ActivateTab { tab: a.clone() });
-    w.act(Action::ActivateTab { tab: b.clone() });
-    w.act(Action::ActivateTab { tab: first });
-    w.act(Action::SleepTabs {
-        tabs: vec![a.clone(), b.clone()],
-    });
-    assert!(w.state.tabs[&a].page.is_asleep() && w.state.tabs[&b].page.is_asleep());
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(
-        w.active(&win),
-        b,
-        "a split with no awake pane is still a stop"
-    );
-    assert_ne!(w.active(&win), c);
-    check_invariants(&w.state);
-}
+fn cycling_and_shortcuts_handle_collapsed_groups_and_live_folders() {
+    let mut e = Env::new();
+    let first = e.order()[0].clone();
+    let [a, b, c, d] = e.tabs(["a.com", "b.com", "c.com", "d.com"]);
+    let group = e.group(&[&b, &c], "G");
+    e.collapse(&group);
+    e.activate(&first);
+    let visited: Vec<TabId> = (0..4).map(|_| e.step(1)).collect();
+    assert_eq!(visited, [a, c.clone(), d.clone(), first]);
+    e.activate(&c);
+    e.cycle(-1);
+    assert_eq!(e.step(1), c);
+    e.activate(&b);
+    assert_eq!(e.step(1), d);
+    e.check();
 
-#[test]
-fn next_tab_stops_on_a_sleeping_tab() {
-    let mut w = World::new();
-    let win = w.open();
-    let first = w.order(&win)[0].clone();
-    let a = w.open_tab(&win, "a.com");
-    w.open_tab(&win, "b.com");
-    w.act(Action::ActivateTab { tab: first });
-    w.act(Action::SleepTabs {
-        tabs: vec![a.clone()],
+    let mut e = Env::new();
+    let first = e.order()[0].clone();
+    let [a, hidden, b] = e.tabs(["a.com", "live.com", "b.com"]);
+    let (folder_id, item_id, completed) = ("f".into(), "i".into(), false);
+    let live_item = Some(LiveItem {
+        folder_id,
+        item_id,
+        completed,
     });
-    let onto_sleeping = w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(
-        w.active(&win),
-        a,
-        "a sleeping tab is a stop, as in its sidebar row"
-    );
-    assert_eq!(onto_sleeping.counts, [("tab_steps_to_unloaded", 1)]);
-    let onto_awake = w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert!(onto_awake.counts.is_empty());
-    check_invariants(&w.state);
-}
-
-fn collapsed_group_world() -> (World, WindowId, [TabId; 5], ardia_state::GroupId) {
-    let mut w = World::new();
-    let win = w.open();
-    let first = w.order(&win)[0].clone();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    let d = w.open_tab(&win, "d.com");
-    let group = w
-        .act(Action::CreateGroup {
-            tabs: vec![b.clone(), c.clone()],
-            name: "G".into(),
-        })
-        .group
-        .unwrap();
-    w.act(Action::UpdateGroup {
-        group: group.clone(),
-        patch: ardia_state::actions::GroupPatch {
-            collapsed: Some(true),
-            ..Default::default()
-        },
-    });
-    w.act(Action::ActivateTab { tab: first.clone() });
-    (w, win, [first, a, b, c, d], group)
-}
-
-#[test]
-fn next_tab_stops_once_on_a_collapsed_group() {
-    let (mut w, win, [first, a, _b, c, d], _) = collapsed_group_world();
-    let mut visited = Vec::new();
-    for _ in 0..4 {
-        w.act(Action::CycleTab {
-            window: win.clone(),
-            delta: 1,
-        });
-        visited.push(w.active(&win));
-    }
-    assert_eq!(
-        visited,
-        [a, c.clone(), d, first],
-        "the collapsed group is one stop, on its newest tab"
-    );
-    w.act(Action::ActivateTab { tab: c.clone() });
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: -1,
-    });
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(w.active(&win), c);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn next_tab_inside_a_collapsed_group_leaves_the_group() {
-    let (mut w, win, [_first, _a, b, _c, d], _) = collapsed_group_world();
-    w.act(Action::ActivateTab { tab: b });
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(w.active(&win), d, "the active member stands for its group");
-    check_invariants(&w.state);
-}
-
-fn live_folder_world() -> (World, WindowId, [TabId; 4]) {
-    let mut w = World::new();
-    let win = w.open();
-    let first = w.order(&win)[0].clone();
-    let a = w.open_tab(&win, "a.com");
-    let hidden = w.open_tab(&win, "live.com");
-    let b = w.open_tab(&win, "b.com");
-    w.act(Action::SetTabLiveItem {
+    e.act(Action::SetTabLiveItem {
         tab: hidden.clone(),
-        live_item: Some(ardia_state::model::LiveItem {
-            folder_id: "f".into(),
-            item_id: "i".into(),
-            completed: false,
-        }),
+        live_item,
         home: None,
     });
-    w.act(Action::ActivateTab { tab: first.clone() });
-    (w, win, [first, a, hidden, b])
+    e.activate(&first);
+    assert_eq!(e.select(2), b);
+    e.activate(&a);
+    assert_eq!(e.step(1), b);
+    e.activate(&hidden);
+    assert_eq!(e.step(1), first);
+    e.activate(&hidden);
+    assert_eq!(e.step(-1), b);
+    e.check();
 }
 
 #[test]
-fn numbered_shortcuts_skip_live_folder_tabs_the_list_hides() {
-    let (mut w, win, [_first, _a, _hidden, b]) = live_folder_world();
-    w.act(Action::SelectTabAt {
-        window: win.clone(),
-        index: Some(2),
-    });
-    assert_eq!(
-        w.active(&win),
-        b,
-        "the third row is b, not the hidden live tab"
-    );
-    check_invariants(&w.state);
-}
-
-#[test]
-fn next_tab_skips_live_folder_tabs_and_steps_in_from_one() {
-    let (mut w, win, [first, a, hidden, b]) = live_folder_world();
-    w.act(Action::ActivateTab { tab: a });
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(w.active(&win), b);
-    w.act(Action::ActivateTab {
-        tab: hidden.clone(),
-    });
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: 1,
-    });
-    assert_eq!(
-        w.active(&win),
-        first,
-        "from a hidden tab Next Tab starts at the top"
-    );
-    w.act(Action::ActivateTab { tab: hidden });
-    w.act(Action::CycleTab {
-        window: win.clone(),
-        delta: -1,
-    });
-    assert_eq!(w.active(&win), b, "and Previous Tab at the bottom");
-    check_invariants(&w.state);
-}
-
-#[test]
-fn a_session_shown_inside_a_collapsed_group_keeps_its_row_after_switching_away() {
+fn tabs_at_the_default_page_zoom_follow_it_and_zoomed_sites_keep_theirs() {
     let mut w = World::new();
     let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    let c = w.open_tab(&win, "c.com");
-    let group = w
-        .act(Action::CreateGroup {
-            tabs: vec![a.clone(), b],
-            name: "G".into(),
-        })
-        .group
-        .unwrap();
-    w.act(Action::ActivateTab { tab: a.clone() });
-    let mut doc = w.state.to_session_value();
-    for g in doc["groups"].as_array_mut().unwrap() {
-        g["collapsed"] = serde_json::json!(true);
-        g.as_object_mut().unwrap().remove("shownTabIds");
-    }
-    let (data, _) = ardia_state::persistence::session::session_from_doc(
-        doc.as_object().unwrap().clone(),
-        ardia_state::persistence::session::LoadOptions::default(),
-    );
-    let mut loaded = World::from_state(ardia_state::state::BrowserState::from_session(data, w.now));
-    assert_eq!(loaded.active(&win), a);
-    let shown = |w: &World| {
-        w.state.groups[&group]
-            .shown_tab_ids
-            .clone()
-            .unwrap_or_default()
+    let plain = w.open_tab(&win, "plain.com");
+    let zoomed = w.open_tab(&win, "zoomed.com");
+    let closed_plain = w.open_tab(&win, "closed-plain.com");
+    let closed_zoomed = w.open_tab(&win, "closed-zoomed.com");
+    w.act(Action::SetZoom {
+        tab: zoomed.clone(),
+        zoom: 1.5,
+    });
+    w.act(Action::SetZoom {
+        tab: closed_zoomed.clone(),
+        zoom: 1.5,
+    });
+    w.act(Action::CloseTabs {
+        tabs: vec![closed_plain, closed_zoomed],
+        last_closes_window: false,
+    });
+    let closed_zooms = |w: &World| {
+        let mut zooms: Vec<f64> = w.state.closed.snapshots().map(|t| t.zoom).collect();
+        zooms.sort_by(f64::total_cmp);
+        zooms
     };
+    assert_eq!(closed_zooms(&w), [1.0, 1.5]);
+    let zoom_of = |w: &World, tab: &TabId| w.state.tab(tab.as_str()).unwrap().zoom;
+    let set_default = |w: &mut World, zoom: f64| {
+        w.act(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("defaultPageZoom", zoom),
+            from_sync: false,
+        })
+    };
+    let changed = set_default(&mut w, 1.25);
+    assert!(changed.changes.persists_session());
+    assert_eq!(zoom_of(&w, &plain), 1.25);
+    assert_eq!(zoom_of(&w, &zoomed), 1.5);
     assert_eq!(
-        shown(&loaded),
-        std::slice::from_ref(&a),
-        "the restored tab is shown"
+        closed_zooms(&w),
+        [1.25, 1.5],
+        "closed tabs reopen at the new default"
     );
-    loaded.act(Action::ActivateTab { tab: c });
-    assert_eq!(shown(&loaded), [a], "its row stays after switching away");
-    check_invariants(&loaded.state);
-}
-
-fn counted(out: &ardia_state::actions::Outcome, field: &str) -> u64 {
-    out.counts
-        .iter()
-        .filter(|(name, _)| *name == field)
-        .map(|(_, n)| n)
-        .sum()
+    let fresh = w.open_tab(&win, "fresh.com");
+    assert_eq!(
+        zoom_of(&w, &fresh),
+        1.25,
+        "a new tab starts at the default, not 100%"
+    );
+    set_default(&mut w, 0.67);
+    assert_eq!(zoom_of(&w, &plain), 2.0 / 3.0);
+    assert_eq!(zoom_of(&w, &zoomed), 1.5);
+    set_default(&mut w, 1.0);
+    assert_eq!(zoom_of(&w, &plain), 1.0);
+    set_default(&mut w, 3.0);
+    assert_eq!(w.state.settings.default_page_zoom, 1.0);
+    assert_eq!(zoom_of(&w, &plain), 1.0);
+    check_invariants(&w.state);
 }
 
 #[test]
-fn closing_the_front_tab_onto_a_sleeping_one_is_counted_once() {
+fn a_pin_parked_at_the_old_default_page_zoom_comes_back_at_the_new_one() {
     let mut w = World::new();
+    let win = w.open();
+    let plain = w.open_tab(&win, "plain-pin.com");
+    let zoomed = w.open_tab(&win, "zoomed-pin.com");
+    for tab in [&plain, &zoomed] {
+        w.act(Action::SetPin {
+            tab: tab.clone(),
+            pin: Some(TabPin::TILE),
+        });
+    }
+    w.act(Action::SetZoom {
+        tab: zoomed,
+        zoom: 1.5,
+    });
+    w.act(Action::CloseWindow { window: win });
+    let profile = w.default_profile();
+    let parked_zooms = |w: &World| {
+        let mut zooms: Vec<f64> = w.state.persisted.parked_pins[&profile]
+            .tabs
+            .iter()
+            .map(|parked| parked.snapshot.zoom)
+            .collect();
+        zooms.sort_by(f64::total_cmp);
+        zooms
+    };
+    assert_eq!(parked_zooms(&w), [1.0, 1.5]);
     w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("afterClosingTab", AfterClosingTab::TabBelow),
+        patch: SettingsPatch::new().set("defaultPageZoom", 1.25),
         from_sync: false,
     });
-    let win = w.open();
-    let a = w.open_tab(&win, "a.com");
-    let b = w.open_tab(&win, "b.com");
-    w.act(Action::ActivateTab { tab: b.clone() });
-    w.act(Action::ActivateTab { tab: a.clone() });
-    w.act(Action::SleepTabs {
-        tabs: vec![b.clone()],
+    assert_eq!(parked_zooms(&w), [1.25, 1.5]);
+    check_invariants(&w.state);
+}
+
+fn listed_in(e: &Env, profile: &ProfileId) -> Vec<TabId> {
+    e.order()
+        .into_iter()
+        .filter(|t| &e.tab_of(t).profile_id == profile)
+        .collect()
+}
+
+#[test]
+fn tabs_moved_to_another_profile_land_where_new_tabs_do() {
+    let positions = [
+        NewTabPosition::Top,
+        NewTabPosition::Bottom,
+        NewTabPosition::NextToCurrent,
+    ];
+    for personal_first in [false, true] {
+        for position in positions {
+            let mut e = Env::new();
+            let personal = e.w.default_profile();
+            let work = e.profile("Work");
+            let win = e.win.clone();
+            let fill = |e: &mut Env, profile: &ProfileId| {
+                e.switch(&win, profile);
+                if profile == &personal {
+                    e.tabs(["p1.com", "p2.com", "p3.com"]).to_vec()
+                } else {
+                    let made = e.tabs(["w1.com", "w2.com"]).to_vec();
+                    e.activate(&made[0]);
+                    made
+                }
+            };
+            let (moving, active_work) = if personal_first {
+                let moving = fill(&mut e, &personal);
+                (moving, fill(&mut e, &work)[0].clone())
+            } else {
+                let active_work = fill(&mut e, &work)[0].clone();
+                (fill(&mut e, &personal), active_work)
+            };
+            e.switch(&win, &personal);
+            e.set("newTabPosition", position);
+            let mut expected = listed_in(&e, &work);
+            let arriving = [moving[0].clone(), moving[1].clone()];
+            let at = match position {
+                NewTabPosition::Top => 0,
+                NewTabPosition::Bottom => expected.len(),
+                NewTabPosition::NextToCurrent => {
+                    expected.iter().position(|t| *t == active_work).unwrap() + 1
+                }
+            };
+            expected.splice(at..at, arriving.iter().cloned());
+            e.act(Action::MoveTabsToProfile {
+                tabs: arriving.to_vec(),
+                profile: work.clone(),
+                before: None,
+                background: false,
+            });
+            assert_eq!(
+                listed_in(&e, &work),
+                expected,
+                "{position:?} with personal tabs first: {personal_first}"
+            );
+            e.check();
+        }
+    }
+}
+
+#[test]
+fn a_little_ardia_page_opened_in_another_profile_lands_at_the_top() {
+    let mut e = Env::new();
+    let personal = e.w.default_profile();
+    let work = e.profile("Work");
+    let win = e.win.clone();
+    e.switch(&win, &work);
+    e.tabs(["w1.com", "w2.com"]);
+    e.switch(&win, &personal);
+    e.tabs(["p1.com", "p2.com"]);
+    e.set("newTabPosition", NewTabPosition::Top);
+    let little = e.open_win(WindowKind::LittleArdia, Some(personal.clone()), "link.com");
+    e.switch(&little, &work);
+    let page = e.w.active(&little);
+    e.promote_little(&little);
+    assert_eq!(e.win().profile_id, work);
+    assert_eq!(listed_in(&e, &work).first(), Some(&page));
+    let back = e.open_win(WindowKind::LittleArdia, Some(personal.clone()), "back.com");
+    let page = e.w.active(&back);
+    e.promote_little(&back);
+    assert_eq!(e.win().profile_id, personal);
+    assert_eq!(listed_in(&e, &personal).first(), Some(&page));
+    e.check();
+}
+
+fn regular_in(e: &Env, profile: &ProfileId) -> Vec<TabId> {
+    listed_in(e, profile)
+        .into_iter()
+        .filter(|t| !e.s().in_pinned_container(t.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_pinned_tab_moved_first_doesnt_steer_where_the_regular_tabs_land() {
+    let mut e = Env::new();
+    let personal = e.w.default_profile();
+    let work = e.profile("Work");
+    let win = e.win.clone();
+    e.switch(&win, &work);
+    e.tabs(["w1.com", "w2.com"]);
+    e.switch(&win, &personal);
+    let [pinned, regular] = e.tabs(["pinned.com", "regular.com"]);
+    e.pin(&pinned, TabPin::Row);
+    e.set("newTabPosition", NewTabPosition::Bottom);
+    let mut expected = regular_in(&e, &work);
+    expected.push(regular.clone());
+    e.act(Action::MoveTabsToProfile {
+        tabs: vec![pinned.clone(), regular],
+        profile: work.clone(),
+        before: None,
+        background: false,
     });
-    assert!(w.state.tabs[&b].page.is_asleep());
-    let out = w.close(&[&a]);
-    assert_eq!(w.active(&win), b);
-    assert_eq!(counted(&out, "closes_woke_sleeping_tab"), 1);
-    let c = w.open_tab(&win, "c.com");
-    w.act(Action::ActivateTab { tab: c.clone() });
-    w.act(Action::ActivateTab { tab: b.clone() });
-    let out = w.close(&[&b]);
-    assert_eq!(w.active(&win), c);
-    assert_eq!(
-        counted(&out, "closes_woke_sleeping_tab"),
-        0,
-        "the next tab was awake"
-    );
+    assert_eq!(e.tab_of(&pinned).profile_id, work);
+    assert!(e.s().in_pinned_container(pinned.as_str()));
+    assert_eq!(regular_in(&e, &work), expected);
+    e.check();
 }
 
 #[test]
-fn closing_a_shown_top_app_that_keeps_running_is_counted() {
-    for keep in [true, false] {
-        let (mut w, win, app) = world_with_running_top_app(keep);
-        w.open_tab(&win, "other.com");
-        w.act(Action::ActivateTab { tab: app.clone() });
-        let out = w.close(&[&app]);
-        assert_eq!(
-            counted(&out, "top_app_closes_kept_running"),
-            u64::from(keep)
-        );
-    }
-}
-
-#[test]
-fn closing_the_empty_card_beside_kept_top_apps_counts_the_window_it_closes() {
-    for keep in [true, false] {
-        let (mut w, win, _) = world_with_running_top_app(keep);
-        let blank = blank_of(&w, &win);
-        w.act(Action::ActivateTab { tab: blank.clone() });
-        let out = w.act(Action::CloseTabs {
-            tabs: vec![blank],
-            last_closes_window: true,
-        });
-        assert_eq!(w.state.windows.contains_key(&win), !keep);
-        assert_eq!(
-            counted(&out, "top_app_windows_closed_from_new_tab"),
-            u64::from(keep)
-        );
-    }
+fn a_batch_from_two_windows_keeps_its_order_in_each_window() {
+    let mut e = Env::new();
+    let personal = e.w.default_profile();
+    let work = e.profile("Work");
+    let win = e.win.clone();
+    e.switch(&win, &work);
+    e.tabs(["w1.com", "w2.com"]);
+    e.switch(&win, &personal);
+    let [a1, a2] = e.tabs(["a1.com", "a2.com"]);
+    let other = e.open_win(WindowKind::Main, Some(personal.clone()), "b0.com");
+    let b1 = e.w.open_tab(&other, "b1.com");
+    e.set("newTabPosition", NewTabPosition::Top);
+    e.act(Action::MoveTabsToProfile {
+        tabs: vec![a1.clone(), b1.clone(), a2.clone()],
+        profile: work.clone(),
+        before: None,
+        background: true,
+    });
+    assert_eq!(e.tab_of(&b1).profile_id, work);
+    assert_eq!(regular_in(&e, &work)[..2], [a1, a2]);
+    e.check();
 }

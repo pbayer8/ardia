@@ -1,183 +1,496 @@
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ardia_state::actions::Action;
 use ardia_state::ids::IdGen;
+use ardia_state::model::TabPin;
 use ardia_state::persistence::session::{LoadOptions, SessionData};
+#[cfg(unix)]
+use ardia_state::settings::SettingsPatch;
 use ardia_state::sync_engine::sync_core::{SyncKeys, vault as core_vault};
-use ardia_state::{BrowserState, BrowserStore, ProfileId};
-use ardia_ui::sync_api::{PhraseProblem, SyncState};
+use ardia_state::windows::WindowKind;
+use ardia_state::{BrowserState, BrowserStore, ProfileId, TabId, WindowId};
+#[cfg(unix)]
+use ardia_ui::sync_api::{
+    FolderRecreateResult, PhraseProblem, RemoteTab, SyncAction, SyncAnswer, SyncState,
+};
 use serde_json::Value;
+use tempfile::{TempDir, tempdir};
 
 use super::adapters::DeviceDetails;
-use super::keys::FileKeyStore;
+use super::keys::{FileKeyStore, KeyStore};
+use super::store::{Durable, RealFs};
+#[cfg(unix)]
+use super::vault::Ubiquity;
 use super::vault::{PlainFolders, Vault};
 use super::{SyncEngine, TurnOnError};
 
-struct Mac {
-    engine: Arc<SyncEngine>,
-    store: Arc<BrowserStore>,
-    _data: tempfile::TempDir,
+pub(super) struct Mac {
+    pub(super) engine: Arc<SyncEngine>,
+    pub(super) store: Arc<BrowserStore>,
+    #[cfg(unix)]
+    pub(super) data: TempDir,
+    #[cfg(not(unix))]
+    _data: TempDir,
+    #[cfg(unix)]
+    pub(super) name: String,
     _quiet: Option<ardia_telemetry::counts::CountingNothing>,
 }
 
-fn store(launch: &str) -> Arc<BrowserStore> {
-    Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch(launch),
-    ))
+pub(super) fn tmp() -> TempDir {
+    tempdir().unwrap()
 }
 
-fn mac(name: &str) -> Mac {
-    let quiet = crate::telemetry::test_client::quiet_unless_counting();
-    let data = tempfile::tempdir().unwrap();
-    let store = store(name);
-    let engine = SyncEngine::with_parts(
-        data.path(),
+pub(super) fn pstr(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+pub(super) fn fresh_store(launch: &str) -> Arc<BrowserStore> {
+    let s = BrowserState::from_session(
+        SessionData::fresh(LoadOptions::default()),
+        1_795_000_000_000,
+    );
+    Arc::new(BrowserStore::in_memory(s, IdGen::with_launch(launch)))
+}
+
+pub(super) fn engine_on(
+    dir: &Path,
+    store: Arc<BrowserStore>,
+    fs: Arc<dyn Durable>,
+    keys: Box<dyn KeyStore>,
+    name: &str,
+) -> Arc<SyncEngine> {
+    let d = DeviceDetails {
+        version: Some("0.3.0".into()),
+        os: Some("macOS 26.1".into()),
+    };
+    let e = SyncEngine::with_fs(
+        dir,
         true,
-        store.clone(),
+        store,
         None,
-        Box::new(FileKeyStore::new(data.path())),
+        keys,
         Arc::new(PlainFolders),
         name.to_owned(),
-        DeviceDetails {
-            version: Some("0.3.0".into()),
-            os: Some("macOS 26.1".into()),
-        },
+        d,
+        fs,
     );
-    engine.prepare();
+    e.prepare();
+    e
+}
+
+pub(super) fn engine_fs(
+    dir: &Path,
+    st: Arc<BrowserStore>,
+    fs: Arc<dyn Durable>,
+    name: &str,
+) -> Arc<SyncEngine> {
+    engine_on(dir, st, fs, Box::new(FileKeyStore::new(dir)), name)
+}
+
+pub(super) fn open_engine(data: &Path, store: Arc<BrowserStore>, name: &str) -> Arc<SyncEngine> {
+    engine_fs(data, store, Arc::new(RealFs), name)
+}
+
+pub(super) fn open_win(store: &BrowserStore, profile: &ProfileId, url: Option<&str>) -> WindowId {
+    let act = Action::OpenWindow {
+        kind: WindowKind::Main,
+        profile: Some(profile.clone()),
+        url: url.map(str::to_owned),
+        frame: None,
+    };
+    store.dispatch(act).unwrap().window.unwrap()
+}
+
+pub(super) fn mac_with_fs(name: &str, fs: Arc<dyn Durable>) -> Mac {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let (data, store) = (tmp(), fresh_store(name));
+    let engine = engine_fs(data.path(), store.clone(), fs, name);
     Mac {
         engine,
         store,
-        _data: data,
-        _quiet: quiet,
-    }
-}
-
-fn reopen(data: &Path, store: Arc<BrowserStore>, name: &str) -> Arc<SyncEngine> {
-    let engine = SyncEngine::with_parts(
+        #[cfg(unix)]
         data,
-        true,
-        store,
-        None,
-        Box::new(FileKeyStore::new(data)),
-        Arc::new(PlainFolders),
-        name.to_owned(),
-        DeviceDetails::default(),
-    );
-    engine.prepare();
-    engine
-}
-
-fn cycle(macs: &[&Mac]) {
-    for mac in macs {
-        mac.engine.run_cycle_now(false, false);
+        #[cfg(not(unix))]
+        _data: data,
+        #[cfg(unix)]
+        name: name.to_owned(),
+        _quiet,
     }
 }
 
+pub(super) fn mac(name: &str) -> Mac {
+    mac_with_fs(name, Arc::new(RealFs))
+}
+
+fn vault_at(folder: &Path, seed: u8) -> (Arc<SyncKeys>, Vault) {
+    let keys = Arc::new(SyncKeys::new(&[seed; 32]));
+    (
+        keys.clone(),
+        Vault::new(folder, keys, Arc::new(PlainFolders)),
+    )
+}
+
+fn add_tab(m: &Mac, url: &str) -> TabId {
+    let win = open_win(&m.store, &ProfileId::new("default"), Some(url));
+    m.store.snapshot().windows[&win].tab_ids[0].clone()
+}
+
+fn gate() -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    impl Fn() + Send + Sync + 'static,
+) {
+    let ((in_tx, entered), (release, out_rx)) =
+        (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let (in_tx, out_rx) = (
+        parking_lot::Mutex::new(in_tx),
+        parking_lot::Mutex::new(out_rx),
+    );
+    let enter = move || {
+        in_tx.lock().send(()).unwrap();
+        let _ = out_rx.lock().recv_timeout(Duration::from_secs(20));
+    };
+    (entered, release, enter)
+}
+
+fn wait_until(cond: impl Fn() -> bool, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(Instant::now() < deadline, "{msg}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn cycle(macs: &[&Mac]) {
+    for m in macs {
+        m.engine.run_cycle_now(false, false);
+    }
+}
+
+#[cfg(unix)]
 fn folder_files(folder: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![folder.to_path_buf()];
+    let (mut out, mut stack) = (Vec::new(), vec![folder.to_path_buf()]);
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
             } else {
-                out.push(path);
+                out.push(p);
             }
         }
     }
     out
 }
 
-fn add_tab(mac: &Mac, url: &str) -> ardia_state::TabId {
-    let outcome = mac
-        .store
-        .dispatch(Action::OpenWindow {
-            kind: ardia_state::windows::WindowKind::Main,
-            profile: Some(ProfileId::new("default")),
-            url: Some(url.to_owned()),
-            frame: None,
-        })
-        .unwrap();
-    let window = outcome.window.unwrap();
-    let state = mac.store.snapshot();
-    state.windows[&window].tab_ids.first().cloned().unwrap()
+#[cfg(unix)]
+pub(super) fn counted(field: &str) -> u64 {
+    let c = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+    c.get(field).and_then(Value::as_u64).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn chain_of(m: &Mac, folder: &Path) -> PathBuf {
+    let entropy = ardia_state::sync_engine::sync_core::phrase::entropy(&m.words()).unwrap();
+    folder.join(SyncKeys::new(&*entropy).chain_tag())
+}
+
+#[cfg(unix)]
+fn paired() -> (TempDir, Mac, Mac) {
+    let (an, bn) = ("Ann’s MacBook Pro", "Office Mac mini");
+    let (folder, a, b) = (tmp(), mac(an), mac(bn));
+    let path = pstr(folder.path());
+    a.engine.turn_on(&path).unwrap();
+    a.cycles(1);
+    b.engine.enter_phrase(&path, &a.words()).unwrap();
+    cycle(&[&b, &a, &b, &a]);
+    (folder, a, b)
+}
+
+#[cfg(unix)]
+fn in_place(
+    dir: &Path,
+    seed: u8,
+    on: &'static str,
+    f: impl Fn() + 'static,
+) -> (Vault, Result<(), super::vault::NewFolderError>) {
+    use super::vault::{IN_PLACE_STEP, RENAME_UNSUPPORTED};
+    let (_, vault) = vault_at(dir, seed);
+    RENAME_UNSUPPORTED.with(|c| c.set(true));
+    IN_PLACE_STEP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |step| {
+            if step == on {
+                f();
+            }
+            Ok(())
+        }));
+    });
+    let res = vault.create_chain_in_new_folder();
+    IN_PLACE_STEP.with(|h| *h.borrow_mut() = None);
+    RENAME_UNSUPPORTED.with(|c| c.set(false));
+    (vault, res)
+}
+
+#[cfg(unix)]
+fn id_list<T>(items: &[(String, T)]) -> Vec<&str> {
+    items.iter().map(|(id, _)| id.as_str()).collect()
+}
+
+#[cfg(unix)]
+impl Mac {
+    pub(super) fn words(&self) -> String {
+        self.engine.recovery_words().unwrap().join(" ")
+    }
+    pub(super) fn dev_id(&self) -> String {
+        self.engine.doc.lock().device_id.clone().unwrap()
+    }
+    pub(super) fn turn_on_dir(&self, folder: &Path) -> String {
+        let path = pstr(folder);
+        self.engine.turn_on(&path).unwrap();
+        self.cycles(2);
+        path
+    }
+    pub(super) fn cycles(&self, n: usize) {
+        for _ in 0..n {
+            self.engine.run_cycle_now(false, false);
+        }
+    }
+    fn state(&self) -> SyncState {
+        self.engine.published().status.state
+    }
+    fn devs(&self) -> usize {
+        self.engine.published().view.devices.len()
+    }
+    fn main_win(&self, profile: &ProfileId) -> WindowId {
+        let s = self.store.snapshot();
+        s.main_window_for(Some(profile)).cloned().unwrap()
+    }
+    fn remote_tabs(&self, device: &str) -> Vec<RemoteTab> {
+        let list = &self.engine.published().view.remote_tabs[&ProfileId::new("default")];
+        list.iter()
+            .find(|d| d.device_id == device)
+            .map(|d| d.tabs.clone())
+            .unwrap_or_default()
+    }
+    fn open_remote(&self, win: WindowId, dev: &str, url: &str) -> (bool, isize) {
+        let before = self.store.snapshot().tabs.len() as isize;
+        let act = SyncAction::OpenRemoteTab {
+            window: win,
+            profile: ProfileId::new("default"),
+            device: dev.to_owned(),
+            url: url.to_owned(),
+        };
+        let flag = match super::actions::run(&self.engine, act) {
+            SyncAnswer::Flag(f) => f,
+            other => panic!("{other:?}"),
+        };
+        (flag, self.store.snapshot().tabs.len() as isize - before)
+    }
 }
 
 #[test]
 #[cfg(windows)]
-fn turning_sync_on_stays_refused_on_windows_until_its_phrase_can_be_shown() {
-    let folder = tempfile::tempdir().unwrap();
+fn windows_sync_turn_on_refused_and_vault_chain_states() {
+    use super::vault::{ChainStatus, NewFolderError};
+    let root = tmp();
+    let sub = |n: &str| root.path().join(n);
+
+    let empty = sub("turn-on");
+    fs::create_dir(&empty).unwrap();
     let a = mac("Windows PC");
-    assert_eq!(
-        a.engine.turn_on(&folder.path().to_string_lossy()),
-        Err(super::TurnOnError::Folder(
-            super::SYNC_FOLDERS_UNSUPPORTED.to_owned()
-        ))
+    let err = TurnOnError::Folder(super::SYNC_FOLDERS_UNSUPPORTED.to_owned());
+    assert_eq!(a.engine.turn_on(&pstr(&empty)), Err(err));
+    assert!(!a.engine.enabled() && a.engine.recovery_words().is_none());
+    assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+
+    let staged = sub("Staged");
+    let (keys, vault) = vault_at(&staged, 11);
+    let tag = keys.chain_tag();
+    let scope = staged.join(tag).join(keys.scope_tag("bookmarks"));
+    fs::create_dir_all(&scope).unwrap();
+    let rec = keys.scope_tag("record");
+    fs::write(scope.join(core_vault::file_name(&rec)), b"sealed").unwrap();
+    let tmp_name = format!(".replace-{}", uuid::Uuid::new_v4().simple());
+    fs::write(scope.join(tmp_name), b"half written").unwrap();
+    vault.delete_chain().unwrap();
+    assert!(!staged.join(tag).exists());
+
+    let unplugged = sub("unplugged-drive");
+    let (_, vault) = vault_at(&unplugged, 13);
+    let kind = vault.local_chain_state().err().map(|e| e.kind());
+    assert_eq!(kind, Some(std::io::ErrorKind::NotFound));
+    assert!(!vault.chain_exists() && vault.status() == ChainStatus::Unavailable);
+    fs::create_dir_all(&unplugged).unwrap();
+    assert!(matches!(vault.local_chain_state(), Ok(false)));
+
+    let locked = sub("Locked");
+    let (keys, vault) = vault_at(&locked, 9);
+    let chain = locked.join(keys.chain_tag());
+    fs::create_dir_all(&chain).unwrap();
+    assert_eq!(vault.status(), ChainStatus::Ok);
+    let icacls = |args: &[&str]| {
+        std::process::Command::new("icacls")
+            .arg(&chain)
+            .args(args)
+            .status()
+            .unwrap()
+    };
+    assert!(icacls(&["/deny", "*S-1-1-0:(RX)"]).success());
+    let st = vault.status();
+    let (ex, loc) = (vault.chain_exists(), vault.local_chain_state());
+    let _ = icacls(&["/remove:d", "*S-1-1-0"]);
+    assert!(st == ChainStatus::Unavailable && ex && loc.is_err());
+    fs::remove_dir(&chain).unwrap();
+    assert_eq!(vault.status(), ChainStatus::Missing);
+
+    let fresh = sub("Fresh");
+    let (keys, vault) = vault_at(&fresh, 7);
+    vault.create_chain_in_new_folder().unwrap();
+    assert!(fresh.join(keys.chain_tag()).is_dir());
+    let mut dirs = fs::read_dir(root.path()).unwrap().flatten();
+    assert!(!dirs.any(|e| e.file_name().to_string_lossy().starts_with(".ardia-vault-")));
+    assert!(vault.create_chain_in_new_folder() == Err(NewFolderError::Exists));
+}
+
+#[test]
+fn pin_choices_off_and_edit_clock_locking() {
+    use std::sync::Barrier;
+    let pin_tile = |m: &Mac| {
+        let tab = add_tab(m, "https://a.example/");
+        let before = m.store.snapshot();
+        let act = Action::SetPin {
+            tab,
+            pin: Some(TabPin::TILE),
+        };
+        m.store.dispatch(act).unwrap();
+        (before, m.store.snapshot())
+    };
+
+    let off = mac("pc-off");
+    assert!(!off.engine.enabled());
+    let (before, after) = pin_tile(&off);
+    off.engine.note_pin_choices(&before, &after);
+    let snap = off.store.snapshot();
+    let map = snap.persisted.pin_choices.get("default");
+    assert!(
+        map.and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
     );
-    assert!(!a.engine.enabled());
-    assert!(a.engine.recovery_words().is_none());
-    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+
+    let locked = mac("pc-lock");
+    locked.engine.doc.lock().device_id = Some("pc-lock-device".into());
+    let (before, after) = pin_tile(&locked);
+    let (clock_held, holds_doc) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (b1, b2) = (clock_held.clone(), holds_doc.clone());
+    locked.engine.hooks.lock().edit_clock_held = Some(Box::new(move || {
+        b1.wait();
+        b2.wait();
+    }));
+    let engine = locked.engine.clone();
+    let pinning = thread::spawn(move || engine.note_pin_choices(&before, &after));
+    clock_held.wait();
+    let doc = locked.engine.doc.lock();
+    holds_doc.wait();
+    let clock = &locked.engine.edit_clock;
+    let reached = clock.try_lock_for(Duration::from_secs(5)).is_some();
+    drop(doc);
+    pinning.join().unwrap();
+    locked.engine.hooks.lock().edit_clock_held = None;
+    assert!(reached);
+}
+
+#[test]
+fn sync_settings_never_wait_for_cycle_or_lose_to_stale_publication() {
+    let hist = |m: &Mac| {
+        let d = m.engine.doc.lock().types.get("history").copied();
+        (d, m.engine.published().types.get("history").copied())
+    };
+    let settle = |m: &Mac| wait_until(|| !m.engine.setting_edits.lock().draining, "setting");
+
+    let a = mac("Settings Mac");
+    let (entered, release, enter) = gate();
+    let e = a.engine.clone();
+    let running = thread::spawn(move || {
+        let _inner = e.inner.lock();
+        enter();
+    });
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let started = Instant::now();
+    for on in [false, true, false] {
+        a.engine.queue_type_synced("history", on);
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let (doc_h, pub_h) = hist(&a);
+    assert!(pub_h == Some(false) && doc_h != Some(false));
+    release.send(()).unwrap();
+    running.join().unwrap();
+    settle(&a);
+    assert_eq!(hist(&a), (Some(false), Some(false)));
+
+    let b = mac("Publishing Mac");
+    let (entered, release, enter) = gate();
+    b.engine.hooks.lock().publication_built = Some(Box::new(enter));
+    let e = b.engine.clone();
+    let stale = thread::spawn(move || e.publish(None));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    b.engine.queue_type_synced("history", false);
+    settle(&b);
+    assert_eq!(b.engine.doc.lock().types.get("history"), Some(&false));
+    release.send(()).unwrap();
+    stale.join().unwrap();
+    assert_eq!(b.engine.published().types.get("history"), Some(&false));
 }
 
 #[test]
 #[cfg(unix)]
 fn two_macs_pair_through_a_temporary_folder_and_send_a_tab() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a = mac("Ann’s MacBook Pro");
-    let b = mac("Office Mac mini");
+    use ardia_state::sync_engine::sync_core::{PhraseError, phrase};
+    let (an, bn) = ("Ann’s MacBook Pro", "Office Mac mini");
+    let (folder, a, b) = (tmp(), mac(an), mac(bn));
+    let path = pstr(folder.path());
 
     a.engine.turn_on(&path).unwrap();
-    assert_eq!(a.engine.published().status.state, SyncState::Starting);
-    cycle(&[&a]);
-    assert_eq!(a.engine.published().status.state, SyncState::Updated);
+    assert_eq!(a.state(), SyncState::Starting);
+    a.cycles(1);
+    assert_eq!(a.state(), SyncState::Updated);
     let words = a.engine.recovery_words().unwrap();
     assert_eq!(words.len(), 24);
 
-    let stranger = ardia_state::sync_engine::sync_core::phrase::phrase(&[5u8; 32]);
-    assert_eq!(
-        b.engine.enter_phrase(&path, &stranger),
-        Err(PhraseProblem::Mismatch)
-    );
     let swapped = (1..words.len())
-        .map(|other| {
-            let mut swapped = words.clone();
-            swapped.swap(0, other);
-            swapped.join(" ")
+        .map(|i| {
+            let mut s = words.clone();
+            s.swap(0, i);
+            s.join(" ")
         })
-        .find(|swapped| {
-            matches!(
-                ardia_state::sync_engine::sync_core::phrase::entropy(swapped),
-                Err(ardia_state::sync_engine::sync_core::PhraseError::Checksum)
-            )
-        })
-        .expect("a swap of two words that breaks the checksum");
-    assert_eq!(
-        b.engine.enter_phrase(&path, &swapped),
-        Err(PhraseProblem::Checksum)
-    );
-    assert_eq!(
-        b.engine.enter_phrase(&path, &words[..23].join(" ")),
-        Err(PhraseProblem::WordCount(23))
-    );
+        .find(|s| matches!(phrase::entropy(s), Err(PhraseError::Checksum)))
+        .unwrap();
     let mut unknown = words.clone();
     unknown[3] = "qqqqzz".into();
-    assert_eq!(
-        b.engine.enter_phrase(&path, &unknown.join(" ")),
-        Err(PhraseProblem::UnknownWord("qqqqzz".into()))
-    );
-    let empty = tempfile::tempdir().unwrap();
-    assert_eq!(
-        b.engine
-            .enter_phrase(&empty.path().to_string_lossy(), &words.join(" ")),
-        Err(PhraseProblem::NoData)
-    );
+    let (empty, bad_word) = (tmp(), PhraseProblem::UnknownWord("qqqqzz".into()));
+    let empty_path = pstr(empty.path());
+    for (dir, p, err) in [
+        (
+            &path,
+            phrase::phrase(&[5u8; 32]).to_string(),
+            PhraseProblem::Mismatch,
+        ),
+        (&path, swapped, PhraseProblem::Checksum),
+        (&path, words[..23].join(" "), PhraseProblem::WordCount(23)),
+        (&path, unknown.join(" "), bad_word),
+        (&empty_path, words.join(" "), PhraseProblem::NoData),
+    ] {
+        assert_eq!(b.engine.enter_phrase(dir, &p), Err(err));
+    }
+
     let numbered: String = words
         .iter()
         .enumerate()
@@ -187,1622 +500,863 @@ fn two_macs_pair_through_a_temporary_folder_and_send_a_tab() {
     assert!(b.engine.published().joining);
 
     cycle(&[&b, &a, &b, &a]);
-    let a_view = a.engine.published();
-    let b_view = b.engine.published();
-    assert!(!b_view.joining);
-    assert_eq!(a_view.view.devices.len(), 2, "{:?}", a_view.view.devices);
-    assert_eq!(b_view.view.devices.len(), 2);
-    assert!(a_view.view.devices[0].current && a_view.view.devices[0].name == "Ann’s MacBook Pro");
-    assert_eq!(a_view.view.devices[1].version.as_deref(), Some("0.3.0"));
-    let a_link = a
-        .engine
-        .doc
-        .lock()
-        .profiles
-        .get("default")
-        .cloned()
-        .unwrap();
-    let b_link = b
-        .engine
-        .doc
-        .lock()
-        .profiles
-        .get("default")
-        .cloned()
-        .unwrap();
-    assert_eq!(a_link.sync_id, b_link.sync_id);
+    let (av, bv) = (a.engine.published(), b.engine.published());
+    assert!(!bv.joining && av.view.devices.len() == 2 && bv.view.devices.len() == 2);
+    assert!(av.view.devices[0].current && av.view.devices[0].name == "Ann’s MacBook Pro");
+    assert_eq!(av.view.devices[1].version.as_deref(), Some("0.3.0"));
+    let a_sid = a.engine.doc.lock().profiles["default"].sync_id.clone();
+    assert_eq!(a_sid, b.engine.doc.lock().profiles["default"].sync_id);
 
-    let default = ProfileId::new("default");
-    let b_id = b_view.device_id.unwrap();
-    let targets = a_view
-        .view
-        .send_targets
-        .get(&default)
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(
-        targets.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
-        vec![b_id.clone()]
-    );
-    assert_eq!(targets[0].name, "Office Mac mini");
+    let b_id = bv.device_id.unwrap();
+    let targets = &av.view.send_targets[&ProfileId::new("default")];
+    assert!(targets.len() == 1 && targets[0].id == b_id && targets[0].name == "Office Mac mini");
 
-    let tab = add_tab(&a, "https://example.com/sent");
-    assert!(a.engine.send_tab(&tab, &b_id));
+    let sent = "https://example.com/sent";
+    assert!(a.engine.send_tab(&add_tab(&a, sent), &b_id));
     let before = b.store.snapshot().tabs.len();
     cycle(&[&a, &b]);
     let after = b.store.snapshot();
-    assert_eq!(after.tabs.len(), before + 1);
-    assert!(
-        after
-            .tabs
-            .values()
-            .any(|t| t.url == "https://example.com/sent")
-    );
+    assert!(after.tabs.len() == before + 1 && after.tabs.values().any(|t| t.url == sent));
     cycle(&[&b, &a, &b]);
-    assert_eq!(
-        b.store.snapshot().tabs.len(),
-        before + 1,
-        "a sent tab opens once"
-    );
+    assert_eq!(b.store.snapshot().tabs.len(), before + 1);
 
-    let vault = Vault::new(
-        folder.path(),
-        Arc::new(SyncKeys::new(
-            &ardia_state::sync_engine::sync_core::phrase::entropy(&words.join(" ")).unwrap()[..],
-        )),
-        Arc::new(PlainFolders),
-    );
+    let keys = Arc::new(SyncKeys::new(&*phrase::entropy(&words.join(" ")).unwrap()));
+    let vault = Vault::new(folder.path(), keys, Arc::new(PlainFolders));
     assert!(vault.chain_exists());
+    let secrets = ["example.com", an, bn, "default"];
     for file in folder_files(folder.path()) {
-        let bytes = std::fs::read(&file).unwrap();
-        assert_eq!(&bytes[..4], b"NNS1", "{file:?}");
-        assert_eq!((bytes.len() - 4 - 12 - 16) % 1024, 0);
+        let bytes = fs::read(&file).unwrap();
+        assert!(&bytes[..4] == b"NNS1" && (bytes.len() - 4 - 12 - 16) % 1024 == 0);
         let text = String::from_utf8_lossy(&bytes);
-        for secret in [
-            "example.com",
-            "Ann’s MacBook Pro",
-            "Office Mac mini",
-            "default",
-        ] {
-            assert!(!text.contains(secret), "{secret} in {file:?}");
-        }
-        let name = file.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            matches!(core_vault::classify(&name), core_vault::Name::File(_)),
-            "{name}"
-        );
+        assert!(secrets.iter().all(|s| !text.contains(s)), "{file:?}");
+        let name = file.file_name().unwrap().to_string_lossy();
+        let ok = matches!(core_vault::classify(&name), core_vault::Name::File(_));
+        assert!(ok, "{name}");
     }
 
     b.engine.stop(false);
-    assert_eq!(b.engine.published().status.state, SyncState::Off);
-    assert!(!b.engine.enabled());
-    cycle(&[&a]);
-    assert_eq!(a.engine.published().view.devices.len(), 1);
-
+    assert!(b.state() == SyncState::Off && !b.engine.enabled());
+    a.cycles(1);
+    assert_eq!(a.devs(), 1);
     a.engine.stop(true);
     assert!(!vault.chain_exists());
 }
 
 #[test]
 #[cfg(unix)]
-fn a_restart_keeps_the_synced_state_and_a_missing_key_locks() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a = mac("Mac A");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a, &a]);
-    let records = a
-        .engine
-        .inner
-        .lock()
-        .scopes
-        .get("app")
-        .map(|s| s.records.clone())
-        .unwrap();
-    assert!(records.keys().any(|k| k.starts_with("dev:")));
-    a.engine.shutdown();
-    let again = reopen(a._data.path(), a.store.clone(), "Mac A");
-    let loaded = again
-        .inner
-        .lock()
-        .scopes
-        .get("app")
-        .map(|s| s.records.clone())
-        .unwrap();
-    assert_eq!(loaded, records);
-    assert_eq!(again.published().status.state, SyncState::Starting);
-    let device = again.doc.lock().device_id.clone().unwrap();
-    std::fs::remove_file(a._data.path().join(format!("sync-key-{device}"))).unwrap();
-    let locked = reopen(a._data.path(), a.store.clone(), "Mac A");
-    assert_eq!(locked.published().status.state, SyncState::Locked);
-    assert_eq!(
-        locked.published().status.error.as_deref(),
-        Some("Enter your recovery phrase to keep syncing on this Mac.")
-    );
-}
+fn restart_missing_key_unusable_folder_and_missing_chain_recovery() {
+    {
+        let (unusable, file) = (mac("Unusable"), tempfile::NamedTempFile::new().unwrap());
+        let res = unusable.engine.turn_on(&pstr(&file.path().join("x")));
+        assert!(matches!(res, Err(TurnOnError::Folder(_))));
+        assert!(unusable.engine.recovery_words().is_none() && !unusable.engine.enabled());
+        let kc = TurnOnError::Keychain(super::SECRET_STORE.to_owned()).text();
+        assert!(kc.ends_with(&format!("in {}.", super::SECRET_STORE)));
 
-fn counted(field: &str) -> u64 {
-    ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref())
-        .get(field)
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-}
+        let (folder, a) = (tmp(), mac("Mac A"));
+        a.turn_on_dir(folder.path());
+        let app_recs = |e: &SyncEngine| e.inner.lock().scopes["app"].records.clone();
+        let records = app_recs(&a.engine);
+        assert!(records.keys().any(|k| k.starts_with("dev:")));
+        a.engine.shutdown();
+        let again = open_engine(a.data.path(), a.store.clone(), "Mac A");
+        assert!(
+            app_recs(&again) == records && again.published().status.state == SyncState::Starting
+        );
+        let dev = again.doc.lock().device_id.clone().unwrap();
+        fs::remove_file(a.data.path().join(format!("sync-key-{dev}"))).unwrap();
+        let locked = open_engine(a.data.path(), a.store.clone(), "Mac A");
+        let st = locked.published().status;
+        let locked_msg = format!(
+            "Enter your recovery phrase to keep syncing on this {}.",
+            super::COMPUTER
+        );
+        assert!(st.state == SyncState::Locked && st.error.as_deref() == Some(locked_msg.as_str()));
+    }
 
-fn chain_of(mac: &Mac, folder: &Path) -> PathBuf {
-    let words = mac.engine.recovery_words().unwrap();
-    let keys = SyncKeys::new(
-        &ardia_state::sync_engine::sync_core::phrase::entropy(&words.join(" ")).unwrap()[..],
-    );
-    folder.join(keys.chain_tag())
-}
-
-#[test]
-#[cfg(unix)]
-fn a_missing_chain_keeps_the_setup_and_carries_on_once_it_is_back() {
-    let started = crate::telemetry::test_client::start(true);
+    let _started = crate::telemetry::test_client::start(true);
     counted("sync_chain_missing_cycles");
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a = mac("A");
-    let b = mac("B");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a]);
-    b.engine
-        .enter_phrase(&path, &a.engine.recovery_words().unwrap().join(" "))
-        .unwrap();
-    cycle(&[&b, &a, &b]);
-    let chain = chain_of(&b, folder.path());
-    let aside = folder.path().join("aside");
-    std::fs::rename(&chain, &aside).unwrap();
+    let (pair_dir, _a, b) = paired();
+    let (chain, aside) = (chain_of(&b, pair_dir.path()), pair_dir.path().join("aside"));
+    fs::rename(&chain, &aside).unwrap();
     let words = b.engine.recovery_words();
-    cycle(&[&b, &b]);
+    b.cycles(2);
     let view = b.engine.published();
     assert_eq!(view.status.state, SyncState::Stalled);
-    assert_eq!(
-        view.status.error.as_deref(),
-        Some(
-            "This device is out of sync. Sync may have been reset from another device, or the sync folder hasn’t finished syncing. Everything on this Mac is kept, and sync carries on once its data is back. To set sync up again, choose Stop Syncing."
-        )
+    let msg = format!(
+        "This device is out of sync. Sync may have been reset from another device, or the sync folder hasn’t finished syncing. Everything on this {} is kept, and sync carries on once its data is back. To set sync up again, choose Stop Syncing.",
+        super::COMPUTER
     );
-    assert!(view.enabled, "the setup stays");
-    assert!(view.view.data_missing);
-    assert_eq!(b.engine.recovery_words(), words, "the key stays");
-    assert_eq!(view.view.devices.len(), 2, "the replica stays");
-    assert!(!chain.exists(), "a cycle never makes the chain again");
-    assert_eq!(
-        counted("sync_chain_missing_cycles"),
-        1,
-        "one stretch counts once"
-    );
+    assert_eq!(view.status.error.as_deref(), Some(msg.as_str()));
+    assert!(view.enabled && view.view.data_missing && !chain.exists());
+    assert!(b.engine.recovery_words() == words && view.view.devices.len() == 2);
+    assert_eq!(counted("sync_chain_missing_cycles"), 1);
     b.engine.shutdown();
-    let again = reopen(b._data.path(), b.store.clone(), "B");
+    let again = open_engine(b.data.path(), b.store.clone(), "B");
     again.run_cycle_now(false, false);
-    assert_eq!(
-        counted("sync_chain_missing_cycles"),
-        0,
-        "a relaunch doesn't repeat it"
-    );
-    std::fs::rename(&aside, &chain).unwrap();
+    assert_eq!(counted("sync_chain_missing_cycles"), 0);
+    fs::rename(&aside, &chain).unwrap();
     again.run_cycle_now(false, false);
     let view = again.published();
-    assert_eq!(view.status.state, SyncState::Updated);
-    assert!(!view.view.data_missing);
+    assert!(view.status.state == SyncState::Updated && !view.view.data_missing);
     assert_eq!(counted("sync_chain_returns"), 1);
-    drop(started);
 }
 
 #[test]
 #[cfg(unix)]
-fn a_write_into_a_missing_chain_fails_and_never_makes_it_again() {
-    let folder = tempfile::tempdir().unwrap();
-    let keys = Arc::new(SyncKeys::new(&[7u8; 32]));
-    let vault = Vault::new(folder.path(), keys, Arc::new(PlainFolders));
-    vault.create_chain().unwrap();
-    use ardia_state::sync_engine::{Transport, TransportError};
-    vault.write("app", "{}").unwrap();
-    std::fs::remove_dir_all(vault.chain_path()).unwrap();
-    assert_eq!(
-        vault.write("app", "{}").err(),
-        Some(TransportError::ChainMissing)
-    );
-    assert!(!vault.chain_exists());
-    assert_eq!(
-        vault.read("app", &[]).err(),
-        Some(TransportError::ChainMissing),
-        "a read reports the missing chain instead of an empty folder"
-    );
-}
-
-#[cfg(windows)]
-#[test]
-fn deleting_a_chain_clears_a_write_that_was_interrupted_while_staging() {
-    let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("Ardia Sync");
-    let keys = Arc::new(SyncKeys::new(&[11u8; 32][..]));
-    let scope = folder
-        .join(keys.chain_tag())
-        .join(keys.scope_tag("bookmarks"));
-    std::fs::create_dir_all(&scope).unwrap();
-    let record = keys.scope_tag("record");
-    std::fs::write(scope.join(core_vault::file_name(&record)), b"sealed").unwrap();
-    std::fs::write(
-        scope.join(format!(".replace-{}", uuid::Uuid::new_v4().simple())),
-        b"half written",
-    )
-    .unwrap();
-    let chain = folder.join(keys.chain_tag());
-    let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
-    vault.delete_chain().unwrap();
-    assert!(!chain.exists());
-}
-
-#[cfg(windows)]
-#[test]
-fn a_vanished_windows_vault_root_is_an_error_not_an_empty_vault() {
-    let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("unplugged-drive");
-    let keys = Arc::new(SyncKeys::new(&[13u8; 32][..]));
-    let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
-    let state = vault.local_chain_state();
-    assert_eq!(
-        state.as_ref().err().map(std::io::Error::kind),
-        Some(std::io::ErrorKind::NotFound),
-        "{state:?}"
-    );
-    assert!(!vault.chain_exists());
-    assert_eq!(vault.status(), super::vault::ChainStatus::Unavailable);
-    std::fs::create_dir_all(&folder).unwrap();
-    assert!(matches!(vault.local_chain_state(), Ok(false)));
-}
-
-#[cfg(windows)]
-#[test]
-fn a_chain_windows_cannot_open_is_unavailable_not_missing() {
-    let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("Ardia Sync");
-    let keys = Arc::new(SyncKeys::new(&[9u8; 32][..]));
-    let chain = folder.join(keys.chain_tag());
-    std::fs::create_dir_all(&chain).unwrap();
-    let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
-    assert_eq!(vault.status(), super::vault::ChainStatus::Ok);
-    let denied = std::process::Command::new("icacls")
-        .arg(&chain)
-        .args(["/deny", "*S-1-1-0:(RX)"])
-        .status()
-        .unwrap();
-    assert!(denied.success());
-    let status = vault.status();
-    let exists = vault.chain_exists();
-    let state = vault.local_chain_state();
-    let _ = std::process::Command::new("icacls")
-        .arg(&chain)
-        .args(["/remove:d", "*S-1-1-0"])
-        .status();
-    assert_eq!(status, super::vault::ChainStatus::Unavailable);
-    assert!(exists);
-    assert!(state.is_err());
-    std::fs::remove_dir(&chain).unwrap();
-    assert_eq!(vault.status(), super::vault::ChainStatus::Missing);
-}
-
-#[cfg(windows)]
-#[test]
-fn making_a_new_sync_folder_on_windows_places_its_chain_and_refuses_a_second() {
-    let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("Ardia Sync");
-    let keys = Arc::new(SyncKeys::new(&[7u8; 32][..]));
-    let tag = keys.chain_tag().to_owned();
-    let vault = super::vault::Vault::new(&folder, keys, Arc::new(super::vault::PlainFolders));
-    vault.create_chain_in_new_folder().unwrap();
-    assert!(folder.join(&tag).is_dir());
-    let leftovers: Vec<_> = std::fs::read_dir(root.path())
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".ardia-vault-")
-        })
-        .collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
-    assert!(matches!(
-        vault.create_chain_in_new_folder(),
-        Err(super::vault::NewFolderError::Exists)
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn a_vanished_folder_is_unavailable_and_recreate_uploads_this_macs_data() {
-    use ardia_ui::sync_api::FolderRecreateResult;
-    let started = crate::telemetry::test_client::start(true);
+fn vanished_folder_recreate_and_returning_folder_guards() {
+    let _started = crate::telemetry::test_client::start(true);
     counted("sync_folder_unavailable");
-    let root = tempfile::tempdir().unwrap();
+    let root = tmp();
+    let vanish = |name: &str, dir: &Path, reps: usize| {
+        let m = mac(name);
+        m.engine.turn_on(&pstr(dir)).unwrap();
+        m.cycles(reps);
+        fs::remove_dir_all(dir).unwrap();
+        m.cycles(reps);
+        m
+    };
+
     let folder = root.path().join("Ardia Sync");
-    let path = folder.to_string_lossy().into_owned();
-    let a = mac("Recreating A");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a, &a]);
-    std::fs::remove_dir_all(&folder).unwrap();
-    cycle(&[&a, &a]);
+    let a = vanish("Recreating A", &folder, 2);
     let view = a.engine.published();
     assert_eq!(view.status.state, SyncState::Offline);
-    assert_eq!(
-        view.status.error.as_deref(),
-        Some(
-            "The sync folder is missing. Reconnect its drive, wait for it to finish syncing, or recreate it to resume syncing."
-        )
-    );
-    assert_eq!(
-        ardia_ui::sync_api::status_line(view.status.state, None, 0, |_| String::new(), false),
-        "Sync folder unavailable"
-    );
-    assert_eq!(
-        counted("sync_folder_unavailable"),
-        1,
-        "counted once per stretch"
-    );
+    let msg = "The sync folder is missing. Reconnect its drive, wait for it to finish syncing, or recreate it to resume syncing.";
+    assert_eq!(view.status.error.as_deref(), Some(msg));
+    use ardia_ui::sync_api::status_line;
+    let line = status_line(view.status.state, None, 0, |_| String::new(), false);
+    assert_eq!(line, "Sync folder unavailable");
+    assert_eq!(counted("sync_folder_unavailable"), 1);
     assert_eq!(a.engine.recreate_folder(), FolderRecreateResult::Recreated);
     assert_eq!(counted("sync_folder_recreates"), 1);
-    assert!(chain_of(&a, &folder).is_dir());
-    assert_eq!(a.engine.published().status.state, SyncState::Updated);
+    assert!(chain_of(&a, &folder).is_dir() && a.state() == SyncState::Updated);
     assert!(!super::reseeding(&a.engine.doc.lock()));
     let b = mac("Recreating B");
-    b.engine
-        .enter_phrase(&path, &a.engine.recovery_words().unwrap().join(" "))
-        .unwrap();
-    cycle(&[&b, &b]);
-    assert!(
-        b.engine
-            .published()
-            .view
-            .devices
-            .iter()
-            .any(|d| d.name == "Recreating A"),
-        "the recreated folder holds this Mac's data"
-    );
+    b.engine.enter_phrase(&pstr(&folder), &a.words()).unwrap();
+    b.cycles(2);
+    let b_devs = b.engine.published().view.devices;
+    assert!(b_devs.iter().any(|d| d.name == "Recreating A"));
     assert_eq!(a.engine.recreate_folder(), FolderRecreateResult::Existing);
-    drop(started);
+
+    let r_folder = root.path().join("Returning Sync");
+    let r = vanish("Returning", &r_folder, 1);
+    fs::create_dir(&r_folder).unwrap();
+    fs::write(r_folder.join(".DS_Store"), b"x").unwrap();
+    let reseed = || r.engine.doc.lock().extra.get(super::RESEED_SCOPES).cloned();
+    let before = reseed();
+    assert_eq!(r.engine.recreate_folder(), FolderRecreateResult::Exists);
+    assert_eq!(folder_files(&r_folder), vec![r_folder.join(".DS_Store")]);
+    assert_eq!(reseed(), before);
+    fs::remove_dir_all(&r_folder).unwrap();
+    fs::create_dir(&r_folder).unwrap();
+    r.cycles(1);
+    assert!(r.state() == SyncState::Stalled && r.engine.published().view.data_missing);
+    assert_eq!(r.engine.recreate_folder(), FolderRecreateResult::Exists);
+    assert!(folder_files(&r_folder).is_empty());
 }
 
 #[test]
 #[cfg(unix)]
-fn recreate_never_writes_into_a_folder_that_came_back() {
-    use ardia_ui::sync_api::FolderRecreateResult;
-    let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("Ardia Sync");
-    let path = folder.to_string_lossy().into_owned();
-    let a = mac("Returning");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a]);
-    std::fs::remove_dir_all(&folder).unwrap();
-    cycle(&[&a]);
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(folder.join(".DS_Store"), b"x").unwrap();
-    let before = a.engine.doc.lock().extra.clone();
-    assert_eq!(a.engine.recreate_folder(), FolderRecreateResult::Exists);
-    assert_eq!(folder_files(&folder), vec![folder.join(".DS_Store")]);
-    assert_eq!(
-        a.engine.doc.lock().extra.get(super::RESEED_SCOPES),
-        before.get(super::RESEED_SCOPES)
+fn vault_creation_write_and_read_safety_guards() {
+    use super::vault::{BEFORE_PLACE, NewFolderError};
+    use ardia_state::sync_engine::{Transport, TransportError, sync_core::new_file_id};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tmp();
+    let sub = |n: &str| root.path().join(n);
+    let make_chain = |n: &str, seed: u8| {
+        let p = sub(n);
+        fs::create_dir(&p).unwrap();
+        let (k, v) = vault_at(&p, seed);
+        v.create_chain().unwrap();
+        (p, k, v)
+    };
+    let read_s = |v: &Vault, s: &str| v.read_scope(s, &Default::default()).unwrap();
+    let (payload, missing_err, exists_err) = (
+        br#"{"ops":[{"k":"x","v":"ok"}]}"#,
+        Some(TransportError::ChainMissing),
+        Err(NewFolderError::Exists),
     );
-    std::fs::remove_dir_all(&folder).unwrap();
-    std::fs::create_dir(&folder).unwrap();
-    cycle(&[&a]);
-    assert_eq!(a.engine.published().status.state, SyncState::Stalled);
-    assert!(a.engine.published().view.data_missing);
-    assert_eq!(
-        a.engine.recreate_folder(),
-        FolderRecreateResult::Exists,
-        "the waiting state never recreates"
-    );
-    assert!(folder_files(&folder).is_empty());
-}
 
-#[test]
-#[cfg(unix)]
-fn creating_in_a_new_folder_refuses_what_is_there_and_leaves_nothing_behind() {
-    use super::vault::{IN_PLACE_STEP, NewFolderError, RENAME_UNSUPPORTED};
-    let root = tempfile::tempdir().unwrap();
-    let keys = Arc::new(SyncKeys::new(&[9u8; 32]));
-    let folder = root.path().join("nested").join("Ardia Sync");
-    let vault = Vault::new(&folder, keys.clone(), Arc::new(PlainFolders));
-    vault.create_chain_in_new_folder().unwrap();
-    assert!(vault.chain_exists());
-    assert_eq!(
-        vault.create_chain_in_new_folder(),
-        Err(NewFolderError::Exists)
-    );
-    let empty = root.path().join("Empty");
-    std::fs::create_dir(&empty).unwrap();
-    let there = Vault::new(&empty, keys.clone(), Arc::new(PlainFolders));
-    assert_eq!(
-        there.create_chain_in_new_folder(),
-        Err(NewFolderError::Exists)
-    );
-    assert!(folder_files(&empty).is_empty() && !there.chain_exists());
-
-    RENAME_UNSUPPORTED.with(|c| c.set(true));
-    let raced = root.path().join("Raced");
-    let raced_vault = Vault::new(&raced, keys.clone(), Arc::new(PlainFolders));
-    let arrived = raced.join("arrived");
-    IN_PLACE_STEP.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |step| {
-            if step == "made" {
-                std::fs::write(&arrived, b"x").unwrap();
-            }
-            Ok(())
-        }))
-    });
-    assert_eq!(
-        raced_vault.create_chain_in_new_folder(),
-        Err(NewFolderError::Exists)
-    );
-    assert!(raced.join("arrived").exists(), "what arrived is left alone");
-    assert!(!raced_vault.chain_exists());
-
-    let refused = root.path().join("Refused");
-    let refused_vault = Vault::new(&refused, keys, Arc::new(PlainFolders));
-    let made = refused.clone();
-    IN_PLACE_STEP.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |step| {
-            if step == "opened" {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o500)).unwrap();
-            }
-            Ok(())
-        }))
-    });
-    assert!(matches!(
-        refused_vault.create_chain_in_new_folder(),
-        Err(NewFolderError::Failed(_))
-    ));
-    assert!(
-        !refused.exists(),
-        "a failed chain removes the folder it made"
-    );
-    IN_PLACE_STEP.with(|hook| *hook.borrow_mut() = None);
-    RENAME_UNSUPPORTED.with(|c| c.set(false));
-}
-
-#[test]
-#[cfg(unix)]
-fn a_folder_swapped_while_creating_never_gets_the_chain() {
-    use super::vault::{IN_PLACE_STEP, RENAME_UNSUPPORTED};
-    let root = tempfile::tempdir().unwrap();
-    let keys = Arc::new(SyncKeys::new(&[11u8; 32]));
-    let folder = root.path().join("Swapped");
-    let vault = Vault::new(&folder, keys, Arc::new(PlainFolders));
-    RENAME_UNSUPPORTED.with(|c| c.set(true));
-    let (made, aside) = (folder.clone(), root.path().join("Made"));
-    IN_PLACE_STEP.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |step| {
-            if step == "opened" {
-                std::fs::rename(&made, &aside).unwrap();
-                std::fs::create_dir(&made).unwrap();
-                std::fs::write(made.join("notes.txt"), b"x").unwrap();
-            }
-            Ok(())
-        }))
-    });
-    let created = vault.create_chain_in_new_folder();
-    IN_PLACE_STEP.with(|hook| *hook.borrow_mut() = None);
-    RENAME_UNSUPPORTED.with(|c| c.set(false));
-    assert!(created.is_err(), "{created:?}");
-    assert!(
-        !vault.chain_exists(),
-        "the folder that came back got the chain"
-    );
-    assert!(folder.join("notes.txt").exists());
-}
-
-#[test]
-#[cfg(unix)]
-fn a_write_never_makes_a_vanished_folder_again() {
-    use super::vault::BEFORE_PLACE;
-    use ardia_state::sync_engine::{Transport, TransportError};
-    let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("Vanishing");
-    let keys = Arc::new(SyncKeys::new(&[12u8; 32]));
-    let vault = Vault::new(&folder, keys, Arc::new(PlainFolders));
-    std::fs::create_dir(&folder).unwrap();
-    vault.create_chain().unwrap();
+    let (_, _, vault) = make_chain("Missing", 7);
     vault.write("app", "{}").unwrap();
-    let gone = folder.clone();
-    BEFORE_PLACE.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |_| {
-            let _ = std::fs::remove_dir_all(&gone);
-        }))
+    fs::remove_dir_all(vault.chain_path()).unwrap();
+    assert_eq!(vault.write("app", "{}").err(), missing_err);
+    assert!(!vault.chain_exists() && vault.read("app", &[]).err() == missing_err);
+
+    let (_, nested) = vault_at(&sub("nested").join("Ardia Sync"), 9);
+    nested.create_chain_in_new_folder().unwrap();
+    assert!(nested.chain_exists() && nested.create_chain_in_new_folder() == exists_err);
+
+    let empty = sub("Empty");
+    fs::create_dir(&empty).unwrap();
+    let (_, there) = vault_at(&empty, 9);
+    assert!(there.create_chain_in_new_folder() == exists_err && folder_files(&empty).is_empty());
+    assert!(!there.chain_exists());
+
+    let raced = sub("Raced");
+    let a = raced.join("arrived");
+    let (rv, r) = in_place(&raced, 9, "made", move || fs::write(&a, b"x").unwrap());
+    assert!(r == exists_err && raced.join("arrived").exists() && !rv.chain_exists());
+
+    let refused = sub("Refused");
+    let m = refused.clone();
+    let (_, r) = in_place(&refused, 9, "opened", move || {
+        fs::set_permissions(&m, fs::Permissions::from_mode(0o500)).unwrap();
     });
-    let wrote = vault.write("app", "{}");
-    BEFORE_PLACE.with(|hook| *hook.borrow_mut() = None);
-    assert_eq!(wrote.err(), Some(TransportError::ChainMissing));
-    assert!(!folder.exists(), "the write made the sync folder again");
+    assert!(matches!(r, Err(NewFolderError::Failed(_))) && !refused.exists());
+
+    let swapped = sub("Swapped");
+    let (m, aside) = (swapped.clone(), sub("Made"));
+    let (sv, r) = in_place(&swapped, 11, "opened", move || {
+        fs::rename(&m, &aside).unwrap();
+        fs::create_dir(&m).unwrap();
+        fs::write(m.join("notes.txt"), b"x").unwrap();
+    });
+    assert!(r.is_err() && !sv.chain_exists() && swapped.join("notes.txt").exists());
+
+    let (vanishing, _, van_v) = make_chain("Vanishing", 12);
+    van_v.write("app", "{}").unwrap();
+    let gone = vanishing.clone();
+    BEFORE_PLACE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_| {
+            let _ = fs::remove_dir_all(&gone);
+        }));
+    });
+    let wrote = van_v.write("app", "{}");
+    BEFORE_PLACE.with(|h| *h.borrow_mut() = None);
+    assert!(wrote.err() == missing_err && !vanishing.exists());
+
+    let (fifo_root, keys, f_vault) = make_chain("Fifo", 7);
+    let sc = "fifo-scope";
+    let mut ids = [new_file_id().unwrap(), new_file_id().unwrap()];
+    ids.sort();
+    let [fifo_id, good_id] = ids;
+    f_vault.write_with_id(sc, payload, &good_id).unwrap();
+    let dir = f_vault.chain_path().join(keys.scope_tag(sc));
+    let fifo_path = dir.join(core_vault::file_name(&fifo_id));
+    let fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let (done, finished) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(f_vault.read_scope(sc, &Default::default()));
+    });
+    let r = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    let listing = r.unwrap();
+    assert_eq!(id_list(&listing.files), vec![good_id.as_str()]);
+    assert_eq!(id_list(&listing.damaged), vec![fifo_id.as_str()]);
+    fs::remove_file(&fifo_path).unwrap();
+    let gf = dir.join(core_vault::file_name(&good_id));
+    let len = fs::metadata(gf).unwrap().len() as usize;
+    for (limit, expected) in [(len - 1, 0), (len, 1)] {
+        let v = Vault::new(&fifo_root, keys.clone(), Arc::new(PlainFolders));
+        let v = v.with_sealed_limit(limit);
+        assert_eq!(read_s(&v, sc).files.len(), expected);
+    }
+
+    let (sym_root, keys, s_vault) = make_chain("Sym", 9);
+    let (sc, id) = ("linked-scope", new_file_id().unwrap());
+    s_vault.write_with_id(sc, payload, &id).unwrap();
+    let dir = s_vault.chain_path().join(keys.scope_tag(sc));
+    assert_eq!(read_s(&s_vault, sc).files.len(), 1);
+    let elsewhere = sym_root.join("elsewhere");
+    fs::rename(&dir, &elsewhere).unwrap();
+    symlink(&elsewhere, &dir).unwrap();
+    match s_vault.read_scope(sc, &Default::default()) {
+        Ok(listing) => assert!(listing.files.is_empty()),
+        Err(err) => assert!(matches!(err, TransportError::Unreadable(_)), "{err:?}"),
+    }
+    fs::remove_file(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let name = core_vault::file_name(&id);
+    symlink(elsewhere.join(&name), dir.join(&name)).unwrap();
+    let listing = read_s(&s_vault, sc);
+    assert!(listing.files.is_empty() && id_list(&listing.damaged) == vec![id.as_str()]);
 }
 
 #[test]
 #[cfg(unix)]
-fn a_cycle_counts_under_the_consent_it_started_with() {
-    use std::time::Duration;
-    let started = crate::telemetry::test_client::start_shared(false);
-    let folder = tempfile::tempdir().unwrap();
-    let a = mac("Late consent");
-    a.engine.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycle(&[&a]);
-    let chain = chain_of(&a, folder.path());
-    std::fs::rename(&chain, folder.path().join("aside")).unwrap();
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let held_tx = parking_lot::Mutex::new(held_tx);
-    let release_rx = parking_lot::Mutex::new(release_rx);
-    a.engine.hooks.lock().setting_edit_held = Some(Box::new(move || {
-        held_tx.lock().send(()).unwrap();
-        let _ = release_rx.lock().recv_timeout(Duration::from_secs(20));
+fn cycle_consent_and_queued_setting_ordering() {
+    let make_on = |name: &str| {
+        let (f, m) = (tmp(), mac(name));
+        m.engine.turn_on(&pstr(f.path())).unwrap();
+        m.cycles(1);
+        (f, m)
+    };
+    let run_held = |a: &Mac, force: bool, wait_ms: u64, mid: &dyn Fn()| {
+        let (entered, release, enter) = gate();
+        a.engine.hooks.lock().setting_edit_held = Some(Box::new(enter));
+        a.engine.queue_type_synced("history", false);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let e = a.engine.clone();
+        let running = thread::spawn(move || e.run_cycle_now(false, force));
+        thread::sleep(Duration::from_millis(wait_ms));
+        mid();
+        release.send(()).unwrap();
+        running.join().unwrap();
+    };
+
+    {
+        let started = crate::telemetry::test_client::start_shared(false);
+        let (folder, a) = make_on("Late consent");
+        fs::rename(chain_of(&a, folder.path()), folder.path().join("aside")).unwrap();
+        run_held(&a, false, 200, &|| {
+            let c = &started.client;
+            c.set_sharing(true, ardia_telemetry::SharingSource::Settings, None);
+        });
+        assert!(a.state() == SyncState::Stalled && counted("sync_chain_missing_cycles") == 0);
+    }
+
+    let (_f, a) = make_on("Opt-out Mac");
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let s = seen.clone();
+    a.engine.hooks.lock().cycle_began = Some(Box::new(move |doc| {
+        s.lock().push(doc.types.get("history").copied())
     }));
-    a.engine.queue_type_synced("history", false);
-    held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let engine = a.engine.clone();
-    let running = std::thread::spawn(move || engine.run_cycle_now(false, false));
-    std::thread::sleep(Duration::from_millis(200));
-    started
-        .client
-        .set_sharing(true, ardia_telemetry::SharingSource::Settings, None);
-    release_tx.send(()).unwrap();
-    running.join().unwrap();
-    assert_eq!(a.engine.published().status.state, SyncState::Stalled);
-    assert_eq!(
-        counted("sync_chain_missing_cycles"),
-        0,
-        "a cycle started with sharing off counted once sharing was on"
-    );
-    drop(started);
+    run_held(&a, true, 300, &|| {});
+    a.engine.hooks.lock().cycle_began = None;
+    assert_eq!(*seen.lock(), vec![Some(false)]);
 }
 
 #[test]
 #[cfg(unix)]
-fn quitting_during_stop_still_retires_this_mac() {
+fn retirement_survives_quit_and_scheduled_cycle() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a = mac("Quit A");
-    let b = mac("Quit B");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a]);
-    b.engine
-        .enter_phrase(&path, &a.engine.recovery_words().unwrap().join(" "))
-        .unwrap();
-    cycle(&[&b, &a, &b, &a]);
-    assert_eq!(a.engine.published().view.devices.len(), 2);
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let held_tx = parking_lot::Mutex::new(held_tx);
-    let release_rx = parking_lot::Mutex::new(release_rx);
+    let assert_retired = |a: &Mac, b: &Mac| {
+        assert!(!b.engine.enabled());
+        a.cycles(1);
+        assert_eq!(a.devs(), 1);
+    };
+    let (_f, a, b) = paired();
+    assert_eq!(a.devs(), 2);
+    let (entered, release, enter) = gate();
     let once = AtomicBool::new(false);
     b.engine.hooks.lock().cycle_began = Some(Box::new(move |_| {
         if !once.swap(true, Ordering::SeqCst) {
-            held_tx.lock().send(()).unwrap();
-            let _ = release_rx.lock().recv_timeout(Duration::from_secs(20));
+            enter();
         }
     }));
-    let running = {
-        let engine = b.engine.clone();
-        std::thread::spawn(move || engine.run_cycle_now(false, false))
+    let spawn = |f: fn(&SyncEngine)| {
+        let e = b.engine.clone();
+        thread::spawn(move || f(&e))
     };
-    held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let stopping = {
-        let engine = b.engine.clone();
-        std::thread::spawn(move || engine.stop(false))
-    };
-    std::thread::sleep(Duration::from_millis(150));
-    let quitting = {
-        let engine = b.engine.clone();
-        std::thread::spawn(move || engine.shutdown())
-    };
-    std::thread::sleep(Duration::from_millis(300));
-    release_tx.send(()).unwrap();
-    running.join().unwrap();
-    stopping.join().unwrap();
-    quitting.join().unwrap();
+    let running = spawn(|e| e.run_cycle_now(false, false));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let stopping = spawn(|e| e.stop(false));
+    thread::sleep(Duration::from_millis(150));
+    let quitting = spawn(|e| {
+        e.shutdown();
+    });
+    thread::sleep(Duration::from_millis(300));
+    release.send(()).unwrap();
+    for h in [running, stopping, quitting] {
+        h.join().unwrap();
+    }
     b.engine.hooks.lock().cycle_began = None;
-    assert!(!b.engine.enabled());
-    cycle(&[&a]);
-    assert_eq!(
-        a.engine.published().view.devices.len(),
-        1,
-        "a quit during Stop Syncing skipped the retirement"
-    );
+    assert_retired(&a, &b);
+
+    let (_f2, a, b) = paired();
+    assert_eq!(a.devs(), 2);
+    b.engine.schedule(Duration::from_secs(3600));
+    let due_while_retiring = Arc::new(parking_lot::Mutex::new(None));
+    let (weak, due) = (Arc::downgrade(&b.engine), due_while_retiring.clone());
+    b.engine.hooks.lock().retired = Some(Box::new(move || {
+        let Some(e) = weak.upgrade() else { return };
+        *due.lock() = Some(e.schedule.lock().due.is_some());
+        e.run_cycle_now(false, false);
+    }));
+    b.engine.stop(false);
+    assert_eq!(*due_while_retiring.lock(), Some(false));
+    assert_retired(&a, &b);
 }
 
-struct HeldFiles(Arc<parking_lot::Mutex<std::collections::HashSet<PathBuf>>>);
+#[cfg(unix)]
+struct HeldFiles(Arc<parking_lot::Mutex<HashSet<PathBuf>>>);
 
-impl super::vault::Ubiquity for HeldFiles {
+#[cfg(unix)]
+impl Ubiquity for HeldFiles {
     fn downloading(&self, path: &Path) -> bool {
         self.0.lock().contains(path)
     }
-
     fn start_download(&self, _path: &Path) {}
 }
 
 #[test]
 #[cfg(unix)]
 fn a_joining_mac_waits_for_files_still_downloading() {
-    let started = crate::telemetry::test_client::start(true);
+    let _started = crate::telemetry::test_client::start(true);
     counted("sync_join_waits");
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a = mac("Waited A");
+    let (folder, a) = (tmp(), mac("Waited A"));
+    let path = pstr(folder.path());
     a.engine.turn_on(&path).unwrap();
-    cycle(&[&a]);
-    let first: std::collections::HashSet<PathBuf> =
-        folder_files(folder.path()).into_iter().collect();
-    a.store
-        .dispatch(Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new().set("searchEngine", "duckduckgo"),
-            from_sync: false,
-        })
-        .unwrap();
-    cycle(&[&a]);
-    let later: std::collections::HashSet<PathBuf> = folder_files(folder.path())
-        .into_iter()
-        .filter(|f| !first.contains(f))
-        .collect();
+    a.cycles(1);
+    let files = || -> HashSet<_> { folder_files(folder.path()).into_iter().collect() };
+    let first = files();
+    let patch = SettingsPatch::new().set("searchEngine", "duckduckgo");
+    let act = Action::UpdateSettings {
+        patch,
+        from_sync: false,
+    };
+    a.store.dispatch(act).unwrap();
+    a.cycles(1);
+    let later: HashSet<_> = files().into_iter().filter(|f| !first.contains(f)).collect();
     assert!(!later.is_empty());
-    let held = Arc::new(parking_lot::Mutex::new(later));
-    let data = tempfile::tempdir().unwrap();
-    let b_store = store("Waited B");
+    let (held, data) = (Arc::new(parking_lot::Mutex::new(later)), tmp());
     let b = SyncEngine::with_parts(
         data.path(),
         true,
-        b_store,
+        fresh_store("Waited B"),
         None,
         Box::new(FileKeyStore::new(data.path())),
         Arc::new(HeldFiles(held.clone())),
-        "Waited B".to_owned(),
+        "Waited B".into(),
         DeviceDetails::default(),
     );
     b.prepare();
-    b.enter_phrase(&path, &a.engine.recovery_words().unwrap().join(" "))
-        .unwrap();
+    b.enter_phrase(&path, &a.words()).unwrap();
     b.run_cycle_now(false, false);
     b.run_cycle_now(false, false);
-    let joined = |engine: &SyncEngine| {
-        engine
-            .inner
-            .lock()
-            .scopes
-            .get("app")
-            .is_some_and(|s| s.joined)
-    };
-    assert!(
-        !joined(&b),
-        "the scope waits for the file still downloading"
-    );
-    assert!(b.published().view.first_sync);
-    assert!(
-        b.doc.lock().profiles.is_empty(),
-        "nothing pairs while it waits"
-    );
+    let joined = || b.inner.lock().scopes.get("app").is_some_and(|s| s.joined);
+    assert!(!joined() && b.published().view.first_sync && b.doc.lock().profiles.is_empty());
     assert_eq!(counted("sync_join_waits"), 1);
     held.lock().clear();
     b.run_cycle_now(false, false);
-    assert!(joined(&b));
-    drop(started);
-}
-
-#[test]
-#[cfg(unix)]
-fn turning_on_in_an_unusable_folder_fails_and_forgets_the_key() {
-    let a = mac("A");
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let inside = file.path().join("x");
-    match a.engine.turn_on(&inside.to_string_lossy()) {
-        Err(TurnOnError::Folder(_)) => {}
-        other => panic!("{other:?}"),
-    }
-    assert!(a.engine.recovery_words().is_none());
-    assert!(!a.engine.enabled());
-    assert!(
-        TurnOnError::Keychain(super::SECRET_STORE.to_owned())
-            .text()
-            .ends_with("in your Keychain.")
-    );
+    assert!(joined());
 }
 
 #[test]
 #[cfg(unix)]
 fn the_app_vault_reads_the_shared_vector_folder_exactly() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let vectors = repo.join("packages/sync/tests/fixtures/sync-vectors");
-    let inputs: Value =
-        serde_json::from_str(&std::fs::read_to_string(vectors.join("inputs.json")).unwrap())
-            .unwrap();
-    let expected: Value =
-        serde_json::from_str(&std::fs::read_to_string(vectors.join("expected.json")).unwrap())
-            .unwrap();
-    let hex = |text: &str| -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-            .collect()
-    };
     use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/sync/tests/fixtures/sync-vectors");
+    let read_j = |f: &str| -> Value {
+        serde_json::from_str(&fs::read_to_string(root.join(f)).unwrap()).unwrap()
+    };
+    let (inputs, expected) = (read_j("inputs.json"), read_j("expected.json"));
+    fn sort(mut v: Vec<&str>) -> Vec<&str> {
+        v.sort();
+        v
+    }
+    let (empty, scopes) = (Default::default(), inputs["scopes"].as_array().unwrap());
     for (name, entropy) in inputs["entropies"].as_object().unwrap() {
-        let keys = Arc::new(SyncKeys::new(&hex(entropy.as_str().unwrap())));
-        let vault = Vault::new(&vectors.join("vault"), keys, Arc::new(PlainFolders));
+        let hex = entropy.as_str().unwrap();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let keys = Arc::new(SyncKeys::new(&bytes));
+        let vault = Vault::new(&root.join("vault"), keys, Arc::new(PlainFolders));
         assert!(vault.chain_exists());
-        for scope in inputs["scopes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s.as_str().unwrap())
-        {
-            let listing = vault.read_scope(scope, &Default::default()).unwrap();
-            let entries = |kind: &str| -> Vec<Value> {
-                expected["vault"][kind]
-                    .as_array()
-                    .unwrap()
-                    .iter()
+        for scope in scopes.iter().filter_map(Value::as_str) {
+            let listing = vault.read_scope(scope, &empty).unwrap();
+            let pick = |k: &str| -> Vec<&Value> {
+                let v = expected["vault"][k].as_array().unwrap();
+                v.iter()
                     .filter(|e| e["entropy"] == *name && e["scope"] == scope)
-                    .cloned()
                     .collect()
             };
-            let ids = |list: &[Value]| -> Vec<String> {
-                let mut ids: Vec<String> = list
-                    .iter()
-                    .map(|e| e["id"].as_str().unwrap().to_owned())
-                    .collect();
-                ids.sort();
-                ids
-            };
-            let mut read: Vec<String> = listing.files.iter().map(|(id, _)| id.clone()).collect();
-            read.sort();
-            assert_eq!(read, ids(&entries("files")));
-            for (id, payload) in &listing.files {
-                let file = entries("files")
-                    .into_iter()
-                    .find(|f| f["id"] == *id)
-                    .unwrap();
-                let raw = base64::engine::general_purpose::STANDARD
-                    .decode(
-                        inputs["payloads"][file["payload"].as_str().unwrap()]
-                            .as_str()
-                            .unwrap(),
-                    )
-                    .unwrap();
-                assert_eq!(payload, &String::from_utf8_lossy(&raw));
+            fn ids<'a>(xs: &[&'a Value]) -> Vec<&'a str> {
+                sort(xs.iter().map(|e| e["id"].as_str().unwrap()).collect())
             }
-            let mut damaged: Vec<String> =
-                listing.damaged.iter().map(|(id, _)| id.clone()).collect();
-            damaged.sort();
-            assert_eq!(damaged, ids(&entries("damaged")));
-            let mut pending = listing.pending;
-            pending.sort();
-            assert_eq!(pending, ids(&entries("pending")));
+            let files = pick("files");
+            assert_eq!(sort(id_list(&listing.files)), ids(&files));
+            for (id, payload) in &listing.files {
+                let f = files.iter().find(|f| f["id"] == *id).unwrap();
+                let p = f["payload"].as_str().unwrap();
+                let enc = inputs["payloads"][p].as_str().unwrap();
+                assert_eq!(payload, &String::from_utf8_lossy(&b64.decode(enc).unwrap()));
+            }
+            assert_eq!(sort(id_list(&listing.damaged)), ids(&pick("damaged")));
+            let pend: Vec<&str> = listing.pending.iter().map(String::as_str).collect();
+            assert_eq!(sort(pend), ids(&pick("pending")));
         }
     }
-}
-
-#[test]
-fn pin_choices_are_recorded_while_sync_is_off() {
-    let mac = mac("pc-off");
-    assert!(!mac.engine.enabled());
-    let tab = add_tab(&mac, "https://a.example/");
-    let before = mac.store.snapshot();
-    mac.store
-        .dispatch(Action::SetPin {
-            tab,
-            pin: Some(ardia_state::model::TabPin::TILE),
-        })
-        .unwrap();
-    let after = mac.store.snapshot();
-    mac.engine.note_pin_choices(&before, &after);
-    let recorded = mac.store.snapshot();
-    let mine = recorded
-        .persisted
-        .pin_choices
-        .get("default")
-        .and_then(Value::as_object)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    assert!(mine > 0, "a pin made with sync off still records a choice");
-}
-
-#[test]
-fn a_pin_edit_never_waits_on_the_doc_while_it_holds_the_edit_clock() {
-    use std::sync::Barrier;
-    use std::time::Duration;
-    let mac = mac("pc-lock");
-    mac.engine.doc.lock().device_id = Some("pc-lock-device".into());
-    let tab = add_tab(&mac, "https://a.example/");
-    let before = mac.store.snapshot();
-    mac.store
-        .dispatch(Action::SetPin {
-            tab,
-            pin: Some(ardia_state::model::TabPin::TILE),
-        })
-        .unwrap();
-    let after = mac.store.snapshot();
-    let clock_held = Arc::new(Barrier::new(2));
-    let cycle_holds_doc = Arc::new(Barrier::new(2));
-    {
-        let clock_held = clock_held.clone();
-        let cycle_holds_doc = cycle_holds_doc.clone();
-        mac.engine.hooks.lock().edit_clock_held = Some(Box::new(move || {
-            clock_held.wait();
-            cycle_holds_doc.wait();
-        }));
-    }
-    let engine = mac.engine.clone();
-    let pinning = std::thread::spawn(move || engine.note_pin_choices(&before, &after));
-    clock_held.wait();
-    let doc = mac.engine.doc.lock();
-    cycle_holds_doc.wait();
-    let clock = mac.engine.edit_clock.try_lock_for(Duration::from_secs(5));
-    let reached = clock.is_some();
-    drop(clock);
-    drop(doc);
-    pinning.join().unwrap();
-    mac.engine.hooks.lock().edit_clock_held = None;
-    assert!(
-        reached,
-        "a completing cycle holding the doc must still get the edit clock"
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn a_scheduled_cycle_during_retirement_never_republishes_the_device() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a = mac("Retire A");
-    let b = mac("Retire B");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a]);
-    let words = a.engine.recovery_words().unwrap();
-    b.engine.enter_phrase(&path, &words.join(" ")).unwrap();
-    cycle(&[&b, &a, &b, &a]);
-    assert_eq!(a.engine.published().view.devices.len(), 2);
-
-    b.engine.schedule(std::time::Duration::from_secs(3600));
-    let due_while_retiring = Arc::new(parking_lot::Mutex::new(None));
-    {
-        let weak = Arc::downgrade(&b.engine);
-        let due_while_retiring = due_while_retiring.clone();
-        b.engine.hooks.lock().retired = Some(Box::new(move || {
-            let Some(engine) = weak.upgrade() else { return };
-            *due_while_retiring.lock() = Some(engine.schedule.lock().due.is_some());
-            engine.run_cycle_now(false, false);
-        }));
-    }
-    b.engine.stop(false);
-    assert_eq!(
-        *due_while_retiring.lock(),
-        Some(false),
-        "stopping cancels the scheduled cycle before it retires"
-    );
-    assert!(!b.engine.enabled());
-    cycle(&[&a]);
-    assert_eq!(
-        a.engine.published().view.devices.len(),
-        1,
-        "{:?}",
-        a.engine.published().view.devices
-    );
-}
-
-#[test]
-fn a_sync_setting_never_waits_for_a_running_cycle() {
-    use std::time::{Duration, Instant};
-    let a = mac("Settings Mac");
-    let engine = a.engine.clone();
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let cycle = std::thread::spawn(move || {
-        let inner = engine.inner.lock();
-        held_tx.send(()).unwrap();
-        let _ = release_rx.recv_timeout(Duration::from_secs(20));
-        drop(inner);
-    });
-    held_rx.recv().unwrap();
-    let started = Instant::now();
-    a.engine.queue_type_synced("history", false);
-    a.engine.queue_type_synced("history", true);
-    a.engine.queue_type_synced("history", false);
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(a.engine.published().types.get("history"), Some(&false));
-    assert_ne!(a.engine.doc.lock().types.get("history"), Some(&false));
-    release_tx.send(()).unwrap();
-    cycle.join().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while a.engine.setting_edits.lock().draining {
-        assert!(Instant::now() < deadline, "the setting never landed");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(a.engine.doc.lock().types.get("history"), Some(&false));
-    assert_eq!(a.engine.published().types.get("history"), Some(&false));
-}
-
-#[test]
-#[cfg(unix)]
-fn a_cycle_waits_for_a_sync_setting_queued_before_it() {
-    use std::time::Duration;
-    let folder = tempfile::tempdir().unwrap();
-    let a = mac("Opt-out Mac");
-    a.engine.turn_on(&folder.path().to_string_lossy()).unwrap();
-    cycle(&[&a]);
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let held_tx = parking_lot::Mutex::new(held_tx);
-    let release_rx = parking_lot::Mutex::new(release_rx);
-    a.engine.hooks.lock().setting_edit_held = Some(Box::new(move || {
-        held_tx.lock().send(()).unwrap();
-        let _ = release_rx.lock().recv_timeout(Duration::from_secs(20));
-    }));
-    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    {
-        let seen = seen.clone();
-        a.engine.hooks.lock().cycle_began = Some(Box::new(move |doc| {
-            seen.lock().push(doc.types.get("history").copied());
-        }));
-    }
-    a.engine.queue_type_synced("history", false);
-    held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let engine = a.engine.clone();
-    let sync_now = std::thread::spawn(move || engine.run_cycle_now(false, true));
-    std::thread::sleep(Duration::from_millis(300));
-    release_tx.send(()).unwrap();
-    sync_now.join().unwrap();
-    a.engine.hooks.lock().cycle_began = None;
-    assert_eq!(
-        *seen.lock(),
-        vec![Some(false)],
-        "the cycle ran before the opt-out it was asked after"
-    );
-}
-
-#[test]
-fn a_publication_built_before_a_saved_setting_never_replaces_it() {
-    use std::time::{Duration, Instant};
-    let a = mac("Publishing Mac");
-    let (built_tx, built_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let built_tx = parking_lot::Mutex::new(built_tx);
-    let release_rx = parking_lot::Mutex::new(release_rx);
-    a.engine.hooks.lock().publication_built = Some(Box::new(move || {
-        built_tx.lock().send(()).unwrap();
-        let _ = release_rx.lock().recv_timeout(Duration::from_secs(20));
-    }));
-    let engine = a.engine.clone();
-    let stale = std::thread::spawn(move || engine.publish(None));
-    built_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    a.engine.queue_type_synced("history", false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while a.engine.setting_edits.lock().draining {
-        assert!(Instant::now() < deadline, "the setting never landed");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(a.engine.doc.lock().types.get("history"), Some(&false));
-    release_tx.send(()).unwrap();
-    stale.join().unwrap();
-    assert_eq!(
-        a.engine.published().types.get("history"),
-        Some(&false),
-        "a publication built before the setting was saved put the old value back"
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn a_sync_folder_file_that_is_a_fifo_or_oversized_is_damaged_and_the_rest_still_read() {
-    let folder = tempfile::tempdir().unwrap();
-    let keys = Arc::new(SyncKeys::new(&[7u8; 32][..]));
-    let vault = Vault::new(folder.path(), keys.clone(), Arc::new(PlainFolders));
-    vault.create_chain().unwrap();
-    let scope = "fifo-scope";
-    let mut ids: Vec<String> = (0..2)
-        .map(|_| ardia_state::sync_engine::sync_core::new_file_id().unwrap())
-        .collect();
-    ids.sort();
-    let (fifo_id, good_id) = (ids[0].clone(), ids[1].clone());
-    vault
-        .write_with_id(scope, br#"{"ops":[{"k":"x","v":"ok"}]}"#, &good_id)
-        .unwrap();
-    let directory = vault.chain_path().join(keys.scope_tag(scope));
-    let fifo = std::ffi::CString::new(
-        directory
-            .join(core_vault::file_name(&fifo_id))
-            .to_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let (done, finished) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done.send(vault.read_scope(scope, &Default::default()));
-    });
-    let listing = finished
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("reading the scope didn't wait on the FIFO")
-        .unwrap();
-    let read: Vec<&str> = listing.files.iter().map(|(id, _)| id.as_str()).collect();
-    assert_eq!(read, vec![good_id.as_str()], "{:?}", listing.files);
-    let damaged: Vec<&str> = listing.damaged.iter().map(|(id, _)| id.as_str()).collect();
-    assert_eq!(damaged, vec![fifo_id.as_str()]);
-    std::fs::remove_file(directory.join(core_vault::file_name(&fifo_id))).unwrap();
-    let sealed_len = std::fs::metadata(directory.join(core_vault::file_name(&good_id)))
-        .unwrap()
-        .len() as usize;
-    let capped = Vault::new(folder.path(), keys.clone(), Arc::new(PlainFolders))
-        .with_sealed_limit(sealed_len - 1);
-    let listing = capped.read_scope(scope, &Default::default()).unwrap();
-    assert!(listing.files.is_empty(), "{:?}", listing.files);
-    let capped =
-        Vault::new(folder.path(), keys, Arc::new(PlainFolders)).with_sealed_limit(sealed_len);
-    let listing = capped.read_scope(scope, &Default::default()).unwrap();
-    assert_eq!(listing.files.len(), 1, "a file at the limit still reads");
-}
-
-#[test]
-#[cfg(unix)]
-fn a_symlinked_scope_or_sealed_file_is_never_read_through() {
-    let folder = tempfile::tempdir().unwrap();
-    let keys = Arc::new(SyncKeys::new(&[9u8; 32][..]));
-    let vault = Vault::new(folder.path(), keys.clone(), Arc::new(PlainFolders));
-    vault.create_chain().unwrap();
-    let scope = "linked-scope";
-    let id = ardia_state::sync_engine::sync_core::new_file_id().unwrap();
-    vault
-        .write_with_id(scope, br#"{"ops":[{"k":"x","v":"ok"}]}"#, &id)
-        .unwrap();
-    let directory = vault.chain_path().join(keys.scope_tag(scope));
-    assert_eq!(
-        vault
-            .read_scope(scope, &Default::default())
-            .unwrap()
-            .files
-            .len(),
-        1,
-        "the positive control reads the real scope"
-    );
-    let elsewhere = folder.path().join("elsewhere");
-    std::fs::rename(&directory, &elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &directory).unwrap();
-    match vault.read_scope(scope, &Default::default()) {
-        Ok(listing) => assert!(listing.files.is_empty(), "{:?}", listing.files),
-        Err(problem) => assert!(
-            matches!(
-                problem,
-                ardia_state::sync_engine::TransportError::Unreadable(_)
-            ),
-            "{problem:?}"
-        ),
-    }
-    std::fs::remove_file(&directory).unwrap();
-    std::fs::create_dir(&directory).unwrap();
-    std::os::unix::fs::symlink(
-        elsewhere.join(core_vault::file_name(&id)),
-        directory.join(core_vault::file_name(&id)),
-    )
-    .unwrap();
-    let listing = vault.read_scope(scope, &Default::default()).unwrap();
-    assert!(listing.files.is_empty(), "{:?}", listing.files);
-    let damaged: Vec<&str> = listing.damaged.iter().map(|(d, _)| d.as_str()).collect();
-    assert_eq!(damaged, vec![id.as_str()]);
-}
-
-fn paired(folder: &Path) -> (Mac, Mac) {
-    let path = folder.to_string_lossy().into_owned();
-    let a = mac("Ann’s MacBook Pro");
-    let b = mac("Office Mac mini");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a]);
-    let words = a.engine.recovery_words().unwrap();
-    b.engine.enter_phrase(&path, &words.join(" ")).unwrap();
-    cycle(&[&b, &a, &b, &a]);
-    (a, b)
 }
 
 #[test]
 #[cfg(unix)]
 fn a_sent_tab_or_a_recent_device_tab_opens_only_an_http_or_https_page() {
-    use ardia_ui::sync_api::{SyncAction, SyncAnswer};
-
-    let folder = tempfile::tempdir().unwrap();
-    let (a, b) = paired(folder.path());
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let (_f, a, b) = paired();
     let default = ProfileId::new("default");
-    let b_id = b.engine.published().device_id.unwrap();
-    let a_id = a.engine.published().device_id.unwrap();
-    let sync_id = a.engine.doc.lock().profiles["default"].sync_id.clone();
-    let scope = super::profile_scope(&sync_id);
-    let hostile = [
+    let (a_id, b_id) = (a.dev_id(), b.dev_id());
+    let scope = super::profile_scope(&a.engine.doc.lock().profiles["default"].sync_id);
+    let urls = [
         "https://\u{feff}bom.example/",
         "http://\u{feff}bom.example/",
         "https://\u{3000}wide-space.example/",
         "https://",
+        "https://example.com/control",
     ];
     {
         let mut doc = a.engine.doc.lock();
-        let mut outgoing = serde_json::Map::new();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        for (i, url) in hostile
+        let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = dur.as_millis() as i64;
+        let outgoing: serde_json::Map<String, Value> = urls
             .iter()
-            .chain(["https://example.com/control"].iter())
             .enumerate()
-        {
-            outgoing.insert(
-                format!("{}{}", super::adapters::SEND, uuid::Uuid::new_v4().hyphenated()),
-                serde_json::json!({ "u": url, "t": "", "to": b_id, "from": a_id, "at": now - 1_000 + i as i64 }),
-            );
-        }
-        let sends = doc
-            .extra
-            .entry("sends".to_owned())
-            .or_insert_with(|| serde_json::json!({}));
+            .map(|(i, u)| {
+                let k = format!("{}{}", super::adapters::SEND, uuid::Uuid::new_v4().hyphenated());
+                let v = serde_json::json!({ "u": u, "t": "", "to": b_id, "from": a_id, "at": now - 1_000 + i as i64 });
+                (k, v)
+            })
+            .collect();
+        let obj = || serde_json::json!({});
+        let sends = doc.extra.entry("sends").or_insert_with(obj);
         sends[&scope] = serde_json::json!({ "outgoing": outgoing, "received": {} });
     }
     let before = b.store.snapshot().tabs.len();
     cycle(&[&a, &b]);
     let after = b.store.snapshot();
-    assert!(
-        after
-            .tabs
-            .values()
-            .any(|t| t.url == "https://example.com/control"),
-        "the control send opened"
-    );
-    assert_eq!(
-        after.tabs.len(),
-        before + 1,
-        "only the control send opened: {:?}",
-        after
-            .tabs
-            .values()
-            .map(|t| t.url.clone())
-            .collect::<Vec<_>>()
-    );
+    let has = after
+        .tabs
+        .values()
+        .any(|t| t.url == "https://example.com/control");
+    assert!(after.tabs.len() == before + 1 && has);
 
     add_tab(&a, "file:///etc/hosts");
     add_tab(&a, "https://example.com/shown");
     cycle(&[&a, &b]);
-    let remote = b.engine.published().view.remote_tabs[&default].clone();
-    let device = remote
-        .iter()
-        .find(|d| d.device_id == a_id)
-        .expect("Ann's tabs are listed on the mini");
-    let open = |url: &str| {
-        assert!(
-            device.tabs.iter().any(|t| t.url == url),
-            "{url} is listed: {:?}",
-            device.tabs
-        );
-        let before = b.store.snapshot().tabs.len();
-        let answer = super::actions::run(
-            &b.engine,
-            SyncAction::OpenRemoteTab {
-                window: b
-                    .store
-                    .snapshot()
-                    .main_window_for(Some(&default))
-                    .cloned()
-                    .expect("the mini has a window"),
-                profile: default.clone(),
-                device: a_id.clone(),
-                url: url.to_owned(),
-            },
-        );
-        (answer, b.store.snapshot().tabs.len() - before)
-    };
-    assert!(matches!(
-        open("https://example.com/shown"),
-        (SyncAnswer::Flag(true), 1)
-    ));
-    assert!(matches!(
-        open("file:///etc/hosts"),
-        (SyncAnswer::Flag(false), 0)
-    ));
-}
-
-fn remote_tabs_of(mac: &Mac, device: &str) -> Vec<ardia_ui::sync_api::RemoteTab> {
-    mac.engine.published().view.remote_tabs[&ProfileId::new("default")]
-        .iter()
-        .find(|d| d.device_id == device)
-        .map(|d| d.tabs.clone())
-        .unwrap_or_default()
-}
-
-fn close_tab_with(mac: &Mac, url: &str) {
-    let state = mac.store.snapshot();
-    let tab = state
-        .tabs
-        .values()
-        .find(|t| t.url == url)
-        .map(|t| t.id.clone())
-        .unwrap_or_else(|| panic!("{url} is open"));
-    mac.store
-        .dispatch(Action::CloseTabs {
-            tabs: vec![tab],
-            last_closes_window: true,
-        })
-        .unwrap();
+    let (listed, win) = (b.remote_tabs(&a_id), b.main_win(&default));
+    for (url, expected) in [
+        ("https://example.com/shown", (true, 1)),
+        ("file:///etc/hosts", (false, 0)),
+    ] {
+        assert!(listed.iter().any(|t| t.url == url), "{url}: {listed:?}");
+        assert_eq!(b.open_remote(win.clone(), &a_id, url), expected);
+    }
 }
 
 #[test]
 #[cfg(unix)]
-fn a_recent_device_tab_click_after_the_list_changed_never_opens_another_tab() {
-    use ardia_ui::sync_api::{SyncAction, SyncAnswer};
-
-    let folder = tempfile::tempdir().unwrap();
-    let (a, b) = paired(folder.path());
+fn recent_device_tab_guards_against_stale_list_and_profile_switches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _started = crate::telemetry::test_client::start(true);
     let default = ProfileId::new("default");
-    let a_id = a.engine.published().device_id.unwrap();
-    add_tab(&a, "https://example.com/first");
-    add_tab(&a, "https://example.com/shown");
-    cycle(&[&a, &b]);
-    let menu = remote_tabs_of(&b, &a_id);
-    let index = menu
-        .iter()
-        .position(|t| t.url == "https://example.com/shown")
-        .unwrap_or_else(|| panic!("the shown tab is listed: {menu:?}"));
+    let (u1, u2) = ("https://example.com/first", "https://example.com/shown");
+    let u3 = "https://example.com/later";
 
-    close_tab_with(&a, "https://example.com/shown");
-    add_tab(&a, "https://example.com/later");
+    let (_f, a, b) = paired();
+    let a_id = a.dev_id();
+    add_tab(&a, u1);
+    let shown = add_tab(&a, u2);
+    cycle(&[&a, &b]);
+    let menu = b.remote_tabs(&a_id);
+    let idx = menu.iter().position(|t| t.url == u2).unwrap();
+    let close = Action::CloseTabs {
+        tabs: vec![shown],
+        last_closes_window: true,
+    };
+    a.store.dispatch(close).unwrap();
+    add_tab(&a, u3);
     add_tab(&a, "https://example.com/later-still");
     add_tab(&b, "https://example.com/mini");
+    add_tab(&b, "https://example.com/mini-too");
     cycle(&[&a, &b]);
-    let now = remote_tabs_of(&b, &a_id);
-    assert!(
-        now.get(index)
-            .is_some_and(|t| t.url != "https://example.com/shown"),
-        "another tab took the shown row: {now:?}"
-    );
-    let window = b
-        .store
-        .snapshot()
-        .main_window_for(Some(&default))
-        .cloned()
-        .unwrap();
-    let before = b.store.snapshot().tabs.len();
-    let answer = super::actions::run(
-        &b.engine,
-        SyncAction::OpenRemoteTab {
-            window,
-            profile: default.clone(),
-            device: a_id.clone(),
-            url: menu[index].url.clone(),
-        },
-    );
-    let state = b.store.snapshot();
-    assert!(
-        matches!(answer, SyncAnswer::Flag(false)) && state.tabs.len() == before,
-        "a stale click opened a tab: {:?}",
-        state
-            .tabs
-            .values()
-            .map(|t| t.url.clone())
-            .collect::<Vec<_>>()
-    );
-
-    let first = menu
-        .iter()
-        .find(|t| t.url == "https://example.com/first")
-        .expect("the first tab was listed");
-    let firsts = |mac: &Mac| {
-        mac.store
-            .snapshot()
-            .tabs
-            .values()
-            .filter(|t| t.url == "https://example.com/first")
-            .count()
+    let now_menu = b.remote_tabs(&a_id);
+    assert!(now_menu.get(idx).is_some_and(|t| t.url != u2) && now_menu.iter().any(|t| t.url == u3));
+    let w = b.main_win(&default);
+    assert_eq!(b.open_remote(w.clone(), &a_id, &menu[idx].url), (false, 0));
+    let count_url = |u: &str| {
+        let s = b.store.snapshot();
+        s.tabs.values().filter(|t| t.url == u).count()
     };
-    let firsts_before = firsts(&b);
-    let answer = super::actions::run(
-        &b.engine,
-        SyncAction::OpenRemoteTab {
-            window: b
-                .store
-                .snapshot()
-                .main_window_for(Some(&default))
-                .cloned()
-                .unwrap(),
-            profile: default.clone(),
-            device: a_id,
-            url: first.url.clone(),
-        },
+    let before = count_url(u1);
+    assert_eq!(b.open_remote(w.clone(), &a_id, u1), (true, 1));
+    assert_eq!(count_url(u1), before + 1);
+
+    let s = b.store.snapshot();
+    assert!(
+        s.windows
+            .values()
+            .any(|win| win.id != w && win.profile_id == default)
     );
-    assert!(matches!(answer, SyncAnswer::Flag(true)));
-    assert_eq!(
-        firsts(&b),
-        firsts_before + 1,
-        "a click on a row still listed opens exactly the tab it showed"
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn a_recent_device_tab_never_opens_in_another_profiles_window() {
-    use ardia_ui::sync_api::{SyncAction, SyncAnswer};
-
-    let folder = tempfile::tempdir().unwrap();
-    let (a, b) = paired(folder.path());
-    let default = ProfileId::new("default");
-    let a_id = a.engine.published().device_id.unwrap();
-    add_tab(&a, "https://example.com/shown");
-    cycle(&[&a, &b]);
-    let menu = remote_tabs_of(&b, &a_id);
-    let index = menu
-        .iter()
-        .position(|t| t.url == "https://example.com/shown")
-        .unwrap_or_else(|| panic!("the shown tab is listed: {menu:?}"));
-
-    add_tab(&b, "https://example.com/mini");
     let work = ProfileId::new("work");
-    b.store
-        .dispatch(Action::CreateProfileAs {
-            id: work.clone(),
-            name: "Work".into(),
-            color: None,
-            icon: None,
-        })
-        .unwrap();
-    let work_window = b
-        .store
-        .dispatch(Action::OpenWindow {
-            kind: ardia_state::windows::WindowKind::Main,
-            profile: Some(work),
-            url: Some("https://example.com/work".into()),
-            frame: None,
-        })
-        .unwrap()
-        .window
-        .unwrap();
-    let default_windows: Vec<_> = b
-        .store
-        .snapshot()
+    let mk = Action::CreateProfileAs {
+        id: work.clone(),
+        name: "Work".into(),
+        color: None,
+        icon: None,
+    };
+    b.store.dispatch(mk).unwrap();
+
+    counted("synced_tab_no_profile_window");
+    let seen = Arc::new(AtomicUsize::new(usize::MAX));
+    let (st, win, wp, tabs) = (b.store.clone(), w.clone(), work.clone(), seen.clone());
+    super::actions::BEFORE_REMOTE_TAB_OPENS.set(Some(Box::new(move || {
+        let act = Action::SwitchProfile {
+            window: win,
+            profile: wp,
+        };
+        st.dispatch(act).unwrap();
+        tabs.store(st.snapshot().tabs.len(), Ordering::SeqCst);
+    })));
+    let (ok, _) = b.open_remote(w.clone(), &a_id, u3);
+    assert!(super::actions::BEFORE_REMOTE_TAB_OPENS.take().is_none());
+    let snap = b.store.snapshot();
+    assert_eq!(snap.windows[&w].profile_id, work);
+    assert!(!ok && snap.tabs.len() == seen.load(Ordering::SeqCst));
+    assert!(snap.tabs.values().all(|t| t.url != u3));
+    assert_eq!(counted("synced_tab_no_profile_window"), 1);
+
+    let tab_urls = || {
+        let s = b.store.snapshot();
+        let mut u: Vec<_> = s
+            .tabs
+            .values()
+            .map(|t| (t.url.clone(), t.profile_id.clone()))
+            .collect();
+        u.sort();
+        u
+    };
+    let before = tab_urls();
+    assert!(!b.open_remote(w, &a_id, u3).0 && tab_urls() == before);
+    assert_eq!(counted("synced_tab_no_profile_window"), 1);
+
+    let work_win = open_win(&b.store, &work, Some("https://example.com/work"));
+    let s = b.store.snapshot();
+    let def_wins: Vec<_> = s
         .windows
         .values()
         .filter(|w| w.profile_id == default)
         .map(|w| w.id.clone())
         .collect();
-    assert!(!default_windows.is_empty());
-    for window in &default_windows {
-        b.store
-            .dispatch(Action::CloseWindow {
-                window: window.clone(),
-            })
+    assert!(!def_wins.is_empty());
+    let st = &b.store;
+    for dw in &def_wins {
+        st.dispatch(Action::CloseWindow { window: dw.clone() })
             .unwrap();
     }
-    let state = b.store.snapshot();
-    assert!(state.windows.values().all(|w| w.profile_id != default));
-    let work_tabs = state.windows[&work_window].tab_ids.len();
-    let before = state.tabs.len();
-    let answer = super::actions::run(
-        &b.engine,
-        SyncAction::OpenRemoteTab {
-            window: default_windows[0].clone(),
-            profile: default,
-            device: a_id,
-            url: menu[index].url.clone(),
-        },
-    );
-    let state = b.store.snapshot();
-    assert!(
-        matches!(answer, SyncAnswer::Flag(false))
-            && state.tabs.len() == before
-            && state.windows[&work_window].tab_ids.len() == work_tabs,
-        "the default profile's tab landed in the Work window"
-    );
-}
-
-fn work_profile(mac: &Mac) -> ProfileId {
-    let work = ProfileId::new("work");
-    mac.store
-        .dispatch(Action::CreateProfileAs {
-            id: work.clone(),
-            name: "Work".into(),
-            color: None,
-            icon: None,
-        })
-        .unwrap();
-    work
-}
-
-fn tab_urls(mac: &Mac) -> Vec<(String, ProfileId)> {
-    let mut urls: Vec<_> = mac
-        .store
-        .snapshot()
-        .tabs
-        .values()
-        .map(|t| (t.url.clone(), t.profile_id.clone()))
-        .collect();
-    urls.sort();
-    urls
-}
-
-#[test]
-#[cfg(unix)]
-fn a_recent_device_tab_opens_nothing_once_its_window_shows_another_profile() {
-    use ardia_ui::sync_api::{SyncAction, SyncAnswer};
-
-    let _started = crate::telemetry::test_client::start(true);
-    counted("synced_tab_no_profile_window");
-    let folder = tempfile::tempdir().unwrap();
-    let (a, b) = paired(folder.path());
-    let default = ProfileId::new("default");
-    let a_id = a.engine.published().device_id.unwrap();
-    add_tab(&a, "https://example.com/shown");
-    add_tab(&b, "https://example.com/mini");
-    add_tab(&b, "https://example.com/mini-too");
-    cycle(&[&a, &b]);
-    let url = remote_tabs_of(&b, &a_id)
-        .into_iter()
-        .find(|t| t.url == "https://example.com/shown")
-        .expect("the shown tab is listed")
-        .url;
-    let clicked = b
-        .store
-        .snapshot()
-        .main_window_for(Some(&default))
-        .cloned()
-        .unwrap();
-    assert!(
-        b.store
-            .snapshot()
-            .windows
-            .values()
-            .any(|w| w.id != clicked && w.profile_id == default),
-        "another window of the menu's profile is open"
-    );
-    let work = work_profile(&b);
-    b.store
-        .dispatch(Action::SwitchProfile {
-            window: clicked.clone(),
-            profile: work,
-        })
-        .unwrap();
-    let before = tab_urls(&b);
-    let answer = super::actions::run(
-        &b.engine,
-        SyncAction::OpenRemoteTab {
-            window: clicked,
-            profile: default,
-            device: a_id,
-            url,
-        },
-    );
-    assert!(matches!(answer, SyncAnswer::Flag(false)), "{answer:?}");
-    assert_eq!(
-        tab_urls(&b),
-        before,
-        "a click from a window that now shows Work opened a tab"
-    );
-    assert_eq!(counted("synced_tab_no_profile_window"), 1);
-}
-
-#[test]
-#[cfg(unix)]
-fn a_recent_device_tab_opens_nothing_when_its_window_switches_profile_before_it_opens() {
-    use ardia_ui::sync_api::{SyncAction, SyncAnswer};
-
-    let _started = crate::telemetry::test_client::start(true);
-    counted("synced_tab_no_profile_window");
-    let folder = tempfile::tempdir().unwrap();
-    let (a, b) = paired(folder.path());
-    let default = ProfileId::new("default");
-    let a_id = a.engine.published().device_id.unwrap();
-    add_tab(&a, "https://example.com/shown");
-    add_tab(&b, "https://example.com/mini");
-    cycle(&[&a, &b]);
-    let url = remote_tabs_of(&b, &a_id)
-        .into_iter()
-        .find(|t| t.url == "https://example.com/shown")
-        .expect("the shown tab is listed")
-        .url;
-    let clicked = b
-        .store
-        .snapshot()
-        .main_window_for(Some(&default))
-        .cloned()
-        .unwrap();
-    let work = work_profile(&b);
-    let store = b.store.clone();
-    let switching = clicked.clone();
-    let switched_to = work.clone();
-    let after_switch = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
-    let tabs_after_switch = after_switch.clone();
-    super::actions::BEFORE_REMOTE_TAB_OPENS.set(Some(Box::new(move || {
-        store
-            .dispatch(Action::SwitchProfile {
-                window: switching,
-                profile: switched_to,
-            })
-            .unwrap();
-        tabs_after_switch.store(
-            store.snapshot().tabs.len(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    })));
-    let answer = super::actions::run(
-        &b.engine,
-        SyncAction::OpenRemoteTab {
-            window: clicked.clone(),
-            profile: default,
-            device: a_id,
-            url: url.clone(),
-        },
-    );
-    assert!(
-        super::actions::BEFORE_REMOTE_TAB_OPENS.take().is_none(),
-        "the click got as far as opening"
-    );
-    let state = b.store.snapshot();
-    assert_eq!(state.windows[&clicked].profile_id, work);
-    assert!(
-        matches!(answer, SyncAnswer::Flag(false))
-            && state.tabs.len() == after_switch.load(std::sync::atomic::Ordering::SeqCst)
-            && state.tabs.values().all(|t| t.url != url),
-        "the default profile's tab opened in the window after it switched to Work: {:?}",
-        tab_urls(&b)
-    );
-    assert_eq!(counted("synced_tab_no_profile_window"), 1);
+    let s = b.store.snapshot();
+    assert!(s.windows.values().all(|w| w.profile_id != default));
+    let work_tabs = s.windows[&work_win].tab_ids.len();
+    assert_eq!(b.open_remote(def_wins[0].clone(), &a_id, u3), (false, 0));
+    let wt = b.store.snapshot().windows[&work_win].tab_ids.len();
+    assert_eq!(wt, work_tabs);
 }
 
 #[test]
 #[cfg(unix)]
 fn a_send_checks_its_request_and_its_page_only_once_it_holds_the_document() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().to_string_lossy().into_owned();
-    let a = mac("Sender Mac");
-    let b = mac("Receiver Mac");
-    a.engine.turn_on(&path).unwrap();
-    cycle(&[&a]);
-    let words = a.engine.recovery_words().unwrap();
-    b.engine.enter_phrase(&path, &words.join(" ")).unwrap();
-    cycle(&[&b, &a, &b, &a]);
-    let b_id = b.engine.published().device_id.unwrap();
-    let url = "https://example.com/checked";
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_f, a, b) = paired();
+    let (e, b_id, url) = (&a.engine, b.dev_id(), "https://example.com/checked");
     let tab = add_tab(&a, url);
+    assert!(!e.send_tab_if(&tab, &b_id, Some("https://example.com/before"), || true));
 
-    assert!(
-        !a.engine
-            .send_tab_if(&tab, &b_id, Some("https://example.com/before"), || true),
-        "a tab that moved on from the page that was checked isn't sent"
-    );
-
-    let wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let held = a.engine.doc.lock();
-    let engine = a.engine.clone();
-    let asked = wanted.clone();
-    let (tab_id, device) = (tab.clone(), b_id.clone());
-    let sending = std::thread::spawn(move || {
-        engine.send_tab_if(&tab_id, &device, Some(url), move || {
-            asked.load(std::sync::atomic::Ordering::Acquire)
-        })
+    let wanted = Arc::new(AtomicBool::new(true));
+    let held = e.doc.lock();
+    let (ec, asked, tid, dev) = (e.clone(), wanted.clone(), tab.clone(), b_id.clone());
+    let sending = thread::spawn(move || {
+        ec.send_tab_if(&tid, &dev, Some(url), move || asked.load(Ordering::Acquire))
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while a.engine.inner.try_lock().is_some() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the send never took the engine's lock"
-        );
-        std::thread::yield_now();
-    }
-    assert!(!sending.is_finished(), "the send waits for the document");
-    wanted.store(false, std::sync::atomic::Ordering::Release);
+    wait_until(|| e.inner.try_lock().is_none(), "send lock");
+    assert!(!sending.is_finished());
+    wanted.store(false, Ordering::Release);
     drop(held);
-    assert!(
-        !sending.join().unwrap(),
-        "a request that ended while it waited sends nothing"
-    );
+    assert!(!sending.join().unwrap());
 
-    let doc = a.engine.doc.clone();
-    assert!(
-        a.engine
-            .send_tab_if(&tab, &b_id, Some(url), || doc.try_lock().is_none()),
-        "the same send goes, and it asks whether it's still wanted only with the document held"
+    let doc = e.doc.clone();
+    assert!(e.send_tab_if(&tab, &b_id, Some(url), || doc.try_lock().is_none()));
+}
+
+#[test]
+fn only_the_mac_defaults_to_an_icloud_drive_sync_folder() {
+    let home = tmp();
+    let default = super::vault::icloud_default_folder(home.path());
+    assert_eq!(super::vault::icloud_default_folder(Path::new("")), None);
+    if cfg!(target_os = "macos") {
+        let expected = super::vault::icloud_drive(home.path()).join(super::vault::FOLDER_NAME);
+        assert_eq!(default, Some(expected));
+    } else {
+        assert_eq!(default, None);
+        let machine = mac("Default Folder");
+        let chosen = home.path().join("Dropbox").join("Ardia Sync");
+        let info = machine.engine.folder_info(Some(&pstr(&chosen)));
+        assert!(!info.in_icloud && !info.path.is_empty());
+        assert!(!info.path.contains("com~apple~CloudDocs"));
+    }
+}
+
+#[test]
+fn a_pending_drive_cleanup_shows_only_where_google_drive_can_retry_it() {
+    use ardia_ui::sync_api::FolderInfo;
+    assert_eq!(super::folder_answer_with(None, false, true, false), None);
+    assert_eq!(super::folder_answer_with(None, true, false, false), None);
+    let cleanup = super::folder_answer_with(None, true, true, false).expect("a cleanup answer");
+    assert!(cleanup.drive_cleanup_pending && cleanup.path.is_empty() && !cleanup.exists);
+    let chosen = FolderInfo {
+        path: "/home/me/Dropbox/Ardia Sync".into(),
+        ..FolderInfo::default()
+    };
+    assert_eq!(
+        super::folder_answer_with(Some(chosen.clone()), true, false, false),
+        Some(chosen)
     );
+    let machine = mac("Folder Answer");
+    let scratch = machine
+        .engine
+        .folder_answer(None)
+        .expect("the scratch default folder");
+    assert!(!scratch.path.is_empty());
+    assert!(!scratch.drive_cleanup_pending);
+    if !cfg!(target_os = "macos") {
+        assert!(!super::drive::configured());
+    }
+}
+
+#[test]
+fn an_enabled_sync_keeps_its_deleted_legacy_icloud_folder_so_settings_can_recreate_it() {
+    use ardia_ui::platform_copy::Platform;
+    let legacy = "/home/me/Library/Mobile Documents/com~apple~CloudDocs/Ardia Sync";
+    for platform in [Platform::Windows, Platform::Linux] {
+        assert_eq!(
+            super::answer_folder_path(platform, Some(legacy.into()), Some(legacy), |_| false),
+            Some(legacy.to_owned()),
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(platform, Some(legacy.into()), None, |_| false),
+            None,
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(
+                platform,
+                Some(legacy.into()),
+                Some("/home/me/Dropbox/Ardia Sync"),
+                |_| false
+            ),
+            None,
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(platform, Some(String::new()), Some(""), |_| false),
+            None,
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(platform, Some("  ".into()), Some("  "), |_| false),
+            None,
+            "{platform:?}"
+        );
+        let trailing = format!("{legacy}/");
+        assert_eq!(
+            super::answer_folder_path(platform, Some(trailing.clone()), Some(legacy), |_| false),
+            Some(trailing),
+            "{platform:?}"
+        );
+    }
+    let windows_saved = "C:\\Users\\me\\Library\\Mobile Documents\\com~apple~CloudDocs\\Ardia Sync";
+    let windows_asked =
+        "c:\\users\\me\\Library\\Mobile Documents\\com~apple~CloudDocs/Ardia Sync\\";
+    assert_eq!(
+        super::answer_folder_path(
+            Platform::Windows,
+            Some(windows_asked.into()),
+            Some(windows_saved),
+            |_| false
+        ),
+        Some(windows_asked.to_owned())
+    );
+    assert_eq!(
+        super::answer_folder_path(
+            Platform::Linux,
+            Some(legacy.replacen("/home/me/", "/home/ME/", 1)),
+            Some(legacy),
+            |_| false
+        ),
+        None
+    );
+}
+
+#[test]
+fn windows_folder_matching_folds_unicode_case_and_keeps_root_meaning() {
+    use ardia_ui::platform_copy::Platform::{Linux, Windows};
+    let same = |a: &str, b: &str| super::folder_key(Windows, a) == super::folder_key(Windows, b);
+    assert!(same(
+        "C:\\Users\\Élodie\\Ardia Sync",
+        "c:/users/élodie/Ardia Sync/"
+    ));
+    assert!(same("C:\\", "C:/"));
+    assert!(same("C:\\", "c:\\\\"));
+    assert!(!same("C:\\", "C:"));
+    assert!(!same("C:/", "C:"));
+    assert!(same("\\\\server\\share\\", "\\\\server\\share"));
+    assert!(same("\\\\Server\\Share", "//server/share/"));
+    assert!(!same("\\\\server\\share", "\\\\server\\other"));
+    assert_eq!(super::folder_key(Windows, "C:\\"), "c:\\");
+    assert_eq!(super::folder_key(Windows, "C:"), "c:");
+    assert_eq!(super::folder_key(Windows, "\\\\"), "\\\\");
+    assert_eq!(super::folder_key(Linux, "/"), "/");
+    assert_eq!(super::folder_key(Linux, "//"), "/");
+    assert_eq!(super::folder_key(Linux, "/home/Élodie/"), "/home/Élodie");
+    assert_ne!(
+        super::folder_key(Linux, "/home/Élodie"),
+        super::folder_key(Linux, "/home/élodie")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_enabled_sync_reports_its_deleted_legacy_icloud_folder_as_missing() {
+    let root = tmp();
+    let folder = root
+        .path()
+        .join("Library/Mobile Documents/com~apple~CloudDocs")
+        .join(super::vault::FOLDER_NAME);
+    let machine = mac("Deleted Legacy Folder");
+    let path = machine.turn_on_dir(&folder);
+    let words = machine.words();
+    machine.engine.shutdown();
+    let dev = machine.engine.doc.lock().device_id.clone().unwrap();
+    fs::remove_file(machine.data.path().join(format!("sync-key-{dev}"))).unwrap();
+    let locked = open_engine(
+        machine.data.path(),
+        machine.store.clone(),
+        "Deleted Legacy Folder",
+    );
+    assert_eq!(locked.published().status.state, SyncState::Locked);
+    let aside = root.path().join("unplugged");
+    fs::rename(&folder, &aside).unwrap();
+    let info = locked
+        .folder_answer(Some(format!("{path}/")))
+        .expect("the enabled sync's folder");
+    assert_eq!(info.path, format!("{path}/"));
+    assert!(!info.exists && !info.has_sync_data);
+    assert_eq!(
+        locked.enter_phrase(&path, &words),
+        Err(PhraseProblem::FolderMissing)
+    );
+    fs::rename(&aside, &folder).unwrap();
+    locked.enter_phrase(&path, &words).unwrap();
+    assert!(locked.enabled());
+}
+
+#[test]
+fn a_legacy_icloud_folder_counts_as_chosen_only_when_it_holds_sync_data() {
+    let root = tmp();
+    let machine = mac("Legacy Folder");
+    for name in [super::vault::FOLDER_NAME, super::vault::LEGACY_FOLDER_NAME] {
+        let legacy = root
+            .path()
+            .join("Library/Mobile Documents/com~apple~CloudDocs")
+            .join(name);
+        let path = pstr(&legacy);
+        let empty = machine
+            .engine
+            .folder_answer(Some(path.clone()))
+            .expect("a folder");
+        assert_eq!(empty.path == path, cfg!(target_os = "macos"), "{name}");
+        let (keys, _) = vault_at(&legacy, 7);
+        fs::create_dir_all(legacy.join(keys.chain_tag())).unwrap();
+        assert!(super::vault::has_sync_data(&legacy), "{name}");
+        let populated = machine
+            .engine
+            .folder_answer(Some(path.clone()))
+            .expect("a folder");
+        assert_eq!(populated.path, path, "{name}");
+        assert!(populated.has_sync_data, "{name}");
+    }
 }

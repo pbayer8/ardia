@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/release/verify.sh <exported Ardia.app> <archive> <version> <build number>"
+usage="usage: [ARDIA_ARCH=arm64|x86_64] scripts/release/verify.sh <exported Ardia.app> <archive> <version> <build number>"
 app="${1:?$usage}"
 archive="${2:?$usage}"
 version="${3:?$usage}"
 release_build="${4:?$usage}"
 . "$(dirname "$0")/lib.sh"
 channel="$(channel_of "$version")"
+arch="$(mac_arch)" || exit 1
 fwv="$(cd "$app/Contents/Frameworks/Chromium Framework.framework/Versions/Current" && pwd -P)"
 
 echo "==> Verify"
@@ -29,9 +30,11 @@ for key in "${required_keys[@]}"; do
 done
 [ -d "$app/Contents/Frameworks/Sparkle.framework" ] || die "no Sparkle.framework"
 release_plist="$root/crates/ardia-app/resources/release/Info.plist"
-[ "$(info SUFeedURL)" = "$(plutil -extract SUFeedURL raw "$release_plist")" ] || die "the GPUI app's feed isn't the release's ($release_plist)"
+release_feed="$(plutil -extract SUFeedURL raw "$release_plist")"
+[ "$arch" = arm64 ] || release_feed="$(mac_feed_url "$release_feed" "$arch")"
+[ "$(info SUFeedURL)" = "$release_feed" ] || die "the GPUI app's feed is $(info SUFeedURL), not the $arch release's $release_feed ($release_plist)"
 [ "$(info SUPublicEDKey)" = "$(plutil -extract SUPublicEDKey raw "$release_plist")" ] || die "the GPUI app's update key isn't the release's ($release_plist)"
-[ -x "$app/Contents/Helpers/ArdiaPluginHost" ] || die "the GPUI app has no plugin host"
+[ ! -e "$app/Contents/Helpers/ArdiaPluginHost" ] || die "the retired plugin host is still in the app"
 [ -f "$app/Contents/Resources/HSTS/subdomains.hosts" ] || [ -n "$(ls "$app/Contents/Resources/HSTS" 2>/dev/null)" ] || die "the GPUI app has no HSTS preload list"
 [ ! -e "$app/Contents/Helpers/ArdiaFairPlay.app" ] || die "the removed FairPlay helper is still in the app"
 [ -f "$app/Contents/embedded.provisionprofile" ] || die "no Developer ID provisioning profile (keychain groups need it)"
@@ -77,3 +80,10 @@ while IFS= read -r -d '' code; do
   [[ "$(entitlements "$code")" != *get-task-allow* ]] || die "$code has get-task-allow"
 done < <(find "$app" \( -name "*.app" -o -name "*.framework" -o -name "*.dylib" -o -name "*.xpc" -o -name "*.plugin" \
   -o -path "*/Helpers/*" -type f -perm -u+x -o -path "*/MacOS/*" -type f \) -print0)
+if [ "$arch" != arm64 ]; then
+  while IFS= read -r -d '' code; do
+    slices="$(lipo -archs "$code" 2>/dev/null)" || continue
+    [[ " $slices " == *" $arch "* ]] || die "${code#"$app/"} is $slices, with no $arch slice for the $arch app"
+  done < <(find "$app" -type f -perm -u+x -print0)
+  echo "every Mach-O executable in the app has a $arch slice"
+fi

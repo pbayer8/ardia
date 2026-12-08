@@ -38,6 +38,7 @@ pub(crate) const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 /// because the coordination is inherently cross-window: while window A is
 /// drawing, a re-entrant paint request for window B must be deferred.
 pub(crate) struct DrawCoordinator {
+    pub(crate) fast_frame_wake: std::sync::Arc<crate::fast::frame_schedule::FrameWake>,
     /// Whether some window is currently inside `draw_window`. Win32 can
     /// re-enter the window procedure while a draw is in progress (e.g.
     /// cross-thread `SendMessage` dispatch during message pumping, or modal
@@ -50,6 +51,7 @@ pub(crate) struct DrawCoordinator {
 impl DrawCoordinator {
     pub(crate) fn new() -> Self {
         Self {
+            fast_frame_wake: Default::default(),
             drawing: Cell::new(false),
         }
     }
@@ -111,7 +113,8 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(handle),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
+            WM_CAPTURECHANGED => self.handle_capture_changed_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -199,6 +202,7 @@ impl WindowsWindowInner {
                 )?);
             }
         }
+        crate::fast::popup_host::moved(self);
         if let Some(mut callback) = self.state.callbacks.moved.take() {
             callback();
             self.state.callbacks.moved.set(Some(callback));
@@ -263,13 +267,8 @@ impl WindowsWindowInner {
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
-        if should_resize_renderer
-            && let Err(e) = self.state.renderer.borrow_mut().resize(device_size)
-        {
-            log::error!("Failed to resize renderer, invalidating devices: {}", e);
-            self.state
-                .invalidate_devices
-                .store(true, std::sync::atomic::Ordering::Release);
+        if should_resize_renderer {
+            crate::fast::device_recovery::resize(self, device_size);
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -336,7 +335,7 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
         self.native_views.detach_all(handle);
-        unsafe { windows::Win32::System::Ole::RevokeDragDrop(handle).ok() };
+        crate::fast::teardown::on_destroy(&self.state.fast_teardown, handle);
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -387,7 +386,11 @@ impl WindowsWindowInner {
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
         // selections. A real move always has a different position OR a button held.
-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
+        let after_exit = self.state.exited.replace(false);
+        if pressed_button.is_none()
+            && !after_exit
+            && new_position == self.state.mouse_position.get()
+        {
             return Some(1);
         }
         self.state.mouse_position.set(new_position);
@@ -406,8 +409,20 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
+        crate::fast::popup_host::mouse_left(self)?;
         self.state.hovered.set(false);
+        let (cursor, under_cursor) = cursor_and_window_under();
+        match leave_outcome(
+            self.state.exited.get(),
+            captured_by(handle),
+            under_cursor,
+            handle,
+        ) {
+            Leave::Exit => self.send_mouse_exit(handle, cursor),
+            Leave::AfterCapture => self.state.exit_after_capture.set(true),
+            Leave::Stay => {}
+        }
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
@@ -420,6 +435,52 @@ impl WindowsWindowInner {
         }
 
         Some(0)
+    }
+
+    fn handle_capture_changed_msg(&self, handle: HWND) -> Option<isize> {
+        if !self.state.releasing_capture_for_mouse_up.get() {
+            self.send_exit_held_by_capture(handle);
+        }
+        None
+    }
+
+    fn send_exit_held_by_capture(&self, handle: HWND) {
+        if self.state.exit_after_capture.take() && !self.state.exited.get() {
+            let (cursor, under_cursor) = cursor_and_window_under();
+            let over_popup = cursor
+                .is_some_and(|cursor| crate::fast::popup_host::popup_at(handle, cursor).is_some());
+            if !over_popup && leave_exits_window(under_cursor, handle) {
+                self.send_mouse_exit(handle, cursor);
+            }
+        }
+    }
+
+    fn send_mouse_exit(&self, handle: HWND, cursor: Option<POINT>) {
+        let position = cursor
+            .and_then(|mut cursor| {
+                unsafe { ScreenToClient(handle, &mut cursor) }
+                    .as_bool()
+                    .then_some(cursor)
+            })
+            .map_or_else(
+                || self.state.mouse_position.get(),
+                |cursor| {
+                    logical_point(
+                        cursor.x as f32,
+                        cursor.y as f32,
+                        self.state.scale_factor.get(),
+                    )
+                },
+            );
+        if let Some(mut func) = self.state.callbacks.input.take() {
+            func(PlatformInput::MouseExited(MouseExitEvent {
+                position,
+                pressed_button: current_pressed_button(),
+                modifiers: current_modifiers(),
+            }));
+            self.state.callbacks.input.set(Some(func));
+        }
+        self.state.exited.set(true);
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -541,12 +602,21 @@ impl WindowsWindowInner {
 
     fn handle_mouse_up_msg(
         &self,
-        _handle: HWND,
+        handle: HWND,
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        unsafe { ReleaseCapture().log_err() };
+        self.state.releasing_capture_for_mouse_up.set(true);
+        crate::fast::pointer_exit::release_capture();
+        self.state.releasing_capture_for_mouse_up.set(false);
+        let result = self.send_mouse_up(button, lparam);
+        if !captured_by(handle) {
+            self.send_exit_held_by_capture(handle);
+        }
+        result
+    }
 
+    fn send_mouse_up(&self, button: MouseButton, lparam: LPARAM) -> Option<isize> {
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
@@ -819,21 +889,17 @@ impl WindowsWindowInner {
             return None;
         }
 
-        unsafe {
-            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
-            let saved_top = (*params).rgrc[0].top;
-            let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
-            (*params).rgrc[0].top = saved_top;
-            if self.state.is_maximized() {
-                let dpi = GetDpiForWindow(handle);
-                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
-            }
-            Some(result.0 as isize)
-        }
+        let top_inset = if self.state.is_maximized() {
+            get_frame_thicknessx(unsafe { GetDpiForWindow(handle) })
+        } else {
+            0
+        };
+        Some(crate::window_frame::keep_client_top(handle, wparam, lparam, top_inset).0)
     }
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        crate::fast::popup_host::activated(self, activated);
 
         let events = self
             .state
@@ -918,11 +984,15 @@ impl WindowsWindowInner {
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
+        crate::fast::layers::release_tiles(&mut self.state.renderer.borrow_mut());
         self.state.border_offset.update(handle).log_err();
 
         self.state
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
+        self.state
+            .window_icon
+            .rescale(handle, u32::from(wparam.loword()));
 
         if is_maximized {
             // Get the monitor and its work area at the new DPI
@@ -1077,6 +1147,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        self.state.exited.set(false);
         self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
         self.restore_cursor_after_hide();
 
@@ -1384,19 +1455,16 @@ impl WindowsWindowInner {
         }
         let devices = lparam.0 as *const DirectXDevices;
         let devices = unsafe { &*devices };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(&devices)
-        {
-            panic!("Device lost: {err}");
+        if !crate::fast::device_recovery::recover(self, devices) {
+            return Some(0);
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        #[cfg(test)]
+        crate::fast::native_tests::recovered();
         Some(0)
     }
 
@@ -1412,16 +1480,14 @@ impl WindowsWindowInner {
             if force_render {
                 self.state.force_render_pending.set(true);
             }
-            // Validate the region so a nested message pump doesn't keep
-            // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
-            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            crate::fast::frame_schedule::defer_draw(self, handle);
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        crate::fast::frame_schedule::validate_current_paint(handle);
+        crate::fast::device_recovery::retry_resize(self);
+        #[cfg(test)]
+        crate::fast::native_tests::paint_started(handle);
 
         self.state.direct_manipulation.update();
 
@@ -1455,7 +1521,8 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        #[cfg(test)]
+        crate::fast::native_tests::paint_done(handle);
 
         Some(0)
     }
@@ -1502,7 +1569,12 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
+        if self.state.hovered.get() {
+            return;
+        }
+        let captured = captured_by(handle);
+        let under_cursor = captured.then(|| cursor_and_window_under().1).flatten();
+        if arms_leave_tracking(captured, under_cursor, handle) {
             self.state.hovered.set(true);
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -1677,6 +1749,31 @@ fn parse_immutable(vkey: VIRTUAL_KEY) -> Option<String> {
     )
 }
 
+pub fn key_down_keystroke(message: u32, wparam: usize, lparam: isize) -> Option<Keystroke> {
+    if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
+        return None;
+    }
+    let vkey = VIRTUAL_KEY(WPARAM(wparam).loword());
+    if matches!(
+        vkey,
+        VK_SHIFT
+            | VK_CONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_PACKET
+            | VK_CAPITAL
+            | VK_PROCESSKEY
+    ) {
+        return None;
+    }
+    parse_normal_key(vkey, LPARAM(lparam), current_modifiers())
+        .filter(|(_, prefer_character_input)| !prefer_character_input)
+        .map(|(keystroke, _)| keystroke)
+}
+
 fn parse_normal_key(
     vkey: VIRTUAL_KEY,
     lparam: LPARAM,
@@ -1837,6 +1934,67 @@ fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
 }
 
+fn leave_exits_window(under_cursor: Option<HWND>, window: HWND) -> bool {
+    under_cursor != Some(window)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    Exit,
+    AfterCapture,
+    Stay,
+}
+
+fn leave_outcome(
+    already_exited: bool,
+    captured: bool,
+    under_cursor: Option<HWND>,
+    window: HWND,
+) -> Leave {
+    if already_exited || !leave_exits_window(under_cursor, window) {
+        Leave::Stay
+    } else if captured {
+        Leave::AfterCapture
+    } else {
+        Leave::Exit
+    }
+}
+
+fn arms_leave_tracking(captured: bool, under_cursor: Option<HWND>, window: HWND) -> bool {
+    !(captured && leave_exits_window(under_cursor, window))
+}
+
+fn captured_by(window: HWND) -> bool {
+    (unsafe { GetCapture() }) == window
+}
+
+fn cursor_and_window_under() -> (Option<POINT>, Option<HWND>) {
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return (None, None);
+    }
+    (Some(cursor), Some(unsafe { WindowFromPoint(cursor) }))
+}
+
+fn current_pressed_button() -> Option<MouseButton> {
+    [
+        (VK_LBUTTON, MouseButton::Left),
+        (VK_RBUTTON, MouseButton::Right),
+        (VK_MBUTTON, MouseButton::Middle),
+        (
+            VK_XBUTTON1,
+            MouseButton::Navigate(NavigationDirection::Back),
+        ),
+        (
+            VK_XBUTTON2,
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ),
+    ]
+    .into_iter()
+    .find(|(key, _)| is_virtual_key_pressed(*key))
+    .map(|(_, button)| button)
+}
+
 #[inline]
 pub(crate) fn current_modifiers() -> Modifiers {
     Modifiers {
@@ -1905,8 +2063,143 @@ fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::message_time_since_boot;
+    use super::{
+        Leave, arms_leave_tracking, key_down_keystroke, leave_exits_window, leave_outcome,
+        message_time_since_boot,
+    };
     use std::time::Duration;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::{
+            ACTIVATE_KEYBOARD_LAYOUT_FLAGS, ActivateKeyboardLayout, GetKeyboardState, HKL,
+            KLF_NOTELLSHELL, LoadKeyboardLayoutW, SetKeyboardState, VIRTUAL_KEY, VK_CONTROL,
+            VK_LCONTROL, VK_MENU, VK_PROCESSKEY, VK_RMENU, VK_SHIFT,
+        },
+        WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN},
+    };
+    use windows::core::PCWSTR;
+
+    #[test]
+    fn only_a_press_of_a_key_that_types_or_names_something_reads_as_a_keystroke() {
+        let t = usize::from(b'T');
+        assert!(key_down_keystroke(WM_KEYDOWN, t, 0x0014_0001).is_some());
+        assert!(key_down_keystroke(WM_SYSKEYDOWN, t, 0x2014_0001).is_some());
+        assert!(key_down_keystroke(WM_KEYUP, t, 0xC014_0001_u32 as isize).is_none());
+        assert!(key_down_keystroke(WM_CHAR, t, 0x0014_0001).is_none());
+        for held in [VK_CONTROL, VK_SHIFT, VK_PROCESSKEY] {
+            assert!(
+                key_down_keystroke(WM_KEYDOWN, usize::from(held.0), 0x001D_0001).is_none(),
+                "{held:?} alone is no keystroke"
+            );
+        }
+    }
+
+    struct Keyboard {
+        state: [u8; 256],
+        layout: HKL,
+    }
+
+    impl Keyboard {
+        fn hold(layout: &str, keys: &[VIRTUAL_KEY]) -> Self {
+            let mut state = [0u8; 256];
+            unsafe { GetKeyboardState(&mut state).unwrap() };
+            let name: Vec<u16> = layout.encode_utf16().chain(std::iter::once(0)).collect();
+            let loaded =
+                unsafe { LoadKeyboardLayoutW(PCWSTR(name.as_ptr()), KLF_NOTELLSHELL) }.unwrap();
+            let previous =
+                unsafe { ActivateKeyboardLayout(loaded, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) }
+                    .unwrap();
+            let mut held = state;
+            for key in keys {
+                held[key.0 as usize] = 0x80;
+            }
+            unsafe { SetKeyboardState(&held).unwrap() };
+            Self {
+                state,
+                layout: previous,
+            }
+        }
+    }
+
+    impl Drop for Keyboard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetKeyboardState(&self.state);
+                let _ = ActivateKeyboardLayout(self.layout, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_character_the_modifiers_type_is_text_and_never_a_shortcut() {
+        let q = usize::from(b'Q');
+        let alt_gr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
+        {
+            let _german = Keyboard::hold("00000407", &alt_gr);
+            assert!(
+                key_down_keystroke(WM_KEYDOWN, q, 0x0010_0001).is_none(),
+                "Ctrl+Alt+Q types @ on a German layout"
+            );
+        }
+        {
+            let _us = Keyboard::hold("00000409", &[VK_CONTROL, VK_LCONTROL]);
+            let t = key_down_keystroke(WM_KEYDOWN, usize::from(b'T'), 0x0014_0001)
+                .expect("Ctrl+T on a US layout is a shortcut");
+            assert!(t.modifiers.control && t.key == "t");
+        }
+    }
+
+    #[test]
+    fn leaving_onto_a_child_page_window_exits_but_a_hop_onto_the_caption_does_not() {
+        let window = HWND(0x10 as *mut _);
+        let page = HWND(0x20 as *mut _);
+        assert!(leave_exits_window(Some(page), window));
+        assert!(leave_exits_window(Some(HWND::default()), window));
+        assert!(leave_exits_window(None, window));
+        assert!(!leave_exits_window(Some(window), window));
+    }
+
+    #[test]
+    fn a_leave_while_holding_capture_waits_for_the_capture_to_end() {
+        let window = HWND(0x10 as *mut _);
+        let page = HWND(0x20 as *mut _);
+        assert_eq!(leave_outcome(false, false, Some(page), window), Leave::Exit);
+        assert_eq!(
+            leave_outcome(false, true, Some(page), window),
+            Leave::AfterCapture
+        );
+        assert_eq!(
+            leave_outcome(false, true, None, window),
+            Leave::AfterCapture
+        );
+        assert_eq!(
+            leave_outcome(false, false, Some(window), window),
+            Leave::Stay
+        );
+        assert_eq!(
+            leave_outcome(false, true, Some(window), window),
+            Leave::Stay
+        );
+    }
+
+    #[test]
+    fn a_leave_after_the_exit_was_already_sent_is_not_a_second_exit() {
+        let window = HWND(0x10 as *mut _);
+        let page = HWND(0x20 as *mut _);
+        assert_eq!(leave_outcome(true, false, Some(page), window), Leave::Stay);
+        assert_eq!(leave_outcome(true, true, Some(page), window), Leave::Stay);
+    }
+
+    #[test]
+    fn leave_tracking_rearms_unless_a_captured_pointer_is_off_the_window() {
+        let window = HWND(0x10 as *mut _);
+        let page = HWND(0x20 as *mut _);
+        assert!(arms_leave_tracking(false, None, window));
+        assert!(arms_leave_tracking(false, Some(page), window));
+        assert!(arms_leave_tracking(true, Some(window), window));
+        assert!(!arms_leave_tracking(true, Some(page), window));
+        assert!(!arms_leave_tracking(true, None, window));
+    }
 
     #[test]
     fn message_time_extends_to_the_64_bit_tick_count() {

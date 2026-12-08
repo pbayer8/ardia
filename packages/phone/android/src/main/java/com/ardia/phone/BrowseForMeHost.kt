@@ -119,6 +119,7 @@ internal class BrowseForMeHost private constructor(context: Context) {
     }
 
     private fun outcome(settled: ResearchSession): String {
+        if (settled.stoppedEarly) return "stopped"
         if (settled.phase is ResearchSession.Phase.NeedsChatGPT) return "needs_chatgpt"
         if (settled.phase is ResearchSession.Phase.Failed) return "failed"
         return when (settled.writer) {

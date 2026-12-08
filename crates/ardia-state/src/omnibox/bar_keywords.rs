@@ -99,6 +99,7 @@ pub const BAR_KEYWORDS: &[(&str, &[&str])] = &[
     ("javaScriptConsole", &["js console"]),
     ("viewSource", &["page source"]),
     ("savePage", &["save as"]),
+    ("installPageAsApp", &["install app", "install page"]),
     ("cast", &["cast tab"]),
     (
         "toggleTabLayout",

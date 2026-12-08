@@ -69,7 +69,13 @@ fn reader_toggles_in_the_page_through_the_host(cx: &mut TestAppContext) {
 fn file_and_print_commands_reach_the_host(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();
-    for command in ["openFile", "print", "savePage", "printWithSystemDialog"] {
+    for command in [
+        "openFile",
+        "print",
+        "savePage",
+        "installPageAsApp",
+        "printWithSystemDialog",
+    ] {
         browser
             .handle
             .update(cx, |view, window, cx| view.run_command(command, window, cx))
@@ -80,6 +86,7 @@ fn file_and_print_commands_reach_the_host(cx: &mut TestAppContext) {
     for command in [
         PageCommand::Print,
         PageCommand::SavePage,
+        PageCommand::InstallPageAsApp,
         PageCommand::PrintWithSystemDialog,
     ] {
         assert!(calls.contains(&HostCall::PageCommand {

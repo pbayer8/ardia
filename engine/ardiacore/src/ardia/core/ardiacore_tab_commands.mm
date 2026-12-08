@@ -201,6 +201,10 @@ std::optional<bool> RunPageCommand(content::WebContents* contents, int command) 
   if (index == active) {
     return chrome::ExecuteCommand(browser, command);
   }
+  if (command == IDC_INSTALL_PWA) {
+    model->ActivateTabAt(index);
+    return chrome::ExecuteCommand(browser, command);
+  }
   if (std::optional<bool> ran = RunPageCommand(_contents, command)) {
     return *ran;
   }

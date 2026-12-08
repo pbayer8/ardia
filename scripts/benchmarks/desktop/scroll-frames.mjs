@@ -15,6 +15,8 @@
 //     --rounds <n>       default 1; odd rounds run the arms in reverse order
 //     --cases <a,b>      case ids or page names (default all; --list prints them)
 //     --port <n>         CDP port (default 9561); --page-port <n> (default 9571)
+//     --url <name>=<url> repeatable: adds <name>/trackpad and <name>/wheel cases that scroll a live page (a heavy
+//                        real site such as https://www.amazon.de/dp/B0DTHS5J3G); the probe is added once it loads
 //     --list             print the cases and exit
 //     --min-draw-ratio <r>
 //                        exit 1 when a trackpad, fingers or wheel case's median compositor draw rate (drawHz) for any
@@ -47,6 +49,9 @@
 // with no draw, at most 1 s later; tailMs). Each frame's process is named by a performance.mark made through its own
 // DevTools target, the viewer must sit under the bench's page and the content frame under the viewer, the page is
 // reloaded before each gesture to start from the first page, and --cpu-throttle doesn't apply to it.
+// From the trace, too: scroll input latency (EventLatency of scroll updates, from the OS event to the frame showing it:
+// latencyMs and latencyP95Ms, and toCompositorMs, the part before the renderer's compositor sees the event, which the
+// browser's main thread and the host app's own work delay) and the browser main thread's busy time (browserBusyMs).
 // Writes <out>/results.json and prints a table of medians per case and arm. Run it on a quiet Mac, screen unlocked.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -55,9 +60,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { devtools, launch, sleep } from "../../lib/instance.mjs";
-import { frameRates, rate, scrollDrawFailure } from "./frame-rates.mjs";
+import { browserBusyMs, frameRates, rate, scrollDrawFailure, scrollLatency } from "./frame-rates.mjs";
 import { medianOrNull as median } from "./median.mjs";
 import { armLaunchOptions, parseArm } from "./scroll-frames-arm.mjs";
+import { liveCases, liveLoadFailure, navigationFailure, pageLoadFailure } from "./scroll-frames-live.mjs";
 import { pdfFrameTargets, pdfRates, pdfRep, servePdf } from "./scroll-frames-pdf.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -72,6 +78,7 @@ const { values: opt } = parseArgs({
     port: { type: "string", default: "9561" },
     "page-port": { type: "string", default: "9571" },
     list: { type: "boolean" },
+    url: { type: "string", multiple: true, default: [] },
     "min-draw-ratio": { type: "string" },
     help: { type: "boolean", short: "h" },
   },
@@ -97,6 +104,12 @@ const CASES = [
   { id: "panes/trackpad", page: "panes", src: "trackpad" },
   { id: "pdf/trackpad", page: "pdf", src: "trackpad", pdf: true },
 ];
+try {
+  CASES.push(...liveCases(opt.url, CASES.map((c) => c.id)));
+} catch (error) {
+  console.error(error.message);
+  process.exit(64);
+}
 
 if (opt.help || (!opt.list && (!opt.out || !opt.arm.length))) {
   const lines = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1);
@@ -271,6 +284,8 @@ function analyse(events, rep, refreshMs) {
     mainBusyMs: Math.round(events.filter((e) => inGesture(e) && e.name === "ThreadControllerImpl::RunTask").reduce((sum, e) => sum + (e.dur ?? 0), 0) / 1000),
     pageScriptMs: scriptMs((url) => url.startsWith("ardia://page-script")),
     extensionMs: scriptMs((url) => /^chrome-extension:|^extensions::/.test(url)),
+    ...scrollLatency(events, t0, (last + offset) * 1000),
+    browserBusyMs: browserBusyMs(events, t0, (last + offset) * 1000),
   };
 }
 
@@ -307,11 +322,22 @@ try {
         await sleep(3000);
         if (arm.battery) await batterySaverOn(inst);
         for (const c of cases) {
-          await d.send("Page.navigate", { url: `http://127.0.0.1:${pagePort}/${c.page}` });
-          const ready = c.pdf
+          const navigateTo = c.url ?? `http://127.0.0.1:${pagePort}/${c.page}`;
+          const navigated = await d.send("Page.navigate", { url: navigateTo });
+          const refused = navigationFailure(navigateTo, navigated);
+          if (refused) throw new Error(`${c.id}: ${refused}`);
+          const ready = c.url
+            ? async () => (await d.eval("document.readyState === 'complete'").catch(() => false)) && (await d.eval(`(window.__probe || ${PROBE.trim().replace(/;$/, "")}, !!window.__probe)`).catch(() => false))
+            : c.pdf
             ? async () => { const f = pdfFrameTargets(await inst.targets(), `http://127.0.0.1:${pagePort}/${c.page}`); return !!(f.viewer && f.content); }
             : () => d.eval("document.readyState === 'complete' && !!window.__probe").catch(() => false);
-          for (const end = Date.now() + 15000; Date.now() < end; await sleep(150)) if (await ready()) break;
+          let loaded = false;
+          for (const end = Date.now() + (c.url ? 45000 : 15000); Date.now() < end; await sleep(150)) if ((loaded = await ready())) break;
+          const unloaded = c.url
+            ? liveLoadFailure(c.url, { loaded, location: await d.eval("location.href").catch(() => "") })
+            : pageLoadFailure(navigateTo, loaded);
+          if (unloaded) throw new Error(`${c.id}: ${unloaded}`);
+          if (c.url) await sleep(3000);
           if (+opt["cpu-throttle"] > 1) await d.send("Emulation.setCPUThrottlingRate", { rate: +opt["cpu-throttle"] });
           await sleep(1500);
           const geo = await d.eval("({ x: screenX, y: screenY, iw: innerWidth, ow: outerWidth, oh: outerHeight })");
@@ -368,7 +394,7 @@ try {
   server.close();
 }
 
-const cols = ["mainHz", "stalePct", "rafHz", "rafOver12", "scrollHz", "drawHz", "drawsLate", "mainBusyMs", "pageScriptMs", "extensionMs"];
+const cols = ["mainHz", "stalePct", "rafHz", "rafOver12", "scrollHz", "drawHz", "drawsLate", "mainBusyMs", "pageScriptMs", "extensionMs", "latencyMs", "latencyP95Ms", "toCompositorMs", "browserBusyMs"];
 console.log(["case".padEnd(20), "arm".padEnd(12), "n", ...cols.map((c) => c.padStart(9))].join(" "));
 for (const c of cases)
   for (const role of c.pdf ? ["viewer", "content"] : [undefined])

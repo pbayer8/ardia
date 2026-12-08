@@ -230,6 +230,12 @@ pub struct BrowserWindow {
         deserialize_with = "json::lenient"
     )]
     pub emptied_profiles: Vec<EmptiedProfile>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::docks::Docks::is_empty",
+        deserialize_with = "json::lenient"
+    )]
+    pub docks: crate::docks::Docks,
     #[serde(skip)]
     pub chrome: WindowChrome,
     #[serde(flatten)]
@@ -273,6 +279,7 @@ impl BrowserWindow {
             opens_behind: None,
             profiles_left_at: IndexMap::new(),
             emptied_profiles: Vec::new(),
+            docks: crate::docks::Docks::default(),
             chrome: WindowChrome::default(),
             extra: Fields::new(),
         }
@@ -315,7 +322,15 @@ impl BrowserWindow {
         self.chrome.toasts.retain(|shown| !shown.is_twin_of(&toast));
         self.chrome.toasts.push_back(toast);
         while self.chrome.toasts.len() > MAX_TOASTS {
-            self.chrome.toasts.pop_front();
+            let older = self.chrome.toasts.len() - 1;
+            let oldest_passing = self
+                .chrome
+                .toasts
+                .iter()
+                .take(older)
+                .position(|shown| shown.expires_at.is_some())
+                .unwrap_or(0);
+            self.chrome.toasts.remove(oldest_passing);
         }
     }
 }
@@ -390,6 +405,60 @@ mod tests {
         );
         assert!(WindowKind::Main.is_saved() && !WindowKind::LittleArdia.is_saved());
         assert_eq!(WindowKind::Incognito.key(), "private");
+    }
+
+    #[test]
+    fn a_toast_waiting_for_an_answer_outlasts_passing_ones() {
+        let mut w = BrowserWindow::new(
+            WindowId::new("w"),
+            WindowKind::Main,
+            ProfileId::default_profile(),
+            0,
+        );
+        let toast = |id: u64, expires_at: Option<i64>| Toast {
+            id,
+            kind: ToastKind::Info,
+            message: format!("{id}"),
+            action: None,
+            icon: None,
+            created_at: id as i64,
+            expires_at,
+        };
+        w.push_toast(toast(1, None));
+        for id in 2..8 {
+            w.push_toast(toast(id, Some(id as i64 + 2_600)));
+        }
+        assert_eq!(
+            w.chrome.toasts.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 6, 7]
+        );
+    }
+
+    #[test]
+    fn a_new_timed_toast_shows_even_when_every_shown_toast_waits_for_an_answer() {
+        let mut w = BrowserWindow::new(
+            WindowId::new("w"),
+            WindowKind::Main,
+            ProfileId::default_profile(),
+            0,
+        );
+        let toast = |id: u64, expires_at: Option<i64>| Toast {
+            id,
+            kind: ToastKind::Info,
+            message: format!("{id}"),
+            action: None,
+            icon: None,
+            created_at: id as i64,
+            expires_at,
+        };
+        for id in 1..4 {
+            w.push_toast(toast(id, None));
+        }
+        w.push_toast(toast(4, Some(4_000)));
+        assert_eq!(
+            w.chrome.toasts.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
     }
 
     #[test]

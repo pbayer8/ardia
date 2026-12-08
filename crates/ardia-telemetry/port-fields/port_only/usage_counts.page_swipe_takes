@@ -1,1 +1,0 @@
-Trackpad scroll gestures that began over a page and where Ardia took the page's swipes from Chromium (counted at each gesture's start, vertical scrolls included), so Chromium's own history arrow stays off

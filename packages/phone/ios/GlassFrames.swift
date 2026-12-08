@@ -182,6 +182,7 @@ final class GlassFrames: NSObject {
       if Set(framed.map(ObjectIdentifier.init)) != rest.surfaces { wake("surfaces") }
     } else if link == nil {
       let made = CADisplayLink(target: self, selector: #selector(frame(_:)))
+      made.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
       made.add(to: .main, forMode: .common)
       link = made
       lastTimestamp = 0

@@ -1,1 +1,0 @@
-Toasts that appeared while another toast was still showing in the same window, so they stacked at the top of the page (counted once per toast; a toast that replaces its own twin counts only when another toast was showing too)

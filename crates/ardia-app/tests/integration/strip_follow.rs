@@ -217,7 +217,6 @@ fn chromium_selecting_the_tab_just_left_is_counted_as_a_bounce() {
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
-        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some());

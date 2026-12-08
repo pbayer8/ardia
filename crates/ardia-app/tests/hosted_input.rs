@@ -425,12 +425,33 @@ mod macos {
         key_code: u16,
         modifiers: usize,
     ) -> Retained<AnyObject> {
+        key_event_held(window, key, key_code, modifiers, false)
+    }
+
+    fn key_event_held(
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+        held: bool,
+    ) -> Retained<AnyObject> {
+        key_event_of_type(10, window, key, key_code, modifiers, held)
+    }
+
+    fn key_event_of_type(
+        event_type: usize,
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+        held: bool,
+    ) -> Retained<AnyObject> {
         let characters = ns_string(key);
         unsafe {
             let window_number: isize = msg_send![window, windowNumber];
             let event: *mut AnyObject = msg_send![
                 class!(NSEvent),
-                keyEventWithType: 10usize,
+                keyEventWithType: event_type,
                 location: Point { x: 0., y: 0. },
                 modifierFlags: modifiers,
                 timestamp: 0f64,
@@ -438,7 +459,7 @@ mod macos {
                 context: ptr::null_mut::<AnyObject>(),
                 characters: &*characters,
                 charactersIgnoringModifiers: &*characters,
-                isARepeat: Bool::NO,
+                isARepeat: Bool::new(held),
                 keyCode: key_code
             ];
             Retained::retain(event).expect("a key event")
@@ -634,6 +655,106 @@ mod macos {
                     "{label} should be unbound, got performed={performed} commands={commands:?}"
                 ),
             )?;
+        }
+        Ok(())
+    }
+
+    fn a_held_close_stops_with_the_window_it_was_pressed_in() -> Result<(), String> {
+        use ardia_app::menu_bridge::native;
+        use ardia_state::shortcuts::{Platform, ShortcutMap, default_sources};
+
+        let mut bar = native::menu_bar(&Default::default());
+        let sources = default_sources(Platform::Mac, &[]);
+        native::apply_shortcuts(
+            &mut bar,
+            &ShortcutMap::resolve(&sources, &Default::default()),
+        );
+        bar.install().map_err(|e| e.to_string())?;
+        let capture = MenuCommandCapture::install()?;
+        ardia_app::held_keys::install();
+
+        let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+        let shown_window = || {
+            let window = host_window(class!(NSWindow));
+            unsafe {
+                let _: () = msg_send![&*window, setAlphaValue: 0f64];
+                let _: () = msg_send![&*window, orderBack: ptr::null_mut::<AnyObject>()];
+            }
+            window
+        };
+        let command = ardia_engine::Modifiers::COMMAND.0 as usize;
+        let deliver = |event: &AnyObject| -> Vec<String> {
+            let _ = capture.take();
+            unsafe {
+                let _: () = msg_send![app, postEvent: event, atStart: Bool::YES];
+                let next: Option<Retained<AnyObject>> = msg_send![
+                    app,
+                    nextEventMatchingMask: (1u64 << 10) | (1u64 << 11),
+                    untilDate: ptr::null_mut::<AnyObject>(),
+                    inMode: &*ns_string(c"kCFRunLoopDefaultMode"),
+                    dequeue: Bool::YES
+                ];
+                if let Some(next) = next {
+                    let _: () = msg_send![app, sendEvent: &*next];
+                }
+            }
+            capture.take()
+        };
+        let press = |window: &AnyObject, key: &CStr, key_code: u16, held: bool| {
+            deliver(&key_event_held(window, key, key_code, command, held))
+        };
+        let close_tab = |window: &AnyObject, held: bool| press(window, c"w", 13, held);
+        let release_w =
+            |window: &AnyObject| deliver(&key_event_of_type(11, window, c"w", 13, command, false));
+        let closes = |what: &str, commands: Vec<String>| {
+            ensure(
+                commands == ["closeTab"],
+                format!("{what} should close once, got {commands:?}"),
+            )
+        };
+
+        let little = shown_window();
+        let behind = shown_window();
+        closes("a press", close_tab(&little, false))?;
+        closes("holding it in the same window", close_tab(&little, true))?;
+        closes(
+            "holding it into another window while the first is open",
+            close_tab(&behind, true),
+        )?;
+        let queued_in_little = key_event_held(&little, c"w", 13, command, true);
+        unsafe {
+            let _: () = msg_send![&*little, close];
+        }
+        let queued = deliver(&queued_in_little);
+        ensure(
+            queued.is_empty(),
+            format!("a repeat queued for the closed window still ran {queued:?}"),
+        )?;
+        let other_key = press(&behind, c"t", 17, false);
+        ensure(
+            !other_key.is_empty(),
+            "a fresh press of another key in the window behind runs its shortcut",
+        )?;
+        let carried_on = close_tab(&behind, true);
+        ensure(
+            carried_on.is_empty(),
+            format!("a held key outlived its window and ran {carried_on:?} in the one behind"),
+        )?;
+        closes("a new press behind", close_tab(&behind, false))?;
+        closes("holding that one", close_tab(&behind, true))?;
+
+        let released = shown_window();
+        closes("a press in a third window", close_tab(&released, false))?;
+        release_w(&released);
+        unsafe {
+            let _: () = msg_send![&*released, close];
+        }
+        closes(
+            "a repeat after the key was let go, judged by no earlier press",
+            close_tab(&behind, true),
+        )?;
+        unsafe {
+            let _: () = msg_send![&*behind, close];
         }
         Ok(())
     }
@@ -874,6 +995,75 @@ mod macos {
                 && counts.perform_key_equivalent.get() >= 1,
             "every override went through the routes",
         )?;
+        drop(attachment);
+        drop(window);
+        run_main_queue(0.2);
+        drop(hooks);
+        Ok(())
+    }
+
+    fn an_explicit_page_focus_reaches_the_renderer_view_that_replaced_the_focused_one()
+    -> Result<(), String> {
+        let (hooks, _) = install()?;
+        let platform = MacPlatform::new_attached();
+        let host = host_window(class!(NSWindow));
+        hooks.attach(&native(&host)).map_err(|e| e.to_string())?;
+        let (window, _) = open_hosted(&platform, 73, &host, None)?;
+        let contents: Retained<AnyObject> = unsafe { msg_send![class!(NSView), new] };
+        let old_renderer: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        unsafe {
+            let _: () = msg_send![&*contents, addSubview: &*old_renderer];
+        }
+        let page_id = NativeViewId::for_test(9);
+        let attachment = unsafe {
+            window.attach_native_view(page_id, NonNull::from(&*contents).cast::<c_void>())
+        }
+        .ok_or("native views attach to hosted windows")?;
+        window.on_key_down_before_native_view(Box::new(|_| false));
+        window.on_hit_test_native_view(Box::new(move |_| Some(page_id)));
+        let draw = |window: &dyn PlatformWindow| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(page_view(9, scaled(0., 0., 1200., 1000.)));
+            scene.finish();
+            window.draw(&scene);
+        };
+        draw(window.as_ref());
+        let first_responder = || -> *mut AnyObject { unsafe { msg_send![&*host, firstResponder] } };
+        window.set_focused_native_view(Some(page_id));
+        let took: Bool = unsafe { msg_send![&*host, makeFirstResponder: &*old_renderer] };
+        ensure(
+            took.as_bool() && ptr::eq(first_responder(), &*old_renderer),
+            "the page's first renderer view holds the keyboard",
+        )?;
+        let new_renderer: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        unsafe {
+            let _: () = msg_send![&*old_renderer, removeFromSuperview];
+            let _: () = msg_send![&*contents, addSubview: &*new_renderer];
+        }
+        draw(window.as_ref());
+        run_main_queue(0.1);
+        ensure(
+            !ptr::eq(first_responder(), &*new_renderer),
+            "a swapped-in renderer view doesn't get the keyboard by itself",
+        )?;
+        let took: Bool = unsafe { msg_send![&*host, makeFirstResponder: &*new_renderer] };
+        ensure(
+            took.as_bool() && ptr::eq(first_responder(), &*new_renderer),
+            "the explicit focus request gives the new renderer view the keyboard",
+        )?;
+        draw(window.as_ref());
+        window.set_focused_native_view(Some(page_id));
+        run_main_queue(0.1);
+        ensure(
+            ptr::eq(first_responder(), &*new_renderer),
+            "GPUI's next focus pass leaves the new renderer view holding the keyboard",
+        )?;
+        PAGE_KEYS.with_borrow_mut(Vec::clear);
+        unsafe {
+            let _: () = msg_send![&*host, sendEvent: &*key_event(&host, c"j", 38, false)];
+        }
+        let keys = PAGE_KEYS.with_borrow(|keys| keys.clone());
+        ensure(keys == ["j"], format!("the new renderer saw {keys:?}"))?;
         drop(attachment);
         drop(window);
         run_main_queue(0.2);
@@ -1151,7 +1341,7 @@ mod macos {
 
     pub fn run() -> i32 {
         let _app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
-        let checks: [(&str, Check); 9] = [
+        let checks: [(&str, Check); 11] = [
             (
                 "hooks install once and track windows",
                 hooks_install_once_and_track_windows,
@@ -1159,6 +1349,10 @@ mod macos {
             (
                 "GPUI routes input through a plain host window",
                 gpui_routes_input_through_a_plain_host_window,
+            ),
+            (
+                "an explicit page focus reaches the renderer view that replaced the focused one",
+                an_explicit_page_focus_reaches_the_renderer_view_that_replaced_the_focused_one,
             ),
             (
                 "unattached windows of a hooked class are untouched",
@@ -1187,6 +1381,10 @@ mod macos {
             (
                 "AppKit dispatches hidden shortcuts and replaces them on rebind",
                 appkit_dispatches_hidden_shortcuts_and_replaces_them_on_rebind,
+            ),
+            (
+                "a held close stops with the window it was pressed in",
+                a_held_close_stops_with_the_window_it_was_pressed_in,
             ),
         ];
         let mut failed = 0;

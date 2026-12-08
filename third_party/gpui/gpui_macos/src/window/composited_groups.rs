@@ -1,4 +1,7 @@
-use super::liquid_glass::transparent_class;
+use super::{
+    layout_writes::{self, Writer},
+    liquid_glass::transparent_class,
+};
 use gpui::{Bounds, CompositedGroup, DevicePixels, ScaledPixels, Scene, Size};
 use gpui_apple::metal_renderer::DrawablesInUse;
 use objc2::{
@@ -213,10 +216,12 @@ impl CompositedLayer {
         let [x, y, width, height] = placement.frame;
         let container_frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
         if self.container.frame() != container_frame {
+            layout_writes::record_in_view(Writer::VisualEffect, &self.container);
             self.container.setFrame(container_frame);
         }
         let content_frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(width, height));
         if self.content.frame() != content_frame {
+            layout_writes::record_in_view(Writer::VisualEffect, &self.container);
             self.content.setFrame(content_frame);
         }
         if self.container.alphaValue() != placement.alpha {

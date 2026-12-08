@@ -1,1 +1,0 @@
-packages/ardiacore/ios/ArdiaPageCursor.mm restores RCTView.cursor over pages; GPUI sets its own cursor rects and links no React Native view.

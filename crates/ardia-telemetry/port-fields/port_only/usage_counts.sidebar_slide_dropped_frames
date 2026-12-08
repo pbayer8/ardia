@@ -1,1 +1,0 @@
-Refreshes the window skipped while its sidebar slid in or out, counted against the display's own refresh rate, or against 60 Hz for a frame that has no target refresh time

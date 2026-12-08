@@ -58,7 +58,6 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
-    mem,
     ops::Range,
     rc::Rc,
 };
@@ -66,28 +65,46 @@ use std::{
 /// ID of a node within `DispatchTree`. Note that these are **not** stable between frames, and so a
 /// `DispatchNodeId` should only be used with the `DispatchTree` that provided it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct DispatchNodeId(usize);
+pub(crate) struct DispatchNodeId(pub(crate) usize);
 
 pub(crate) struct DispatchTree {
-    node_stack: Vec<DispatchNodeId>,
+    pub(crate) node_stack: Vec<DispatchNodeId>,
     pub(crate) context_stack: Vec<KeyContext>,
-    view_stack: Vec<EntityId>,
-    nodes: Vec<DispatchNode>,
-    focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
-    view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
+    pub(crate) view_stack: Vec<EntityId>,
+    pub(crate) nodes: Vec<DispatchNode>,
+    pub(crate) focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
+    pub(crate) view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
+    listener_log: Vec<(DispatchNodeId, ListenerKind)>,
+}
+
+#[derive(Clone, Copy)]
+enum ListenerKind {
+    Key,
+    ModifiersChanged,
+    Action,
+}
+
+#[derive(Clone)]
+pub(crate) struct DispatchMark {
+    nodes: usize,
+    node_stack: usize,
+    context_stack: usize,
+    view_stack: usize,
+    active: Option<DispatchNodeId>,
+    listeners: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct DispatchNode {
-    pub key_listeners: Vec<KeyListener>,
-    pub action_listeners: Vec<DispatchActionListener>,
-    pub modifiers_changed_listeners: Vec<ModifiersChangedListener>,
+    pub key_listeners: crate::fast::dispatch::Listeners<KeyListener>,
+    pub action_listeners: crate::fast::dispatch::Listeners<DispatchActionListener>,
+    pub modifiers_changed_listeners: crate::fast::dispatch::Listeners<ModifiersChangedListener>,
     pub context: Option<KeyContext>,
     pub focus_id: Option<FocusId>,
-    view_id: Option<EntityId>,
-    parent: Option<DispatchNodeId>,
+    pub(crate) view_id: Option<EntityId>,
+    pub(crate) parent: Option<DispatchNodeId>,
 }
 
 pub(crate) struct ReusedSubtree {
@@ -147,6 +164,7 @@ impl DispatchTree {
             view_node_ids: FxHashMap::default(),
             keymap,
             action_registry,
+            listener_log: Vec::new(),
         }
     }
 
@@ -157,6 +175,69 @@ impl DispatchTree {
         self.nodes.clear();
         self.focusable_node_ids.clear();
         self.view_node_ids.clear();
+        self.listener_log.clear();
+    }
+
+    pub(crate) fn mark(&self) -> DispatchMark {
+        DispatchMark {
+            nodes: self.nodes.len(),
+            node_stack: self.node_stack.len(),
+            context_stack: self.context_stack.len(),
+            view_stack: self.view_stack.len(),
+            active: self.active_node_id(),
+            listeners: self.listener_log.len(),
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, mark: &DispatchMark) {
+        if self.listener_log.len() > mark.listeners {
+            for (node_id, kind) in self.listener_log.drain(mark.listeners..).rev() {
+                let Some(node) = self.nodes.get_mut(node_id.0) else {
+                    continue;
+                };
+                match kind {
+                    ListenerKind::Key => {
+                        node.key_listeners.pop();
+                    }
+                    ListenerKind::ModifiersChanged => {
+                        node.modifiers_changed_listeners.pop();
+                    }
+                    ListenerKind::Action => {
+                        node.action_listeners.pop();
+                    }
+                }
+            }
+        }
+        while self.node_stack.len() > mark.node_stack {
+            self.pop_node();
+        }
+        if let Some(active) = mark.active
+            && self.node_stack.last().copied() != Some(active)
+            && active.0 < self.nodes.len()
+        {
+            self.set_active_node(active);
+        }
+        self.context_stack.truncate(mark.context_stack);
+        self.view_stack.truncate(mark.view_stack);
+        if self.nodes.len() > mark.nodes {
+            self.truncate(mark.nodes);
+        }
+    }
+
+    pub(crate) fn discard_listeners(&mut self, range: Range<usize>) {
+        let end = range.end.min(self.nodes.len());
+        let start = range.start.min(end);
+        for node in &mut self.nodes[start..end] {
+            node.key_listeners.clear();
+            node.action_listeners.clear();
+            node.modifiers_changed_listeners.clear();
+        }
+    }
+
+    fn log_listener(&mut self, kind: ListenerKind) {
+        if let Some(node_id) = self.active_node_id() {
+            self.listener_log.push((node_id, kind));
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -246,24 +327,6 @@ impl DispatchTree {
         self.node_stack.pop();
     }
 
-    fn move_node(&mut self, source: &mut DispatchNode) {
-        self.push_node();
-        if let Some(context) = source.context.clone() {
-            self.set_key_context(context);
-        }
-        if let Some(focus_id) = source.focus_id {
-            self.set_focus_id(focus_id);
-        }
-        if let Some(view_id) = source.view_id {
-            self.set_view_id(view_id);
-        }
-
-        let target = self.active_node();
-        target.key_listeners = mem::take(&mut source.key_listeners);
-        target.action_listeners = mem::take(&mut source.action_listeners);
-        target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
-    }
-
     pub fn reuse_subtree(
         &mut self,
         old_range: Range<usize>,
@@ -272,36 +335,8 @@ impl DispatchTree {
     ) -> ReusedSubtree {
         let new_range = self.nodes.len()..self.nodes.len() + old_range.len();
 
-        let mut contains_focus = false;
-        let mut source_stack = vec![];
-        for (source_node_id, source_node) in source
-            .nodes
-            .iter_mut()
-            .enumerate()
-            .skip(old_range.start)
-            .take(old_range.len())
-        {
-            let source_node_id = DispatchNodeId(source_node_id);
-            while let Some(source_ancestor) = source_stack.last() {
-                if source_node.parent == Some(*source_ancestor) {
-                    break;
-                } else {
-                    source_stack.pop();
-                    self.pop_node();
-                }
-            }
-
-            source_stack.push(source_node_id);
-            if source_node.focus_id.is_some() && source_node.focus_id == focus {
-                contains_focus = true;
-            }
-            self.move_node(source_node);
-        }
-
-        while !source_stack.is_empty() {
-            source_stack.pop();
-            self.pop_node();
-        }
+        let contains_focus =
+            crate::fast::dispatch::copy_nodes(self, source, old_range.clone(), None, focus);
 
         ReusedSubtree {
             old_range,
@@ -330,12 +365,14 @@ impl DispatchTree {
 
     pub fn on_key_event(&mut self, listener: KeyListener) {
         self.active_node().key_listeners.push(listener);
+        self.log_listener(ListenerKind::Key);
     }
 
     pub fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
         self.active_node()
             .modifiers_changed_listeners
             .push(listener);
+        self.log_listener(ListenerKind::ModifiersChanged);
     }
 
     pub fn on_action(
@@ -349,6 +386,7 @@ impl DispatchTree {
                 action_type,
                 listener,
             });
+        self.log_listener(ListenerKind::Action);
     }
 
     pub fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
@@ -595,6 +633,19 @@ impl DispatchTree {
 
     pub fn contains_view(&self, view_id: EntityId) -> bool {
         self.view_node_ids.contains_key(&view_id)
+    }
+
+    pub fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> + '_ {
+        self.view_node_ids
+            .get(&view_id)
+            .into_iter()
+            .flatten()
+            .flat_map(move |node_id| {
+                std::iter::successors(Some(self.node(*node_id)), |node| {
+                    Some(self.node(node.parent?))
+                })
+                .filter_map(|node| node.view_id)
+            })
     }
 
     pub fn parent_views(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> + '_ {

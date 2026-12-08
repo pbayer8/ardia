@@ -9,6 +9,7 @@
 #include "ardia/win/main.h"
 #include "ardia/win/page_links_internal.h"
 #include "ardia/win/page_links_script.h"
+#include "ardia/win/page_theme_script.h"
 #include "ardia/win/tab_calls.h"
 #include "ardia/win/tab_state.h"
 #include "base/containers/span.h"
@@ -209,7 +210,7 @@ void PageLinks::ScriptAdded(std::optional<base::DictValue> added) {
 }
 
 std::string PageLinks::SourceForNewDocuments() {
-  return std::string(kLinkScript) +
+  return std::string(kLinkScript) + "\n" + kThemeScript +
          "\nglobalThis.ardiaPeek && globalThis.ardiaPeek.config(" +
          ConfigJson() + ");";
 }

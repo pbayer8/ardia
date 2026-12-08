@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0, user-scalable=0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Ardia — Live GPUI Demo</title>
+    <link rel="icon" href="/favicon.png" />
+    <style>
+      :root {
+        --window-radius: 17.5px;
+        --window-gutter: 16px;
+        --desktop:
+          radial-gradient(120% 90% at 15% 10%, #4a5d8a 0%, transparent 55%),
+          radial-gradient(90% 80% at 90% 90%, #8a5a7a 0%, transparent 60%),
+          #262a33;
+      }
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        overscroll-behavior: none;
+        background: #262a33;
+        color: #ece8f2;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      #desktop {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--desktop);
+      }
+      #window {
+        position: relative;
+        width: calc(100% - 2 * var(--window-gutter));
+        height: calc(100% - 2 * var(--window-gutter));
+        border-radius: var(--window-radius);
+        overflow: hidden;
+        isolation: isolate;
+        background: #1b1a1f;
+        box-shadow:
+          0 0 0 0.5px rgba(0, 0, 0, 0.55),
+          0 24px 72px rgba(0, 0, 0, 0.5),
+          0 4px 14px rgba(0, 0, 0, 0.22);
+      }
+      #window::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: inherit;
+        box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.22);
+        pointer-events: none;
+        z-index: 3;
+      }
+      html.embed,
+      html.embed body,
+      html.embed #desktop,
+      html.embed #window {
+        background: transparent;
+      }
+      html.embed #window {
+        width: 100%;
+        height: 100%;
+        border-radius: 0;
+        box-shadow: none;
+      }
+      html.embed #window::after {
+        display: none;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        touch-action: none;
+        outline: none;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      #lights {
+        position: absolute;
+        top: 0;
+        left: 0;
+        display: none;
+        gap: 9px;
+        z-index: 2;
+      }
+      #lights.placed {
+        display: flex;
+      }
+      #lights button {
+        position: relative;
+        width: 14px;
+        height: 14px;
+        padding: 0;
+        border: 0;
+        border-radius: 50%;
+        background: none;
+        cursor: default;
+        -webkit-tap-highlight-color: transparent;
+      }
+      #lights svg {
+        position: absolute;
+        inset: 0;
+        display: block;
+      }
+      #lights .glyph {
+        opacity: 0;
+      }
+      #lights:hover .glyph,
+      #lights:focus-within .glyph {
+        opacity: 1;
+      }
+      #loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        background: var(--desktop);
+        z-index: 10;
+        transition: opacity 0.2s ease;
+      }
+      html.embed #loading {
+        background: #1b1a1f;
+      }
+      #loading.hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #loading .title {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      #loading .sub {
+        font-size: 13px;
+        color: #c3bccd;
+      }
+      @media (max-width: 640px) {
+        :root {
+          --window-gutter: 0px;
+          --window-radius: 0px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #loading {
+          transition: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="desktop">
+      <div id="window">
+        <div id="lights" aria-hidden="true"></div>
+      </div>
+    </div>
+    <div id="loading">
+      <div class="title">Ardia</div>
+      <div class="sub" id="status">Loading WebAssembly GPUI engine…</div>
+    </div>
+    <script type="module">
+      import init from "./ardia_web_demo.js?v=28f573f2";
+
+      const params = new URLSearchParams(location.search);
+      const embedded = params.has("embed") && params.get("embed") !== "0";
+      if (embedded) document.documentElement.classList.add("embed");
+
+      const frame = document.getElementById("window");
+      const lights = document.getElementById("lights");
+      const SVG = "http://www.w3.org/2000/svg";
+      const DIAMETER = 14;
+      const SPACING = 23;
+      const STOPS = [0, 0.2, 0.4, 0.6, 0.8, 1];
+      const p3 = values => values.map(v => `color(display-p3 ${v})`);
+      const ART = {
+        light: {
+          close: {
+            interior: p3(["0.9216 0.4627 0.4118", "0.9176 0.4627 0.4157", "0.9098 0.4863 0.4431", "0.9020 0.5137 0.4784", "0.8941 0.5412 0.5059", "0.8824 0.5098 0.4784"]),
+            rim: p3(["0.8824 0.4196 0.3647", "0.8431 0.3765 0.3294", "0.8235 0.3569 0.3176", "0.7922 0.3176 0.2784", "0.8157 0.4157 0.3843", "0.8627 0.5294 0.5059"]),
+          },
+          minimize: {
+            interior: p3(["0.9412 0.7294 0.3020", "0.9451 0.7412 0.2980", "0.9569 0.7725 0.3216", "0.9569 0.8000 0.3529", "0.9608 0.8196 0.3725", "0.9412 0.7922 0.3569"]),
+            rim: p3(["0.8627 0.6471 0.2627", "0.8078 0.6000 0.2392", "0.8000 0.5882 0.2235", "0.7608 0.5333 0.1255", "0.8078 0.6235 0.2902", "0.8902 0.7451 0.4196"]),
+          },
+          zoom: {
+            interior: p3(["0.4902 0.7961 0.2863", "0.5059 0.8000 0.3137", "0.5569 0.8000 0.3725", "0.6039 0.8078 0.4392", "0.6431 0.8078 0.4902", "0.6118 0.7882 0.4588"]),
+            rim: p3(["0.4392 0.7255 0.2549", "0.4039 0.6588 0.2471", "0.4000 0.6314 0.2588", "0.3608 0.5843 0.2353", "0.4902 0.6431 0.3686", "0.6196 0.7451 0.4863"]),
+          },
+        },
+        dark: {
+          close: {
+            interior: p3(["0.9059 0.4353 0.3843", "0.8941 0.3882 0.3333", "0.8824 0.3804 0.3294", "0.8784 0.4235 0.3804", "0.8706 0.4392 0.4000", "0.9961 0.6275 0.5882"]),
+            rim: p3(["1.0000 0.6431 0.5922", "0.9490 0.4824 0.4392", "0.8863 0.3882 0.3333", "0.8784 0.3686 0.3137", "0.8392 0.4314 0.3961", "0.8235 0.5608 0.5333"]),
+          },
+          minimize: {
+            interior: p3(["0.9412 0.7216 0.2157", "0.9412 0.7098 0.0000", "0.9490 0.7412 0.0000", "0.9569 0.7843 0.2627", "0.9647 0.8118 0.3294", "1.0000 0.9569 0.4471"]),
+            rim: p3(["0.9961 0.8824 0.3922", "0.9843 0.7725 0.2627", "0.9529 0.7451 0.0196", "0.9569 0.7569 0.0000", "0.8784 0.7412 0.2118", "0.8235 0.8078 0.4000"]),
+          },
+          zoom: {
+            interior: p3(["0.4314 0.7608 0.2667", "0.3529 0.7373 0.0314", "0.3373 0.7294 0.0039", "0.4118 0.7490 0.2549", "0.4392 0.7569 0.3137", "0.5961 0.9216 0.4706"]),
+            rim: p3(["0.6235 0.9451 0.4745", "0.4667 0.8039 0.3137", "0.3490 0.7333 0.0510", "0.3020 0.7255 0.0000", "0.3922 0.7020 0.2118", "0.5373 0.7843 0.4196"]),
+          },
+        },
+      };
+      const GLYPHS = {
+        close: { color: "rgba(77, 0, 0, 0.82)", path: "M4.5 4.5 L9.5 9.5 M9.5 4.5 L4.5 9.5", stroke: true },
+        minimize: { color: "rgba(100, 52, 0, 0.82)", path: "M3.8 7 H10.2", stroke: true },
+        zoom: { color: "rgba(0, 72, 0, 0.82)", path: "M4.1 9.9 V5.3 L8.7 9.9 Z M9.9 4.1 V8.7 L5.3 4.1 Z", stroke: false },
+      };
+
+      const el = (name, attrs) => {
+        const node = document.createElementNS(SVG, name);
+        for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+        return node;
+      };
+
+      const gradient = (id, colors) => {
+        const grad = el("linearGradient", { id, x1: "0", y1: "0", x2: "0", y2: "1" });
+        colors.forEach((color, i) => {
+          const stop = el("stop", { offset: STOPS[i] });
+          stop.style.stopColor = color;
+          grad.append(stop);
+        });
+        return grad;
+      };
+
+      const scheme = matchMedia("(prefers-color-scheme: dark)");
+      const drawLights = () => {
+        const theme = scheme.matches ? "dark" : "light";
+        lights.replaceChildren();
+        for (const name of ["close", "minimize", "zoom"]) {
+          const { interior, rim } = ART[theme][name];
+          const id = `light-${theme}-${name}`;
+          const svg = el("svg", { width: DIAMETER, height: DIAMETER, viewBox: `0 0 ${DIAMETER} ${DIAMETER}` });
+          const defs = el("defs", {});
+          defs.append(gradient(`${id}-fill`, interior), gradient(`${id}-rim`, rim));
+          svg.append(defs);
+          svg.append(el("circle", { cx: 7, cy: 7, r: 6.75, fill: `url(#${id}-fill)`, stroke: `url(#${id}-rim)`, "stroke-width": 0.5 }));
+          const glyph = GLYPHS[name];
+          svg.append(el("path", glyph.stroke
+            ? { class: "glyph", d: glyph.path, stroke: glyph.color, "stroke-width": 1.1, "stroke-linecap": "round", fill: "none" }
+            : { class: "glyph", d: glyph.path, fill: glyph.color }));
+          const button = document.createElement("button");
+          button.type = "button";
+          button.tabIndex = -1;
+          button.dataset.light = name;
+          button.append(svg);
+          lights.append(button);
+        }
+      };
+      drawLights();
+      scheme.addEventListener("change", drawLights);
+
+      lights.addEventListener("pointerdown", event => event.preventDefault());
+      lights.addEventListener("click", event => {
+        const light = event.target.closest("button")?.dataset.light;
+        if (light !== "zoom" || !frame.requestFullscreen) return;
+        if (document.fullscreenElement) document.exitFullscreen();
+        else frame.requestFullscreen().catch(() => {});
+      });
+
+      const placeLights = canvas => {
+        const origin = canvas.getAttribute("data-traffic-light-origin");
+        if (!origin) return;
+        const [x, y] = origin.split(" ").map(Number);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        lights.style.transform = `translate(${x}px, ${y}px)`;
+        lights.style.gap = `${SPACING - DIAMETER}px`;
+        lights.classList.add("placed");
+      };
+
+      const adopt = canvas => {
+        if (canvas.parentElement === frame) return;
+        frame.insertBefore(canvas, lights);
+        placeLights(canvas);
+        new MutationObserver(() => placeLights(canvas)).observe(canvas, {
+          attributes: true,
+          attributeFilter: ["data-traffic-light-origin"],
+        });
+      };
+      new MutationObserver(records => {
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (node instanceof HTMLCanvasElement) adopt(node);
+          }
+        }
+      }).observe(document.body, { childList: true });
+
+      const loading = document.getElementById("loading");
+      const status = document.getElementById("status");
+      const started = performance.now();
+      window.__ardiaDemoLoadStart = started;
+
+      const notifyParent = payload => {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(payload, location.origin);
+        }
+      };
+
+      let reportedReady = false;
+      let reportedEngaged = false;
+      let reportedError = false;
+      let readyTimer = 0;
+
+      const markReady = () => {
+        if (reportedReady) return;
+        reportedReady = true;
+        clearTimeout(readyTimer);
+        window.__ardiaDemoReadyMs = Math.round(performance.now() - started);
+        loading.classList.add("hidden");
+        setTimeout(() => loading.remove(), 250);
+        notifyParent({ type: "ardia-demo:ready" });
+      };
+
+      const markError = message => {
+        if (reportedReady || reportedError) return;
+        reportedError = true;
+        clearTimeout(readyTimer);
+        status.textContent = "Failed to start: " + message;
+        notifyParent({ type: "ardia-demo:error", message });
+      };
+
+      const markEngaged = () => {
+        if (reportedEngaged || !reportedReady) return;
+        reportedEngaged = true;
+        notifyParent({ type: "ardia-demo:engaged" });
+      };
+
+      window.addEventListener("pointerdown", markEngaged, { capture: true, passive: true });
+      window.addEventListener("keydown", markEngaged, { capture: true, passive: true });
+      window.addEventListener("message", event => {
+        if (event.source !== window.parent || event.origin !== location.origin) return;
+        if (event.data && event.data.type === "ardia-demo:hello") {
+          if (reportedReady) notifyParent({ type: "ardia-demo:ready" });
+          else if (reportedError) notifyParent({ type: "ardia-demo:error", message: status.textContent || "failed" });
+        }
+      });
+      window.addEventListener("error", event => {
+        if (!reportedReady) markError(event.message || "Unexpected error");
+      });
+      window.addEventListener("unhandledrejection", event => {
+        if (!reportedReady) {
+          const reason = event.reason;
+          markError(reason && reason.message ? reason.message : String(reason));
+        }
+      });
+
+      const WASM_PATH = "./ardia_web_demo_bg.28f573f2.wasm";
+      const WASM_INTEGRITY = "sha256-KPVz8kL7a3v8L1knPFXtYNobSZoh2N9Xj5uQtD2MhXM=";
+
+      readyTimer = window.setTimeout(() => {
+        if (!reportedReady) markError("Timed out initializing WebAssembly GPUI renderer");
+      }, 30000);
+
+      try {
+        await init({ module_or_path: fetch(WASM_PATH, { integrity: WASM_INTEGRITY }) });
+        const hideWhenReady = () => {
+          if (window.__ardiaDemoReady) {
+            markReady();
+          } else if (!reportedError) {
+            requestAnimationFrame(hideWhenReady);
+          }
+        };
+        requestAnimationFrame(hideWhenReady);
+      } catch (err) {
+        markError(err && err.message ? err.message : String(err));
+        console.error(err);
+      }
+    </script>
+  </body>
+</html>

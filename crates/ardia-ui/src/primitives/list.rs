@@ -283,7 +283,7 @@ impl Row {
             div()
                 .text_size(px(type_size::body()))
                 .text_color(self.p.text)
-                .child(title.into())
+                .child(crate::i18n::shared(title.into()))
                 .into_any_element(),
         );
         self
@@ -335,7 +335,7 @@ pub fn row_description(text: impl Into<SharedString>, p: &Palette) -> gpui::Div 
         .text_size(px(type_size::caption()))
         .line_height(px(line_height::caption()))
         .text_color(p.text_secondary)
-        .child(text.into())
+        .child(crate::i18n::shared(text.into()))
 }
 
 pub fn row_padding(native: bool) -> (f32, f32, f32) {

@@ -16,7 +16,7 @@ pub fn child_index(tree: &BookmarkTree, id: &str) -> Option<usize> {
 pub fn ancestor_titles(tree: &BookmarkTree, id: &str) -> Vec<String> {
     tree.ancestors(id)
         .iter()
-        .filter_map(|a| tree.get(a.as_str()).map(|n| n.title().to_owned()))
+        .filter_map(|a| tree.get(a.as_str()).map(|n| n.label().to_owned()))
         .collect()
 }
 
@@ -286,6 +286,20 @@ mod tests {
     }
 
     #[test]
+    fn search_paths_name_untitled_folders() {
+        let (store, profile, ids) = store();
+        let bar = bar(&store, &profile);
+        let folder = add_folder(&store, &profile, &bar, None, "").unwrap();
+        assert!(move_many(&store, &profile, &ids[..1], &folder, None));
+        let state = store.snapshot();
+        let tree = state.bookmarks_of(&profile).unwrap();
+        assert_eq!(
+            ancestor_titles(tree, ids[0].as_str())[0],
+            ardia_state::bookmarks::UNTITLED_FOLDER
+        );
+    }
+
+    #[test]
     fn moving_several_keeps_their_order_at_the_drop_index() {
         let (store, profile, ids) = store();
         let bar = bar(&store, &profile);
@@ -365,7 +379,7 @@ mod tests {
                 assert_eq!(title, "Renamed");
                 assert_eq!(url, "https://new.example/");
             }
-            other => panic!("{other:?}"),
+            other @ BookmarkNode::Folder { .. } => panic!("{other:?}"),
         }
     }
 

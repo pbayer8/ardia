@@ -47,9 +47,24 @@ class CanonicalCookie {
       status->include = false;
       return nullptr;
     }
-    return std::make_unique<CanonicalCookie>(Fields{name, value, *cookie_domain, path, creation_time, expiration_time,
+    return std::make_unique<CanonicalCookie>(Fields{name, value, *cookie_domain, path, creation_time,
+                                                    ValidateAndAdjustExpiryDate(expiration_time, creation_time,
+                                                                                secure || url.SchemeIsCryptographic()
+                                                                                    ? CookieSourceScheme::kSecure
+                                                                                    : CookieSourceScheme::kNonSecure),
                                                     last_access_time, base::Time::Now(), secure, http_only, same_site,
                                                     priority, std::move(partition_key)});
+  }
+  static inline bool time_limited_insecure_cookies = false;
+  static base::Time ValidateAndAdjustExpiryDate(base::Time expiry_date,
+                                                base::Time creation_date,
+                                                CookieSourceScheme scheme) {
+    if (expiry_date.is_null()) return expiry_date;
+    const base::TimeDelta longest = time_limited_insecure_cookies && scheme != CookieSourceScheme::kSecure
+                                        ? base::Hours(3)
+                                        : base::Days(400);
+    const base::Time latest = (creation_date.is_null() ? base::Time::Now() : creation_date) + longest;
+    return expiry_date > latest ? latest : expiry_date;
   }
   static std::optional<std::string> CookieDomain(const std::string& host, const std::string& domain_attribute) {
     if (domain_attribute.empty()) return base::ToLowerASCII(host);

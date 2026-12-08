@@ -1,8 +1,10 @@
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,11 +17,6 @@ HELPERS = ['ac_linux_live.cc', 'ac_linux_sync_keystore.cc', 'ac_linux_sync_json.
            'ac_linux_sync.cc', 'ac_linux_sync_vault.cc']
 LIBSECRET = next((path for path in ['/usr/lib/libsecret-1.so.0', '/usr/lib/x86_64-linux-gnu/libsecret-1.so.0',
                                     '/usr/lib64/libsecret-1.so.0'] if os.path.exists(path)), None)
-SHARED_CONTRACT = """
-import { VIEWER_QUERY } from "./apps/browser/src/state/live/github.ts";
-import { CONFLUENCE_CQL, DRIVE_QUERY, NOTION_SEARCH_BODY } from "./apps/browser/src/state/live/documents.ts";
-console.log(JSON.stringify({ VIEWER_QUERY, CONFLUENCE_CQL, DRIVE_QUERY, NOTION_SEARCH_BODY }));
-"""
 
 
 def run(test, command, env=None, timeout=120, cwd=None):
@@ -29,14 +26,59 @@ def run(test, command, env=None, timeout=120, cwd=None):
     return result.stdout
 
 
+def rust_string_const(text, name):
+    match = re.search(rf'pub const {name}: &str = "((?:\\.|[^"\\])*)";', text)
+    assert match is not None, f'missing {name}'
+    return json.loads(f'"{match.group(1)}"')
+
+
+def rust_drive_query(text):
+    match = re.search(r'pub const DRIVE_QUERY:[^=]+=\s*\[([\s\S]*?)\];', text)
+    assert match is not None, 'missing DRIVE_QUERY'
+    pairs = re.findall(r'\(\s*"([^"]+)",\s*"((?:\\.|[^"\\])*)"\s*,?\s*\)', match.group(1))
+    return {key: json.loads(f'"{value}"') for key, value in pairs}
+
+
+def rust_notion_search_body(text):
+    match = re.search(r'pub fn notion_search_body\(\) -> Value \{\s*json!\(([\s\S]*?)\)\s*\}', text)
+    assert match is not None, 'missing notion_search_body'
+    return json.loads(match.group(1))
+
+
+def cpp_string_const(text, name):
+    match = re.search(rf'constexpr char {name}\[\] =\s*((?:"(?:\\.|[^"\\])*"\s*)+);', text)
+    assert match is not None, f'missing {name}'
+    return ''.join(json.loads(part) for part in re.findall(r'"(?:\\.|[^"\\])*"', match.group(1)))
+
+
+def cpp_contract():
+    source = (LINUX / 'ac_linux_live.cc').read_text()
+    header = (LINUX / 'ac_linux_live.h').read_text()
+    drive_match = re.search(r'kDriveQuery\[\] = \{([\s\S]*?)\};', source)
+    assert drive_match is not None, 'missing kDriveQuery'
+    drive = {}
+    for entry in re.findall(r'\{\s*"([^"]+)",\s*((?:"(?:\\.|[^"\\])*"\s*)+)\}', drive_match.group(1)):
+        drive[entry[0]] = ''.join(json.loads(part) for part in re.findall(r'"(?:\\.|[^"\\])*"', entry[1]))
+    return {
+        'viewerQuery': cpp_string_const(source, 'kViewerQuery'),
+        'confluenceCql': cpp_string_const(source, 'kConfluenceCql'),
+        'driveQuery': drive,
+        'notionSearchBody': cpp_string_const(source, 'kNotionSearchBody'),
+        'notionVersion': cpp_string_const(header, 'kNotionVersion'),
+        'githubScope': cpp_string_const(source, 'kGithubScope'),
+        'googleRedirect': cpp_string_const(header, 'kGoogleRedirect'),
+    }
+
+
 class LiveServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.tool = None
+        if not sys.platform.startswith('linux'):
+            return
         compiler = shutil.which('clang++') or shutil.which('c++')
-        if compiler is None or shutil.which('node') is None:
-            raise unittest.SkipTest('a C++ compiler or node is unavailable')
-        if not (REPO / 'node_modules').exists():
-            raise unittest.SkipTest('workspace dependencies are not installed')
+        if compiler is None:
+            return
         cls.scratch = tempfile.TemporaryDirectory(prefix='ardia-live-')
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.tool = pathlib.Path(cls.scratch.name) / 'live_host_tool'
@@ -50,6 +92,8 @@ class LiveServiceTests(unittest.TestCase):
             raise AssertionError(compiled.stderr)
 
     def test_core_against_local_fake_providers(self):
+        if self.tool is None:
+            self.skipTest('Linux live_host_tool requires Linux and a C++ compiler')
         self.assertIn('live self-test passed', run(self, [self.tool, '--self-test']))
         if LIBSECRET:
             bus = f'unix:path={pathlib.Path(self.scratch.name) / "no-such-bus"}'
@@ -59,18 +103,20 @@ class LiveServiceTests(unittest.TestCase):
             self.assertIn('secret service without a bus: unavailable', secret)
 
     def test_native_fixed_requests_match_the_shared_provider_contract(self):
-        native = json.loads(run(self, [self.tool, '--contract']))
-        shared = json.loads(run(self, ['node', '--experimental-strip-types', '--import',
-                                       REPO / 'scripts/ci/tsx-test-loader.mjs', '--input-type=module',
-                                       '-e', SHARED_CONTRACT], cwd=REPO))
-        self.assertEqual(native['viewerQuery'], shared['VIEWER_QUERY'])
-        self.assertEqual(native['confluenceCql'], shared['CONFLUENCE_CQL'])
-        self.assertEqual(native['driveQuery'], shared['DRIVE_QUERY'])
-        self.assertEqual(json.loads(native['notionSearchBody']), shared['NOTION_SEARCH_BODY'])
-        browser = REPO / 'apps/browser/src/state/live'
-        self.assertIn(f'"Notion-Version": "{native["notionVersion"]}"', (browser / 'sources.ts').read_text())
-        self.assertIn(f'scope: "{native["githubScope"]}"', (browser / 'sources.ts').read_text())
-        self.assertIn(f'const REDIRECT = "{native["googleRedirect"]}";', (browser / 'googleAuth.ts').read_text())
+        native = json.loads(run(self, [self.tool, '--contract'])) if self.tool is not None else cpp_contract()
+        state_live = REPO / 'crates/ardia-state/src/live'
+        app_live = REPO / 'crates/ardia-app/src/live'
+        github = (state_live / 'github.rs').read_text()
+        documents = (state_live / 'documents.rs').read_text()
+        sources = (app_live / 'sources.rs').read_text()
+        oauth = (app_live / 'oauth.rs').read_text()
+        self.assertEqual(native['viewerQuery'], rust_string_const(github, 'VIEWER_QUERY'))
+        self.assertEqual(native['confluenceCql'], rust_string_const(documents, 'CONFLUENCE_CQL'))
+        self.assertEqual(native['driveQuery'], rust_drive_query(documents))
+        self.assertEqual(json.loads(native['notionSearchBody']), rust_notion_search_body(documents))
+        self.assertIn(f'("Notion-Version", "{native["notionVersion"]}".into())', sources)
+        self.assertIn(f'("scope", "{native["githubScope"]}")', oauth)
+        self.assertEqual(native['googleRedirect'], rust_string_const(oauth, 'GOOGLE_REDIRECT'))
 
 
 if __name__ == '__main__':

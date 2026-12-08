@@ -118,12 +118,6 @@ std::optional<ProbeReply> ParseProbeReply(std::string_view message) {
   return reply;
 }
 
-std::pair<double, double> ScrollOf(const base::DictValue& metrics) {
-  const base::DictValue* visual = metrics.FindDict("cssVisualViewport");
-  return {visual ? visual->FindDouble("pageX").value_or(0) : 0,
-          visual ? visual->FindDouble("pageY").value_or(0) : 0};
-}
-
 bool ReachableFramesInspectable(content::WebContents* contents) {
   if (!contents || contents->IsBeingDestroyed()) {
     return false;

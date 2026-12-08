@@ -1,6 +1,7 @@
 package com.ardia.browser.android
 
 import android.content.Intent
+import android.content.IntentSender
 import android.content.res.Configuration
 import android.os.Bundle
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -8,6 +9,7 @@ import androidx.lifecycle.Lifecycle
 import com.ardia.browser.PageMediaFloat
 import com.ardia.phone.AppIcons
 import com.ardia.phone.FirstScreenDrawn
+import com.ardia.phone.HostTrips
 import com.ardia.phone.InsetHold
 import com.ardia.phone.InsetsLab
 import com.ardia.phone.JsProfiler
@@ -62,6 +64,7 @@ class BrowserActivity : ReactActivity() {
     }
 
     override fun onResume() {
+        HostTrips.returned()
         super.onResume()
         SystemBars.apply(window)
         PictureInPicture.resumed(this)
@@ -73,6 +76,16 @@ class BrowserActivity : ReactActivity() {
         PictureInPicture.stopped(isInPictureInPictureMode)
         away = true
         AppIcons.applyWanted(this) { away }
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        HostTrips.forRequest(requestCode) { super.startActivityForResult(intent, requestCode, options) }
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun startIntentSenderForResult(intent: IntentSender, requestCode: Int, fillInIntent: Intent?, flagsMask: Int, flagsValues: Int, extraFlags: Int, options: Bundle?) {
+        HostTrips.forRequest(requestCode) { super.startIntentSenderForResult(intent, requestCode, fillInIntent, flagsMask, flagsValues, extraFlags, options) }
     }
 
     override fun onUserLeaveHint() {

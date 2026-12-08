@@ -75,3 +75,27 @@ fn reduced_motion_shows_a_toast_in_its_slot_at_once(cx: &mut TestAppContext) {
         "with Reduce Motion the toast doesn't drop in: it is in its slot on its first frame"
     );
 }
+
+#[gpui::test]
+fn reduced_motion_opens_find_bar_at_resting_position_and_never_replays_when_turned_off(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    browser.redraw(cx);
+    assert!(motion_clock::still());
+    browser.keys(cx, "cmd-f");
+    browser.redraw(cx);
+    let first_frame = browser
+        .bounds(cx, "find-bar")
+        .expect("find bar appears immediately with Reduce Motion enabled");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    browser.redraw(cx);
+    let after_toggle = browser
+        .bounds(cx, "find-bar")
+        .expect("find bar remains open when Reduce Motion is turned off");
+    assert_eq!(
+        first_frame.origin.y, after_toggle.origin.y,
+        "find bar starts at its resting top under Reduce Motion and does not replay its entrance when Reduce Motion is turned off"
+    );
+}

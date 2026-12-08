@@ -23,6 +23,7 @@ pub fn read_moving_earlier(
     }
     Ok(Some(value))
 }
+#[cfg(test)]
 pub const ISOLATED_FILE: &str = "Plugin Secrets.json";
 pub const MAX_KEYS: usize = 64;
 pub const MAX_VALUE_BYTES: usize = 16 * 1024;
@@ -56,6 +57,7 @@ impl PluginSecrets {
         }
     }
 
+    #[cfg(test)]
     pub fn isolated(dir: PathBuf) -> Self {
         PluginSecrets {
             isolated: Some(dir.join(ISOLATED_FILE)),
@@ -161,13 +163,15 @@ impl PluginSecrets {
             Some(&serde_json::to_string(&index).unwrap_or_default()),
         )
     }
-}
 
-impl PluginSecrets {
     pub fn clear(&self, plugin: &str) -> Result<(), String> {
         let _guard = self.lock.lock();
-        let remaining: Vec<String> = self
-            .index(plugin)?
+        let Some(raw) = self.read(&index_account(plugin))? else {
+            return Ok(());
+        };
+        let keys: Vec<String> =
+            serde_json::from_str(&raw).map_err(|_| keychain::INDEX_UNREADABLE.to_owned())?;
+        let remaining: Vec<String> = keys
             .into_iter()
             .filter(|key| self.write(&secret_account(plugin, key), None).is_err())
             .collect();
@@ -375,12 +379,15 @@ mod tests {
         assert!(secrets.index("p").unwrap().is_empty());
         secrets.set("p", "a", "1").unwrap();
         secrets.set("p", "b", "2").unwrap();
+        secrets.set("v3.p", "a", "9").unwrap();
         secrets.set("q", "a", "3").unwrap();
         secrets.clear("p").unwrap();
         assert_eq!(secrets.get("p", "a").unwrap(), None);
         assert_eq!(secrets.get("p", "b").unwrap(), None);
         assert!(secrets.keys("p").unwrap().is_empty());
+        assert_eq!(secrets.get("v3.p", "a").unwrap().as_deref(), Some("9"));
         assert_eq!(secrets.get("q", "a").unwrap().as_deref(), Some("3"));
+        secrets.clear("never-saved").unwrap();
         assert!(is_secret_key("api_key-2"));
         assert!(!is_secret_key("bad key"));
     }

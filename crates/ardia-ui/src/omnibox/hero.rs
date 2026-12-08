@@ -124,14 +124,6 @@ impl BrowserWindowView {
         let opened = ardia_telemetry::ids::now_ms();
         ardia_telemetry::journeys::bar_committed(tab.as_str(), opened);
         ardia_telemetry::journeys::bar_focused(tab.as_str(), opened);
-        if let Some(plugins) = self.host.plugins() {
-            self.panel
-                .add_actions(crate::plugins::bar_actions::bar_actions(
-                    plugins.as_ref(),
-                    &state,
-                    &self.window_id,
-                ));
-        }
         cx.notify();
     }
 
@@ -148,6 +140,15 @@ impl BrowserWindowView {
             && let Some(tab) = self.panel.hero_tab.clone()
         {
             self.host.cancel_late_new_tab_home(&tab);
+        }
+        if matches!(event, InputEvent::Cancel)
+            && self.panel.is_hero()
+            && self.panel.is_clean(cx)
+            && self.fresh_tab_returns_to().is_some()
+        {
+            self.dismiss_by_key(window, cx);
+            cx.notify();
+            return;
         }
         let outcome = match event {
             InputEvent::Changed { deleting } => {
@@ -187,17 +188,6 @@ impl BrowserWindowView {
             }
             InputEvent::Submit(SubmitKind::Shift) => {
                 self.panel.enter(false, false, true, false, &engine, cx)
-            }
-            InputEvent::Cancel
-                if self.panel.is_hero()
-                    && self
-                        .host
-                        .plugins()
-                        .is_some_and(|p| p.popover(&self.window_id).is_some()) =>
-            {
-                ardia_telemetry::counts::count("plugin_popover_escape_closes");
-                self.dismiss(window, cx);
-                Outcome::Stay
             }
             InputEvent::Cancel => self.panel.escape(&state, &self.window_id, Self::now(), cx),
             InputEvent::Up => {
@@ -319,20 +309,27 @@ impl BrowserWindowView {
     }
 
     fn request_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((profile, url, key)) = self.panel.remote_request(&self.state, &self.window_id)
-        else {
+        let state = std::sync::Arc::clone(&self.state);
+        let Some(ask) = self.panel.begin_remote(&state, &self.window_id) else {
             return;
         };
-        let reply = self.host.search_suggestions(profile, url);
+        let reply = self
+            .host
+            .search_suggestions(ask.profile.clone(), ask.url.clone());
         cx.spawn_in(window, async move |view, cx| {
-            if let Ok(Some(body)) = reply.await {
-                let _ = view.update_in(cx, |this, _, cx| {
-                    let state = std::sync::Arc::clone(&this.state);
-                    this.panel
-                        .take_remote(&key, &body, &state, &this.window_id, Self::now(), cx);
-                    cx.notify();
-                });
-            }
+            let body = reply.await.ok().flatten();
+            let _ = view.update_in(cx, |this, _, cx| {
+                let state = std::sync::Arc::clone(&this.state);
+                this.panel.take_remote(
+                    &ask,
+                    body.as_deref(),
+                    &state,
+                    &this.window_id,
+                    Self::now(),
+                    cx,
+                );
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -394,7 +391,12 @@ impl BrowserWindowView {
                 match open {
                     ardia_state::omnibox::providers::ExtensionOpen::Action => {
                         if let Some(tab) = self.active_tab() {
-                            self.host.execute_extension_action(tab.id.clone(), id);
+                            self.host.extension_command(
+                                crate::host::ExtensionCommand::ExecuteAction {
+                                    tab: tab.id.clone(),
+                                    extension_id: id,
+                                },
+                            );
                         }
                     }
                     ardia_state::omnibox::providers::ExtensionOpen::Options => {

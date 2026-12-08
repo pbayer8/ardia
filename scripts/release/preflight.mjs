@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseNote } from "../lib/release-note.mjs";
@@ -95,9 +95,17 @@ export function feedFacts(xml, version) {
   if ((xml.match(/<channel>/g) ?? []).length !== 1 || (xml.match(/<\/channel>/g) ?? []).length !== 1) return null;
   const parsed = parsedItems(xml);
   if (!parsed || parsed.length === 0) return null;
-  const items = xml.match(/<item>[\s\S]*?<\/item>/g) ?? [];
+  if ((xml.match(/<item[\s>]/g) ?? []).length !== parsed.length || (xml.match(/<\/item\s*>/g) ?? []).length !== parsed.length) return null;
+  const items = [];
+  for (let at = 0; ; ) {
+    const start = xml.indexOf("<item>", at);
+    if (start < 0) break;
+    const end = xml.indexOf("</item>", start + 6);
+    if (end < 0) return null;
+    items.push(xml.slice(start, end + 7));
+    at = end + 7;
+  }
   if (parsed.length !== items.length) return null;
-  if ((xml.match(/<item[\s>]/g) ?? []).length !== items.length || (xml.match(/<\/item\s*>/g) ?? []).length !== items.length) return null;
   let newest = null;
   let newestOther = null;
   const listedBuilds = [];
@@ -300,7 +308,7 @@ function parseArgs(argv) {
   return options;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   let options;
   try {
     options = parseArgs(process.argv.slice(2));

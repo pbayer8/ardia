@@ -12,6 +12,7 @@ on:
       - "packages/ardiacore/prebuilt-engines.tsv"
       - "packages/ardiacore/prebuilt-engines-linux.tsv"
       - "scripts/windows/engine/**"
+      - "crates/ardia-engine/src/page_script.js"
       - "apps/browser/assets/offline-game/**"
       - "apps/browser/assets/offline-game-pipeline/**"
       - ".github/workflows/windows-engine-inputs.yml"
@@ -46,8 +47,22 @@ jobs:
         run: python3 -m unittest discover -s scripts/windows/engine -p startup_background_test.py
       - name: prebuilt.json pins the Windows engine key of its source commit
         run: python3 scripts/windows/engine/prebuilt_test.py
+      - name: A bundled component extension loads only from inside the launcher's Extensions folder
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror -I scripts/windows/engine/src scripts/windows/engine/tests/profile_op_policy_test.cc -o "$RUNNER_TEMP/profile_op_policy_test"
+          "$RUNNER_TEMP/profile_op_policy_test"
+      - name: A page window's rounded cuts follow the circle pixel by pixel, the same on every corner
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror -I scripts/windows/engine/src scripts/windows/engine/tests/region_shape_test.cc -o "$RUNNER_TEMP/region_shape_test"
+          "$RUNNER_TEMP/region_shape_test"
+      - name: A page with no theme-color meta still gives the tab its sampled header or background colour
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror -I scripts/windows/engine/src scripts/windows/engine/tests/page_theme_test.cc -o "$RUNNER_TEMP/page_theme_test"
+          "$RUNNER_TEMP/page_theme_test"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
+      - name: The Windows theme sampler reports site colours the way the Mac page script does
+        run: node --test scripts/windows/engine/tests/page_theme_script.test.mjs
       - name: The macOS and Linux keys of this tree and of the published engines' revisions are the two-platform code's
         run: node --test --test-name-pattern="two-platform code" engine/engine-key.test.mjs

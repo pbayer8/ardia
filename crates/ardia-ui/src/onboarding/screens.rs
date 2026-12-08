@@ -837,7 +837,7 @@ impl OnboardingWindowView {
                     .flex()
                     .flex_col()
                     .gap(px(space::M))
-                    .child(parts::section_label("Found on this Mac", &ink))
+                    .child(parts::section_label(super::source::found_label(), &ink))
                     .child(self.source_grid(&found, selected, false, cx))
                     .into_any_element(),
             );
@@ -1586,10 +1586,7 @@ impl OnboardingWindowView {
             },
             QuestionId::Plugins => self
                 .plugins_step
-                .primary_title(
-                    &self.official_plugins(),
-                    self.plugin_consent_request().is_some(),
-                )
+                .primary_title(&self.official_plugins())
                 .to_owned(),
             QuestionId::Outro if self.flow.redo => "Done".to_owned(),
             QuestionId::Outro => "Get Started".to_owned(),

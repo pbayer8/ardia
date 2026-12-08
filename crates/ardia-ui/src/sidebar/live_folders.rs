@@ -522,7 +522,7 @@ fn live_item_row(x: &Ctx, item: &Item, in_stack: bool) -> AnyElement {
                 LiveCommand::OpenItem {
                     folder: folder.clone(),
                     item: id.clone(),
-                    background: event.modifiers().platform,
+                    background: crate::keybindings::primary_held(&event.modifiers()),
                 },
                 window,
                 cx,
@@ -971,6 +971,7 @@ fn stack_block(x: &Ctx, id: &str, repo: &str, items: &[Item]) -> (AnyElement, f3
             fill: Hsla::transparent_black(),
             stroke: Hsla::transparent_black(),
             at_rest: false,
+            active_indicator: None,
             header: div()
                 .mt(px(-STACK_LIFT))
                 .when(collapsed, |this| this.mb(px(STACK_LIFT)))
@@ -1286,6 +1287,7 @@ pub fn live_folder_block(
         fill,
         stroke,
         at_rest,
+        active_indicator: None,
         header: header(&x),
         members,
         first_gap: [0.0, 0.0],

@@ -10,7 +10,7 @@ use futures::channel::oneshot;
 use futures::future::FutureExt;
 use std::{future::Future, rc::Weak};
 
-use super::{Context, WeakEntity};
+use super::{Context, WeakEntity, poll_while_app_unborrowed};
 
 /// An async-friendly version of [App] with a static lifetime so it can be held across `await` points in async code.
 /// You're provided with an instance when calling [App::spawn], and you can also create one with [App::to_async].
@@ -30,10 +30,6 @@ impl AsyncApp {
         self.app
             .upgrade()
             .expect("app was released before async operation completed")
-    }
-
-    pub(crate) fn app_is_borrowed(&self) -> bool {
-        self.app.upgrade().is_some_and(|app| app.is_borrowed())
     }
 }
 
@@ -225,8 +221,10 @@ impl AsyncApp {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+        self.foreground_executor.spawn(
+            poll_while_app_unborrowed(self.app.clone(), async move { f(&mut cx).await })
+                .boxed_local(),
+        )
     }
 
     /// Determine whether global state of the specified type has been assigned.
@@ -372,8 +370,10 @@ impl AsyncWindowContext {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+        self.foreground_executor.spawn(
+            poll_while_app_unborrowed(self.app.app.clone(), async move { f(&mut cx).await })
+                .boxed_local(),
+        )
     }
 
     /// Present a platform dialog.

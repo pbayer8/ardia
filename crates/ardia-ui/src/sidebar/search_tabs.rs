@@ -991,20 +991,13 @@ pub fn panel(c: &Chrome) -> Option<AnyElement> {
                 window.refresh();
             })
             .child(
-                div()
-                    .id("search-tabs")
+                crate::primitives::controls::glass_panel("search-tabs", p.glass, PANEL_RADIUS, c.p)
                     .debug_selector(|| "search-tabs".into())
                     .absolute()
                     .top(px(TOP))
                     .left(px(EDGE.max((width - WIDTH) / 2.0)))
                     .w(px(WIDTH.min(width - 2.0 * EDGE)))
                     .pb(px(SECTION_PAD))
-                    .rounded(px(PANEL_RADIUS))
-                    .bg(p.panel)
-                    .border(px(0.5))
-                    .border_color(p.panel_border)
-                    .shadow(crate::primitives::controls::panel_shadows(c.p))
-                    .child(crate::content::web_slot::page_hole(PANEL_RADIUS))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()

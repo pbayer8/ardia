@@ -1,0 +1,15 @@
+html[data-kitchen-sink-injected="true"] {
+  scroll-behavior: smooth;
+}
+
+.kitchen-sink-badge {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483647;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #ff6b35;
+  color: #ffffff;
+  font: 600 12px/1.4 system-ui, sans-serif;
+}

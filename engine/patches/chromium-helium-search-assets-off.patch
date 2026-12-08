@@ -6,7 +6,7 @@ so a gn arg can't turn it off.
 
 --- a/build/config/chrome_build.gni
 +++ b/build/config/chrome_build.gni
-@@ -111,4 +111,4 @@
+@@ -112,4 +112,4 @@
  
  # Whether to enable built-in branding assets (logos & marketing snippets) for
  # search providers in choice UIs.

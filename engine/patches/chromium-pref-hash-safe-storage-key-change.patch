@@ -26,7 +26,7 @@ the encrypted hashes passes the same check, and kDisallowLegacyPrefMacFallback s
  }
  
  void MaybeReportWeakHash(ValidationResult validation_result,
-@@ -447,6 +452,12 @@
+@@ -448,6 +453,12 @@
          return ValueState::UNCHANGED_ENCRYPTED;
        }
        MaybeReportWeakHash(result, reporting_id);
@@ -39,7 +39,7 @@ the encrypted hashes passes the same check, and kDisallowLegacyPrefMacFallback s
        return value ? ValueState::CHANGED_ENCRYPTED
                     : ValueState::CLEARED_ENCRYPTED;
      }
-@@ -608,6 +619,7 @@
+@@ -609,6 +620,7 @@
        // --- Priority 1: Check split encrypted hashes ---
        std::map<std::string, std::string> current_encrypted =
            split_encrypted_hashes;
@@ -47,7 +47,7 @@ the encrypted hashes passes the same check, and kDisallowLegacyPrefMacFallback s
        if (initial_split_value) {
          for (const auto [key, value] : *initial_split_value) {
            auto it = current_encrypted.find(key);
-@@ -620,7 +632,16 @@
+@@ -621,7 +633,16 @@
                      keyed_path, &value, it->second, encryptor_.get());
              if (validation_result != ValidationResult::VALID_ENCRYPTED) {
                MaybeReportWeakHash(validation_result, reporting_id);
@@ -65,7 +65,7 @@ the encrypted hashes passes the same check, and kDisallowLegacyPrefMacFallback s
              }
              current_encrypted.erase(it);
            }
-@@ -631,7 +652,8 @@
+@@ -632,7 +653,8 @@
        }
  
        if (invalid_keys->empty()) {

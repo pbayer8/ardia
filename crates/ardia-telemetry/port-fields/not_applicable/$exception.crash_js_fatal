@@ -1,1 +1,0 @@
-Marks a crash that began as a fatal Hermes JS error. GPUI runs no JS engine for its UI.

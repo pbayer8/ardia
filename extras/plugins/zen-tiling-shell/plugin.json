@@ -1,0 +1,37 @@
+{
+  "manifest": 3,
+  "id": "zen-tiling-shell",
+  "name": "Zen Tiling Shell",
+  "version": "1.0.0",
+  "description": "Replaces the whole window with a calm tiling shell: up to four live tabs side by side, with the stock sidebar tucked in on the left.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "chrome": true,
+    "uiOverrides": true,
+    "windowRoot": true,
+    "tabViewport": true,
+    "tabs": true,
+    "shortcuts": true
+  },
+  "contributes": {
+    "slots": [
+      {
+        "slot": "window.root",
+        "mode": "replace",
+        "view": "src/shell.tsx"
+      }
+    ],
+    "commands": [
+      { "id": "zen.split", "title": "Zen: Split Pane" },
+      { "id": "zen.close", "title": "Zen: Close Pane" },
+      { "id": "zen.focusNext", "title": "Zen: Focus Next Pane" },
+      { "id": "zen.focusPrevious", "title": "Zen: Focus Previous Pane" }
+    ],
+    "shortcuts": [
+      { "command": "zen.split", "keys": "mod-alt-\\" },
+      { "command": "zen.close", "keys": "mod-alt-w" },
+      { "command": "zen.focusNext", "keys": "mod-alt-]" },
+      { "command": "zen.focusPrevious", "keys": "mod-alt-[" }
+    ]
+  }
+}

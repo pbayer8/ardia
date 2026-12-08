@@ -16,7 +16,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const exportPaths = [
-  "patches",
   "apps/phone",
   ":(exclude)apps/phone/android",
   ":(exclude)apps/phone/ios",

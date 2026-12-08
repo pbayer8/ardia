@@ -59,7 +59,7 @@ pub(super) fn dispatch_event(
     }
     drop(lock);
     let result = callback(event);
-    window_state.lock().event_callback = Some(callback);
+    crate::fast::composition::complete_event(window_state, native_event, callback, result.clone());
     if let Some(metal_frames) = &metal_frames {
         metal_frames.end_dispatch(result.invalidated);
     }

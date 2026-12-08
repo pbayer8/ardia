@@ -1,1 +1,0 @@
-A React Native ScrollView race when restoring a pane's scroll (paneScroll.ts); GPUI sets and clamps the offset in one layout pass.

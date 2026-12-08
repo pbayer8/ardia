@@ -1,5 +1,3 @@
-use super::nodes::plugin_web_url;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
@@ -48,7 +46,53 @@ const MAX_DEPTH: usize = 4;
 const MAX_INLINE_DEPTH: usize = 16;
 
 pub fn markdown_link(raw: &str) -> Option<String> {
-    plugin_web_url(raw)
+    web_url(raw)
+}
+
+fn web_url(raw: &str) -> Option<String> {
+    if raw.encode_utf16().count() > 2048
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || !authority.is_ascii() {
+        return None;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, port)| {
+            if !host.starts_with('[') || host.ends_with(']') {
+                if port.parse::<u16>().is_ok_and(|p| p > 0) {
+                    host
+                } else {
+                    ""
+                }
+            } else {
+                authority
+            }
+        });
+    if host.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buffer = [0u8; 4];
+            for byte in c.encode_utf8(&mut buffer).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    Some(out)
 }
 
 struct Token {
@@ -658,6 +702,17 @@ fn parse_blocks(source: &str, depth: usize) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_keep_only_web_urls_and_escape_non_ascii() {
+        assert_eq!(
+            markdown_link("https://a.b/é").as_deref(),
+            Some("https://a.b/%C3%A9")
+        );
+        assert!(markdown_link("https://u@a.b").is_none());
+        assert!(markdown_link("javascript:alert(1)").is_none());
+        assert!(markdown_link("https://a.b:0/").is_none());
+    }
 
     fn span(text: &str) -> Span {
         Span {

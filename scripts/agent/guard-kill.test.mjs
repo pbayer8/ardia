@@ -1,13 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 
 const guard = join(dirname(fileURLToPath(import.meta.url)), "guard-kill");
 
-function verdict(command) {
-  const run = spawnSync(guard, [], { input: JSON.stringify({ tool_input: { command } }), encoding: "utf8" });
+const isolatedGit = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+
+function verdict(command, env = { ...process.env, ...isolatedGit, ARDIA_AGENT_GUARDS: "1" }) {
+  const run = spawnSync(guard, [], { input: JSON.stringify({ tool_input: { command } }), encoding: "utf8", env, cwd: tmpdir() });
   assert.ok(run.status === 0 || run.status === 2, `guard exited ${run.status}: ${run.stderr}`);
   return run.status === 2 ? "blocked" : "allowed";
 }
@@ -154,3 +158,28 @@ for (const command of blocked) {
 for (const command of allowed) {
   test(`allows: ${command}`, () => assert.equal(verdict(command), "allowed"));
 }
+
+test("guards are off unless ARDIA_AGENT_GUARDS=1 or ardia.agentGuards opts in", () => {
+  const off = { ...process.env, ...isolatedGit };
+  delete off.ARDIA_AGENT_GUARDS;
+  delete off.ARDIA_GUARD_COMMON_DIR;
+  assert.equal(verdict("pkill -f cargo", off), "allowed");
+  assert.equal(verdict("pkill -f cargo", { ...off, ARDIA_AGENT_GUARDS: "0" }), "allowed");
+  assert.equal(verdict("pkill -f cargo"), "blocked");
+});
+
+test("a repository that opts in turns the guard on for commands run in it", () => {
+  const repo = mkdtempSync(join(tmpdir(), "guard-kill-"));
+  try {
+    const env = { ...process.env, ...isolatedGit };
+    delete env.ARDIA_AGENT_GUARDS;
+    delete env.ARDIA_GUARD_COMMON_DIR;
+    execFileSync("git", ["init", "-q", repo], { env });
+    const run = (cwd) => spawnSync(guard, [], { input: JSON.stringify({ tool_input: { command: "pkill -f cargo" }, cwd }), encoding: "utf8", env, cwd: tmpdir() }).status;
+    assert.equal(run(repo), 0);
+    execFileSync("git", ["-C", repo, "config", "--bool", "ardia.agentGuards", "true"], { env });
+    assert.equal(run(repo), 2);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});

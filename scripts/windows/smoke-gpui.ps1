@@ -2,7 +2,9 @@ param(
   [Parameter(Mandatory = $true)][string]$App,
   [Parameter(Mandatory = $true)][string]$Out,
   [string]$ExpectedVersion = "",
-  [int]$TimeoutSeconds = 90
+  [int]$TimeoutSeconds = 90,
+  [switch]$NoFeatures,
+  [string[]]$FeaturesKnown = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,6 +15,13 @@ if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $exe) "ArdiaApp.
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $outRoot = (Resolve-Path -LiteralPath $Out).Path
+$testCopy = $null
+if (-not $NoFeatures) {
+  . (Join-Path $PSScriptRoot "gpui-layout.ps1")
+  if (Test-PathInside $outRoot (Split-Path -Parent $exe)) { throw "-Out '$outRoot' is inside -App, so the test copy's marker would land in the build the installer packs" }
+  $testCopy = New-GpuiTestCopy (Split-Path -Parent $exe) (Join-Path $outRoot "test-build") -Replace
+  $exe = Join-Path $testCopy "Ardia.exe"
+}
 $dataDir = Join-Path $outRoot "scratch-data"
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 
@@ -62,10 +71,16 @@ $seedSession = [ordered]@{
 } | ConvertTo-Json -Depth 10
 [System.IO.File]::WriteAllText((Join-Path $dataDir "session.json"), $seedSession, $utf8)
 
-$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
-$listener.Start()
-$httpPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-$listener.Stop()
+function Get-FreePort {
+  $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+  $probe.Start()
+  $free = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+  $probe.Stop()
+  return $free
+}
+
+$httpPort = Get-FreePort
+$cdpPort = Get-FreePort
 
 $http = New-Object System.Net.HttpListener
 $http.Prefixes.Add("http://127.0.0.1:$httpPort/")
@@ -143,6 +158,7 @@ $psi.RedirectStandardError = $true
 $psi.EnvironmentVariables["ARDIA_BACKGROUND"] = "1"
 $psi.EnvironmentVariables["ARDIA_DATA_DIR"] = $dataDir
 $psi.EnvironmentVariables["RUST_LOG"] = "info,ardia_app=debug"
+if (-not $NoFeatures) { $psi.EnvironmentVariables["ARDIA_REMOTE_DEBUGGING_PORT"] = "$cdpPort" }
 
 $proc = New-Object System.Diagnostics.Process
 $proc.StartInfo = $psi
@@ -218,6 +234,29 @@ try {
   }
   $results.Add("PASS  new_tab + list_tabs -> loaded $($loadedTab.id) ($($loadedTab.url), title='$($loadedTab.title)', hits=$($script:smokeHits), total tabs=$($tabs.Count))")
 
+  if (-not $NoFeatures) {
+    $verifier = Join-Path (Split-Path -Parent $PSScriptRoot) "verify-packaged-features.mjs"
+    $featuresOut = Join-Path $outRoot "features"
+    $featureArgs = @($verifier, "--attach-data", $dataDir, "--cdp-port", "$cdpPort", "--platform", "windows", "--app", (Split-Path -Parent $exe), "--out", $featuresOut)
+    if ($ExpectedVersion) { $featureArgs += @("--expected-version", $ExpectedVersion) }
+    foreach ($id in $FeaturesKnown) { $featureArgs += @("--known", $id) }
+    $savedSummary = $env:GITHUB_STEP_SUMMARY
+    $env:GITHUB_STEP_SUMMARY = ""
+    try {
+      & node @featureArgs | ForEach-Object { Write-Host $_ }
+      $featureCode = $LASTEXITCODE
+    } finally {
+      $env:GITHUB_STEP_SUMMARY = $savedSummary
+    }
+    $featureReport = Join-Path $featuresOut "features.json"
+    if (Test-Path -LiteralPath $featureReport -PathType Leaf) {
+      $report = Get-Content -LiteralPath $featureReport -Raw | ConvertFrom-Json
+      foreach ($result in $report.results) { $results.Add(("{0,-5} feature {1}: {2}" -f $result.status, $result.id, $result.detail)) }
+    }
+    if ($proc.HasExited) { throw "Ardia.exe exited early with code $($proc.ExitCode) during the packaged feature checks" }
+    if ($featureCode -ne 0) { throw "packaged feature checks failed (exit $featureCode, features\features.md)" }
+  }
+
   $quit = Invoke-PipeRequest $writer $reader $reqId "quit" @{}
   if (-not $quit.quitting) { throw "quit did not return quitting=true" }
   $exitDeadline = (Get-Date).AddSeconds(30)
@@ -251,6 +290,13 @@ try {
     if ($stdoutTask.Wait(3000)) { [System.IO.File]::WriteAllText($stdoutPath, $stdoutTask.Result, $utf8) }
     if ($stderrTask.Wait(3000)) { [System.IO.File]::WriteAllText($stderrPath, $stderrTask.Result, $utf8) }
   } catch {}
+  if ($testCopy) {
+    $removed = $false
+    for ($attempt = 0; $attempt -lt 20 -and -not $removed; $attempt++) {
+      try { Remove-GpuiTestCopy $testCopy; $removed = $true } catch { Start-Sleep -Milliseconds 500 }
+    }
+    if (-not $removed) { $results.Add("INFO  the test copy at $testCopy stays: a process still holds it") }
+  }
   $sessionPath = Join-Path $dataDir "session.json"
   if (Test-Path -LiteralPath $sessionPath -PathType Leaf) {
     try {

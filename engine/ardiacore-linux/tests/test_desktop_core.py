@@ -76,6 +76,15 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertNotIn('base/environment.h', glue)
         self.assertNotIn('getenv', (LINUX / 'ac_linux_desktop_core.cc').read_text())
 
+    def test_the_engine_and_the_gpui_app_agree_on_xdg_settings_desktops_and_link_routers(self):
+        core = (LINUX / 'ac_linux_desktop_core.h').read_text()
+        rust = (REPO / 'crates/ardia-app/src/system_setup.rs').read_text()
+        for cpp_name, rust_name in (('kXdgSettingsDesktops', 'XDG_SETTINGS_DESKTOPS'), ('kLinkRouters', 'LINK_ROUTERS')):
+            cpp_list = re.search(cpp_name + r'\[\] = \{(.*?)\};', core, re.S).group(1)
+            rust_list = re.search(rust_name + r': \[[^=]*\] =\s*\[(.*?)\];', rust, re.S).group(1)
+            self.assertEqual(re.findall(r'"([^"]+)"', cpp_list), re.findall(r'"([^"]+)"', rust_list))
+            self.assertTrue(re.findall(r'"([^"]+)"', cpp_list))
+
     def test_the_packaged_desktop_entry_is_the_one_the_engine_looks_for(self):
         desktop_id = re.search(r'kDesktopId\[\] = "([^"]+)"', (LINUX / 'ac_linux_desktop_core.h').read_text()).group(1)
         spec = importlib.util.spec_from_file_location('linux_formats', REPO / 'scripts/linux/linux_formats.py')

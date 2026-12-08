@@ -1,1 +1,0 @@
-Connections of the ardia command or another program that Ardia found closed by the program while it was still answering a request or sending events on them, so it stopped that work

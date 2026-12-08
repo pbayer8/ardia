@@ -510,6 +510,7 @@ pub fn app_choices(
                 selected.as_deref() == Some(key.as_str()),
                 command(verb, &key),
             )
+            .verbatim()
             .after_separator(index == 0)
         }));
     }
@@ -534,6 +535,7 @@ pub fn profile_choices(
     items.extend(routable_profiles(&view.state).into_iter().enumerate().map(
         |(index, (id, name))| {
             Choice::new(name, value == Some(&id), command(verb, id.as_str()))
+                .verbatim()
                 .after_separator(index == 0)
         },
     ));
@@ -546,18 +548,33 @@ pub fn group_choices(
     value: Option<&str>,
     verb: &'static str,
 ) -> Vec<Choice> {
-    let groups = route_groups(&view.state, profile);
+    group_choices_in(&view.state, profile, value, verb)
+}
+
+pub(super) fn group_choices_in(
+    state: &ardia_state::BrowserState,
+    profile: &ProfileId,
+    value: Option<&str>,
+    verb: &'static str,
+) -> Vec<Choice> {
+    let groups = route_groups(state, profile);
     let known = value.is_none_or(|key| groups.iter().any(|g| g.key == key));
     let mut items = vec![Choice::new("None", value.is_none(), command(verb, ""))];
     if let (false, Some(key)) = (known, value) {
         items.push(Choice::new(CLOSED_GROUP, true, command(verb, key)));
     }
     items.extend(groups.into_iter().enumerate().map(|(index, group)| {
+        let label = if group.is_fallback {
+            crate::i18n::tr(&group.name).to_owned()
+        } else {
+            group.name
+        };
         Choice::new(
-            group.name,
+            label,
             value == Some(group.key.as_str()),
             command(verb, &group.key),
         )
+        .verbatim()
         .after_separator(index == 0)
     }));
     items

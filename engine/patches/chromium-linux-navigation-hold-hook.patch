@@ -1,6 +1,6 @@
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -5789,9 +5789,21 @@
+@@ -5802,9 +5802,21 @@
    }
  }
  

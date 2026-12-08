@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use ardia_engine::{BrowserEngine, EngineProfileId, Services};
-use ardia_state::BrowserState;
+use ardia_state::{BrowserState, ProfileId};
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Map, Value, json};
 
@@ -24,14 +24,12 @@ const GENERATION_LIMIT: u64 = 64;
 const STATUS_LIMIT: u64 = 1 << 20;
 const FIRST_RETRY: Duration = Duration::from_millis(150);
 const MAX_RETRY: Duration = Duration::from_secs(2);
-const BUSY_RETRIES: u32 = 40;
-const PENDING_RETRIES: u32 = 8;
-const TROUBLE_RETRIES: u32 = 4;
-const WATCH_ATTEMPTS: u32 = 5;
-const ENGINE_RETRIES: u32 = 6;
-const STATUS_WRITE_RETRIES: u32 = 4;
+const RETRIES: u32 = 8;
 const BLOCKED_MESSAGE: &str =
     "Ardia Scripts can only hold content scripts, and the engine blocked this copy.";
+const PROFILE_UNREADY_MESSAGE: &str = "This profile isn't loaded yet.";
+const PROFILE_MOVED_MESSAGE: &str =
+    "This profile moved before the new copy could be kept disabled.";
 const UNFINISHED_MESSAGE: &str = "The Scripts install didn't finish: Scripts/extension/generation is missing or older than Scripts/generation.";
 
 const TOP_KEYS: &[&str] = &[
@@ -491,7 +489,6 @@ use tree::Dir;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FolderState {
     Empty,
-    Busy,
     Pending {
         generation: Option<i64>,
     },
@@ -581,6 +578,7 @@ struct Applied {
 struct Target {
     names: Vec<String>,
     engine: EngineProfileId,
+    profile: ProfileId,
 }
 
 pub fn scripts_dir(data_dir: &Path) -> PathBuf {
@@ -812,11 +810,6 @@ fn validate_in(ext: &Dir, token: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_extension(ext: &Path) -> Result<(), String> {
-    let dir = Dir::open(ext).map_err(|_| "Scripts/extension isn't a plain folder".to_owned())?;
-    validate_in(&dir, &mut String::new())
-}
-
 fn read_snapshot(scripts: &Dir, path: String) -> UserScriptsFolder {
     let mut token = String::new();
     let outer = read_generation(scripts, "Scripts/generation", &mut token);
@@ -945,44 +938,6 @@ fn open_scripts(data_dir: &Path) -> Opened {
     }
 }
 
-pub fn read_folder(data_dir: &Path) -> UserScriptsFolder {
-    let scripts = match open_scripts(data_dir) {
-        Opened::Scripts(dir) => dir,
-        Opened::Refused(folder) => return folder,
-        Opened::Trouble(error) => {
-            return UserScriptsFolder {
-                state: FolderState::Invalid {
-                    generation: 0,
-                    path: extension_path_string(data_dir),
-                    error,
-                },
-                token: String::new(),
-            };
-        }
-    };
-    let held = match scripts.lock_shared(LOCK_FILE) {
-        Ok(Some(held)) => held,
-        Ok(None) | Err(_) => {
-            return UserScriptsFolder {
-                state: FolderState::Busy,
-                token: String::new(),
-            };
-        }
-    };
-    let folder = read_snapshot(&scripts, extension_path_string(data_dir));
-    drop(held);
-    folder
-}
-
-pub fn read_status(data_dir: &Path) -> Option<String> {
-    let root = Dir::open(data_dir).ok()?;
-    let scripts = root.sub(SCRIPTS_DIR).ok()??;
-    read_text(&scripts, STATUS_FILE, STATUS_LIMIT)
-        .ok()
-        .flatten()
-        .map(|(text, _)| text)
-}
-
 fn status_temp_name() -> String {
     format!(
         ".status.json.{}.{}",
@@ -1060,6 +1015,7 @@ fn scripts_targets(coordinator: &AppCoordinator, state: &BrowserState) -> BTreeM
             .or_insert_with(|| Target {
                 names: Vec::new(),
                 engine,
+                profile: (*id).clone(),
             })
             .names
             .push(name);
@@ -1086,36 +1042,29 @@ async fn list_extensions(
 #[derive(Clone, Debug)]
 struct Finished {
     outcome: ScriptsOutcome,
-    transient: bool,
-    keep_disabled: bool,
-    verify_failed: bool,
-    cleared: bool,
+    retry: bool,
+    owes_disable: bool,
 }
 
 impl Finished {
     fn settled(outcome: ScriptsOutcome) -> Self {
-        let cleared = matches!(outcome, ScriptsOutcome::Disabled | ScriptsOutcome::Removed);
         Self {
             outcome,
-            transient: false,
-            keep_disabled: false,
-            verify_failed: false,
-            cleared,
+            retry: false,
+            owes_disable: false,
         }
     }
 
     fn engine_failed(error: impl Into<String>) -> Self {
         Self {
             outcome: ScriptsOutcome::Error(error.into()),
-            transient: true,
-            keep_disabled: false,
-            verify_failed: false,
-            cleared: false,
+            retry: true,
+            owes_disable: false,
         }
     }
 
-    fn keeping_disabled(mut self, keep: bool) -> Self {
-        self.keep_disabled = keep;
+    fn owing_disable(mut self, owes: bool) -> Self {
+        self.owes_disable = owes;
         self
     }
 }
@@ -1142,18 +1091,17 @@ async fn load_in_profile(
     profile: &str,
     path: &str,
     halted: &dyn Fn() -> bool,
-    disabled_intent: bool,
+    moved: &dyn Fn() -> bool,
+    owed: bool,
 ) -> Option<Finished> {
     let list = match list_extensions(engine, profile).await {
         Ok(list) => list,
-        Err(error) => {
-            return Some(Finished::engine_failed(error).keeping_disabled(disabled_intent));
-        }
+        Err(error) => return Some(Finished::engine_failed(error).owing_disable(owed)),
     };
     if halted() {
         return None;
     }
-    let kept_disabled = disabled_intent || live_state(&list, path) == Live::Disabled;
+    let disable = owed || live_state(&list, path) == Live::Disabled;
     let installed = match Services::new(engine.as_ref(), profile)
         .extensions()
         .install(path)
@@ -1162,19 +1110,18 @@ async fn load_in_profile(
         Ok(reply) => reply,
         Err(error) => {
             return Some(
-                Finished::settled(ScriptsOutcome::Error(error.to_string()))
-                    .keeping_disabled(kept_disabled),
+                Finished::settled(ScriptsOutcome::Error(error.to_string())).owing_disable(disable),
             );
         }
     };
     let Some(id) = installed.get("id").and_then(Value::as_str) else {
         return Some(
             Finished::settled(ScriptsOutcome::Error("The extension didn't load.".into()))
-                .keeping_disabled(kept_disabled),
+                .owing_disable(disable),
         );
     };
-    if kept_disabled {
-        return Some(keep_disabled(engine, profile, id).await);
+    if disable {
+        return disable_new_copy(engine, profile, id, moved, owed).await;
     }
     if halted() {
         return None;
@@ -1214,36 +1161,53 @@ async fn load_in_profile(
     }))
 }
 
-async fn keep_disabled(engine: &Arc<dyn BrowserEngine>, profile: &str, id: &str) -> Finished {
+async fn disable_new_copy(
+    engine: &Arc<dyn BrowserEngine>,
+    profile: &str,
+    id: &str,
+    moved: &dyn Fn() -> bool,
+    owed: bool,
+) -> Option<Finished> {
+    let moved_away = || Some(Finished::engine_failed(PROFILE_MOVED_MESSAGE).owing_disable(true));
+    if moved() {
+        return moved_away();
+    }
     if let Err(error) = Services::new(engine.as_ref(), profile)
         .extensions()
         .set_enabled(id, false)
         .await
     {
-        return Finished::engine_failed(format!(
-            "The new copy loaded but couldn't be kept disabled: {error}"
-        ))
-        .keeping_disabled(true);
+        return Some(
+            Finished::engine_failed(format!(
+                "The new copy loaded but couldn't be kept disabled: {error}"
+            ))
+            .owing_disable(true),
+        );
+    }
+    if moved() {
+        return moved_away();
     }
     let after = match list_extensions(engine, profile).await {
         Ok(list) => list,
-        Err(error) => return Finished::engine_failed(error).keeping_disabled(true),
+        Err(error) => return Some(Finished::engine_failed(error).owing_disable(true)),
     };
-    match after
+    let finished = match after
         .iter()
         .find(|ext| ext.get("id").and_then(Value::as_str) == Some(id))
     {
         Some(loaded) if loaded.get("blockedByPolicy") == Some(&Value::Bool(true)) => {
-            Finished::settled(ScriptsOutcome::Error(BLOCKED_MESSAGE.to_owned()))
+            Finished::settled(ScriptsOutcome::Error(BLOCKED_MESSAGE.to_owned())).owing_disable(owed)
         }
         Some(loaded) if loaded.get("enabled") != Some(&Value::Bool(true)) => {
             Finished::settled(ScriptsOutcome::Disabled)
         }
-        Some(_) => Finished::engine_failed("The new copy couldn't be kept disabled.")
-            .keeping_disabled(true),
+        Some(_) => {
+            Finished::engine_failed("The new copy couldn't be kept disabled.").owing_disable(true)
+        }
         None => Finished::engine_failed("The new copy didn't show up after it was disabled.")
-            .keeping_disabled(true),
-    }
+            .owing_disable(true),
+    };
+    Some(finished)
 }
 
 async fn unload_in_profile(
@@ -1296,10 +1260,7 @@ fn with_unload_error(unloaded: Finished, refused: &str) -> Finished {
     };
     Finished {
         outcome,
-        transient: unloaded.transient,
-        keep_disabled: false,
-        verify_failed: false,
-        cleared: unloaded.cleared,
+        ..unloaded
     }
 }
 
@@ -1323,6 +1284,21 @@ enum Work {
     Refuse { path: String, error: String },
 }
 
+impl Work {
+    fn path(&self) -> &str {
+        match self {
+            Self::Load(path) | Self::Unload(path) | Self::Refuse { path, .. } => path,
+        }
+    }
+
+    fn wanted(&self) -> Wanted {
+        match self {
+            Self::Load(_) => Wanted::Present,
+            Self::Unload(_) | Self::Refuse { .. } => Wanted::Absent,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Verify {
     Saved(ScriptsOutcome),
@@ -1332,39 +1308,11 @@ enum Verify {
 #[derive(Clone, Debug)]
 struct Job {
     folder: String,
+    profile: ProfileId,
+    engine: EngineProfileId,
     work: Work,
     verify: Option<Verify>,
-    disabled_intent: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetryKind {
-    Busy,
-    Pending,
-    Trouble,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
-    Status,
-    Engine,
-}
-
-impl RetryKind {
-    fn limit(self) -> u32 {
-        match self {
-            Self::Busy => BUSY_RETRIES,
-            Self::Pending => PENDING_RETRIES,
-            Self::Trouble => TROUBLE_RETRIES,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Retry {
-    kind: RetryKind,
-    attempts: u32,
-    at: Option<Instant>,
+    owed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1390,29 +1338,21 @@ type EngineReply = Option<Vec<(String, Finished)>>;
 struct Inner {
     stopped: bool,
     watching: bool,
-    watch_active: bool,
+    armed: bool,
+    stream_live: bool,
     rearm: bool,
     dirty: bool,
-    retry: Option<Retry>,
+    verify_live: bool,
+    attempts: u32,
+    retry_at: Option<Instant>,
     seeded: bool,
-    last_status: Option<String>,
     last_targets: BTreeMap<String, Target>,
     applied: HashMap<String, Applied>,
+    owed: HashSet<String>,
     request: u64,
     reply: Option<(u64, EngineReply)>,
     passes: u64,
-    lock_tries: u64,
-    stream_live: bool,
-    passes_before_stream: u64,
     in_pass: bool,
-    watch_attempts: u32,
-    watch_retry_at: Option<Instant>,
-    watch_starts: u64,
-    keep_disabled: HashSet<String>,
-    refresh_live: bool,
-    status_failures: u32,
-    failed_status: Option<String>,
-    engine_attempts: u32,
 }
 
 #[cfg(test)]
@@ -1425,8 +1365,6 @@ struct Shared {
     changed: Condvar,
     #[cfg(test)]
     refuse_streams: std::sync::atomic::AtomicU32,
-    #[cfg(test)]
-    before_snapshot: Mutex<Option<Hook>>,
     #[cfg(test)]
     before_publish: Mutex<Option<Hook>>,
     #[cfg(test)]
@@ -1473,8 +1411,7 @@ enum Step {
 enum Published {
     Done,
     Stale,
-    Busy,
-    Failed,
+    Retry,
 }
 
 impl Shared {
@@ -1490,8 +1427,8 @@ impl Shared {
                 return;
             }
             inner.dirty = true;
-            inner.retry = None;
-            inner.engine_attempts = 0;
+            inner.attempts = 0;
+            inner.retry_at = None;
         }
         self.changed.notify_all();
     }
@@ -1502,41 +1439,30 @@ impl Shared {
             if inner.stopped {
                 return Step::Exit;
             }
-            if !inner.watching && inner.watch_active {
-                return Step::Watch(false);
+            if !inner.watching {
+                if inner.armed {
+                    return Step::Watch(false);
+                }
+                self.changed.wait(&mut inner);
+                continue;
             }
-            let watch_due = match inner.watch_retry_at {
-                Some(at) if Instant::now() < at => Some(at),
-                _ => None,
-            };
-            if inner.watching && !inner.watch_active && watch_due.is_none() {
+            let due = inner.retry_at;
+            let ready = due.is_some_and(|at| Instant::now() >= at);
+            if !inner.armed && (due.is_none() || ready) {
+                inner.retry_at = None;
                 return Step::Watch(true);
             }
-            if inner.watching && inner.rearm {
+            if inner.rearm {
                 inner.rearm = false;
                 return Step::Rearm;
             }
-            let armed = inner.watch_active;
-            if inner.watching && armed && inner.dirty {
+            if inner.armed && (inner.dirty || ready) {
                 inner.dirty = false;
+                inner.retry_at = None;
                 inner.in_pass = true;
                 return Step::Pass;
             }
-            let due = inner
-                .retry
-                .as_ref()
-                .and_then(|retry| retry.at)
-                .filter(|_| inner.watching && armed);
-            if let Some(at) = due
-                && Instant::now() >= at
-            {
-                if let Some(retry) = inner.retry.as_mut() {
-                    retry.at = None;
-                }
-                inner.in_pass = true;
-                return Step::Pass;
-            }
-            match [due, watch_due].into_iter().flatten().min() {
+            match due {
                 Some(at) => {
                     let _ = self.changed.wait_until(&mut inner, at);
                 }
@@ -1545,36 +1471,26 @@ impl Shared {
         }
     }
 
-    fn arm_retry(&self, kind: RetryKind) -> bool {
+    fn arm_retry(&self) -> bool {
         let armed = {
             let mut inner = self.inner.lock();
             if inner.stopped || !inner.watching {
                 return false;
             }
-            let attempts = inner.retry.map_or(1, |retry| retry.attempts + 1);
-            if attempts > kind.limit() {
-                let previous = inner.retry.map(|retry| retry.kind);
+            inner.attempts += 1;
+            if inner.attempts > RETRIES {
                 log::warn!(
-                    "[scripts] stopped retrying after {attempts} tries ({kind:?}, before that {previous:?}) until the folder changes"
+                    "[scripts] stopped retrying after {RETRIES} tries until the folder changes"
                 );
-                inner.retry = Some(Retry {
-                    kind,
-                    attempts,
-                    at: None,
-                });
+                inner.retry_at = None;
                 false
             } else {
-                let shift = attempts.saturating_sub(1).min(16);
                 let wait = self
                     .options
                     .first_retry
-                    .saturating_mul(1u32 << shift)
+                    .saturating_mul(1u32 << (inner.attempts - 1).min(16))
                     .min(self.options.max_retry);
-                inner.retry = Some(Retry {
-                    kind,
-                    attempts,
-                    at: Some(Instant::now() + wait),
-                });
+                inner.retry_at = Some(Instant::now() + wait);
                 true
             }
         };
@@ -1583,60 +1499,19 @@ impl Shared {
     }
 
     fn clear_retry(&self) {
-        self.inner.lock().retry = None;
-    }
-
-    fn side_retry(&self, side: Side) {
-        {
-            let mut inner = self.inner.lock();
-            if inner.stopped || !inner.watching {
-                return;
-            }
-            let (used, limit) = match side {
-                Side::Status => (&mut inner.status_failures, STATUS_WRITE_RETRIES),
-                Side::Engine => (&mut inner.engine_attempts, ENGINE_RETRIES),
-            };
-            if *used >= limit {
-                log::warn!(
-                    "[scripts] stopped retrying {side:?} after {used} tries until the folder changes"
-                );
-                return;
-            }
-            *used += 1;
-            let shift = used.saturating_sub(1).min(16);
-            let wait = self
-                .options
-                .first_retry
-                .saturating_mul(1u32 << shift)
-                .min(self.options.max_retry);
-            let at = Some(Instant::now() + wait);
-            match inner.retry.as_mut() {
-                Some(retry) => retry.at = at,
-                None => {
-                    inner.retry = Some(Retry {
-                        kind: RetryKind::Trouble,
-                        attempts: 0,
-                        at,
-                    });
-                }
-            }
-        }
-        self.changed.notify_all();
+        let mut inner = self.inner.lock();
+        inner.attempts = 0;
+        inner.retry_at = None;
     }
 
     fn seed_if_needed(&self, scripts: &Dir, targets: &BTreeMap<String, Target>) {
         if std::mem::replace(&mut self.inner.lock().seeded, true) {
             return;
         }
-        let raw = read_text(scripts, STATUS_FILE, STATUS_LIMIT)
+        let parsed = read_text(scripts, STATUS_FILE, STATUS_LIMIT)
             .ok()
             .flatten()
-            .map(|(text, _)| text);
-        let parsed = raw
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let mut inner = self.inner.lock();
-        inner.last_status = raw;
+            .and_then(|(text, _)| serde_json::from_str::<Value>(&text).ok());
         let Some(doc) = parsed.as_ref().and_then(Value::as_object) else {
             return;
         };
@@ -1649,6 +1524,7 @@ impl Shared {
         let Some(profiles) = doc.get("profiles").and_then(Value::as_object) else {
             return;
         };
+        let mut inner = self.inner.lock();
         for (folder, target) in targets {
             let outcomes: Vec<Option<ScriptsOutcome>> = target
                 .names
@@ -1697,7 +1573,7 @@ impl Shared {
                 let engine = coordinator.engine();
                 coordinator.spawn(async move {
                     let reply = match engine {
-                        Some(engine) => run_jobs(&engine, &weak, &shared, jobs).await,
+                        Some(engine) => Some(run_jobs(&engine, &weak, &shared, jobs).await),
                         None => None,
                     };
                     slot.send(reply);
@@ -1729,13 +1605,12 @@ impl Shared {
             return Published::Stale;
         }
         let scripts = &scripts;
-        self.inner.lock().lock_tries += 1;
         let held = match scripts.lock_shared(LOCK_FILE) {
             Ok(Some(held)) => held,
-            Ok(None) => return Published::Busy,
+            Ok(None) => return Published::Retry,
             Err(problem) => {
                 log::warn!("[scripts] couldn't lock Scripts to write status.json: {problem}");
-                return Published::Failed;
+                return Published::Retry;
             }
         };
         #[cfg(test)]
@@ -1749,28 +1624,26 @@ impl Shared {
             return Published::Stale;
         }
         if self.halted() {
-            return Published::Failed;
+            return Published::Retry;
         }
         let written = read_text(scripts, STATUS_FILE, STATUS_LIMIT)
             .ok()
             .flatten()
             .map(|(text, _)| text);
         if written.as_deref() == Some(encoded) {
-            self.inner.lock().last_status = Some(encoded.to_owned());
             return Published::Done;
         }
         if encoded.len() as u64 > STATUS_LIMIT {
             log::warn!("[scripts] status.json would be too large");
-            return Published::Failed;
+            return Published::Retry;
         }
         if let Err(problem) =
             scripts.write_atomic(STATUS_FILE, &status_temp_name(), encoded.as_bytes())
         {
             log::warn!("[scripts] couldn't write status.json: {problem}");
-            return Published::Failed;
+            return Published::Retry;
         }
         drop(held);
-        self.inner.lock().last_status = Some(encoded.to_owned());
         #[cfg(test)]
         if let Some(hook) = self.after_publish.lock().as_mut() {
             hook();
@@ -1788,209 +1661,226 @@ impl Shared {
         )
     }
 
-    fn settle_publish(&self, published: Published, transient: bool, encoded: &str) {
-        match published {
-            Published::Done => {
-                {
-                    let mut inner = self.inner.lock();
-                    inner.status_failures = 0;
-                    inner.failed_status = None;
-                    if !transient {
-                        inner.engine_attempts = 0;
-                    }
-                }
-                if transient {
-                    self.side_retry(Side::Engine);
-                } else {
-                    self.clear_retry();
-                }
+    fn snapshot(
+        &self,
+        targets: &BTreeMap<String, Target>,
+        path: &str,
+    ) -> Option<(Option<Dir>, UserScriptsFolder)> {
+        let scripts = match open_scripts(&self.data_dir) {
+            Opened::Scripts(scripts) => scripts,
+            Opened::Refused(folder) => return Some((None, folder)),
+            Opened::Trouble(error) => {
+                log::warn!("[scripts] {error}");
+                self.arm_retry();
+                return None;
             }
-            Published::Failed => {
-                {
-                    let mut inner = self.inner.lock();
-                    if inner.failed_status.as_deref() != Some(encoded) {
-                        inner.status_failures = 0;
-                        inner.failed_status = Some(encoded.to_owned());
-                    }
-                }
-                self.side_retry(Side::Status);
+        };
+        self.seed_if_needed(&scripts, targets);
+        let held = match scripts.lock_shared(LOCK_FILE) {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                self.arm_retry();
+                return None;
             }
-            Published::Stale => {
-                self.inner.lock().dirty = true;
-                self.changed.notify_all();
+            Err(problem) => {
+                log::warn!("[scripts] couldn't open Scripts/.lock: {problem}");
+                self.arm_retry();
+                return None;
             }
-            Published::Busy => {
-                self.arm_retry(RetryKind::Busy);
-            }
-        }
+        };
+        let folder = read_snapshot(&scripts, path.to_owned());
+        drop(held);
+        Some((Some(scripts), folder))
     }
 
-    fn pass(self: &Arc<Self>, coordinator_weak: &Weak<AppCoordinator>) {
-        {
+    fn plan(
+        &self,
+        targets: &BTreeMap<String, Target>,
+        generation: i64,
+        work: &Work,
+        token: &str,
+        outcomes: &mut BTreeMap<String, ScriptsOutcome>,
+    ) -> Vec<Job> {
+        let mut inner = self.inner.lock();
+        let verify_live = std::mem::take(&mut inner.verify_live);
+        let mut jobs = Vec::new();
+        for (folder, target) in targets {
+            let owed = inner.owed.contains(folder);
+            let done = inner.applied.get(folder).filter(|done| {
+                !owed
+                    && !matches!(work, Work::Refuse { .. })
+                    && done.generation == generation
+                    && done.wanted == work.wanted()
+            });
+            let verify = match done {
+                Some(done)
+                    if done.token.as_deref() == Some(token)
+                        && done.engine == Some(target.engine) =>
+                {
+                    if !verify_live {
+                        outcomes.insert(folder.clone(), done.outcome.clone());
+                        continue;
+                    }
+                    Some(Verify::Live)
+                }
+                Some(done) if done.token.is_none() => Some(Verify::Saved(done.outcome.clone())),
+                _ => None,
+            };
+            jobs.push(Job {
+                folder: folder.clone(),
+                profile: target.profile.clone(),
+                engine: target.engine,
+                work: work.clone(),
+                verify,
+                owed,
+            });
+        }
+        jobs
+    }
+
+    fn still_bound_results(
+        &self,
+        coordinator: &Weak<AppCoordinator>,
+        targets: &BTreeMap<String, Target>,
+        results: Vec<(String, Finished)>,
+    ) -> Vec<(String, Finished)> {
+        let Some(coordinator) = coordinator.upgrade() else {
+            return Vec::new();
+        };
+        let state = coordinator.store().snapshot();
+        let (kept, moved): (Vec<_>, Vec<_>) = results.into_iter().partition(|(folder, _)| {
+            targets.get(folder).is_some_and(|target| {
+                still_bound(
+                    &state,
+                    coordinator.engine_profile(&target.profile),
+                    &target.profile,
+                    folder,
+                    target.engine,
+                )
+            })
+        });
+        if !moved.is_empty() {
             let mut inner = self.inner.lock();
-            inner.passes += 1;
-            if self.options.watch_folder && !inner.stream_live {
-                inner.passes_before_stream += 1;
+            inner.dirty = true;
+            for (folder, finished) in moved {
+                if finished.owes_disable {
+                    inner.owed.insert(folder);
+                }
             }
         }
-        let (targets, path) = {
-            let Some(coordinator) = coordinator_weak.upgrade() else {
-                return;
-            };
-            if !coordinator.program_control_on() {
-                return;
+        kept
+    }
+
+    fn record(
+        &self,
+        results: Vec<(String, Finished)>,
+        targets: &BTreeMap<String, Target>,
+        generation: i64,
+        wanted: Wanted,
+        token: &str,
+        outcomes: &mut BTreeMap<String, ScriptsOutcome>,
+    ) -> bool {
+        let mut inner = self.inner.lock();
+        let mut transient = false;
+        for (folder, finished) in results {
+            transient |= finished.retry;
+            if finished.owes_disable {
+                inner.owed.insert(folder.clone());
+            } else {
+                inner.owed.remove(&folder);
             }
-            let targets = scripts_targets(&coordinator, &coordinator.store().snapshot());
-            (targets, extension_path_string(&self.data_dir))
+            if !finished.outcome.is_error() {
+                inner.applied.insert(
+                    folder.clone(),
+                    Applied {
+                        generation,
+                        wanted,
+                        token: Some(token.to_owned()),
+                        engine: targets.get(&folder).map(|target| target.engine),
+                        outcome: finished.outcome.clone(),
+                    },
+                );
+            } else if !finished.retry {
+                inner.applied.remove(&folder);
+            }
+            outcomes.insert(folder, finished.outcome);
+        }
+        inner.verify_live |= transient;
+        transient
+    }
+
+    fn pass(self: &Arc<Self>, coordinator: &Weak<AppCoordinator>) {
+        self.inner.lock().passes += 1;
+        let Some(targets) = coordinator
+            .upgrade()
+            .filter(|coordinator| coordinator.program_control_on())
+            .map(|coordinator| scripts_targets(&coordinator, &coordinator.store().snapshot()))
+        else {
+            return;
         };
         if self.halted() {
             return;
         }
-        let (scripts, folder) = match open_scripts(&self.data_dir) {
-            Opened::Scripts(scripts) => {
-                self.seed_if_needed(&scripts, &targets);
-                #[cfg(test)]
-                if let Some(hook) = self.before_snapshot.lock().as_mut() {
-                    hook();
-                }
-                self.inner.lock().lock_tries += 1;
-                let held = match scripts.lock_shared(LOCK_FILE) {
-                    Ok(Some(held)) => held,
-                    Ok(None) => {
-                        self.arm_retry(RetryKind::Busy);
-                        return;
-                    }
-                    Err(problem) => {
-                        log::warn!("[scripts] couldn't open Scripts/.lock: {problem}");
-                        self.arm_retry(RetryKind::Trouble);
-                        return;
-                    }
-                };
-                let folder = read_snapshot(&scripts, path.clone());
-                drop(held);
-                (Some(scripts), folder)
-            }
-            Opened::Refused(folder) => (None, folder),
-            Opened::Trouble(error) => {
-                log::warn!("[scripts] {error}");
-                self.arm_retry(RetryKind::Trouble);
-                return;
-            }
+        let path = extension_path_string(&self.data_dir);
+        let Some((scripts, folder)) = self.snapshot(&targets, &path) else {
+            return;
         };
-        let (generation, refused, load, unload) = match &folder.state {
-            FolderState::Empty | FolderState::Busy => {
+        let (generation, work) = match &folder.state {
+            FolderState::Empty => {
                 self.clear_retry();
                 return;
             }
-            FolderState::Pending { generation } => {
-                if self.arm_retry(RetryKind::Pending) {
-                    return;
-                }
-                let Some(scripts) = scripts else {
-                    return;
-                };
-                let statuses: BTreeMap<String, ScriptsOutcome> = targets
-                    .values()
-                    .flat_map(|target| target.names.iter().cloned())
-                    .map(|name| (name, ScriptsOutcome::Error(UNFINISHED_MESSAGE.into())))
-                    .collect();
-                let encoded = format_status(generation.unwrap_or(0), &statuses);
-                let published = self.publish(&scripts, &path, &folder.token, &encoded);
-                self.settle_publish(published, false, &encoded);
-                return;
-            }
+            FolderState::Pending { generation } => (generation.unwrap_or(0), None),
             FolderState::Absent { generation, path } => {
-                (*generation, None, None, Some(path.clone()))
+                (*generation, Some(Work::Unload(path.clone())))
             }
             FolderState::Invalid {
                 generation,
                 path,
                 error,
-            } => (*generation, Some(error.clone()), None, Some(path.clone())),
+            } => (
+                *generation,
+                Some(Work::Refuse {
+                    path: path.clone(),
+                    error: error.clone(),
+                }),
+            ),
             FolderState::Ready { generation, path } => {
-                (*generation, None, Some(path.clone()), None)
+                (*generation, Some(Work::Load(path.clone())))
             }
-        };
-        let wanted = if load.is_some() {
-            Wanted::Present
-        } else {
-            Wanted::Absent
         };
         let mut outcomes: BTreeMap<String, ScriptsOutcome> = BTreeMap::new();
-        let mut jobs = Vec::new();
-        {
-            let mut inner = self.inner.lock();
-            let refresh_live = std::mem::take(&mut inner.refresh_live);
-            for (folder_key, target) in &targets {
-                let mut verify = None;
-                let owed = inner.keep_disabled.contains(folder_key);
-                if refused.is_none()
-                    && !owed
-                    && let Some(done) = inner.applied.get(folder_key)
-                    && done.generation == generation
-                    && done.wanted == wanted
-                {
-                    if done.token.as_deref() == Some(folder.token.as_str())
-                        && done.engine == Some(target.engine)
-                    {
-                        if !refresh_live {
-                            outcomes.insert(folder_key.clone(), done.outcome.clone());
-                            continue;
-                        }
-                        verify = Some(Verify::Live);
-                    } else if done.token.is_none() {
-                        verify = Some(Verify::Saved(done.outcome.clone()));
-                    }
-                }
-                let work = match (&refused, &load, &unload) {
-                    (Some(error), _, Some(path)) => Work::Refuse {
-                        path: path.clone(),
-                        error: error.clone(),
-                    },
-                    (None, Some(path), _) => Work::Load(path.clone()),
-                    (_, _, Some(path)) => Work::Unload(path.clone()),
-                    _ => continue,
-                };
-                jobs.push(Job {
-                    folder: folder_key.clone(),
-                    work,
-                    verify,
-                    disabled_intent: inner.keep_disabled.contains(folder_key),
-                });
-            }
-        }
         let mut transient = false;
-        if !jobs.is_empty() {
-            let Some(results) = self.run_engine(coordinator_weak, jobs) else {
-                return;
-            };
-            let mut inner = self.inner.lock();
-            for (folder_key, finished) in results {
-                let engine = targets.get(&folder_key).map(|target| target.engine);
-                transient |= finished.transient;
-                if finished.keep_disabled {
-                    inner.keep_disabled.insert(folder_key.clone());
-                } else if finished.cleared {
-                    inner.keep_disabled.remove(&folder_key);
-                }
-                let outcome = finished.outcome;
-                if finished.verify_failed {
-                    inner.refresh_live = true;
-                } else if outcome.is_error() {
-                    inner.applied.remove(&folder_key);
-                } else {
-                    inner.applied.insert(
-                        folder_key.clone(),
-                        Applied {
-                            generation,
-                            wanted,
-                            token: Some(folder.token.clone()),
-                            engine,
-                            outcome: outcome.clone(),
-                        },
+        match work {
+            None => {
+                for folder in targets.keys() {
+                    outcomes.insert(
+                        folder.clone(),
+                        ScriptsOutcome::Error(UNFINISHED_MESSAGE.into()),
                     );
                 }
-                outcomes.insert(folder_key, outcome);
+            }
+            Some(work) => {
+                let jobs = self.plan(&targets, generation, &work, &folder.token, &mut outcomes);
+                if !jobs.is_empty() {
+                    let asked = jobs.len();
+                    let Some(results) = self.run_engine(coordinator, jobs) else {
+                        return;
+                    };
+                    let results = self.still_bound_results(coordinator, &targets, results);
+                    let cut_short = results.len() < asked;
+                    transient = self.record(
+                        results,
+                        &targets,
+                        generation,
+                        work.wanted(),
+                        &folder.token,
+                        &mut outcomes,
+                    );
+                    if cut_short {
+                        return;
+                    }
+                }
             }
         }
         if self.halted() {
@@ -2000,17 +1890,27 @@ impl Shared {
             self.clear_retry();
             return;
         };
-        let mut statuses: BTreeMap<String, ScriptsOutcome> = BTreeMap::new();
-        for (folder_key, target) in &targets {
-            if let Some(outcome) = outcomes.get(folder_key) {
-                for name in &target.names {
-                    statuses.insert(name.clone(), outcome.clone());
-                }
+        let statuses: BTreeMap<String, ScriptsOutcome> = targets
+            .iter()
+            .filter_map(|(folder, target)| outcomes.get(folder).map(|outcome| (target, outcome)))
+            .flat_map(|(target, outcome)| {
+                target
+                    .names
+                    .iter()
+                    .map(move |name| (name.clone(), outcome.clone()))
+            })
+            .collect();
+        let encoded = format_status(generation, &statuses);
+        match self.publish(&scripts, &path, &folder.token, &encoded) {
+            Published::Done if !transient => self.clear_retry(),
+            Published::Stale => {
+                self.inner.lock().dirty = true;
+                self.changed.notify_all();
+            }
+            Published::Done | Published::Retry => {
+                self.arm_retry();
             }
         }
-        let encoded = format_status(generation, &statuses);
-        let published = self.publish(&scripts, &path, &folder.token, &encoded);
-        self.settle_publish(published, transient, &encoded);
     }
 }
 
@@ -2019,7 +1919,7 @@ async fn run_jobs(
     coordinator: &Weak<AppCoordinator>,
     shared: &Weak<Shared>,
     jobs: Vec<Job>,
-) -> EngineReply {
+) -> Vec<(String, Finished)> {
     let halted = || {
         shared.upgrade().is_none_or(|shared| shared.halted())
             || !coordinator
@@ -2029,53 +1929,99 @@ async fn run_jobs(
     let mut results = Vec::with_capacity(jobs.len());
     for job in jobs {
         if halted() {
-            return None;
+            break;
         }
-        let path = match &job.work {
-            Work::Load(path) | Work::Unload(path) | Work::Refuse { path, .. } => path.clone(),
+        let moved = || {
+            let moved = !job_still_bound(coordinator, &job);
+            if moved {
+                replan(shared);
+            }
+            moved
         };
-        if let Some(verify) = job.verify.as_ref() {
-            match list_extensions(engine, &job.folder).await {
-                Ok(list) => {
-                    if let Some(outcome) = verified(&list, &path, verify, &job.work) {
-                        results.push((job.folder, Finished::settled(outcome)));
-                        continue;
-                    }
-                }
-                Err(error) => {
-                    let mut failed =
-                        Finished::engine_failed(error).keeping_disabled(job.disabled_intent);
-                    failed.verify_failed = true;
-                    results.push((job.folder, failed));
-                    continue;
+        if moved() {
+            continue;
+        }
+        let Some(dir) = coordinator
+            .upgrade()
+            .and_then(|coordinator| coordinator.service_profile_dir(&job.profile))
+        else {
+            let unready = Finished::engine_failed(PROFILE_UNREADY_MESSAGE).owing_disable(job.owed);
+            results.push((job.folder, unready));
+            continue;
+        };
+        let stop = || halted() || moved();
+        let Some(finished) = run_job(engine, &job, &dir, &stop, &moved).await else {
+            break;
+        };
+        results.push((job.folder, finished));
+    }
+    results
+}
+
+fn job_still_bound(coordinator: &Weak<AppCoordinator>, job: &Job) -> bool {
+    coordinator.upgrade().is_some_and(|coordinator| {
+        still_bound(
+            &coordinator.store().snapshot(),
+            coordinator.engine_profile(&job.profile),
+            &job.profile,
+            &job.folder,
+            job.engine,
+        )
+    })
+}
+
+fn still_bound(
+    state: &BrowserState,
+    bound: Option<EngineProfileId>,
+    profile: &ProfileId,
+    folder: &str,
+    engine: EngineProfileId,
+) -> bool {
+    bound == Some(engine) && crate::reconcile::canonical_profile_folder(state, profile) == folder
+}
+
+fn replan(shared: &Weak<Shared>) {
+    if let Some(shared) = shared.upgrade() {
+        shared.inner.lock().dirty = true;
+        shared.changed.notify_all();
+    }
+}
+
+async fn run_job(
+    engine: &Arc<dyn BrowserEngine>,
+    job: &Job,
+    dir: &str,
+    halted: &dyn Fn() -> bool,
+    moved: &dyn Fn() -> bool,
+) -> Option<Finished> {
+    if let Some(verify) = job.verify.as_ref() {
+        match list_extensions(engine, dir).await {
+            Ok(list) => {
+                if let Some(outcome) = verified(&list, job.work.path(), verify, &job.work) {
+                    return Some(Finished::settled(outcome));
                 }
             }
+            Err(error) => return Some(Finished::engine_failed(error)),
         }
         if halted() {
             return None;
         }
-        let finished = match &job.work {
-            Work::Load(path) => {
-                load_in_profile(engine, &job.folder, path, &halted, job.disabled_intent).await?
-            }
-            Work::Unload(path) => unload_in_profile(engine, &job.folder, path, &halted).await?,
-            Work::Refuse { path, error } => with_unload_error(
-                unload_in_profile(engine, &job.folder, path, &halted).await?,
-                error,
-            ),
-        };
-        if finished.keep_disabled
-            && let Some(shared) = shared.upgrade()
-        {
-            shared.inner.lock().keep_disabled.insert(job.folder.clone());
-        }
-        results.push((job.folder, finished));
     }
-    Some(results)
+    match &job.work {
+        Work::Load(path) => load_in_profile(engine, dir, path, halted, moved, job.owed).await,
+        Work::Unload(path) | Work::Refuse { path, .. } => {
+            let unloaded = unload_in_profile(engine, dir, path, halted).await?;
+            let owes = job.owed && unloaded.outcome != ScriptsOutcome::Removed;
+            let finished = match &job.work {
+                Work::Refuse { error, .. } => with_unload_error(unloaded, error),
+                _ => unloaded,
+            };
+            Some(finished.owing_disable(owes))
+        }
+    }
 }
 
 fn start_stream(shared: &Shared, watcher: &FolderWatcher) -> bool {
-    shared.inner.lock().watch_starts += 1;
     let _ = open_scripts(&shared.data_dir);
     watcher.watch(watch_roots(&shared.data_dir));
     watcher.flush();
@@ -2101,61 +2047,46 @@ fn start_stream(shared: &Shared, watcher: &FolderWatcher) -> bool {
 }
 
 fn worker(shared: Arc<Shared>, watcher: Arc<FolderWatcher>, coordinator: Weak<AppCoordinator>) {
+    let watch_folder = shared.options.watch_folder;
     loop {
         match shared.next_step() {
             Step::Exit => {
                 watcher.stop();
                 return;
             }
-            Step::Watch(on) => {
-                let live = if !shared.options.watch_folder {
-                    false
-                } else if on {
-                    start_stream(&shared, &watcher)
-                } else {
-                    watcher.stop();
-                    false
-                };
+            Step::Watch(false) => {
+                watcher.stop();
                 let mut inner = shared.inner.lock();
-                inner.stream_live = live;
-                if !on {
-                    inner.watch_active = false;
-                    inner.watch_attempts = 0;
-                    inner.watch_retry_at = None;
-                } else if live || !shared.options.watch_folder {
-                    inner.watch_active = true;
-                    inner.watch_attempts = 0;
-                    inner.watch_retry_at = None;
-                    inner.dirty = true;
-                } else {
-                    inner.watch_attempts += 1;
-                    if inner.watch_attempts >= WATCH_ATTEMPTS {
+                inner.stream_live = false;
+                inner.armed = false;
+            }
+            Step::Watch(true) => {
+                let live = watch_folder && start_stream(&shared, &watcher);
+                shared.inner.lock().stream_live = live;
+                if live || !watch_folder || !shared.arm_retry() {
+                    if watch_folder && !live {
                         log::warn!(
                             "[scripts] reconciling without a folder watcher until the next wake"
                         );
-                        inner.watch_active = true;
-                        inner.watch_retry_at = None;
-                        inner.dirty = true;
-                    } else {
-                        let shift = inner.watch_attempts.saturating_sub(1).min(16);
-                        let wait = shared
-                            .options
-                            .first_retry
-                            .saturating_mul(1u32 << shift)
-                            .min(shared.options.max_retry);
-                        inner.watch_retry_at = Some(Instant::now() + wait);
                     }
+                    let mut inner = shared.inner.lock();
+                    inner.armed = true;
+                    inner.dirty = true;
+                    inner.attempts = 0;
+                    inner.retry_at = None;
                 }
             }
-            Step::Rearm if shared.options.watch_folder => {
+            Step::Rearm if watch_folder => {
                 watcher.rearm();
                 let live = start_stream(&shared, &watcher);
                 let mut inner = shared.inner.lock();
                 inner.stream_live = live;
-                if !live {
-                    inner.watch_active = false;
-                }
                 inner.dirty = true;
+                if !live {
+                    inner.armed = false;
+                    inner.attempts = 0;
+                    inner.retry_at = None;
+                }
             }
             Step::Rearm => {}
             Step::Pass => {
@@ -2190,8 +2121,6 @@ impl UserScripts {
             changed: Condvar::new(),
             #[cfg(test)]
             refuse_streams: std::sync::atomic::AtomicU32::new(0),
-            #[cfg(test)]
-            before_snapshot: Mutex::new(None),
             #[cfg(test)]
             before_publish: Mutex::new(None),
             #[cfg(test)]
@@ -2229,7 +2158,7 @@ impl UserScripts {
             let mut inner = self.shared.inner.lock();
             inner.stopped = true;
             inner.watching = false;
-            inner.retry = None;
+            inner.retry_at = None;
         }
         self.shared.changed.notify_all();
     }
@@ -2256,13 +2185,12 @@ impl UserScripts {
             let turning_on = on && !inner.watching;
             inner.watching = on;
             inner.last_targets = targets;
-            if turning_on {
-                inner.refresh_live = true;
-            }
+            inner.verify_live |= turning_on;
             if on {
                 inner.dirty = true;
             } else {
-                inner.retry = None;
+                inner.attempts = 0;
+                inner.retry_at = None;
             }
         }
         self.shared.changed.notify_all();
@@ -2275,11 +2203,11 @@ impl UserScripts {
                 return;
             }
             inner.dirty = true;
-            inner.refresh_live = true;
-            inner.watch_attempts = 0;
-            inner.watch_retry_at = None;
+            inner.verify_live = true;
             if self.shared.options.watch_folder && !inner.stream_live {
-                inner.watch_active = false;
+                inner.armed = false;
+                inner.attempts = 0;
+                inner.retry_at = None;
             } else {
                 inner.rearm = true;
             }
@@ -2311,6 +2239,18 @@ mod tests {
         max_retry: Duration::from_millis(20),
         watch_folder: false,
     };
+
+    fn read_folder(data_dir: &Path) -> UserScriptsFolder {
+        match open_scripts(data_dir) {
+            Opened::Scripts(scripts) => read_snapshot(&scripts, extension_path_string(data_dir)),
+            Opened::Refused(folder) => folder,
+            Opened::Trouble(error) => panic!("{error}"),
+        }
+    }
+
+    fn read_status(data_dir: &Path) -> Option<String> {
+        std::fs::read_to_string(scripts_dir(data_dir).join(STATUS_FILE)).ok()
+    }
 
     fn write_generation(data_dir: &Path, generation: i64, script_body: &str) {
         let dir = scripts_dir(data_dir);
@@ -2344,6 +2284,42 @@ mod tests {
         writer.unlock().unwrap();
     }
 
+    fn copy(path: &str, enabled: bool) -> Value {
+        json!({
+            "id": "scripts-ext-id",
+            "name": "Ardia Scripts",
+            "path": path,
+            "enabled": enabled,
+            "state": if enabled { "ENABLED" } else { "DISABLED" },
+            "blockedByPolicy": false,
+            "errors": []
+        })
+    }
+
+    fn profile_loaded(
+        mock: &Weak<MockBrowserEngine>,
+        profile_dir: &str,
+    ) -> Result<(), ardia_engine::EngineError> {
+        if Path::new(profile_dir).is_absolute()
+            && mock
+                .upgrade()
+                .is_some_and(|mock| mock.profile_loaded_at(profile_dir))
+        {
+            Ok(())
+        } else {
+            Err(ardia_engine::EngineError::failed("profile not loaded"))
+        }
+    }
+
+    fn busy() -> ardia_engine::EngineError {
+        ardia_engine::EngineError::failed("the profile is busy")
+    }
+
+    fn take_one(left: &AtomicUsize) -> bool {
+        left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
     struct Rig {
         app: Arc<AppCoordinator>,
         engine: Arc<MockBrowserEngine>,
@@ -2360,31 +2336,25 @@ mod tests {
             ardia_state::ids::IdGen::with_launch("user-scripts-test"),
         ));
         let engine = Arc::new(MockBrowserEngine::started());
+        engine.set_profile_root(data_dir.join("Chromium").display().to_string());
         let loaded: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let installs = Arc::new(AtomicUsize::new(0));
         let uninstalls = Arc::new(AtomicUsize::new(0));
         {
             let loaded = Arc::clone(&loaded);
-            engine.set_service_handler("ac_extensions_list", move |_, _| {
-                let list = match loaded.lock().clone() {
-                    Some(path) => json!([{
-                        "id": "scripts-ext-id",
-                        "name": "Ardia Scripts",
-                        "path": path,
-                        "enabled": true,
-                        "state": "ENABLED",
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }]),
-                    None => json!([]),
-                };
+            let mock = Arc::downgrade(&engine);
+            engine.set_service_handler("ac_extensions_list", move |profile_dir, _| {
+                profile_loaded(&mock, profile_dir)?;
+                let list: Vec<Value> = loaded.lock().iter().map(|path| copy(path, true)).collect();
                 Ok(json!({ "extensions": list }))
             });
         }
         {
             let loaded = Arc::clone(&loaded);
             let installs = Arc::clone(&installs);
-            engine.set_service_handler("ac_extensions_install", move |_, args| {
+            let mock = Arc::downgrade(&engine);
+            engine.set_service_handler("ac_extensions_install", move |profile_dir, args| {
+                profile_loaded(&mock, profile_dir)?;
                 *loaded.lock() = Some(args["path"].as_str().unwrap_or_default().to_owned());
                 installs.fetch_add(1, Ordering::SeqCst);
                 Ok(json!({ "id": "scripts-ext-id" }))
@@ -2393,7 +2363,9 @@ mod tests {
         {
             let loaded = Arc::clone(&loaded);
             let uninstalls = Arc::clone(&uninstalls);
-            engine.set_service_handler("ac_extensions_uninstall", move |_, _| {
+            let mock = Arc::downgrade(&engine);
+            engine.set_service_handler("ac_extensions_uninstall", move |profile_dir, _| {
+                profile_loaded(&mock, profile_dir)?;
                 *loaded.lock() = None;
                 uninstalls.fetch_add(1, Ordering::SeqCst);
                 Ok(json!({ "ok": true }))
@@ -2420,6 +2392,36 @@ mod tests {
             uninstalls,
             loaded,
         }
+    }
+
+    fn serve_list(rig: &Rig, failures: usize, user_disabled: bool) -> Arc<AtomicUsize> {
+        let left = Arc::new(AtomicUsize::new(failures));
+        let remaining = Arc::clone(&left);
+        let loaded = Arc::clone(&rig.loaded);
+        let mock = Arc::downgrade(&rig.engine);
+        rig.engine
+            .set_service_handler("ac_extensions_list", move |profile_dir, _| {
+                profile_loaded(&mock, profile_dir)?;
+                if take_one(&remaining) {
+                    return Err(busy());
+                }
+                let list: Vec<Value> = loaded
+                    .lock()
+                    .iter()
+                    .map(|path| copy(path, !user_disabled))
+                    .collect();
+                Ok(json!({ "extensions": list }))
+            });
+        left
+    }
+
+    fn set_control(rig: &Rig, on: bool) {
+        rig.app
+            .dispatch_action(ardia_state::Action::UpdateSettings {
+                patch: ardia_state::settings::SettingsPatch::new().set("cliControl", on),
+                from_sync: false,
+            })
+            .unwrap();
     }
 
     fn pump_until(app: &Arc<AppCoordinator>, what: &str, condition: impl Fn() -> bool) {
@@ -2452,6 +2454,10 @@ mod tests {
         serde_json::from_str(&read_status(data_dir).unwrap_or_default()).unwrap_or(Value::Null)
     }
 
+    fn profile_status(rig: &Rig, data_dir: &Path) -> Value {
+        status(data_dir)["profiles"][&profile_name(&rig.app)].clone()
+    }
+
     fn profile_name(app: &Arc<AppCoordinator>) -> String {
         let state = app.store().snapshot();
         state.profiles[&state.profile_order[0]].name.clone()
@@ -2463,11 +2469,7 @@ mod tests {
 
     fn settled(scripts: &UserScripts) -> bool {
         let inner = scripts.shared.inner.lock();
-        !inner.dirty
-            && !inner.in_pass
-            && inner
-                .retry
-                .is_none_or(|retry| retry.at.is_none() && retry.attempts > retry.kind.limit())
+        !inner.dirty && !inner.in_pass && inner.retry_at.is_none()
     }
 
     #[cfg(unix)]
@@ -2689,7 +2691,7 @@ mod tests {
             before,
             "an untouched folder is never re-read"
         );
-        assert!(scripts.shared.inner.lock().retry.is_none());
+        assert_eq!(scripts.shared.inner.lock().attempts, 0);
 
         std::fs::remove_dir_all(scripts_dir(dir.path()).join(EXTENSION_DIR)).unwrap();
         std::fs::write(scripts_dir(dir.path()).join(GENERATION_FILE), "2\n").unwrap();
@@ -2704,115 +2706,6 @@ mod tests {
         );
         scripts.stop();
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_held_writer_lock_never_blocks_the_main_thread_and_retries_once_per_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let lock = hold_writer_lock(dir.path());
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(40),
-                max_retry: Duration::from_millis(40),
-                watch_folder: false,
-            },
-        );
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(300) {
-            let pumped = Instant::now();
-            rig.app.pump();
-            assert!(pumped.elapsed() < Duration::from_millis(200));
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let (passes, tries) = {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                {
-                    let inner = scripts.shared.inner.lock();
-                    if !inner.in_pass {
-                        break (inner.passes, inner.lock_tries);
-                    }
-                }
-                assert!(Instant::now() < deadline, "a pass never finished");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-        assert_eq!(tries, passes, "one lock attempt per pass");
-        assert!(passes <= 12, "retries are spaced, not spun: {passes}");
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 0);
-        drop(lock);
-        pump_until(&rig.app, "generation 1 after the lock clears", || {
-            status_generation(dir.path()) == Some(1)
-        });
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn busy_retries_stop_after_a_bound_until_the_next_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let lock = hold_writer_lock(dir.path());
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(1),
-                max_retry: Duration::from_millis(1),
-                watch_folder: false,
-            },
-        );
-        pump_until(&rig.app, "busy retries to run out", || {
-            scripts
-                .shared
-                .inner
-                .lock()
-                .retry
-                .is_some_and(|retry| retry.at.is_none() && retry.attempts > BUSY_RETRIES)
-        });
-        let spent = passes(&scripts);
-        assert!(spent <= u64::from(BUSY_RETRIES) + 2, "{spent}");
-        pump_for(&rig.app, Duration::from_millis(100));
-        assert_eq!(passes(&scripts), spent);
-        drop(lock);
-        scripts.notice();
-        pump_until(&rig.app, "generation 1", || {
-            status_generation(dir.path()) == Some(1)
-        });
-        scripts.stop();
-    }
-
-    #[test]
-    fn an_unfinished_install_retries_a_bounded_number_of_times_then_reports() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        std::fs::write(scripts_dir(dir.path()).join(GENERATION_FILE), "2\n").unwrap();
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "unfinished install reported", || {
-            status_generation(dir.path()) == Some(2)
-        });
-        let report = status(dir.path());
-        assert!(
-            report["profiles"][&profile_name(&rig.app)]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("didn't finish"))
-        );
-        pump_until(&rig.app, "settled", || settled(&scripts));
-        let spent = passes(&scripts);
-        assert!(spent <= u64::from(PENDING_RETRIES) + 2, "{spent}");
-        pump_for(&rig.app, Duration::from_millis(150));
-        assert_eq!(passes(&scripts), spent);
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 0);
-        scripts.stop();
-    }
-
     #[test]
     fn a_malformed_generation_is_a_persistent_error_without_retries() {
         let dir = tempfile::tempdir().unwrap();
@@ -2832,40 +2725,13 @@ mod tests {
                 .is_some_and(|e| e.contains("whole number"))
         });
         pump_until(&rig.app, "settled", || settled(&scripts));
-        assert!(scripts.shared.inner.lock().retry.is_none());
+        assert_eq!(scripts.shared.inner.lock().attempts, 0);
         let spent = passes(&scripts);
         assert!(spent <= 2, "{spent}");
         pump_for(&rig.app, Duration::from_millis(150));
         assert_eq!(passes(&scripts), spent);
         scripts.stop();
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_scripts_folder_that_cannot_be_created_does_not_loop() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let rig = rig(&data, true);
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let scripts = UserScripts::start_with_options(&rig.app, data.clone(), FAST);
-        pump_until(&rig.app, "trouble retries to run out", || {
-            scripts.shared.inner.lock().retry.is_some_and(|retry| {
-                retry.at.is_none()
-                    && retry.kind == RetryKind::Trouble
-                    && retry.attempts > TROUBLE_RETRIES
-            })
-        });
-        let spent = passes(&scripts);
-        pump_for(&rig.app, Duration::from_millis(150));
-        let after = passes(&scripts);
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(after, spent);
-        assert!(spent <= u64::from(TROUBLE_RETRIES) + 2, "{spent}");
-        scripts.stop();
-    }
-
     #[test]
     fn a_generation_committed_before_the_status_write_is_published_instead_of_the_stale_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -2973,11 +2839,17 @@ mod tests {
         });
 
         let default_profile = rig.app.store().snapshot().profile_order[0].clone();
-        rig.app
-            .bridge
-            .lock()
-            .profiles
-            .insert(default_profile, EngineProfileId::from_raw(2).unwrap());
+        let rebuilt = futures::executor::block_on(rig.engine.load_profile("Rebuilt")).unwrap();
+        let replaced = {
+            let mut bridge = rig.app.bridge.lock();
+            let replaced = bridge.profiles.engine_of(&default_profile).unwrap();
+            bridge.forget_native_profile(&default_profile);
+            bridge.profiles.insert(default_profile, rebuilt);
+            replaced
+        };
+        rig.engine
+            .profile_command(replaced, ardia_engine::ProfileCommand::Release)
+            .unwrap();
         *rig.loaded.lock() = None;
         scripts.sync();
         pump_until(&rig.app, "install into the rebuilt engine profile", || {
@@ -3034,14 +2906,7 @@ mod tests {
         pump_until(&rig.app, "generation 1", || {
             rig.installs.load(Ordering::SeqCst) == 1 && status_generation(dir.path()) == Some(1)
         });
-        {
-            let inner = scripts.shared.inner.lock();
-            assert!(
-                inner.stream_live,
-                "the folder stream started before the first pass"
-            );
-            assert_eq!(inner.passes_before_stream, 0);
-        }
+        assert!(scripts.shared.inner.lock().stream_live);
         let ext = scripts_dir(dir.path()).join(EXTENSION_DIR);
         crate::folder_watch::write_until_seen(
             |round| {
@@ -3125,786 +2990,6 @@ mod tests {
         ));
     }
 
-    fn disabled_engine(
-        rig: &Rig,
-        path: String,
-        loads: bool,
-    ) -> (
-        Arc<AtomicUsize>,
-        Arc<AtomicUsize>,
-        Arc<AtomicUsize>,
-        Arc<parking_lot::Mutex<bool>>,
-    ) {
-        let enabled = Arc::new(parking_lot::Mutex::new(false));
-        let installs = Arc::new(AtomicUsize::new(0));
-        let reloads = Arc::new(AtomicUsize::new(0));
-        let disables = Arc::new(AtomicUsize::new(0));
-        {
-            let enabled = Arc::clone(&enabled);
-            rig.engine
-                .set_service_handler("ac_extensions_list", move |_, _| {
-                    let on = *enabled.lock();
-                    Ok(json!({ "extensions": [{
-                        "id": "scripts-ext-id",
-                        "path": path,
-                        "enabled": on,
-                        "state": if on { "ENABLED" } else { "DISABLED" },
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }] }))
-                });
-        }
-        {
-            let enabled = Arc::clone(&enabled);
-            let installs = Arc::clone(&installs);
-            rig.engine
-                .set_service_handler("ac_extensions_install", move |_, _| {
-                    installs.fetch_add(1, Ordering::SeqCst);
-                    if !loads {
-                        return Err(ardia_engine::EngineError::failed(
-                            "Invalid value for 'content_scripts[0].matches[0]'.",
-                        ));
-                    }
-                    *enabled.lock() = true;
-                    Ok(json!({ "id": "scripts-ext-id" }))
-                });
-        }
-        {
-            let reloads = Arc::clone(&reloads);
-            rig.engine
-                .set_service_handler("ac_extensions_reload", move |_, _| {
-                    reloads.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!({}))
-                });
-        }
-        {
-            let enabled = Arc::clone(&enabled);
-            let disables = Arc::clone(&disables);
-            rig.engine
-                .set_service_handler("ac_extensions_set_enabled", move |_, args| {
-                    if args["enabled"] == json!(false) {
-                        disables.fetch_add(1, Ordering::SeqCst);
-                        *enabled.lock() = false;
-                    }
-                    Ok(json!({}))
-                });
-        }
-        (installs, reloads, disables, enabled)
-    }
-
-    #[test]
-    fn a_disabled_copy_whose_new_load_fails_reports_the_error_even_while_the_list_is_stale() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let (installs, reloads, disables, _enabled) =
-            disabled_engine(&rig, extension_path_string(dir.path()), false);
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "the load error", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("matches"))
-        });
-        assert_eq!(installs.load(Ordering::SeqCst), 1);
-        assert_eq!(reloads.load(Ordering::SeqCst), 0);
-        assert_eq!(disables.load(Ordering::SeqCst), 0);
-        assert!(scripts.shared.inner.lock().applied.is_empty());
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_disabled_copy_is_confirmed_by_a_finished_load_and_stays_disabled() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let (installs, reloads, disables, _enabled) =
-            disabled_engine(&rig, extension_path_string(dir.path()), true);
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "disabled status", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["disabled"] == json!(true)
-        });
-        assert_eq!(installs.load(Ordering::SeqCst), 1);
-        assert_eq!(reloads.load(Ordering::SeqCst), 0);
-        assert_eq!(disables.load(Ordering::SeqCst), 1);
-        assert!(
-            scripts
-                .shared
-                .inner
-                .lock()
-                .applied
-                .values()
-                .any(|applied| applied.outcome == ScriptsOutcome::Disabled)
-        );
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_disabled_copy_is_disabled_again_even_when_the_pass_stops_mid_install() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), false);
-        write_generation(dir.path(), 1, "one");
-        let (_installs, _reloads, disables, enabled) =
-            disabled_engine(&rig, extension_path_string(dir.path()), true);
-        let stopper: Arc<Mutex<Option<Weak<Shared>>>> = Arc::new(Mutex::new(None));
-        let enabled_by_install = Arc::new(AtomicUsize::new(0));
-        {
-            let stopper = Arc::clone(&stopper);
-            let enabled_by_install = Arc::clone(&enabled_by_install);
-            let enabled = Arc::clone(&enabled);
-            rig.engine
-                .set_service_handler("ac_extensions_install", move |_, _| {
-                    if let Some(shared) = stopper.lock().as_ref().and_then(Weak::upgrade) {
-                        shared.inner.lock().stopped = true;
-                    }
-                    *enabled.lock() = true;
-                    enabled_by_install.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!({ "id": "scripts-ext-id" }))
-                });
-        }
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        *stopper.lock() = Some(Arc::downgrade(&scripts.shared));
-        rig.app
-            .dispatch_action(ardia_state::Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new().set("cliControl", true),
-                from_sync: false,
-            })
-            .unwrap();
-        scripts.sync();
-        pump_until(&rig.app, "the install that stops the pass", || {
-            enabled_by_install.load(Ordering::SeqCst) == 1
-        });
-        pump_until(&rig.app, "the copy to be disabled again", || {
-            disables.load(Ordering::SeqCst) == 1
-        });
-        assert!(scripts.shared.halted());
-        assert!(
-            !*enabled.lock(),
-            "the copy the install enabled ends disabled"
-        );
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_failed_disable_keeps_the_disabled_choice_until_a_retry_confirms_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let (installs, _reloads, disables, enabled) =
-            disabled_engine(&rig, extension_path_string(dir.path()), true);
-        let refusals = Arc::new(AtomicUsize::new(0));
-        {
-            let refusals = Arc::clone(&refusals);
-            let enabled = Arc::clone(&enabled);
-            let disables = Arc::clone(&disables);
-            rig.engine
-                .set_service_handler("ac_extensions_set_enabled", move |_, args| {
-                    if args["enabled"] != json!(false) {
-                        return Ok(json!({}));
-                    }
-                    if refusals.fetch_add(1, Ordering::SeqCst) == 0 {
-                        return Err(ardia_engine::EngineError::failed("the profile is busy"));
-                    }
-                    disables.fetch_add(1, Ordering::SeqCst);
-                    *enabled.lock() = false;
-                    Ok(json!({}))
-                });
-        }
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "the retried disable", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["disabled"] == json!(true)
-        });
-        assert!(!*enabled.lock());
-        assert_eq!(disables.load(Ordering::SeqCst), 1);
-        assert_eq!(installs.load(Ordering::SeqCst), 2);
-        assert!(scripts.shared.inner.lock().keep_disabled.is_empty());
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_transient_engine_failure_is_retried_without_another_folder_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let lists = Arc::new(AtomicUsize::new(0));
-        {
-            let lists = Arc::clone(&lists);
-            let loaded = Arc::clone(&rig.loaded);
-            rig.engine
-                .set_service_handler("ac_extensions_list", move |_, _| {
-                    if lists.fetch_add(1, Ordering::SeqCst) == 0 {
-                        return Err(ardia_engine::EngineError::failed("the profile is busy"));
-                    }
-                    let list = match loaded.lock().clone() {
-                        Some(path) => json!([{
-                            "id": "scripts-ext-id",
-                            "path": path,
-                            "enabled": true,
-                            "state": "ENABLED",
-                            "blockedByPolicy": false,
-                            "errors": []
-                        }]),
-                        None => json!([]),
-                    };
-                    Ok(json!({ "extensions": list }))
-                });
-        }
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "the retried install", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["ok"] == json!(true)
-        });
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
-        pump_until(&rig.app, "settled", || settled(&scripts));
-        assert!(scripts.shared.inner.lock().retry.is_none());
-        scripts.stop();
-    }
-
-    fn list_failing_first(rig: &Rig, failures: usize, path: Option<String>) {
-        let lists = Arc::new(AtomicUsize::new(0));
-        let loaded = Arc::clone(&rig.loaded);
-        rig.engine
-            .set_service_handler("ac_extensions_list", move |_, _| {
-                if lists.fetch_add(1, Ordering::SeqCst) < failures {
-                    return Err(ardia_engine::EngineError::failed("the profile is busy"));
-                }
-                let list = match (&path, loaded.lock().clone()) {
-                    (Some(path), _) => json!([{
-                        "id": "scripts-ext-id",
-                        "path": path,
-                        "enabled": false,
-                        "state": "DISABLED",
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }]),
-                    (None, Some(path)) => json!([{
-                        "id": "scripts-ext-id",
-                        "path": path,
-                        "enabled": true,
-                        "state": "ENABLED",
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }]),
-                    (None, None) => json!([]),
-                };
-                Ok(json!({ "extensions": list }))
-            });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn writer_lock_retries_never_spend_the_engine_retry_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        list_failing_first(&rig, 1, None);
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(1),
-                max_retry: Duration::from_millis(2),
-                watch_folder: false,
-            },
-        );
-        let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-        let turns = Arc::new(AtomicUsize::new(0));
-        {
-            let held = Arc::clone(&held);
-            let turns = Arc::clone(&turns);
-            let data = dir.path().to_path_buf();
-            *scripts.shared.before_snapshot.lock() = Some(Box::new(move || {
-                let mut slot = held.lock();
-                if turns.fetch_add(1, Ordering::SeqCst)
-                    < usize::try_from(ENGINE_RETRIES).unwrap() + 2
-                {
-                    if slot.is_none() {
-                        *slot = Some(hold_writer_lock(&data));
-                    }
-                } else {
-                    slot.take();
-                }
-            }));
-        }
-        pump_until(
-            &rig.app,
-            "the install after busy passes and a failed list",
-            || status(dir.path())["profiles"][&profile_name(&rig.app)]["ok"] == json!(true),
-        );
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_failed_check_after_a_wake_keeps_the_cached_result_and_checks_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "generation 1", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["ok"] == json!(true)
-        });
-        pump_until(&rig.app, "settled", || settled(&scripts));
-        list_failing_first(&rig, 1, Some(extension_path_string(dir.path())));
-        scripts.wake();
-        pump_until(&rig.app, "the disabled copy reported", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["disabled"] == json!(true)
-        });
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_new_generation_gets_fresh_status_write_retries() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let blocker = scripts_dir(dir.path()).join(STATUS_FILE);
-        std::fs::create_dir_all(&blocker).unwrap();
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(5),
-                max_retry: Duration::from_millis(10),
-                watch_folder: false,
-            },
-        );
-        pump_until(&rig.app, "generation 1's write budget to run out", || {
-            let inner = scripts.shared.inner.lock();
-            !inner.in_pass
-                && inner.status_failures >= STATUS_WRITE_RETRIES
-                && inner.retry.is_none_or(|retry| retry.at.is_none())
-        });
-        write_generation(dir.path(), 2, "two");
-        scripts.notice();
-        pump_until(&rig.app, "a fresh budget for generation 2", || {
-            let inner = scripts.shared.inner.lock();
-            inner
-                .failed_status
-                .as_deref()
-                .is_some_and(|text| text.contains("\"generation\": 2"))
-                && inner.status_failures < STATUS_WRITE_RETRIES
-                && inner.retry.is_some_and(|retry| retry.at.is_some())
-        });
-        std::fs::remove_dir(&blocker).unwrap();
-        pump_until(&rig.app, "generation 2 written", || {
-            status_generation(dir.path()) == Some(2)
-        });
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_scripts_folder_replaced_while_its_lock_is_held_is_not_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        let data = dir.path().to_path_buf();
-        let fired = Arc::new(AtomicUsize::new(0));
-        {
-            let fired = Arc::clone(&fired);
-            *scripts.shared.after_publish_lock.lock() = Some(Box::new(move || {
-                if fired.fetch_add(1, Ordering::SeqCst) == 0 {
-                    std::fs::rename(scripts_dir(&data), data.join("Scripts-old")).unwrap();
-                    write_generation(&data, 2, "two");
-                }
-            }));
-        }
-        pump_until(&rig.app, "generation 2 in the new folder", || {
-            status_generation(dir.path()) == Some(2)
-        });
-        assert!(
-            std::fs::symlink_metadata(dir.path().join("Scripts-old").join(STATUS_FILE)).is_err()
-        );
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_disable_whose_copy_is_missing_from_the_next_list_keeps_the_choice() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let (_installs, _reloads, _disables, enabled) =
-            disabled_engine(&rig, extension_path_string(dir.path()), true);
-        let lists = Arc::new(AtomicUsize::new(0));
-        {
-            let lists = Arc::clone(&lists);
-            let enabled = Arc::clone(&enabled);
-            let path = extension_path_string(dir.path());
-            rig.engine
-                .set_service_handler("ac_extensions_list", move |_, _| {
-                    if lists.fetch_add(1, Ordering::SeqCst) == 1 {
-                        return Ok(json!({ "extensions": [] }));
-                    }
-                    let on = *enabled.lock();
-                    Ok(json!({ "extensions": [{
-                        "id": "scripts-ext-id",
-                        "path": path,
-                        "enabled": on,
-                        "state": if on { "ENABLED" } else { "DISABLED" },
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }] }))
-                });
-        }
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "the missing copy reported", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("didn't show up"))
-        });
-        assert_eq!(scripts.shared.inner.lock().keep_disabled.len(), 1);
-        pump_until(&rig.app, "the confirmed disable", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["disabled"] == json!(true)
-        });
-        assert!(scripts.shared.inner.lock().keep_disabled.is_empty());
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_disable_still_owed_is_remembered_when_a_later_job_is_cancelled() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let shared = Arc::new(Shared {
-            data_dir: dir.path().to_path_buf(),
-            options: FAST,
-            inner: Mutex::new(Inner {
-                watching: true,
-                ..Inner::default()
-            }),
-            changed: Condvar::new(),
-            refuse_streams: std::sync::atomic::AtomicU32::new(0),
-            before_snapshot: Mutex::new(None),
-            before_publish: Mutex::new(None),
-            after_publish_lock: Mutex::new(None),
-            after_publish: Mutex::new(None),
-        });
-        let path = extension_path_string(dir.path());
-        {
-            let path = path.clone();
-            rig.engine
-                .set_service_handler("ac_extensions_list", move |_, _| {
-                    Ok(json!({ "extensions": [{
-                        "id": "scripts-ext-id",
-                        "path": path,
-                        "enabled": true,
-                        "state": "ENABLED",
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }] }))
-                });
-        }
-        rig.engine
-            .set_service_handler("ac_extensions_install", |_, _| {
-                Ok(json!({ "id": "scripts-ext-id" }))
-            });
-        {
-            let shared = Arc::downgrade(&shared);
-            rig.engine
-                .set_service_handler("ac_extensions_set_enabled", move |_, _| {
-                    if let Some(shared) = shared.upgrade() {
-                        shared.inner.lock().stopped = true;
-                    }
-                    Err(ardia_engine::EngineError::failed("the profile is busy"))
-                });
-        }
-        let jobs = ["first", "second"]
-            .into_iter()
-            .map(|folder| Job {
-                folder: folder.to_owned(),
-                work: Work::Load(path.clone()),
-                verify: None,
-                disabled_intent: true,
-            })
-            .collect();
-        let engine = rig.app.engine().unwrap();
-        let reply = futures::executor::block_on(run_jobs(
-            &engine,
-            &rig.app.weak(),
-            &Arc::downgrade(&shared),
-            jobs,
-        ));
-        assert!(reply.is_none(), "the cancelled batch publishes nothing");
-        let kept = shared.inner.lock().keep_disabled.clone();
-        assert!(kept.contains("first"));
-        assert!(!kept.contains("second"));
-    }
-
-    #[test]
-    fn a_disable_owed_from_a_cancelled_batch_is_finished_before_a_saved_ok_is_trusted() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let name = profile_name(&rig.app);
-        std::fs::write(
-            scripts_dir(dir.path()).join(STATUS_FILE),
-            serde_json::to_string(&json!({
-                "version": 1,
-                "generation": 1,
-                "profiles": { name.clone(): { "ok": true } }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let folder_key = scripts_targets(&rig.app, &rig.app.store().snapshot())
-            .keys()
-            .next()
-            .cloned()
-            .unwrap();
-        let path = extension_path_string(dir.path());
-        let enabled = Arc::new(parking_lot::Mutex::new(false));
-        let refuse_disable = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let batch = Arc::new(Shared {
-            data_dir: dir.path().to_path_buf(),
-            options: FAST,
-            inner: Mutex::new(Inner {
-                watching: true,
-                ..Inner::default()
-            }),
-            changed: Condvar::new(),
-            refuse_streams: std::sync::atomic::AtomicU32::new(0),
-            before_snapshot: Mutex::new(None),
-            before_publish: Mutex::new(None),
-            after_publish_lock: Mutex::new(None),
-            after_publish: Mutex::new(None),
-        });
-        {
-            let path = path.clone();
-            let enabled = Arc::clone(&enabled);
-            rig.engine
-                .set_service_handler("ac_extensions_list", move |_, _| {
-                    let on = *enabled.lock();
-                    Ok(json!({ "extensions": [{
-                        "id": "scripts-ext-id",
-                        "path": path,
-                        "enabled": on,
-                        "state": if on { "ENABLED" } else { "DISABLED" },
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }] }))
-                });
-        }
-        {
-            let enabled = Arc::clone(&enabled);
-            let installs = Arc::clone(&rig.installs);
-            rig.engine
-                .set_service_handler("ac_extensions_install", move |_, _| {
-                    installs.fetch_add(1, Ordering::SeqCst);
-                    *enabled.lock() = true;
-                    Ok(json!({ "id": "scripts-ext-id" }))
-                });
-        }
-        {
-            let enabled = Arc::clone(&enabled);
-            let refuse_disable = Arc::clone(&refuse_disable);
-            let cancelled = Arc::downgrade(&batch);
-            rig.engine
-                .set_service_handler("ac_extensions_set_enabled", move |_, args| {
-                    if refuse_disable.load(Ordering::SeqCst) {
-                        if let Some(batch) = cancelled.upgrade() {
-                            batch.inner.lock().stopped = true;
-                        }
-                        return Err(ardia_engine::EngineError::failed("the profile is busy"));
-                    }
-                    if args["enabled"] == json!(false) {
-                        *enabled.lock() = false;
-                    }
-                    Ok(json!({}))
-                });
-        }
-        let jobs = [folder_key.clone(), "a-second-profile".to_owned()]
-            .into_iter()
-            .map(|folder| Job {
-                folder,
-                work: Work::Load(path.clone()),
-                verify: None,
-                disabled_intent: true,
-            })
-            .collect();
-        let engine = rig.app.engine().unwrap();
-        let reply = futures::executor::block_on(run_jobs(
-            &engine,
-            &rig.app.weak(),
-            &Arc::downgrade(&batch),
-            jobs,
-        ));
-        assert!(reply.is_none());
-        assert!(*enabled.lock(), "the replacement was left enabled");
-        let owed = batch.inner.lock().keep_disabled.clone();
-        assert!(owed.contains(&folder_key));
-
-        let control = |on: bool| {
-            rig.app
-                .dispatch_action(ardia_state::Action::UpdateSettings {
-                    patch: ardia_state::settings::SettingsPatch::new().set("cliControl", on),
-                    from_sync: false,
-                })
-                .unwrap();
-        };
-        control(false);
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        scripts.shared.inner.lock().keep_disabled = owed;
-        refuse_disable.store(false, Ordering::SeqCst);
-        control(true);
-        scripts.sync();
-        pump_until(&rig.app, "the owed disable finished", || {
-            status(dir.path())["profiles"][&name]["disabled"] == json!(true)
-        });
-        assert!(
-            !*enabled.lock(),
-            "the copy ends disabled, not reported ok while enabled"
-        );
-        assert!(scripts.shared.inner.lock().keep_disabled.is_empty());
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_failed_cleanup_of_an_invalid_folder_keeps_the_owed_disable() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), false);
-        write_generation(dir.path(), 1, "one");
-        let ext = scripts_dir(dir.path()).join(EXTENSION_DIR);
-        let invalid = json!({
-            "manifest_version": 3,
-            "name": "n",
-            "version": "1",
-            "permissions": ["tabs"],
-            "content_scripts": []
-        });
-        std::fs::write(ext.join(MANIFEST_FILE), invalid.to_string()).unwrap();
-        let path = extension_path_string(dir.path());
-        let enabled = Arc::new(parking_lot::Mutex::new(true));
-        let lists_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        {
-            let enabled = Arc::clone(&enabled);
-            let lists_fail = Arc::clone(&lists_fail);
-            rig.engine
-                .set_service_handler("ac_extensions_list", move |_, _| {
-                    if lists_fail.load(Ordering::SeqCst) {
-                        return Err(ardia_engine::EngineError::failed("the profile is busy"));
-                    }
-                    let on = *enabled.lock();
-                    Ok(json!({ "extensions": [{
-                        "id": "scripts-ext-id",
-                        "path": path,
-                        "enabled": on,
-                        "state": if on { "ENABLED" } else { "DISABLED" },
-                        "blockedByPolicy": false,
-                        "errors": []
-                    }] }))
-                });
-        }
-        rig.engine
-            .set_service_handler("ac_extensions_uninstall", |_, _| {
-                Err(ardia_engine::EngineError::failed(
-                    "the copy can't be removed",
-                ))
-            });
-        {
-            let enabled = Arc::clone(&enabled);
-            rig.engine
-                .set_service_handler("ac_extensions_install", move |_, _| {
-                    *enabled.lock() = true;
-                    Ok(json!({ "id": "scripts-ext-id" }))
-                });
-        }
-        {
-            let enabled = Arc::clone(&enabled);
-            rig.engine
-                .set_service_handler("ac_extensions_set_enabled", move |_, args| {
-                    if args["enabled"] == json!(false) {
-                        *enabled.lock() = false;
-                    }
-                    Ok(json!({}))
-                });
-        }
-        let folder_key = scripts_targets(&rig.app, &rig.app.store().snapshot())
-            .keys()
-            .next()
-            .cloned()
-            .unwrap();
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        scripts
-            .shared
-            .inner
-            .lock()
-            .keep_disabled
-            .insert(folder_key.clone());
-        rig.app
-            .dispatch_action(ardia_state::Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new().set("cliControl", true),
-                from_sync: false,
-            })
-            .unwrap();
-        scripts.sync();
-        pump_until(&rig.app, "the failed cleanup reported", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("busy"))
-        });
-        assert!(
-            scripts
-                .shared
-                .inner
-                .lock()
-                .keep_disabled
-                .contains(&folder_key)
-        );
-        write_generation(dir.path(), 2, "two");
-        lists_fail.store(false, Ordering::SeqCst);
-        scripts.notice();
-        pump_until(&rig.app, "the valid folder applied", || {
-            status_generation(dir.path()) == Some(2)
-                && status(dir.path())["profiles"][&profile_name(&rig.app)]["disabled"]
-                    == json!(true)
-        });
-        assert!(!*enabled.lock(), "the copy ends disabled");
-        assert!(scripts.shared.inner.lock().keep_disabled.is_empty());
-        scripts.stop();
-    }
-
-    #[test]
-    fn turning_control_back_on_checks_the_live_copy_before_reusing_a_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "generation 1", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["ok"] == json!(true)
-        });
-        pump_until(&rig.app, "settled", || settled(&scripts));
-        let control = |on: bool| {
-            rig.app
-                .dispatch_action(ardia_state::Action::UpdateSettings {
-                    patch: ardia_state::settings::SettingsPatch::new().set("cliControl", on),
-                    from_sync: false,
-                })
-                .unwrap();
-            scripts.sync();
-        };
-        control(false);
-        let path = extension_path_string(dir.path());
-        rig.engine
-            .set_service_handler("ac_extensions_list", move |_, _| {
-                Ok(json!({ "extensions": [{
-                    "id": "scripts-ext-id",
-                    "path": path,
-                    "enabled": false,
-                    "state": "DISABLED",
-                    "blockedByPolicy": false,
-                    "errors": []
-                }] }))
-            });
-        control(true);
-        pump_until(&rig.app, "the disabled copy reported", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["disabled"] == json!(true)
-        });
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
-        scripts.stop();
-    }
-
     #[test]
     fn an_older_status_file_with_the_same_generation_is_rewritten() {
         let dir = tempfile::tempdir().unwrap();
@@ -3922,93 +3007,6 @@ mod tests {
         pump_until(&rig.app, "the status rewritten", || {
             read_status(dir.path()).as_deref() == Some(current.as_str())
         });
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_wake_reports_a_copy_the_user_disabled_without_reinstalling_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "generation 1", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["ok"] == json!(true)
-        });
-        pump_until(&rig.app, "settled", || settled(&scripts));
-        let path = extension_path_string(dir.path());
-        rig.engine
-            .set_service_handler("ac_extensions_list", move |_, _| {
-                Ok(json!({ "extensions": [{
-                    "id": "scripts-ext-id",
-                    "path": path,
-                    "enabled": false,
-                    "state": "DISABLED",
-                    "blockedByPolicy": false,
-                    "errors": []
-                }] }))
-            });
-        scripts.wake();
-        pump_until(&rig.app, "the disabled copy reported", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["disabled"] == json!(true)
-        });
-        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_unfinished_install_report_that_fails_to_write_is_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        std::fs::write(scripts_dir(dir.path()).join(GENERATION_FILE), "2\n").unwrap();
-        let blocker = scripts_dir(dir.path()).join(STATUS_FILE);
-        std::fs::create_dir_all(&blocker).unwrap();
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(50),
-                max_retry: Duration::from_millis(200),
-                watch_folder: false,
-            },
-        );
-        pump_until(&rig.app, "the first failed write", || {
-            scripts.shared.inner.lock().status_failures >= 1
-        });
-        std::fs::remove_dir(&blocker).unwrap();
-        pump_until(&rig.app, "the unfinished install reported", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("didn't finish"))
-        });
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_scripts_folder_replaced_during_a_pass_is_reconciled_in_its_new_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        let data = dir.path().to_path_buf();
-        let fired = Arc::new(AtomicUsize::new(0));
-        {
-            let fired = Arc::clone(&fired);
-            *scripts.shared.before_publish.lock() = Some(Box::new(move || {
-                if fired.fetch_add(1, Ordering::SeqCst) == 0 {
-                    std::fs::rename(scripts_dir(&data), data.join("Scripts-old")).unwrap();
-                    write_generation(&data, 2, "two");
-                }
-            }));
-        }
-        pump_until(&rig.app, "generation 2 in the new folder", || {
-            status_generation(dir.path()) == Some(2)
-        });
-        assert!(
-            std::fs::symlink_metadata(dir.path().join("Scripts-old").join(STATUS_FILE)).is_err()
-        );
         scripts.stop();
     }
 
@@ -4034,218 +3032,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_disabled_copy_is_disabled_again_even_when_the_list_after_install_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let (installs, _reloads, disables, _enabled) =
-            disabled_engine(&rig, extension_path_string(dir.path()), true);
-        let lists = Arc::new(AtomicUsize::new(0));
-        {
-            let lists = Arc::clone(&lists);
-            let path = extension_path_string(dir.path());
-            rig.engine
-                .set_service_handler("ac_extensions_list", move |_, _| {
-                    if lists.fetch_add(1, Ordering::SeqCst) == 0 {
-                        Ok(json!({ "extensions": [{
-                            "id": "scripts-ext-id",
-                            "path": path,
-                            "enabled": false,
-                            "state": "DISABLED",
-                            "blockedByPolicy": false,
-                            "errors": []
-                        }] }))
-                    } else {
-                        Err(ardia_engine::EngineError::failed("the profile is busy"))
-                    }
-                });
-        }
-        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
-        pump_until(&rig.app, "the list error", || {
-            status(dir.path())["profiles"][&profile_name(&rig.app)]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("busy"))
-        });
-        assert_eq!(installs.load(Ordering::SeqCst), 1);
-        assert_eq!(disables.load(Ordering::SeqCst), 1);
-        {
-            let inner = scripts.shared.inner.lock();
-            assert!(inner.applied.is_empty());
-            assert_eq!(
-                inner.keep_disabled.len(),
-                1,
-                "an unconfirmed disable keeps the user's choice"
-            );
-        }
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn failed_status_writes_do_not_refill_the_retry_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        std::fs::create_dir_all(scripts_dir(dir.path()).join(STATUS_FILE)).unwrap();
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(1),
-                max_retry: Duration::from_millis(1),
-                watch_folder: false,
-            },
-        );
-        let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-        let turns = Arc::new(AtomicUsize::new(0));
-        {
-            let held = Arc::clone(&held);
-            let turns = Arc::clone(&turns);
-            let data = dir.path().to_path_buf();
-            *scripts.shared.before_snapshot.lock() = Some(Box::new(move || {
-                let mut slot = held.lock();
-                if turns.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
-                    *slot = Some(hold_writer_lock(&data));
-                } else {
-                    slot.take();
-                }
-            }));
-        }
-        pump_until(&rig.app, "the shared budget to run out", || {
-            let inner = scripts.shared.inner.lock();
-            !inner.in_pass
-                && inner.status_failures >= STATUS_WRITE_RETRIES
-                && inner.retry.is_some_and(|retry| retry.at.is_none())
-        });
-        pump_for(&rig.app, Duration::from_millis(100));
-        let spent = passes(&scripts);
-        assert!(spent <= 2 * u64::from(STATUS_WRITE_RETRIES) + 3, "{spent}");
-        pump_for(&rig.app, Duration::from_millis(100));
-        assert_eq!(passes(&scripts), spent);
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_system_wake_runs_one_pass_without_refilling_the_retry_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let lock = hold_writer_lock(dir.path());
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(1),
-                max_retry: Duration::from_millis(1),
-                watch_folder: false,
-            },
-        );
-        pump_until(&rig.app, "busy retries to run out", || {
-            let inner = scripts.shared.inner.lock();
-            !inner.in_pass
-                && inner
-                    .retry
-                    .is_some_and(|retry| retry.at.is_none() && retry.attempts > BUSY_RETRIES)
-        });
-        let spent = passes(&scripts);
-        scripts.wake();
-        pump_until(&rig.app, "the wake pass", || {
-            let inner = scripts.shared.inner.lock();
-            inner.passes > spent && !inner.in_pass && !inner.dirty
-        });
-        pump_for(&rig.app, Duration::from_millis(100));
-        assert_eq!(passes(&scripts), spent + 1);
-        drop(lock);
-        scripts.wake();
-        pump_until(&rig.app, "generation 1 after the lock clears", || {
-            status_generation(dir.path()) == Some(1)
-        });
-        scripts.stop();
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_rearm_that_fails_while_a_stream_was_live_retries_before_any_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                watch_folder: true,
-                ..FAST
-            },
-        );
-        pump_until(&rig.app, "the first live pass", || {
-            let inner = scripts.shared.inner.lock();
-            inner.stream_live && inner.passes > 0 && !inner.in_pass && !inner.dirty
-        });
-        let starts = scripts.shared.inner.lock().watch_starts;
-        scripts
-            .watcher
-            .upgrade()
-            .expect("the worker holds the watcher")
-            .refuse_restarts(2);
-        scripts.wake();
-        pump_until(&rig.app, "the stream to come back", || {
-            let inner = scripts.shared.inner.lock();
-            inner.watch_starts >= starts + 2 && inner.stream_live && inner.watch_active
-        });
-        let inner = scripts.shared.inner.lock();
-        assert_eq!(inner.watch_starts, starts + 2);
-        assert_eq!(inner.passes_before_stream, 0);
-        drop(inner);
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn writer_contention_at_publish_time_stops_at_the_retry_bound() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(1),
-                max_retry: Duration::from_millis(1),
-                watch_folder: false,
-            },
-        );
-        let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-        {
-            let held = Arc::clone(&held);
-            *scripts.shared.before_snapshot.lock() = Some(Box::new(move || {
-                held.lock().take();
-            }));
-        }
-        {
-            let held = Arc::clone(&held);
-            let data = dir.path().to_path_buf();
-            *scripts.shared.before_publish.lock() = Some(Box::new(move || {
-                *held.lock() = Some(hold_writer_lock(&data));
-            }));
-        }
-        pump_until(&rig.app, "publish retries to run out", || {
-            scripts
-                .shared
-                .inner
-                .lock()
-                .retry
-                .is_some_and(|retry| retry.at.is_none() && retry.attempts > BUSY_RETRIES)
-        });
-        let spent = passes(&scripts);
-        assert!(spent <= u64::from(BUSY_RETRIES) + 2, "{spent}");
-        pump_for(&rig.app, Duration::from_millis(100));
-        assert_eq!(passes(&scripts), spent);
-        assert_eq!(read_status(dir.path()), None);
-        scripts.stop();
-    }
-
     #[cfg(unix)]
     #[test]
     fn the_path_tree_takes_a_real_shared_lock_that_a_writer_blocks() {
@@ -4265,129 +3051,6 @@ mod tests {
         )
         .unwrap();
         assert!(tree.lock_shared("linked.lock").is_err());
-    }
-
-    #[test]
-    fn a_watcher_that_fails_to_start_is_retried_before_any_pass_and_then_armed() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                watch_folder: true,
-                ..FAST
-            },
-        );
-        pump_until(&rig.app, "the first live stream", || {
-            let inner = scripts.shared.inner.lock();
-            inner.stream_live && inner.passes > 0 && !inner.in_pass
-        });
-        let (starts, passes_before) = {
-            let mut inner = scripts.shared.inner.lock();
-            inner.stream_live = false;
-            (inner.watch_starts, inner.passes)
-        };
-        scripts
-            .shared
-            .refuse_streams
-            .store(2, std::sync::atomic::Ordering::Release);
-        scripts.wake();
-        pump_until(&rig.app, "the stream to come back", || {
-            let inner = scripts.shared.inner.lock();
-            inner.stream_live && inner.watch_active
-        });
-        let inner = scripts.shared.inner.lock();
-        assert_eq!(inner.watch_starts, starts + 3);
-        assert_eq!(inner.passes_before_stream, 0);
-        assert!(inner.passes >= passes_before);
-        drop(inner);
-        scripts.stop();
-    }
-
-    #[test]
-    fn a_watcher_that_never_starts_stops_retrying_and_still_reconciles() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                watch_folder: true,
-                ..FAST
-            },
-        );
-        pump_until(&rig.app, "the first live stream", || {
-            scripts.shared.inner.lock().stream_live
-        });
-        let starts = {
-            let mut inner = scripts.shared.inner.lock();
-            inner.stream_live = false;
-            inner.watch_starts
-        };
-        scripts
-            .shared
-            .refuse_streams
-            .store(1_000, std::sync::atomic::Ordering::Release);
-        scripts.wake();
-        pump_until(&rig.app, "degraded but armed", || {
-            let inner = scripts.shared.inner.lock();
-            inner.watch_active && !inner.stream_live && !inner.dirty && !inner.in_pass
-        });
-        pump_for(&rig.app, Duration::from_millis(150));
-        let inner = scripts.shared.inner.lock();
-        assert_eq!(inner.watch_starts, starts + u64::from(WATCH_ATTEMPTS));
-        assert!(inner.watch_retry_at.is_none());
-        drop(inner);
-        assert_eq!(status_generation(dir.path()), Some(1));
-        scripts.stop();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn alternating_busy_and_unfinished_states_share_one_retry_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let rig = rig(dir.path(), true);
-        write_generation(dir.path(), 1, "one");
-        std::fs::write(scripts_dir(dir.path()).join(GENERATION_FILE), "2\n").unwrap();
-        let scripts = UserScripts::start_with_options(
-            &rig.app,
-            dir.path().to_path_buf(),
-            Options {
-                first_retry: Duration::from_millis(1),
-                max_retry: Duration::from_millis(1),
-                watch_folder: false,
-            },
-        );
-        let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-        let turns = Arc::new(AtomicUsize::new(0));
-        {
-            let held = Arc::clone(&held);
-            let turns = Arc::clone(&turns);
-            let data = dir.path().to_path_buf();
-            *scripts.shared.before_snapshot.lock() = Some(Box::new(move || {
-                let mut slot = held.lock();
-                if turns.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
-                    *slot = Some(hold_writer_lock(&data));
-                } else {
-                    slot.take();
-                }
-            }));
-        }
-        pump_until(&rig.app, "the shared budget to run out", || {
-            let inner = scripts.shared.inner.lock();
-            !inner.in_pass
-                && !inner.dirty
-                && inner.retry.is_none_or(|retry| retry.at.is_none())
-                && inner.passes > 2
-        });
-        pump_for(&rig.app, Duration::from_millis(100));
-        let spent = passes(&scripts);
-        assert!(spent <= u64::from(PENDING_RETRIES) + 3, "{spent}");
-        pump_for(&rig.app, Duration::from_millis(100));
-        assert_eq!(passes(&scripts), spent);
-        scripts.stop();
     }
 
     #[test]
@@ -4418,5 +3081,615 @@ mod tests {
         pump_for(&rig.app, Duration::from_millis(50));
         assert_eq!(rig.installs.load(Ordering::SeqCst), 0);
         assert_eq!(read_status(dir.path()), None);
+    }
+
+    #[test]
+    fn a_job_whose_profile_moved_to_another_folder_is_not_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), true);
+        let state = rig.app.store().snapshot();
+        let profile = state.profile_order[0].clone();
+        let engine = rig.app.engine_profile(&profile).unwrap();
+        let planned = crate::reconcile::canonical_profile_folder(&state, &profile);
+        let bound = |now: Option<EngineProfileId>, folder: &str| {
+            still_bound(&state, now, &profile, folder, engine)
+        };
+        assert!(bound(Some(engine), &planned));
+        assert!(!bound(Some(engine), "Profile Elsewhere"));
+        let rebuilt = futures::executor::block_on(rig.engine.load_profile("Rebuilt")).unwrap();
+        assert!(!bound(Some(rebuilt), &planned));
+        assert!(!bound(None, &planned));
+    }
+
+    #[test]
+    fn a_profile_rebound_between_plan_and_dispatch_is_replanned_not_credited() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), true);
+        write_generation(dir.path(), 1, "one");
+        let baseline = rig.app.queued_jobs();
+        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while scripts.shared.inner.lock().request == 0 || rig.app.queued_jobs() <= baseline {
+            assert!(Instant::now() < deadline, "the engine job was never queued");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let default_profile = rig.app.store().snapshot().profile_order[0].clone();
+        let rebuilt = futures::executor::block_on(rig.engine.load_profile("Rebuilt")).unwrap();
+        let replaced = {
+            let mut bridge = rig.app.bridge.lock();
+            let replaced = bridge.profiles.engine_of(&default_profile).unwrap();
+            bridge.forget_native_profile(&default_profile);
+            bridge.profiles.insert(default_profile, rebuilt);
+            replaced
+        };
+        rig.engine
+            .profile_command(replaced, ardia_engine::ProfileCommand::Release)
+            .unwrap();
+        pump_until(&rig.app, "install into the rebound profile", || {
+            settled(&scripts) && profile_status(&rig, dir.path())["ok"] == json!(true)
+        });
+        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
+        let credited: Vec<Option<EngineProfileId>> = scripts
+            .shared
+            .inner
+            .lock()
+            .applied
+            .values()
+            .map(|applied| applied.engine)
+            .collect();
+        assert_eq!(credited, [Some(rebuilt)]);
+        scripts.stop();
+    }
+
+    #[test]
+    fn a_profile_rebound_between_list_and_install_is_replanned_not_credited() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), true);
+        write_generation(dir.path(), 1, "one");
+        let default_profile = rig.app.store().snapshot().profile_order[0].clone();
+        let rebuilt = futures::executor::block_on(rig.engine.load_profile("Rebuilt")).unwrap();
+        let rebind_once = Arc::new(AtomicUsize::new(1));
+        {
+            let mock = Arc::downgrade(&rig.engine);
+            let app = Arc::downgrade(&rig.app);
+            let loaded = Arc::clone(&rig.loaded);
+            let rebind_once = Arc::clone(&rebind_once);
+            let profile = default_profile;
+            rig.engine
+                .set_service_handler("ac_extensions_list", move |profile_dir, _| {
+                    profile_loaded(&mock, profile_dir)?;
+                    if take_one(&rebind_once)
+                        && let (Some(app), Some(mock)) = (app.upgrade(), mock.upgrade())
+                    {
+                        let replaced = {
+                            let mut bridge = app.bridge.lock();
+                            let replaced = bridge.profiles.engine_of(&profile).unwrap();
+                            bridge.forget_native_profile(&profile);
+                            bridge.profiles.insert(profile.clone(), rebuilt);
+                            replaced
+                        };
+                        mock.profile_command(replaced, ardia_engine::ProfileCommand::Release)
+                            .unwrap();
+                    }
+                    let list: Vec<Value> =
+                        loaded.lock().iter().map(|path| copy(path, true)).collect();
+                    Ok(json!({ "extensions": list }))
+                });
+        }
+        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+        pump_until(&rig.app, "install into the rebound profile", || {
+            settled(&scripts) && profile_status(&rig, dir.path())["ok"] == json!(true)
+        });
+        assert_eq!(rebind_once.load(Ordering::SeqCst), 0);
+        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
+        let install_requests: Vec<String> = rig
+            .engine
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                ardia_engine::mock::MockCall::Service {
+                    name, profile_dir, ..
+                } if name == "ac_extensions_install" => Some(profile_dir),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            install_requests,
+            [rig.engine.profile_info(rebuilt).unwrap().path]
+        );
+        let credited: Vec<Option<EngineProfileId>> = scripts
+            .shared
+            .inner
+            .lock()
+            .applied
+            .values()
+            .map(|applied| applied.engine)
+            .collect();
+        assert_eq!(credited, [Some(rebuilt)]);
+        scripts.stop();
+    }
+
+    #[test]
+    fn a_moved_result_keeps_its_owed_disable_for_the_old_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), true);
+        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+        let targets = scripts_targets(&rig.app, &rig.app.store().snapshot());
+        let folder = targets.keys().next().unwrap().clone();
+        let default_profile = rig.app.store().snapshot().profile_order[0].clone();
+        let rebuilt = futures::executor::block_on(rig.engine.load_profile("Rebuilt")).unwrap();
+        {
+            let mut bridge = rig.app.bridge.lock();
+            bridge.forget_native_profile(&default_profile);
+            bridge.profiles.insert(default_profile, rebuilt);
+        }
+        let app = Arc::downgrade(&rig.app);
+        let settled_only = vec![(folder.clone(), Finished::settled(ScriptsOutcome::Disabled))];
+        assert!(
+            scripts
+                .shared
+                .still_bound_results(&app, &targets, settled_only)
+                .is_empty()
+        );
+        assert!(!scripts.shared.inner.lock().owed.contains(&folder));
+        let owing = vec![(
+            folder.clone(),
+            Finished::engine_failed(PROFILE_MOVED_MESSAGE).owing_disable(true),
+        )];
+        assert!(
+            scripts
+                .shared
+                .still_bound_results(&app, &targets, owing)
+                .is_empty()
+        );
+        assert!(scripts.shared.inner.lock().owed.contains(&folder));
+        scripts.stop();
+    }
+
+    #[test]
+    fn an_unfinished_install_is_reported_without_loading_and_finishing_it_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), true);
+        write_generation(dir.path(), 1, "one");
+        std::fs::write(scripts_dir(dir.path()).join(GENERATION_FILE), "2\n").unwrap();
+        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+        pump_until(&rig.app, "unfinished install reported", || {
+            status_generation(dir.path()) == Some(2)
+                && profile_status(&rig, dir.path())["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("didn't finish"))
+        });
+        pump_until(&rig.app, "settled", || settled(&scripts));
+        assert_eq!(rig.installs.load(Ordering::SeqCst), 0);
+        write_generation(dir.path(), 2, "two");
+        scripts.notice();
+        pump_until(&rig.app, "the finished install applied", || {
+            profile_status(&rig, dir.path())["ok"] == json!(true)
+        });
+        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
+        scripts.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failures_retry_on_one_bound_then_wait_for_the_next_change() {
+        use std::os::unix::fs::PermissionsExt;
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            WriterLock,
+            StatusWrite,
+            ReadOnlyDataFolder,
+            EngineDown,
+        }
+        for fault in [
+            Fault::WriterLock,
+            Fault::StatusWrite,
+            Fault::ReadOnlyDataFolder,
+            Fault::EngineDown,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let rig = rig(&data, true);
+            let engine_failures = serve_list(&rig, 0, false);
+            let mut lock = None;
+            match fault {
+                Fault::ReadOnlyDataFolder => {
+                    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555))
+                        .unwrap();
+                }
+                _ => write_generation(&data, 1, "one"),
+            }
+            match fault {
+                Fault::WriterLock => lock = Some(hold_writer_lock(&data)),
+                Fault::StatusWrite => {
+                    std::fs::create_dir_all(scripts_dir(&data).join(STATUS_FILE)).unwrap();
+                }
+                Fault::EngineDown => engine_failures.store(usize::MAX, Ordering::SeqCst),
+                Fault::ReadOnlyDataFolder => {}
+            }
+            let scripts = UserScripts::start_with_options(&rig.app, data.clone(), FAST);
+            pump_until(&rig.app, "retries to run out", || {
+                let inner = scripts.shared.inner.lock();
+                !inner.in_pass && inner.retry_at.is_none() && inner.attempts > RETRIES
+            });
+            let spent = passes(&scripts);
+            assert!(spent <= u64::from(RETRIES) + 2, "{fault:?}: {spent}");
+            pump_for(&rig.app, Duration::from_millis(100));
+            assert_eq!(passes(&scripts), spent, "{fault:?} waits for a change");
+            let installed = usize::from(matches!(fault, Fault::StatusWrite));
+            assert_eq!(rig.installs.load(Ordering::SeqCst), installed, "{fault:?}");
+            match fault {
+                Fault::WriterLock => drop(lock.take()),
+                Fault::StatusWrite => {
+                    std::fs::remove_dir(scripts_dir(&data).join(STATUS_FILE)).unwrap();
+                }
+                Fault::ReadOnlyDataFolder => {
+                    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                    write_generation(&data, 1, "one");
+                }
+                Fault::EngineDown => engine_failures.store(0, Ordering::SeqCst),
+            }
+            scripts.notice();
+            pump_until(&rig.app, "the change after the fault clears", || {
+                profile_status(&rig, &data)["ok"] == json!(true)
+            });
+            scripts.stop();
+        }
+    }
+
+    #[test]
+    fn a_transient_engine_failure_is_retried_without_another_folder_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), true);
+        write_generation(dir.path(), 1, "one");
+        serve_list(&rig, 1, false);
+        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+        pump_until(&rig.app, "the retried install", || {
+            profile_status(&rig, dir.path())["ok"] == json!(true)
+        });
+        assert_eq!(rig.installs.load(Ordering::SeqCst), 1);
+        pump_until(&rig.app, "settled", || settled(&scripts));
+        assert_eq!(scripts.shared.inner.lock().attempts, 0);
+        scripts.stop();
+    }
+
+    #[derive(Clone, Copy)]
+    struct Faults {
+        loads: bool,
+        refused_disables: usize,
+        failing_lists_after_install: usize,
+    }
+
+    struct DisabledEngine {
+        installs: Arc<AtomicUsize>,
+        disables: Arc<AtomicUsize>,
+        enabled: Arc<Mutex<bool>>,
+    }
+
+    fn disabled_engine(rig: &Rig, path: String, faults: Faults) -> DisabledEngine {
+        let engine = DisabledEngine {
+            installs: Arc::new(AtomicUsize::new(0)),
+            disables: Arc::new(AtomicUsize::new(0)),
+            enabled: Arc::new(Mutex::new(false)),
+        };
+        {
+            let enabled = Arc::clone(&engine.enabled);
+            let installs = Arc::clone(&engine.installs);
+            let failures = AtomicUsize::new(faults.failing_lists_after_install);
+            let mock = Arc::downgrade(&rig.engine);
+            rig.engine
+                .set_service_handler("ac_extensions_list", move |profile_dir, _| {
+                    profile_loaded(&mock, profile_dir)?;
+                    if installs.load(Ordering::SeqCst) > 0 && take_one(&failures) {
+                        return Err(busy());
+                    }
+                    Ok(json!({ "extensions": [copy(&path, *enabled.lock())] }))
+                });
+        }
+        {
+            let enabled = Arc::clone(&engine.enabled);
+            let installs = Arc::clone(&engine.installs);
+            let mock = Arc::downgrade(&rig.engine);
+            rig.engine
+                .set_service_handler("ac_extensions_install", move |profile_dir, _| {
+                    profile_loaded(&mock, profile_dir)?;
+                    installs.fetch_add(1, Ordering::SeqCst);
+                    if !faults.loads {
+                        return Err(ardia_engine::EngineError::failed(
+                            "Invalid value for 'content_scripts[0].matches[0]'.",
+                        ));
+                    }
+                    *enabled.lock() = true;
+                    Ok(json!({ "id": "scripts-ext-id" }))
+                });
+        }
+        {
+            let enabled = Arc::clone(&engine.enabled);
+            let disables = Arc::clone(&engine.disables);
+            let refusals = AtomicUsize::new(faults.refused_disables);
+            let mock = Arc::downgrade(&rig.engine);
+            rig.engine.set_service_handler(
+                "ac_extensions_set_enabled",
+                move |profile_dir, args| {
+                    profile_loaded(&mock, profile_dir)?;
+                    if args["enabled"] != json!(false) {
+                        return Ok(json!({}));
+                    }
+                    if take_one(&refusals) {
+                        return Err(busy());
+                    }
+                    disables.fetch_add(1, Ordering::SeqCst);
+                    *enabled.lock() = false;
+                    Ok(json!({}))
+                },
+            );
+        }
+        engine
+    }
+
+    #[test]
+    fn a_copy_the_user_disabled_stays_disabled_when_the_engine_fails_around_the_disable() {
+        let clean = Faults {
+            loads: true,
+            refused_disables: 0,
+            failing_lists_after_install: 0,
+        };
+        for (case, faults, installs, disables, expected) in [
+            ("clean", clean, 1, 1, "disabled"),
+            (
+                "disable refused once",
+                Faults {
+                    refused_disables: 1,
+                    ..clean
+                },
+                2,
+                1,
+                "disabled",
+            ),
+            (
+                "list after the disable fails once",
+                Faults {
+                    failing_lists_after_install: 1,
+                    ..clean
+                },
+                2,
+                2,
+                "disabled",
+            ),
+            (
+                "the new copy fails to load",
+                Faults {
+                    loads: false,
+                    ..clean
+                },
+                1,
+                0,
+                "error",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = rig(dir.path(), true);
+            write_generation(dir.path(), 1, "one");
+            let engine = disabled_engine(&rig, extension_path_string(dir.path()), faults);
+            let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+            pump_until(&rig.app, case, || {
+                !profile_status(&rig, dir.path())[expected].is_null() && settled(&scripts)
+            });
+            if expected == "error" {
+                assert!(
+                    profile_status(&rig, dir.path())["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("matches")),
+                    "{case}"
+                );
+            }
+            assert_eq!(engine.installs.load(Ordering::SeqCst), installs, "{case}");
+            assert_eq!(engine.disables.load(Ordering::SeqCst), disables, "{case}");
+            assert!(!*engine.enabled.lock(), "{case}: the copy ends disabled");
+            scripts.stop();
+        }
+    }
+
+    #[test]
+    fn a_disable_owed_when_control_turns_off_mid_install_is_finished_when_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), false);
+        write_generation(dir.path(), 1, "one");
+        let engine = disabled_engine(
+            &rig,
+            extension_path_string(dir.path()),
+            Faults {
+                loads: true,
+                refused_disables: 1,
+                failing_lists_after_install: 0,
+            },
+        );
+        let halt: Arc<Mutex<Option<Weak<Shared>>>> = Arc::new(Mutex::new(None));
+        {
+            let halt = Arc::clone(&halt);
+            let installs = Arc::clone(&engine.installs);
+            let enabled = Arc::clone(&engine.enabled);
+            let mock = Arc::downgrade(&rig.engine);
+            rig.engine
+                .set_service_handler("ac_extensions_install", move |profile_dir, _| {
+                    profile_loaded(&mock, profile_dir)?;
+                    if installs.fetch_add(1, Ordering::SeqCst) == 0
+                        && let Some(shared) = halt.lock().as_ref().and_then(Weak::upgrade)
+                    {
+                        shared.inner.lock().watching = false;
+                    }
+                    *enabled.lock() = true;
+                    Ok(json!({ "id": "scripts-ext-id" }))
+                });
+        }
+        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+        *halt.lock() = Some(Arc::downgrade(&scripts.shared));
+        set_control(&rig, true);
+        scripts.sync();
+        pump_until(&rig.app, "the install that halts the pass", || {
+            let inner = scripts.shared.inner.lock();
+            engine.installs.load(Ordering::SeqCst) == 1 && !inner.in_pass && !inner.armed
+        });
+        assert!(
+            *engine.enabled.lock(),
+            "the refused disable left the copy on"
+        );
+        assert_eq!(read_status(dir.path()), None);
+        scripts.sync();
+        pump_until(&rig.app, "the owed disable finished", || {
+            profile_status(&rig, dir.path())["disabled"] == json!(true)
+        });
+        assert!(!*engine.enabled.lock());
+        assert!(scripts.shared.inner.lock().owed.is_empty());
+        scripts.stop();
+    }
+
+    #[test]
+    fn a_copy_the_user_disabled_is_reported_without_reinstalling_after_a_wake_or_control_toggle() {
+        for (trigger, list_failures) in [("wake", 0), ("wake", 1), ("control", 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = rig(dir.path(), true);
+            write_generation(dir.path(), 1, "one");
+            let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+            pump_until(&rig.app, "generation 1", || {
+                profile_status(&rig, dir.path())["ok"] == json!(true) && settled(&scripts)
+            });
+            serve_list(&rig, list_failures, true);
+            if trigger == "wake" {
+                scripts.wake();
+            } else {
+                set_control(&rig, false);
+                scripts.sync();
+                set_control(&rig, true);
+                scripts.sync();
+            }
+            pump_until(&rig.app, "the disabled copy reported", || {
+                profile_status(&rig, dir.path())["disabled"] == json!(true)
+            });
+            assert_eq!(
+                rig.installs.load(Ordering::SeqCst),
+                1,
+                "{trigger} with {list_failures} failed lists"
+            );
+            scripts.stop();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scripts_folder_replaced_while_status_is_written_is_left_alone() {
+        for after_lock in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = rig(dir.path(), true);
+            write_generation(dir.path(), 1, "one");
+            let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+            let data = dir.path().to_path_buf();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let hook = if after_lock {
+                &scripts.shared.after_publish_lock
+            } else {
+                &scripts.shared.before_publish
+            };
+            {
+                let fired = Arc::clone(&fired);
+                *hook.lock() = Some(Box::new(move || {
+                    if fired.fetch_add(1, Ordering::SeqCst) == 0 {
+                        std::fs::rename(scripts_dir(&data), data.join("Scripts-old")).unwrap();
+                        write_generation(&data, 2, "two");
+                    }
+                }));
+            }
+            pump_until(&rig.app, "generation 2 in the new folder", || {
+                status_generation(dir.path()) == Some(2)
+            });
+            assert!(
+                std::fs::symlink_metadata(dir.path().join("Scripts-old").join(STATUS_FILE))
+                    .is_err(),
+                "after_lock {after_lock}"
+            );
+            scripts.stop();
+        }
+    }
+
+    #[test]
+    fn a_watcher_that_fails_to_start_is_retried_then_reconciles_without_it() {
+        for (refusals, live, spent) in [(2, true, false), (1_000, false, false), (2, true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let rig = rig(dir.path(), true);
+            write_generation(dir.path(), 1, "one");
+            let scripts = UserScripts::start_with_options(
+                &rig.app,
+                dir.path().to_path_buf(),
+                Options {
+                    watch_folder: true,
+                    ..FAST
+                },
+            );
+            pump_until(&rig.app, "the first live pass", || {
+                scripts.shared.inner.lock().stream_live && status_generation(dir.path()) == Some(1)
+            });
+            pump_until(&rig.app, "settled", || settled(&scripts));
+            {
+                let mut inner = scripts.shared.inner.lock();
+                if spent {
+                    inner.attempts = RETRIES;
+                } else {
+                    inner.stream_live = false;
+                }
+            }
+            scripts
+                .shared
+                .refuse_streams
+                .store(refusals, std::sync::atomic::Ordering::Release);
+            scripts.wake();
+            pump_until(&rig.app, "armed again", || {
+                let armed = {
+                    let inner = scripts.shared.inner.lock();
+                    inner.armed && inner.stream_live == live
+                };
+                armed && settled(&scripts)
+            });
+            write_generation(dir.path(), 2, "two");
+            scripts.notice();
+            pump_until(&rig.app, "generation 2", || {
+                status_generation(dir.path()) == Some(2)
+            });
+            scripts.stop();
+        }
+    }
+
+    #[test]
+    fn turning_control_off_mid_install_publishes_no_partial_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = rig(dir.path(), true);
+        write_generation(dir.path(), 1, "one");
+        {
+            let app = Arc::downgrade(&rig.app);
+            let installs = Arc::clone(&rig.installs);
+            let mock = Arc::downgrade(&rig.engine);
+            rig.engine
+                .set_service_handler("ac_extensions_install", move |profile_dir, _| {
+                    profile_loaded(&mock, profile_dir)?;
+                    installs.fetch_add(1, Ordering::SeqCst);
+                    if let Some(app) = app.upgrade() {
+                        app.dispatch_action(ardia_state::Action::UpdateSettings {
+                            patch: ardia_state::settings::SettingsPatch::new()
+                                .set("cliControl", false),
+                            from_sync: false,
+                        })
+                        .unwrap();
+                    }
+                    Ok(json!({ "id": "scripts-ext-id" }))
+                });
+        }
+        let scripts = UserScripts::start_with_options(&rig.app, dir.path().to_path_buf(), FAST);
+        pump_until(&rig.app, "the install that turns control off", || {
+            rig.installs.load(Ordering::SeqCst) == 1 && settled(&scripts)
+        });
+        pump_for(&rig.app, Duration::from_millis(100));
+        assert_eq!(read_status(dir.path()), None);
+        scripts.stop();
     }
 }

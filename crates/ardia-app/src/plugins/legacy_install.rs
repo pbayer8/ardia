@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::os_fs::{FileLock, TryLock, process_live_since};
+
 pub const KNOWN_ROOTS: [&str; 2] = [
     "Library/Application Support/Ardia/CLI",
     ".local/share/ardia/cli",
@@ -9,6 +11,7 @@ pub const KNOWN_ROOTS: [&str; 2] = [
 pub const LOCK: &str = ".lock";
 pub const CLI_HOME_KEY: &str = "cliHome";
 const MAX_COMPONENT: usize = 64;
+const SHARED_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacySpec {
@@ -136,16 +139,15 @@ pub fn legacy_root_for(
     }
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 enum LockState {
-    Acquired(os::Lock),
-    Busy(Option<os::Lock>),
-    Failed(Option<os::Lock>),
+    Acquired(FileLock),
+    Busy,
+    Failed,
 }
 
 pub struct Held {
     root: Option<os::Root>,
-    lock: Option<os::Lock>,
+    lock: Option<FileLock>,
     pub outcome: Adoption,
 }
 
@@ -168,15 +170,24 @@ fn same_pointer(target: &str, managed: &Path) -> bool {
     Path::new(target) == managed
 }
 
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn linux_stat_alive(pid_stat: &str) -> bool {
-    let Some(after_comm) = pid_stat.rfind(')').and_then(|at| at.checked_add(1)) else {
-        return false;
+fn lock_exclusive(root: &os::Root) -> LockState {
+    let Some(mut file) = os::open_lock(root) else {
+        return LockState::Failed;
     };
-    pid_stat
-        .get(after_comm..)
-        .and_then(|rest| rest.split_ascii_whitespace().next())
-        .is_some_and(|state| !matches!(state, "Z" | "X"))
+    let waiting_until = std::time::Instant::now() + SHARED_LOCK_GRACE;
+    loop {
+        match FileLock::try_acquire(file) {
+            TryLock::Held(lock) => return LockState::Acquired(lock),
+            TryLock::Failed(_) => return LockState::Failed,
+            TryLock::Busy(again) => {
+                if std::time::Instant::now() >= waiting_until {
+                    return LockState::Busy;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                file = again;
+            }
+        }
+    }
 }
 
 pub fn lock(entry: &LegacyInstall, managed: &Path) -> Held {
@@ -187,19 +198,19 @@ pub fn lock(entry: &LegacyInstall, managed: &Path) -> Held {
             outcome: Adoption::None,
         };
     };
-    let lock = match os::lock_exclusive(&root) {
+    let lock = match lock_exclusive(&root) {
         LockState::Acquired(lock) => lock,
-        LockState::Busy(lock) => {
+        LockState::Busy => {
             return Held {
                 root: None,
-                lock,
+                lock: None,
                 outcome: Adoption::Busy,
             };
         }
-        LockState::Failed(lock) => {
+        LockState::Failed => {
             return Held {
                 root: None,
-                lock,
+                lock: None,
                 outcome: Adoption::Failed,
             };
         }
@@ -262,12 +273,10 @@ mod os {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::{LOCK, LegacyInstall, LockState, is_component};
+    use super::{LOCK, LegacyInstall, is_component, process_live_since};
     use crate::plugins::programs::LEASES;
 
     pub(super) type Root = OwnedFd;
-    pub(super) type Lock = OwnedFd;
-    const SHARED_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
     fn rand_tag() -> String {
         uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
@@ -339,10 +348,8 @@ mod os {
         Some(fd)
     }
 
-    pub(super) fn lock_exclusive(root: &Root) -> LockState {
-        let Some(name) = c_name(LOCK) else {
-            return LockState::Failed(None);
-        };
+    pub(super) fn open_lock(root: &Root) -> Option<std::fs::File> {
+        let name = c_name(LOCK)?;
         let fd = unsafe {
             libc::openat(
                 root.as_raw_fd(),
@@ -352,29 +359,14 @@ mod os {
             )
         };
         if fd < 0 {
-            return LockState::Failed(None);
+            return None;
         }
         let lock = unsafe { OwnedFd::from_raw_fd(fd) };
-        let owned = stat_fd(fd).is_some_and(|info| {
-            is_type(&info, libc::S_IFREG) && info.st_uid == unsafe { libc::geteuid() }
-        });
-        if !owned {
-            return LockState::Failed(Some(lock));
-        }
-        let waiting_until = std::time::Instant::now() + SHARED_LOCK_GRACE;
-        loop {
-            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return LockState::Acquired(lock);
-            }
-            let busy = std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
-            if !busy {
-                return LockState::Failed(Some(lock));
-            }
-            if std::time::Instant::now() >= waiting_until {
-                return LockState::Busy(Some(lock));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        stat_fd(fd)
+            .is_some_and(|info| {
+                is_type(&info, libc::S_IFREG) && info.st_uid == unsafe { libc::geteuid() }
+            })
+            .then(|| std::fs::File::from(lock))
     }
 
     pub(super) fn read_pointer(root: &Root, name: &str) -> Option<String> {
@@ -461,27 +453,6 @@ mod os {
         entries_at(root.as_raw_fd())
     }
 
-    #[cfg(target_os = "macos")]
-    fn lease_holds(pid: i32, written: u64) -> bool {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let read = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
-        };
-        read == size && info.pbi_start_tvsec <= written
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn lease_holds(pid: i32, _written: u64) -> bool {
-        if unsafe { libc::kill(pid, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-        {
-            return false;
-        }
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|pid_stat| super::linux_stat_alive(&pid_stat))
-    }
-
     pub(super) fn is_leased(root: &Root, version: &str) -> bool {
         let Some(folder) = owned_folder_at(root.as_raw_fd(), version) else {
             return false;
@@ -491,7 +462,7 @@ mod os {
         };
         let mut live = false;
         for name in entries_at(leases.as_raw_fd()) {
-            let Some(pid) = name.parse::<i32>().ok().filter(|p| *p > 0) else {
+            let Some(pid) = name.parse::<u32>().ok().filter(|p| *p > 0) else {
                 continue;
             };
             let Some(info) =
@@ -500,7 +471,7 @@ mod os {
                 continue;
             };
             let written = u64::try_from(info.st_mtime).unwrap_or(0);
-            if lease_holds(pid, written) {
+            if process_live_since(pid, written) {
                 live = true;
             } else if let Some(name) = c_name(&name) {
                 unsafe { libc::unlinkat(leases.as_raw_fd(), name.as_ptr(), 0) };
@@ -558,16 +529,15 @@ mod os {
 mod os {
     use std::path::Path;
 
-    use super::{LegacyInstall, LockState};
+    use super::LegacyInstall;
 
     pub(super) struct Root;
-    pub(super) struct Lock;
 
     pub(super) fn open_root(_entry: &LegacyInstall) -> Option<Root> {
         None
     }
-    pub(super) fn lock_exclusive(_root: &Root) -> LockState {
-        LockState::Failed(None)
+    pub(super) fn open_lock(_root: &Root) -> Option<std::fs::File> {
+        None
     }
     pub(super) fn read_pointer(_root: &Root, _name: &str) -> Option<String> {
         None
@@ -589,19 +559,3 @@ mod os {
 
 #[cfg(all(test, unix))]
 mod tests;
-
-#[cfg(test)]
-mod portable_tests {
-    use super::*;
-
-    #[test]
-    fn a_linux_lease_holds_for_any_live_process_whatever_the_clock_did() {
-        let live = "42 (my (app) 1) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0";
-        assert!(linux_stat_alive(live));
-        let zombie = "42 (my (app) 1) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0";
-        assert!(!linux_stat_alive(zombie));
-        let dead = "42 (app) X 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0";
-        assert!(!linux_stat_alive(dead));
-        assert!(!linux_stat_alive("42 (app"));
-    }
-}

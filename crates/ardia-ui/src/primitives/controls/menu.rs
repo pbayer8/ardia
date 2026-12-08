@@ -39,6 +39,10 @@ pub fn menu_row_reserves_icon_slot(has_glyph: bool, checked: bool) -> bool {
 
 impl MenuRow {
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>, p: &Palette) -> Self {
+        Self::raw(id, crate::i18n::shared(title.into()), p)
+    }
+
+    pub fn raw(id: impl Into<ElementId>, title: impl Into<SharedString>, p: &Palette) -> Self {
         MenuRow {
             id: id.into(),
             glyph: None,
@@ -121,7 +125,7 @@ impl RenderOnce for MenuRow {
         div().px(px(panel::ROW_INSET)).child(
             keyboard_only(div().id(self.id), &focus)
                 .debug_selector(move || selector)
-                .a11y(Role::MenuItem, title)
+                .a11y_raw(Role::MenuItem, title)
                 .aria_disabled(self.disabled)
                 .min_h(px(panel::ROW_HEIGHT))
                 .when(self.disabled, |this| {

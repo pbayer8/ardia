@@ -249,24 +249,23 @@ fn report(total: usize, active: Active, folds: Folds, collapse: bool, cost: &Fra
     )
 }
 
-#[gpui::test]
-fn nested_folds_stay_inside_the_frame_budget(cx: &mut TestAppContext) {
+fn assert_nested_folds_stay_inside_the_frame_budget(
+    cx: &mut TestAppContext,
+    total: usize,
+    active: Active,
+) {
     let mut over = Vec::new();
-    for &total in COUNTS {
-        for &active in ACTIVES {
-            for &folds in FOLDS {
-                if folds == Folds::Inner && active == Active::Outer {
-                    continue;
-                }
-                for collapse in [true, false] {
-                    let cost = fold_cost(cx, total, active, folds, collapse);
-                    let line = report(total, active, folds, collapse, &cost);
-                    eprintln!("{line}");
-                    let budget = !cfg!(debug_assertions) && cost.worst() > FRAME_BUDGET;
-                    if budget || cost.requested < 10 {
-                        over.push(line);
-                    }
-                }
+    for &folds in FOLDS {
+        if folds == Folds::Inner && active == Active::Outer {
+            continue;
+        }
+        for collapse in [true, false] {
+            let cost = fold_cost(cx, total, active, folds, collapse);
+            let line = report(total, active, folds, collapse, &cost);
+            eprintln!("{line}");
+            let budget = !cfg!(debug_assertions) && cost.worst() > FRAME_BUDGET;
+            if budget || cost.requested < 10 {
+                over.push(line);
             }
         }
     }
@@ -276,6 +275,39 @@ fn nested_folds_stay_inside_the_frame_budget(cx: &mut TestAppContext) {
         over.len(),
         over.join("\n")
     );
+}
+
+macro_rules! nested_fold_budgets {
+    ($($test:ident => ($total:literal, $active:ident),)+) => {
+        const BUDGET_CASES: &[(usize, Active)] = &[$(($total, Active::$active)),+];
+        $(
+            #[gpui::test]
+            fn $test(cx: &mut TestAppContext) {
+                assert_nested_folds_stay_inside_the_frame_budget(cx, $total, Active::$active);
+            }
+        )+
+    };
+}
+
+nested_fold_budgets! {
+    nested_folds_of_20_tabs_with_the_active_tab_inner_stay_inside_the_frame_budget => (20, Inner),
+    nested_folds_of_20_tabs_with_the_active_tab_outer_stay_inside_the_frame_budget => (20, Outer),
+    nested_folds_of_20_tabs_with_the_active_tab_outside_stay_inside_the_frame_budget => (20, Outside),
+    nested_folds_of_100_tabs_with_the_active_tab_inner_stay_inside_the_frame_budget => (100, Inner),
+    nested_folds_of_100_tabs_with_the_active_tab_outer_stay_inside_the_frame_budget => (100, Outer),
+    nested_folds_of_100_tabs_with_the_active_tab_outside_stay_inside_the_frame_budget => (100, Outside),
+    nested_folds_of_400_tabs_with_the_active_tab_inner_stay_inside_the_frame_budget => (400, Inner),
+    nested_folds_of_400_tabs_with_the_active_tab_outer_stay_inside_the_frame_budget => (400, Outer),
+    nested_folds_of_400_tabs_with_the_active_tab_outside_stay_inside_the_frame_budget => (400, Outside),
+}
+
+#[test]
+fn the_nested_fold_budget_tests_cover_every_count_and_active_tab() {
+    let every: Vec<(usize, Active)> = COUNTS
+        .iter()
+        .flat_map(|&total| ACTIVES.iter().map(move |&active| (total, active)))
+        .collect();
+    assert_eq!(BUDGET_CASES, every.as_slice());
 }
 
 fn nested_film(
@@ -427,7 +459,6 @@ fn sharing_on(tag: &str) -> Sharing {
         poster: None,
         continuing: true,
         launch_props: serde_json::Map::new(),
-        io_dir: None,
     });
     let on = ardia_telemetry::consent_now();
     assert!(on.is_some(), "sharing is on for this test");

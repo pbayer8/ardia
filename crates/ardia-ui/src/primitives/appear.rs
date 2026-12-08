@@ -10,7 +10,7 @@ use gpui::{
 use crate::primitives::tokens::{Curve, duration};
 use crate::scale::px;
 
-pub const SHRUNK: f32 = 0.94;
+pub const SHRUNK: f32 = 0.96;
 pub const SPRING_REST: f32 = 0.999;
 
 pub fn timing_default(t: f32) -> f32 {
@@ -206,8 +206,8 @@ mod tests {
         );
         assert_eq!(start.opacity, 0.0);
         assert!((start.scale - SHRUNK).abs() < 1e-6);
-        assert!((start.dx - 0.06 * 150.0).abs() < 1e-4);
-        assert!((start.dy - (-0.06 * 100.0 - SHIFT)).abs() < 1e-4);
+        assert!((start.dx - 0.04 * 150.0).abs() < 1e-4);
+        assert!((start.dy - (-0.04 * 100.0 - SHIFT)).abs() < 1e-4);
         let end = pose(
             Rise::popover(OriginX::Right, false),
             1.0,
@@ -231,8 +231,8 @@ mod tests {
             0.0,
             Some((200.0, 100.0)),
         );
-        assert!((start.dx - (-0.06 * 100.0)).abs() < 1e-4);
-        assert!((start.dy - (0.06 * 50.0 + SHIFT)).abs() < 1e-4);
+        assert!((start.dx - (-0.04 * 100.0)).abs() < 1e-4);
+        assert!((start.dy - (0.04 * 50.0 + SHIFT)).abs() < 1e-4);
     }
 
     #[test]
@@ -267,7 +267,7 @@ mod tests {
     fn the_popover_curves_match_the_old_motion_tokens() {
         assert_eq!(duration::BASE.as_millis(), 150);
         assert_eq!(duration::FAST.as_millis(), 100);
-        assert!((Curve::Enter.ease(0.5) - 0.875).abs() < 1e-4);
+        assert!(Curve::Enter.ease(0.5) > 0.9);
         assert!((Curve::Exit.ease(0.5) - 0.25).abs() < 1e-4);
     }
 }

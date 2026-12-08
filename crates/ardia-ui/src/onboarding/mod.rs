@@ -162,11 +162,16 @@ impl OnboardingWindowView {
         );
         let plugins_link = crate::host_data::HostLink::new(
             host.host_signal(),
-            crate::host_data::HostTopics::PLUGINS | crate::host_data::HostTopics::FILE_ICONS,
+            crate::host_data::HostTopics::PLUGINS
+                | crate::host_data::HostTopics::FILE_ICONS
+                | crate::host_data::HostTopics::IMPORT,
             window,
             cx,
-            |_, _, _, cx| cx.notify(),
+            Self::on_host_change,
         );
+        if !cfg!(target_os = "macos") {
+            host.import_command(crate::host::ImportCommand::RefreshBrowsers);
+        }
         let target = state.main_window_for(None).cloned();
         let record = host.onboarding_record();
         let flow = match &record {
@@ -197,7 +202,7 @@ impl OnboardingWindowView {
             flow,
             target,
             system,
-            tiles: source::source_tiles(|path| std::path::Path::new(path).exists()),
+            tiles: Vec::new(),
             source_motion: source::SourceMotion::default(),
             mock_focus: mock::MockFocus::default(),
             mock: mock::MockWindow::new(),
@@ -235,6 +240,7 @@ impl OnboardingWindowView {
             _store: store,
             _plugins: plugins_link,
         };
+        view.refresh_tiles();
         if view.flow.step != Step::Intro {
             let flow_cx = view.context();
             view.flow.settle(&flow_cx);
@@ -555,6 +561,7 @@ impl OnboardingWindowView {
         let ink = self.ink();
         let editor = crate::theme_editor::ThemeEditor {
             id: "onboarding-theme".into(),
+            subject: SharedString::from(self.profile().as_str().to_owned()),
             theme: editing,
             start: Some(original),
             selected: self.theme_stop,
@@ -661,7 +668,8 @@ impl OnboardingWindowView {
     pub(crate) fn skip_intro(&mut self, cx: &mut Context<Self>) {
         if self.flow.step == Step::Intro && self.intro_skipped.is_none() {
             self.intro_skipped = Some(crate::sidebar::motion_clock::now());
-            self.host.stop_intro_music(0.35);
+            self.host
+                .intro_music(crate::host::IntroMusicCommand::Stop { fade: 0.35 });
             cx.notify();
         }
     }
@@ -756,6 +764,36 @@ impl OnboardingWindowView {
         crate::settings::request_pane(crate::settings::rows::Pane::General, cx);
         self.host.open_utility_window(UtilityWindowKind::Settings);
         window.remove_window();
+    }
+
+    fn refresh_tiles(&mut self) {
+        let detected: Vec<String> = self
+            .host
+            .import_browsers()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|browser| browser.id)
+            .collect();
+        let before = std::mem::replace(
+            &mut self.tiles,
+            source::source_tiles(|path| std::path::Path::new(path).exists(), &detected),
+        );
+        let reconciled = source::reconciled_source(self.flow.source, &before, &self.tiles);
+        if reconciled != self.flow.source {
+            self.flow.follow_tile(reconciled);
+        }
+    }
+
+    fn on_host_change(
+        &mut self,
+        topics: crate::host_data::HostTopics,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(target_os = "macos") && topics.contains(crate::host_data::HostTopics::IMPORT) {
+            self.refresh_tiles();
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_import(&mut self, source: Source, cx: &mut Context<Self>) {
@@ -1030,13 +1068,17 @@ impl OnboardingWindowView {
         if !self.intro_music_started {
             self.intro_music_started = true;
             self.intro_muted = self.host.intro_music_muted();
-            self.host.play_intro_music(self.intro_muted);
+            self.host.intro_music(crate::host::IntroMusicCommand::Play {
+                muted: self.intro_muted,
+            });
         }
         let muted = self.intro_muted;
         let mute = self.listen(cx, move |this, _, cx| {
             this.intro_muted = !muted;
-            this.host.set_intro_music_muted(!muted);
-            this.host.save_intro_music_muted(!muted);
+            this.host
+                .intro_music(crate::host::IntroMusicCommand::SetMuted(!muted));
+            this.host
+                .intro_music(crate::host::IntroMusicCommand::SaveMuted(!muted));
             cx.notify();
         });
         let mute_label = if muted {
@@ -1372,7 +1414,7 @@ impl OnboardingWindowView {
                         .text_color(ink.subtitle)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cancel)
-                        .child("Cancel"),
+                        .child(crate::i18n::t("Cancel")),
                 )
             })
             .into_any_element()
@@ -1459,7 +1501,6 @@ impl OnboardingWindowView {
             window.request_animation_frame();
         }
         let actions = self.actions(cx);
-        let plugin_consent = self.plugins_consent(window, cx);
         let preview = show_preview.then(|| self.preview_stage(window, cx));
         let card = div()
             .id("onboarding-card")
@@ -1501,7 +1542,7 @@ impl OnboardingWindowView {
                     ),
             )
             .children(preview);
-        root.child(card).children(plugin_consent)
+        root.child(card)
     }
 }
 

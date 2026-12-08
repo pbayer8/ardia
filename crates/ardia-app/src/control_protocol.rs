@@ -8,6 +8,8 @@ pub const MIN_CLIENT_PROTOCOL: u64 = 4;
 pub const MAX_ID_BYTES: usize = 256;
 pub const CONTROL_OFF: &str = "Control is off.";
 pub const OPEN_QUEUED: &str = "open_queued";
+pub const OPEN_URLS: &str = "open_urls";
+pub const OPEN_WINDOW: &str = "open_window";
 pub const QUITTING: &str = "Ardia is quitting.";
 pub const NO_ANSWER_IN_TIME: &str = "Ardia didn't answer in time; the request may still run.";
 
@@ -419,6 +421,22 @@ pub const CATALOG: &[MethodSpec] = &[
         result: "{ opened }",
     },
     MethodSpec {
+        name: OPEN_URLS,
+        area: "tabs",
+        mutates: true,
+        description: "Open up to 64 links from one launch as if another app had opened them together, keeping their order.",
+        params: || json!({ "type": "object", "properties": { "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64 } }, "required": ["urls"], "additionalProperties": false }),
+        result: "{ opened }",
+    },
+    MethodSpec {
+        name: OPEN_WINDOW,
+        area: "windows",
+        mutates: true,
+        description: "Open a new window for a launch, private when asked, with up to 64 links or search text in its tabs.",
+        params: || json!({ "type": "object", "properties": { "private": { "type": "boolean" }, "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 64 } }, "additionalProperties": false }),
+        result: "{ opened }",
+    },
+    MethodSpec {
         name: OPEN_QUEUED,
         area: "tabs",
         mutates: true,
@@ -510,65 +528,7 @@ pub const CATALOG: &[MethodSpec] = &[
         params: none,
         result: "{ quitting }",
     },
-    MethodSpec {
-        name: "plugins",
-        area: "plugins",
-        mutates: false,
-        description: "Installed plugins.",
-        params: none,
-        result: "[{ name, title, version, enabled, active, needsReview, process, contributes, tools, problems }]",
-    },
-    MethodSpec {
-        name: "plugins.official",
-        area: "plugins",
-        mutates: false,
-        description: "The official plugins Ardia offers.",
-        params: none,
-        result: "[{ name, title, blurb, icon, version, example, update, state }]",
-    },
-    MethodSpec {
-        name: "plugins.enable",
-        area: "plugins",
-        mutates: true,
-        description: "Ask the user to turn a plugin on (shows its consent sheet).",
-        params: plugin_name,
-        result: "{ ok } | { waiting }",
-    },
-    MethodSpec {
-        name: "plugins.disable",
-        area: "plugins",
-        mutates: true,
-        description: "Turn a plugin off.",
-        params: plugin_name,
-        result: "{ ok }",
-    },
-    MethodSpec {
-        name: "plugins.remove",
-        area: "plugins",
-        mutates: true,
-        description: "Remove a plugin.",
-        params: plugin_name,
-        result: "{ ok }",
-    },
-    MethodSpec {
-        name: "plugins.call",
-        area: "plugins",
-        mutates: true,
-        description: "Call a plugin's tool.",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "plugin": { "type": "string" }, "tool": { "type": "string" }, "input": {}
-            }, "required": ["plugin", "tool"], "additionalProperties": false })
-        },
-        result: "the tool's result",
-    },
 ];
-
-fn plugin_name() -> Value {
-    json!({ "type": "object", "properties": {
-        "name": { "type": "string", "description": "A plugin name from plugins" }
-    }, "required": ["name"], "additionalProperties": false })
-}
 
 pub fn catalog() -> Value {
     Value::Array(
@@ -853,7 +813,16 @@ mod tests {
             .filter_map(|m| m["name"].as_str())
             .collect();
         for name in [
-            "hello", "caller", "methods", "run", "status", "input", "open_url", "profile",
+            "hello",
+            "caller",
+            "methods",
+            "run",
+            "status",
+            "input",
+            "open_url",
+            "open_urls",
+            "open_window",
+            "profile",
         ] {
             assert!(names.contains(&name), "{name} is listed");
         }

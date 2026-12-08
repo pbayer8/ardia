@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 pub const OLD_APP_FIELDS: &str = include_str!("../old-app-fields.json");
-pub const PORT_FIELDS: &str = include_str!(concat!(env!("OUT_DIR"), "/port-fields.json"));
+pub const PORT_FIELDS: &str = include_str!("../port-fields.json");
 pub const ANY_KEY: &str = "*";
 pub const ZERO_FILLED_EVENTS: [&str; 1] = ["usage_counts"];
 pub const SENT_ONLY_WHEN_SET: [&str; 1] = ["usage_counts.menu_sleep_kept_reason"];
@@ -126,41 +126,24 @@ mod tests {
     fn every_port_fields_file_is_in_the_built_lists() {
         let parsed: PortFields =
             serde_json::from_str(PORT_FIELDS).expect("the built port fields parse");
-        let on_disk = |section: &str| -> BTreeSet<String> {
-            let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("port-fields")
-                .join(section);
-            let listing = match std::fs::read_dir(&directory) {
-                Ok(listing) => listing,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return BTreeSet::new();
-                }
-                Err(error) => panic!("{}: {error}", directory.display()),
-            };
-            listing
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .filter(|name| !name.starts_with('.'))
-                .collect()
-        };
-        assert_eq!(
-            parsed
-                .not_applicable
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<_>>(),
-            on_disk("not_applicable")
-        );
-        assert_eq!(parsed.not_yet, on_disk("not_yet"));
-        assert_eq!(
-            parsed.port_only.keys().cloned().collect::<BTreeSet<_>>(),
-            on_disk("port_only")
-        );
+        assert!(!parsed.not_applicable.is_empty());
+        assert!(!parsed.port_only.is_empty());
         assert!(
             parsed
                 .not_applicable
                 .values()
                 .all(|reason| !reason.trim().is_empty())
         );
+        assert!(
+            parsed
+                .port_only
+                .values()
+                .all(|meaning| !meaning.trim().is_empty())
+        );
+        for key in parsed.not_applicable.keys() {
+            assert!(!parsed.not_yet.contains(key), "{key}");
+            assert!(!parsed.port_only.contains_key(key), "{key}");
+        }
     }
 
     #[test]

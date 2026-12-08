@@ -27,7 +27,11 @@ void Policy() {
                               "https://exa mple.com/", "https://example.com/\n", ":https://example.com/", "ftp://example.com/"}) {
     assert(!open_urls::ShellTakesLaunch(Running({refused})));
     assert(!open_urls::ShellTakesLaunch(Running({"https://example.com/", refused})));
+    assert(!open_urls::ShellTakesUrl(refused));
   }
+  assert(open_urls::ShellTakesUrl("https://example.com/"));
+  assert(open_urls::ShellTakesUrl("FILE:///home/me/page.html"));
+  assert(!open_urls::ShellTakesUrl("https://example.com/" + std::string(open_urls::kUrlBytes - 19, 'a')));
   assert(!open_urls::ShellTakesLaunch(Running({std::string("https://example.com/\0x", 22)})));
   assert(open_urls::ShellTakesLaunch(Running({"https://example.com/" + std::string(open_urls::kUrlBytes - 20, 'a')})));
   assert(!open_urls::ShellTakesLaunch(Running({"https://example.com/" + std::string(open_urls::kUrlBytes - 19, 'a')})));
@@ -62,6 +66,29 @@ void Instances() {
   assert(!open_urls::ShellTakesLaunch(starting));
 }
 
+void Window() {
+  open_urls::Launch bare = Running({}, {"user-data-dir", "enable-features", "ozone-platform"});
+  assert(open_urls::ShellOpensWindowFor(bare));
+  assert(!open_urls::ShellTakesLaunch(bare));
+
+  open_urls::Launch windowless = bare;
+  windowless.has_window = false;
+  assert(!open_urls::ShellOpensWindowFor(windowless));
+
+  open_urls::Launch background = bare;
+  background.background = true;
+  assert(!open_urls::ShellOpensWindowFor(background));
+
+  open_urls::Launch starting = bare;
+  starting.process_startup = true;
+  assert(!open_urls::ShellOpensWindowFor(starting));
+
+  assert(!open_urls::ShellOpensWindowFor(Running({"https://example.com/"})));
+  for (const char* chromium : {"app", "incognito", "guest", "new-window", "no-startup-window", "profile-directory"}) {
+    assert(!open_urls::ShellOpensWindowFor(Running({}, {"user-data-dir", chromium})));
+  }
+}
+
 void Pending() {
   open_urls::Inbox inbox;
   assert(inbox.empty() && inbox.pending() == 0 && inbox.Take().empty());
@@ -88,6 +115,7 @@ int main(int argc, char** argv) {
   if (scenario == "policy") Policy();
   else if (scenario == "instances") Instances();
   else if (scenario == "pending") Pending();
+  else if (scenario == "window") Window();
   else return 2;
   std::puts("ok");
   return 0;

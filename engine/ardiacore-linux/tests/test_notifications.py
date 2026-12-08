@@ -42,11 +42,12 @@ class NotificationTests(unittest.TestCase):
         self.run_case('limit')
 
     def test_the_reply_and_event_shapes_are_the_macs(self):
-        shared = (REPO / 'packages/demo-shell/src/notifications.ts').read_text()
-        for field in ('id: string;', 'action: "click" | "close";', 'tabId: string | null;', 'windowId: string | null;', 'data: unknown;'):
-            self.assertIn(field, shared)
-        self.assertIn('export type { NotificationsNative };', shared)
-        self.assertIn('addListener(name: "onNotificationResponse"', (REPO / 'packages/demo-shell/src/generated/native.ts').read_text())
+        notifications = (REPO / 'crates/ardia-app/src/notifications.rs').read_text()
+        for field in ('pub id: String,', 'pub title: String,', 'pub body: String,', 'pub subtitle: Option<String>,', 'pub silent: bool,', 'pub dismissible: bool,', 'pub action: String,'):
+            self.assertIn(field, notifications)
+        freedesktop = (REPO / 'crates/ardia-app/src/notifications_freedesktop.rs').read_text()
+        self.assertIn('action: "click".into(),', freedesktop)
+        self.assertIn('action: "close".into(),', freedesktop)
         glue = (LINUX / 'ac_linux_notifications.cc').read_text()
         report = glue[glue.index('void Report('):glue.index('class Handler')]
         for key in ('"id"', '"action"', '"tabId"', '"windowId"', '"data"'):

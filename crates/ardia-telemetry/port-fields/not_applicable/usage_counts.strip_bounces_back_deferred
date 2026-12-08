@@ -1,1 +1,0 @@
-Marks a selection ArdiaTabStrip.mm held back while one of the app's activate commands was in flight (packages/ardiacore/ios/ArdiaTabStrip.mm:76-92, 224-231). GPUI activates a tab with one synchronous engine call and recognises its own echoes (crates/ardia-app/src/strip_follow.rs), so nothing is deferred.

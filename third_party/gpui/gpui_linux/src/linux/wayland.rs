@@ -2,14 +2,20 @@ mod client;
 mod clipboard;
 mod cursor;
 mod display;
+mod native_views;
 mod popup;
 mod serial;
-mod window;
+pub(crate) mod window;
 
 /// Contains Types for configuring layer_shell surfaces.
 pub mod layer_shell;
 
 pub(crate) use client::*;
+pub(crate) use native_views::{
+    PlacementShown, WaylandNativeViews, attached_host, forget_shell, native_view_of_surface,
+    placement_shown, remember_shell, set_attached_host,
+};
+pub use native_views::{WaylandShellSurfaces, wayland_shell_surfaces};
 
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 

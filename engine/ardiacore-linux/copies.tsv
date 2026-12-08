@@ -2,6 +2,8 @@ engine/ardiacore/src/ardia/core/ac_hooks.h	ardia/core/ac_hooks.h
 engine/ardiacore/src/ardia/core/ac_content_hooks.h	ardia/core/ac_content_hooks.h
 engine/ardiacore/src/ardia/core/ac_host_visibility.h	ardia/core/ac_host_visibility.h
 engine/ardiacore/src/ardia/core/ac_launch_switches.h	ardia/core/ac_launch_switches.h
+engine/ardiacore/src/ardia/core/ac_page_script_report.h	ardia/core/ac_page_script_report.h
+engine/ardiacore/src/ardia/core/ardia_page_snapshot.h	ardia/core/ardia_page_snapshot.h
 engine/ardiacore/src/ardia/core/ac_windowless_page.h	ardia/core/ac_windowless_page.h
 engine/ardiacore/src/ardia/core/ac_test_media_route_provider.h	ardia/core/ac_test_media_route_provider.h
 engine/ardiacore/src/ardia/core/ac_test_media_route_provider.cc	ardia/core/ac_test_media_route_provider.cc

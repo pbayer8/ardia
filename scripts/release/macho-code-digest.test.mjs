@@ -147,3 +147,45 @@ test("signing a universal file again leaves every slice's digest as it was", { s
   assert.equal(after.stdout, before.stdout);
   assert.equal(after.stdout.trim().split("\n").length, 3);
 });
+
+function linkeditEnd(path) {
+  const listing = spawnSync("otool", ["-l", path], { encoding: "utf8" }).stdout;
+  const segment = listing.split("Load command").find((command) => /segname __LINKEDIT/.test(command));
+  return Number(segment.match(/fileoff (\d+)/)[1]) + Number(segment.match(/filesize (\d+)/)[1]);
+}
+
+test("signing an unsigned x86_64 binary whose __LINKEDIT ends off a 16-byte boundary keeps its digest", { skip: !onMac && "needs clang and codesign" }, (t) => {
+  const source = join(dir, "unaligned.c");
+  writeFileSync(source, "int f(void) { return 1; }\nint main(void) { return f(); }\n");
+  const unsigned = join(dir, "unaligned-x86_64");
+  const built = spawnSync("xcrun", ["clang", "-arch", "x86_64", "-o", unsigned, source], { encoding: "utf8" });
+  if (built.status !== 0) return t.skip(`clang can't build x86_64: ${built.stderr}`);
+  assert.doesNotMatch(spawnSync("otool", ["-l", unsigned], { encoding: "utf8" }).stdout, /LC_CODE_SIGNATURE/);
+  assert.notEqual(linkeditEnd(unsigned) % 16, 0, "the fixture's __LINKEDIT must end off a 16-byte boundary");
+  const signed = join(dir, "unaligned-x86_64-signed");
+  copyFileSync(unsigned, signed);
+  assert.equal(spawnSync("codesign", ["--force", "--sign", "-", signed]).status, 0);
+  const before = digest(unsigned);
+  const after = digest(signed);
+  assert.equal(before.status, 0, before.stderr);
+  assert.equal(after.status, 0, after.stderr);
+  assert.equal(after.stdout, before.stdout);
+});
+
+test("a different __LINKEDIT still changes the digest once its trailing zeros are set aside", { skip: !onMac && "needs clang" }, (t) => {
+  const source = join(dir, "linkedit-byte.c");
+  writeFileSync(source, "int f(void) { return 1; }\nint main(void) { return f(); }\n");
+  const original = join(dir, "linkedit-byte");
+  const built = spawnSync("xcrun", ["clang", "-arch", "x86_64", "-o", original, source], { encoding: "utf8" });
+  if (built.status !== 0) return t.skip(`clang can't build x86_64: ${built.stderr}`);
+  const segment = spawnSync("otool", ["-l", original], { encoding: "utf8" }).stdout.split("Load command").find((command) => /segname __LINKEDIT/.test(command));
+  const bytes = Buffer.from(readFileSync(original));
+  bytes[Number(segment.match(/fileoff (\d+)/)[1])] ^= 0xff;
+  const flipped = join(dir, "linkedit-byte-flipped");
+  writeFileSync(flipped, bytes);
+  const before = digest(original);
+  const after = digest(flipped);
+  assert.equal(before.status, 0, before.stderr);
+  assert.equal(after.status, 0, after.stderr);
+  assert.notEqual(after.stdout, before.stdout);
+});

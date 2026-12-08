@@ -657,7 +657,13 @@ mod macos {
         run.check("the private tab loads in WebKit", loaded);
         let still_held = page::web_of(&tab);
         page::close(&tab);
-        run_loop(Duration::from_millis(3500));
+        let unscheduled = until(&h, 10, || !page::history_save_scheduled(&tab));
+        let drained =
+            page::history_saved_by(std::time::Instant::now() + Duration::from_secs(5)).finished;
+        run.check(
+            "the closed private tab leaves no history save waiting",
+            unscheduled && drained,
+        );
         drop(still_held);
         let mut written = Vec::new();
         let mut stack = vec![history.path().to_path_buf()];

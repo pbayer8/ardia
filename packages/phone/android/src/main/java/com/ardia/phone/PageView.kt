@@ -36,10 +36,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class PageView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
@@ -87,6 +83,11 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
             toneResamples.value = toneSampleRevision
         }
     var obscuredInsets: Pair<Double, Double> = 0.0 to 0.0
+    var fittedBottomInset: Double = 0.0
+    private val pageFit = PageFit()
+    private var reflowRequest = 0L
+    private var reflowPending = false
+    private var reflowWeb: WebView? = null
     var bottomInsetTransitionMs = 0
     var summaryBottomInset: Double = 0.0
         set(value) {
@@ -426,7 +427,10 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         cancelInsetSettlement()
         observedWeb = null
         insetSettlement.touching = false
-        appliedObscuredInsets = obscuredInsets
+        pageFit.forget()
+        reflowPending = false
+        reflowWeb = null
+        appliedObscuredInsets = wantedInsets()
         dismissSummary(animated = false)
         (page as? com.ardia.browser.WebViewPage)?.logins?.hide(this)
         showLoginChip(null, null)
@@ -449,7 +453,31 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     private val asksWhenShown = android.view.ViewTreeObserver.OnPreDrawListener {
         if (PhonePages.permissionAsks.pending > 0) PhonePages.permissionAsks.pump()
         drawn.frame()
+        checkPageFits()
         true
+    }
+
+    private fun wantedInsets(): Pair<Double, Double> = obscuredInsets.first to PageFit.bottom(obscuredInsets.second, fittedBottomInset, pageFit.isFitted)
+
+    private fun checkPageFits() {
+        val wasFitted = pageFit.isFitted
+        val opened = page as? WebViewPage
+        pageFit.enter(PageFit.Viewport(opened?.startedDocuments ?: document.generation, width))
+        val web = PageDrawnWatch.webViewIn(host)
+        val visible = opened == null || opened.visibleDocument == opened.startedDocuments
+        val density = resources.displayMetrics.density
+        val laidOut = web != null && !(reflowPending && reflowWeb === web) && web.height == PageFit.pageHeight(height, (appliedObscuredInsets.first * density).roundToInt(), (appliedObscuredInsets.second * density).roundToInt())
+        if (web != null && fittedBottomInset > 0.0 && visible && laidOut) {
+            val topPx = (obscuredInsets.first * density).roundToInt()
+            @Suppress("DEPRECATION")
+            val contentPx = (web.contentHeight * web.scale).roundToInt()
+            val fullPx = PageFit.pageHeight(height, topPx, (obscuredInsets.second * density).roundToInt())
+            val fittedPx = PageFit.pageHeight(height, topPx, (maxOf(obscuredInsets.second, fittedBottomInset) * density).roundToInt())
+            pageFit.measure(contentPx, fullPx, fittedPx)
+        }
+        if (pageFit.isFitted == wasFitted) return
+        lab { "page view ${page?.id ?: pageId} ${if (pageFit.isFitted) "fits the screen, clears the bar" else "scrolls under the bar"}" }
+        updateObscuredInsets()
     }
 
     override fun onAttachedToWindow() {
@@ -525,22 +553,23 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     }
 
     fun updateObscuredInsets() {
-        if (appliedObscuredInsets == obscuredInsets) {
+        val wanted = wantedInsets()
+        if (appliedObscuredInsets == wanted) {
             cancelInsetSettlement()
             return
         }
         val web = PageDrawnWatch.webViewIn(host)
-        val defers = bottomInsetTransitionMs > 0 && appliedObscuredInsets.first == obscuredInsets.first &&
-            appliedObscuredInsets.second > 0 && obscuredInsets.second > 0 && page?.id == pageId && web != null && isAttachedToWindow
+        val defers = bottomInsetTransitionMs > 0 && appliedObscuredInsets.first == wanted.first &&
+            appliedObscuredInsets.second > 0 && wanted.second > 0 && page?.id == pageId && web != null && isAttachedToWindow
         if (!defers) {
             applyObscuredInsets()
             return
         }
-        if (insetPage === page && insetWeb === web && insetSettlement.target == obscuredInsets.second) return
+        if (insetPage === page && insetWeb === web && insetSettlement.target == wanted.second) return
         removeCallbacks(settleInsets)
         insetPage = page
         insetWeb = web
-        insetSettlement.changed(obscuredInsets.second, SystemClock.uptimeMillis())
+        insetSettlement.changed(wanted.second, SystemClock.uptimeMillis())
         postDelayed(settleInsets, bottomInsetTransitionMs.toLong())
     }
 
@@ -553,11 +582,31 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
 
     private fun applyObscuredInsets() {
         cancelInsetSettlement()
-        if (appliedObscuredInsets == obscuredInsets) return
-        lab { "page view ${page?.id ?: pageId} bottom inset ${appliedObscuredInsets.second} -> ${obscuredInsets.second}" }
-        appliedObscuredInsets = obscuredInsets
+        val wanted = wantedInsets()
+        if (appliedObscuredInsets == wanted) return
+        lab { "page view ${page?.id ?: pageId} bottom inset ${appliedObscuredInsets.second} -> ${wanted.second}" }
+        appliedObscuredInsets = wanted
         layOutChildren()
+        awaitReflow()
         invalidate()
+    }
+
+    private fun awaitReflow() {
+        val web = PageDrawnWatch.webViewIn(host) ?: return
+        reflowRequest += 1
+        val request = reflowRequest
+        reflowWeb = web
+        reflowPending = true
+        web.postVisualStateCallback(
+            request,
+            object : WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) {
+                    if (requestId != reflowRequest) return
+                    reflowPending = false
+                    invalidate()
+                }
+            },
+        )
     }
 
     private fun layOutChildren() {
@@ -612,9 +661,12 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     }
 
     private suspend fun sampleTone(page: Page) {
-        val changes = page.state.map { Triple(it.isLoading, it.scrollDirection, it.isScrolledToTop) }.distinctUntilChanged()
-        combine(changes, toneResamples) { state, _ -> state }.collectLatest { (loading, _, _) ->
-            if (loading) return@collectLatest
+        PageToneSampling.observe(
+            states = page.state,
+            resamples = toneResamples,
+            scrolls = page.scrollRevision,
+            isPaused = { toneSamplingPaused },
+        ) {
             var counted = false
             fun discard() {
                 if (counted || isPrivate || page.isPrivate) return
@@ -712,7 +764,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         if (!moment.isVisible || moment.isLoading) return false
         val generation = document.generation
         summaryPresenter.session?.let { current ->
-            if (current.pageId == opened.id && current.document == generation && summaryPresenter.shown && current.phase !is PageSummarySession.Phase.Failed) return true
+            if (current.pageId == opened.id && current.document == generation && summaryPresenter.shown && current.phase !is PageSummarySession.Phase.Failed && current.phase !is PageSummarySession.Phase.Interrupted) return true
         }
         dismissSummary(animated = false)
         val web = opened.view.value
@@ -725,6 +777,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
             document = generation,
             isPrivate = opened.isPrivate,
             title = opened.state.value.title,
+            url = opened.state.value.url.orEmpty(),
             provider = provider,
             writing = PageSummaryWriting.live(account),
             read = { opened.readableContent() },
@@ -739,7 +792,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         summaryPresenter.shown = true
         layer.visibility = View.VISIBLE
         layOutChildren()
-        if (made.usesChatGPT) summaryWatch = scope?.launch { account.state.collect { if (!it.isConnected) made.chatGPTDisconnected() } }
+        if (made.usesChatGPT || made.isPrivate) summaryWatch = scope?.launch { account.state.collect { made.cloudConnectivityChanged(it.isConnected) } }
         made.start()
         PhonePages.report(opened.id, "page.summaryOpened", "trigger" to trigger.raw, "isPrivate" to opened.isPrivate)
         return true
@@ -769,17 +822,16 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
             loginChip?.visibility = View.GONE
             return
         }
-        offerLoginChip {
+        val label = context.getString(if (offer.usernameOnly) com.ardia.browser.R.string.ardia_logins_fill_username else com.ardia.browser.R.string.ardia_logins_fill)
+        offerLoginChip(label) {
             val activity = appContext.currentActivity ?: return@offerLoginChip
             logins.fill(activity, (page as? com.ardia.browser.WebViewPage)?.webViewOrNull)
         }
     }
 
-    internal fun offerLoginChip(onTap: () -> Unit) {
+    internal fun offerLoginChip(label: String = context.getString(com.ardia.browser.R.string.ardia_logins_fill), onTap: () -> Unit) {
         val chip = loginChip ?: android.widget.TextView(context).also { made ->
             val density = resources.displayMetrics.density
-            made.text = context.getString(com.ardia.browser.R.string.ardia_logins_fill)
-            made.contentDescription = made.text
             made.isClickable = true
             made.isFocusable = true
             made.isFocusableInTouchMode = false
@@ -804,6 +856,8 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
             addView(made, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             loginChip = made
         }
+        chip.text = label
+        chip.contentDescription = label
         chip.setOnClickListener { onTap() }
         chip.visibility = View.VISIBLE
         chip.bringToFront()

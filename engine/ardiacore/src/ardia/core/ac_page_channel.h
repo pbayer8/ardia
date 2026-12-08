@@ -70,6 +70,8 @@ class PageChannel : public content::WebContentsObserver,
   const std::string& page_color() const { return page_color_; }
 
   void Post(const std::string& kind, const std::string& json) override;
+  void NotePageScript(const blink::DocumentToken& document,
+                      int32_t script_id) override;
 
   void DeliverHeld();
 

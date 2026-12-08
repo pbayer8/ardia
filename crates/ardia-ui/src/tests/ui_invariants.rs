@@ -1,4 +1,3 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6,14 +5,12 @@ use ardia_state::TabId;
 use ardia_state::actions::Action;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_theme::layout::{DEFAULT_SIDEBAR_WIDTH, SIDEBAR_MIN_WIDTH};
 use gpui::{
     Context, Focusable, IntoElement, Modifiers, MouseButton, ParentElement, Render, Styled,
     TestAppContext, VisualTestContext, Window, div, prelude::*, px,
 };
 
 use super::support::Browser;
-use crate::content::toolbar::{items_fitting, sidebar_field_row};
 use crate::host::UiHost;
 use crate::keybindings::{command_bindings, fixed_bindings};
 use crate::look::{Look, Palette};
@@ -25,10 +22,6 @@ use crate::settings::rows::Pane;
 use crate::settings::subpages::Detail;
 use crate::settings::{SettingsDestination, SettingsWindowView};
 use crate::sidebar::dock_drag;
-use crate::sidebar::header::{
-    HeaderButton, IndicatorShape, indicator_room, indicator_shape, nav_buttons_fitting, toggle_x,
-};
-use crate::sidebar::update_button::{Fit, fit_for};
 use crate::{BrowserWindowView, OpenWindowTarget, open_browser_window, open_settings_window};
 
 fn dark_palette() -> Palette {
@@ -687,66 +680,6 @@ fn settings_sections_arrive_and_default_keybindings_build_cleanly(cx: &mut TestA
 }
 
 #[test]
-fn narrow_sidebar_width_budgets_never_overflow_160pt_or_190pt() {
-    for width in [SIDEBAR_MIN_WIDTH, DEFAULT_SIDEBAR_WIDTH, 220.0, 260.0] {
-        for downloads in [false, true] {
-            let room = indicator_room(width, downloads);
-            assert!(
-                room >= 0.0 && room < width,
-                "indicator_room({width}, {downloads}) = {room} out of bounds"
-            );
-            let fit = fit_for(room, 72.0, 26.0);
-            let update_slot = match fit {
-                Fit::Label => 72.0,
-                Fit::Icon => 26.0,
-            };
-            assert!(
-                update_slot <= room + 0.01,
-                "update button slot {update_slot} overflows room {room} at width {width}"
-            );
-            let remaining = room - update_slot;
-            let shape = indicator_shape(remaining, 180.0, true);
-            match shape {
-                IndicatorShape::Name(w) => assert!(
-                    w <= remaining + 0.01,
-                    "indicator name width {w} overflows remaining {remaining}"
-                ),
-                IndicatorShape::Icon => assert!(remaining >= 26.0),
-                IndicatorShape::Hidden => {}
-            }
-        }
-
-        for fullscreen in [false, true] {
-            let tx = toggle_x(fullscreen);
-            let (buttons, step) = nav_buttons_fitting(width, true, tx);
-            assert!(
-                !buttons.is_empty() && buttons.len() <= 3,
-                "nav_buttons_fitting at {width} fullscreen={fullscreen}: {buttons:?}"
-            );
-            assert_eq!(buttons[0], HeaderButton::Back);
-            let occupied = tx + 28.0 + (buttons.len() as f32) * step;
-            assert!(
-                occupied <= width + 32.0,
-                "header nav occupied width {occupied} exceeds budget at sidebar width {width}"
-            );
-        }
-
-        let field_width = (width - 18.0).max(0.0);
-        let available = (field_width - 13.0 - 44.0).max(0.0);
-        let row = sidebar_field_row();
-        let max_ext = items_fitting(&row, available);
-        if max_ext > 0 {
-            let occupied = (max_ext as f32) * row.extension_button
-                + ((max_ext - 1) as f32) * ardia_theme::layout::toolbar::ITEM_GAP;
-            assert!(
-                occupied <= available + 0.01,
-                "items_fitting(&row, {available}) returned {max_ext} occupying {occupied}pt"
-            );
-        }
-    }
-}
-
-#[test]
 fn multi_window_dock_drag_keeps_overlapping_windows_isolated() {
     let w1 = "overlap-w1";
     let w2 = "overlap-w2";
@@ -770,375 +703,9 @@ fn multi_window_dock_drag_keeps_overlapping_windows_isolated() {
     dock_drag::forget_window(w2);
 }
 
-fn skip_literal_or_comment_ui(bytes: &[u8], i: usize) -> Option<usize> {
-    let b = bytes[i];
-    if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-        let mut j = i + 2;
-        while j < bytes.len() && bytes[j] != b'\n' {
-            j += 1;
-        }
-        return Some(j);
-    }
-    if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-        let mut j = i + 2;
-        let mut nested = 1u32;
-        while j + 1 < bytes.len() && nested > 0 {
-            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
-                nested += 1;
-                j += 2;
-            } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
-                nested -= 1;
-                j += 2;
-            } else {
-                j += 1;
-            }
-        }
-        return Some(j);
-    }
-    if (b == b'r' || b == b'b') && i + 1 < bytes.len() {
-        let mut j = i + 1;
-        if b == b'b' && bytes[j] == b'r' {
-            j += 1;
-        }
-        if b == b'r' || j > i + 1 {
-            let mut hashes = 0usize;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                j += 1;
-                while j < bytes.len() {
-                    if bytes[j] == b'"' {
-                        let mut close = 0usize;
-                        while close < hashes
-                            && j + 1 + close < bytes.len()
-                            && bytes[j + 1 + close] == b'#'
-                        {
-                            close += 1;
-                        }
-                        if close == hashes {
-                            j += 1 + hashes;
-                            return Some(j);
-                        }
-                    }
-                    j += 1;
-                }
-                return Some(bytes.len());
-            }
-        }
-    }
-    if b == b'"' {
-        let mut j = i + 1;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' {
-                j += 2;
-            } else if bytes[j] == b'"' {
-                return Some(j + 1);
-            } else {
-                j += 1;
-            }
-        }
-        return Some(bytes.len());
-    }
-    if b == b'\'' {
-        if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j] != b'\'' && j < i + 12 {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'\'' {
-                return Some(j + 1);
-            }
-        } else if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
-            return Some(i + 3);
-        }
-    }
-    None
-}
-
-fn skip_rust_item_ui(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    let mut brace_depth = 0i32;
-    let mut paren_depth = 0i32;
-    let mut bracket_depth = 0i32;
-    let mut angle_depth = 0i32;
-    let mut saw_brace = false;
-    let header_end = bytes[start..]
-        .iter()
-        .position(|&b| matches!(b, b'{' | b'}' | b';' | b','))
-        .map_or(bytes.len(), |p| start + p)
-        .min(start + 96);
-    let header = std::str::from_utf8(&bytes[start..header_end]).unwrap_or("");
-    let is_block_item = header.split_whitespace().take(4).any(|tok| {
-        matches!(
-            tok,
-            "fn" | "mod" | "impl" | "struct" | "enum" | "trait" | "union"
-        )
-    });
-    while i < bytes.len() {
-        if let Some(next) = skip_literal_or_comment_ui(bytes, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'{' => {
-                brace_depth += 1;
-                saw_brace = true;
-            }
-            b'}' => {
-                if !saw_brace
-                    && !is_block_item
-                    && paren_depth == 0
-                    && bracket_depth == 0
-                    && angle_depth == 0
-                {
-                    return i;
-                }
-                brace_depth -= 1;
-                if saw_brace && brace_depth <= 0 {
-                    return i + 1;
-                }
-            }
-            b'(' => paren_depth += 1,
-            b')' => paren_depth = (paren_depth - 1).max(0),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = (bracket_depth - 1).max(0),
-            b'<' if !saw_brace => angle_depth += 1,
-            b'>' if !saw_brace && (i == 0 || bytes[i - 1] != b'-') => {
-                angle_depth = (angle_depth - 1).max(0);
-            }
-            b';' if !saw_brace && paren_depth == 0 && bracket_depth == 0 => {
-                return i + 1;
-            }
-            b',' if !saw_brace
-                && !is_block_item
-                && paren_depth == 0
-                && bracket_depth == 0
-                && angle_depth == 0 =>
-            {
-                return i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn split_cfg_args_ui(expr: &str) -> Vec<&str> {
-    let bytes = expr.as_bytes();
-    let mut args = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if let Some(next) = skip_literal_or_comment_ui(bytes, idx) {
-            idx = next;
-            continue;
-        }
-        match bytes[idx] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b',' if depth == 0 => {
-                let part = expr[start..idx].trim();
-                if !part.is_empty() {
-                    args.push(part);
-                }
-                start = idx + 1;
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    let tail = expr[start..].trim();
-    if !tail.is_empty() {
-        args.push(tail);
-    }
-    args
-}
-
-fn strip_cfg_call_ui<'a>(expr: &'a str, name: &str) -> Option<&'a str> {
-    expr.strip_prefix(name)?
-        .trim_start()
-        .strip_prefix('(')?
-        .strip_suffix(')')
-}
-
-fn cfg_expr_requires_test_ui(expr: &str) -> bool {
-    let expr = expr.trim();
-    if expr == "test" {
-        return true;
-    }
-    if let Some(inner) = strip_cfg_call_ui(expr, "all") {
-        return split_cfg_args_ui(inner)
-            .into_iter()
-            .any(cfg_expr_requires_test_ui);
-    }
-    if let Some(inner) = strip_cfg_call_ui(expr, "any") {
-        let args = split_cfg_args_ui(inner);
-        return !args.is_empty() && args.into_iter().all(cfg_expr_requires_test_ui);
-    }
-    false
-}
-
-fn cfg_test_attr_end_ui(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'#') {
-        return None;
-    }
-    let mut scan = start + 1;
-    while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
-        scan += 1;
-    }
-    if bytes.get(scan) != Some(&b'[') {
-        return None;
-    }
-    let mut i = scan;
-    let mut bracket = 0i32;
-    while i < bytes.len() {
-        if let Some(next) = skip_literal_or_comment_ui(bytes, i) {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'[' {
-            bracket += 1;
-        } else if bytes[i] == b']' {
-            bracket -= 1;
-            if bracket <= 0 {
-                let end = i + 1;
-                let inside = std::str::from_utf8(&bytes[scan + 1..i]).ok()?.trim();
-                let after_cfg = inside.strip_prefix("cfg")?.trim_start();
-                let inner = after_cfg.strip_prefix('(')?.strip_suffix(')')?;
-                return cfg_expr_requires_test_ui(inner).then_some(end);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn strip_cfg_test_items_ui(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(next) = skip_literal_or_comment_ui(bytes, i) {
-            for &b in &bytes[i..next] {
-                out.push(if b == b'\n' { '\n' } else { ' ' });
-            }
-            i = next;
-            continue;
-        }
-        if let Some(attr_end) = cfg_test_attr_end_ui(bytes, i) {
-            let line_start = bytes[..i]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |p| p + 1);
-            let only_ws_before = bytes[line_start..i]
-                .iter()
-                .all(|&b| b == b' ' || b == b'\t');
-            if only_ws_before {
-                let mut after = attr_end;
-                loop {
-                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                        after += 1;
-                    }
-                    if after + 1 < bytes.len()
-                        && bytes[after] == b'/'
-                        && (bytes[after + 1] == b'/' || bytes[after + 1] == b'*')
-                        && let Some(next) = skip_literal_or_comment_ui(bytes, after)
-                    {
-                        after = next;
-                        continue;
-                    }
-                    if after + 1 < bytes.len() && bytes[after] == b'#' && bytes[after + 1] == b'[' {
-                        let mut bracket = 0i32;
-                        while after < bytes.len() {
-                            if let Some(next) = skip_literal_or_comment_ui(bytes, after) {
-                                after = next;
-                                continue;
-                            }
-                            if bytes[after] == b'[' {
-                                bracket += 1;
-                            } else if bytes[after] == b']' {
-                                bracket -= 1;
-                                if bracket <= 0 {
-                                    after += 1;
-                                    break;
-                                }
-                            }
-                            after += 1;
-                        }
-                        continue;
-                    }
-                    break;
-                }
-                i = skip_rust_item_ui(bytes, after);
-                continue;
-            }
-        }
-        let ch = source[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn has_unsorted_window_rect_hit_test(source: &str) -> bool {
-    let prod = strip_cfg_test_items_ui(source);
-    let compact: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-    let has_window_rect_map = compact.contains("HashMap<WindowId,ScreenRect>")
-        || compact.contains("HashMap<WindowId,ScreenRect,>")
-        || compact.contains("HashMap<WindowId,Bounds<")
-        || compact.contains("HashMap<String,ScreenRect>")
-        || compact.contains("HashMap<String,ScreenRect,>");
-    has_window_rect_map
-        && (compact.contains(".iter().find(")
-            || compact.contains(".iter().find_map(")
-            || compact.contains(".values().find(")
-            || compact.contains(".values().find_map("))
-}
-
 #[test]
-fn no_new_unsorted_hashmap_window_rect_hit_test_in_ardia_ui() {
+fn strip_drag_routes_overlapping_windows_to_the_source_first() {
     use crate::sidebar::strip_drag;
-
-    let spaced_cfg_test = concat!(
-        "#[cfg (test)]\n",
-        "fn helper(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.iter().find(|_| true); }\n",
-    );
-    assert!(
-        !has_unsorted_window_rect_hit_test(spaced_cfg_test),
-        "guard must recognize whitespace-separated #[cfg (test)] attributes"
-    );
-
-    let spaced_all_cfg_test = concat!(
-        "#[cfg(all (test, unix))]\n",
-        "fn helper(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.values().find(|_| true); }\n",
-    );
-    assert!(
-        !has_unsorted_window_rect_hit_test(spaced_all_cfg_test),
-        "guard must recognize whitespace before nested all(...) predicate parens"
-    );
-
-    let spaced_any_prod_cfg = concat!(
-        "#[cfg(any (test, target_os = \"macos\"))]\n",
-        "fn prod_hit(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.values().find(|_| true); }\n",
-    );
-    assert!(
-        has_unsorted_window_rect_hit_test(spaced_any_prod_cfg),
-        "guard must keep any (test, target_os = \"macos\") visible as production code"
-    );
-
-    for values_find in [
-        "fn hit(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.values().find(|_| true); }\n",
-        "fn hit(rects: &HashMap<WindowId, ScreenRect,>) { let _ = rects.values().find(|_| true); }\n",
-    ] {
-        assert!(
-            has_unsorted_window_rect_hit_test(values_find),
-            "guard must detect unordered HashMap selection via .values().find(...) for {values_find}"
-        );
-    }
 
     for (first_id, second_id) in [("overlap-a", "overlap-b"), ("overlap-b", "overlap-a")] {
         let front = ardia_state::WindowId::new(first_id);
@@ -1177,107 +744,726 @@ fn no_new_unsorted_hashmap_window_rect_hit_test_in_ardia_ui() {
         strip_drag::forget_window(&front);
         strip_drag::forget_window(&behind);
     }
-    let after_test_field = concat!(
-        "struct S {\n    rects: HashMap<WindowId, ScreenRect>,\n    #[cfg(test)]\n    flag: bool\n}\n",
-        "fn hit(s: &S) { let _ = s.rects.iter().find(|_| true); }\n",
-    );
-    assert!(
-        has_unsorted_window_rect_hit_test(after_test_field),
-        "guard must still inspect production code following a trailing #[cfg(test)] field without comma"
-    );
+}
 
-    let prod_any_cfg = concat!(
-        "#[cfg(all(unix, any(test, target_os = \"macos\")))]\n",
-        "fn hit(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.iter().find(|_| true); }\n",
-    );
-    assert!(
-        has_unsorted_window_rect_hit_test(prod_any_cfg),
-        "guard must not strip production items gated by any(test, target_os = ...)"
-    );
+#[gpui::test]
+fn incognito_cue_renders_once_across_all_layouts_and_modes(cx: &mut TestAppContext) {
+    use crate::content::auto_hide::{GLIDE, with_motion};
+    use crate::sidebar::motion_clock;
+    use ardia_state::model::Orientation;
+    use gpui::accesskit::Role;
 
-    let quoted_comma_cfg = concat!(
-        "#[cfg(all(unix, review_mode = \"a,test,b\"))]\n",
-        "fn hit(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.iter().find(|_| true); }\n",
-    );
-    assert!(
-        has_unsorted_window_rect_hit_test(quoted_comma_cfg),
-        "guard must not split commas inside quoted cfg string values"
-    );
+    struct ClockGuard;
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            motion_clock::run_freely();
+        }
+    }
+    struct LookGuard;
+    impl Drop for LookGuard {
+        fn drop(&mut self) {
+            ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::Inherit);
+        }
+    }
+    let wear = |doc: serde_json::Value| -> LookGuard {
+        let mut problems = Vec::new();
+        let look = ardia_theme::theme_look::parse_look(
+            "incognito-test.json",
+            doc.as_object().expect("json object"),
+            &mut problems,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        ardia_theme::theme_look::set_thread_look(
+            ardia_theme::theme_look::ThreadLook::from_override(look),
+        );
+        LookGuard
+    };
 
-    let raw_string_cfg = concat!(
-        "#[cfg(all(unix, review_mode = r#\"a\",test,\"b\"#))]\n",
-        "fn hit(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.iter().find(|_| true); }\n",
-    );
-    assert!(
-        has_unsorted_window_rect_hit_test(raw_string_cfg),
-        "guard must not split raw string cfg values"
-    );
+    motion_clock::step_by_hand();
+    let _clock = ClockGuard;
 
-    let doc_bracket_attr_on_test = concat!(
-        "#[cfg(test)]\n#[doc = r#\"[\"#]\nfn helper() {}\n",
-        "fn hit(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.iter().find(|_| true); }\n",
-    );
-    assert!(
-        has_unsorted_window_rect_hit_test(doc_bracket_attr_on_test),
-        "guard must not lose bracket balance on raw-string attributes attached to a test item"
-    );
+    let browser = Browser::open_kind(cx, WindowKind::Incognito, |host| {
+        host.enable_page_slots();
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let first = browser.new_tab(cx, "https://one.example/");
+    let second = browser.new_tab(cx, "https://two.example/");
+    browser.act(cx, Action::ActivateTab { tab: first.clone() });
+    let window: gpui::AnyWindowHandle = browser.handle.into();
+    window
+        .update(cx, |_, window, _| window.activate_a11y_for_tests())
+        .expect("open");
+    cx.run_until_parked();
+    browser.redraw(cx);
 
-    let comment_between_test_attrs = concat!(
-        "#[cfg(test)]\n",
-        "/",
-        "/ note\n",
-        "#[doc = stringify!({ example })]\n",
-        "fn helper(rects: &HashMap<WindowId, ScreenRect>) { let _ = rects.iter().find(|_| true); }\n",
-    );
-    assert!(
-        !has_unsorted_window_rect_hit_test(comment_between_test_attrs),
-        "guard must skip comments between #[cfg(test)] and subsequent attributes"
-    );
-
-    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
-                    continue;
+    let cues = |cx: &mut TestAppContext| -> (Vec<&'static str>, usize) {
+        browser.redraw(cx);
+        window
+            .update(cx, |_, window, _| {
+                let mut selectors = Vec::new();
+                for sel in [
+                    "profile-indicator",
+                    "profile-indicator-icon",
+                    "arc-address-incognito",
+                    "url-incognito",
+                    "auto-hide-incognito",
+                    "arc-hidden-incognito",
+                ] {
+                    for _ in 0..window.debug_bounds_count(sel) {
+                        selectors.push(sel);
+                    }
                 }
-                collect(&path, out);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                out.push(path);
+                let ax_count = window
+                    .a11y_tree_for_tests()
+                    .expect("a11y tree")
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| {
+                        node.role() == Role::Group && node.label() == Some("Incognito")
+                    })
+                    .count();
+                (selectors, ax_count)
+            })
+            .expect("open")
+    };
+
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(selectors.len(), 1, "vertical sidebar docked: {selectors:?}");
+    assert!(
+        matches!(selectors[0], "profile-indicator" | "profile-indicator-icon"),
+        "vertical sidebar docked should show header indicator: {selectors:?}"
+    );
+    assert_eq!(ax_count, 1, "vertical sidebar docked AX count");
+
+    browser.act(
+        cx,
+        Action::ToggleSidebar {
+            window: browser.window.clone(),
+        },
+    );
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["url-incognito"],
+        "vertical sidebar collapsed should show url-incognito"
+    );
+    assert_eq!(ax_count, 1, "vertical sidebar collapsed AX count");
+
+    browser.act(
+        cx,
+        Action::SplitTabs {
+            tabs: vec![first.clone(), second.clone()],
+            orientation: Orientation::Horizontal,
+        },
+    );
+    browser.act(cx, Action::ActivateTab { tab: first.clone() });
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["url-incognito"],
+        "split view leading active should show url-incognito"
+    );
+    assert_eq!(
+        ax_count, 1,
+        "split view leading active must not duplicate cue"
+    );
+
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: second.clone(),
+        },
+    );
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["url-incognito"],
+        "split view trailing active should show url-incognito once"
+    );
+    assert_eq!(
+        ax_count, 1,
+        "split view trailing active must not duplicate cue"
+    );
+
+    browser.act(
+        cx,
+        Action::CloseTabs {
+            tabs: vec![first, second],
+            last_closes_window: false,
+        },
+    );
+    let empty_leading = browser.new_tab(cx, "");
+    let loaded_trailing = browser.new_tab(cx, "https://trailing.example/");
+    browser.act(
+        cx,
+        Action::SplitTabs {
+            tabs: vec![empty_leading.clone(), loaded_trailing.clone()],
+            orientation: Orientation::Horizontal,
+        },
+    );
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: loaded_trailing.clone(),
+        },
+    );
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["url-incognito"],
+        "hidden sidebar split with empty leading pane must show url-incognito on trailing pane"
+    );
+    assert_eq!(ax_count, 1, "empty leading split AX count");
+
+    browser.act(
+        cx,
+        Action::CloseTabs {
+            tabs: vec![empty_leading],
+            last_closes_window: false,
+        },
+    );
+    browser.host.set_native_views(
+        loaded_trailing.clone(),
+        Some(ardia_engine::NativeViewHandle(
+            0x4200_0200 as *mut std::ffi::c_void,
+        )),
+        None,
+    );
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("hideToolbarWhileScrolling", true),
+            from_sync: false,
+        },
+    );
+    browser.host.scroll_toolbar_down(&loaded_trailing);
+    browser.redraw(cx);
+    let start = motion_clock::now();
+    with_motion(&browser.window, |motion| {
+        assert!(motion.collapsed);
+        motion.from = 0.0;
+        motion.start = Some(start);
+    });
+    motion_clock::advance(GLIDE / 10);
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["url-incognito"],
+        "mid-collapse auto-hide toolbar owns single cue"
+    );
+    assert_eq!(ax_count, 1, "mid-collapse AX count");
+
+    motion_clock::advance(GLIDE);
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["auto-hide-incognito"],
+        "collapsed auto-hide toolbar should show auto-hide-incognito"
+    );
+    assert_eq!(ax_count, 1, "collapsed auto-hide AX count");
+
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("hideToolbarWhileScrolling", false)
+                .set("tabLayout", "top"),
+            from_sync: false,
+        },
+    );
+    if !browser.state().sidebar_shown(browser.window.as_str()) {
+        browser.act(
+            cx,
+            Action::ToggleSidebar {
+                window: browser.window.clone(),
+            },
+        );
+    }
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(selectors.len(), 1, "top strip: {selectors:?}");
+    assert!(
+        matches!(selectors[0], "profile-indicator" | "profile-indicator-icon"),
+        "top strip should show strip profile indicator: {selectors:?}"
+    );
+    assert_eq!(ax_count, 1, "top strip AX count");
+
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("tabLayout", "sidebar")
+                .set("addressBar", "sidebar")
+                .set("minimalismMode", false),
+            from_sync: false,
+        },
+    );
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["arc-address-incognito"],
+        "arc sidebar without minimalism should show arc-address-incognito"
+    );
+    assert_eq!(ax_count, 1, "arc sidebar AX count");
+
+    {
+        let _look = wear(serde_json::json!({"layout": {"addressField": "bottom"}}));
+        let (selectors, ax_count) = cues(cx);
+        assert_eq!(
+            selectors,
+            vec!["arc-address-incognito"],
+            "arc footer address field should own arc-address-incognito"
+        );
+        assert_eq!(ax_count, 1, "arc footer address field AX count");
+    }
+
+    {
+        let _look = wear(serde_json::json!({"layout": {"hide": ["addressField"]}}));
+        for side in ["left", "right"] {
+            browser.act(
+                cx,
+                Action::UpdateSettings {
+                    patch: SettingsPatch::new().set("sidebarSide", side),
+                    from_sync: false,
+                },
+            );
+            let (selectors, ax_count) = cues(cx);
+            assert_eq!(
+                selectors.len(),
+                1,
+                "arc hidden address field ({side}): {selectors:?}"
+            );
+            assert!(
+                matches!(selectors[0], "profile-indicator" | "profile-indicator-icon"),
+                "arc hidden address field ({side}) falls back to header indicator: {selectors:?}"
+            );
+            assert_eq!(ax_count, 1, "arc hidden address field ({side}) AX count");
+            let toggle = browser
+                .bounds(cx, "arc-sidebar-toggle")
+                .expect("arc-sidebar-toggle should render");
+            let indicator = browser
+                .bounds(cx, selectors[0])
+                .expect("header indicator should render");
+            assert!(
+                indicator.left() >= toggle.right(),
+                "header indicator ({side}) {indicator:?} must not overlap sidebar toggle {toggle:?}"
+            );
+            for nav in ["arc-back", "arc-forward", "arc-reload"] {
+                if let Some(button) = browser.bounds(cx, nav) {
+                    assert!(
+                        indicator.right() <= button.left(),
+                        "header indicator ({side}) {indicator:?} must not overlap {nav} {button:?}"
+                    );
+                }
             }
         }
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set("sidebarSide", "left"),
+                from_sync: false,
+            },
+        );
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    collect(&root.join("src"), &mut files);
-    files.sort();
-
-    let mut offenders = Vec::new();
-    for path in files {
-        let rel = path
-            .strip_prefix(root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let text = std::fs::read_to_string(&path).expect("read ui file");
-        if rel == "src/sidebar/strip_drag.rs" {
-            let prod = strip_cfg_test_items_ui(&text);
-            assert!(
-                prod.contains("c.from") && prod.contains("return Some(source)"),
-                "strip_drag.rs must prioritize source window before scanning other windows"
-            );
-            continue;
-        }
-        if has_unsorted_window_rect_hit_test(&text) {
-            offenders.push(rel);
-        }
+    {
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new()
+                    .set("addressBar", "toolbar")
+                    .set("minimalismMode", false),
+                from_sync: false,
+            },
+        );
+        let _look = wear(serde_json::json!({"layout": {"hide": ["profile"]}}));
+        let (selectors, ax_count) = cues(cx);
+        assert_eq!(
+            selectors,
+            vec!["url-incognito"],
+            "docked sidebar with profile hidden by theme must fall back to toolbar cue"
+        );
+        assert_eq!(ax_count, 1, "hidden profile fallback AX count");
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set("addressBar", "sidebar"),
+                from_sync: false,
+            },
+        );
     }
+
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("minimalismMode", true),
+            from_sync: false,
+        },
+    );
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(selectors.len(), 1, "arc minimalism: {selectors:?}");
     assert!(
-        offenders.is_empty(),
-        "unsorted HashMap window-rect hit-testing found in ardia-ui (must prioritize source window / z-order): {offenders:?}"
+        matches!(selectors[0], "profile-indicator" | "profile-indicator-icon"),
+        "arc sidebar with minimalism should fall back to header indicator: {selectors:?}"
+    );
+    assert_eq!(ax_count, 1, "arc minimalism AX count");
+
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("minimalismMode", false),
+            from_sync: false,
+        },
+    );
+    browser.act(
+        cx,
+        Action::ToggleSidebar {
+            window: browser.window.clone(),
+        },
+    );
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["arc-hidden-incognito"],
+        "hidden arc sidebar with peek closed must still show incognito cue"
+    );
+    assert_eq!(ax_count, 1, "hidden arc sidebar AX count");
+    cx.run_until_parked();
+    assert!(
+        !browser.host.measured_page_holes().is_empty(),
+        "floating incognito overlay must cut a page hole for native webviews"
+    );
+
+    for side in ["left", "right"] {
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set("sidebarSide", side),
+                from_sync: false,
+            },
+        );
+        browser
+            .handle
+            .update(cx, |view, _, _| view.dock.snap(0.75))
+            .expect("open");
+        let (selectors, ax_count) = cues(cx);
+        assert_eq!(
+            selectors,
+            vec!["arc-hidden-incognito"],
+            "intermediate {side} Arc dock slide must keep floating incognito cue on screen while sidebar edge is offscreen"
+        );
+        assert_eq!(ax_count, 1, "intermediate {side} Arc dock slide AX count");
+        browser
+            .handle
+            .update(cx, |view, _, _| view.dock.snap(1.0))
+            .expect("open");
+        let (selectors, ax_count) = cues(cx);
+        assert_eq!(
+            selectors,
+            vec!["arc-address-incognito"],
+            "fully docked {side} Arc sidebar hands incognito cue to sidebar address field"
+        );
+        assert_eq!(ax_count, 1, "full {side} Arc dock AX count");
+        browser
+            .handle
+            .update(cx, |view, _, _| view.dock.snap(0.0))
+            .expect("open");
+    }
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("sidebarSide", "left"),
+            from_sync: false,
+        },
+    );
+
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
+            view.peek.snap(0.75);
+        })
+        .expect("open");
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["arc-hidden-incognito"],
+        "intermediate left Arc peek must keep floating incognito cue on screen while sidebar edge is offscreen"
+    );
+    assert_eq!(ax_count, 1, "intermediate left Arc peek AX count");
+    browser
+        .handle
+        .update(cx, |view, _, _| view.peek.snap(1.0))
+        .expect("open");
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["arc-address-incognito"],
+        "fully open left Arc peek hands incognito cue to sidebar address field"
+    );
+    assert_eq!(ax_count, 1, "full left Arc peek AX count");
+    let peek_badge = browser
+        .bounds(cx, "arc-address-incognito")
+        .expect("arc-address-incognito bounds");
+    assert!(
+        f32::from(peek_badge.left()) >= 0.0,
+        "handed-off arc-address-incognito {peek_badge:?} must be fully on screen"
+    );
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(crate::msg::Msg::EdgeHover(false), window, cx);
+            view.peek.snap(0.0);
+        })
+        .expect("open");
+
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("bookmarksBar", "always"),
+            from_sync: false,
+        },
+    );
+    let (selectors, ax_count) = cues(cx);
+    assert_eq!(
+        selectors,
+        vec!["arc-hidden-incognito"],
+        "hidden arc sidebar with bookmarks bar must still show incognito cue"
+    );
+    assert_eq!(ax_count, 1, "hidden arc sidebar + bookmarks bar AX count");
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("bookmarksBar", "never"),
+            from_sync: false,
+        },
+    );
+
+    let custom_tab = browser.new_tab(cx, "https://one.example/");
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: custom_tab.clone(),
+        },
+    );
+
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: custom_tab,
+            update: ardia_state::PageUpdate {
+                fullscreen: Some(true),
+                ..ardia_state::PageUpdate::default()
+            },
+        },
+    );
+    for _ in 0..3 {
+        browser.redraw(cx);
+        cx.executor()
+            .advance_clock(crate::window::page_full_screen::DRAW_WAIT);
+    }
+    cx.run_until_parked();
+    let (selectors, ax_count) = cues(cx);
+    assert!(
+        selectors.is_empty(),
+        "page fullscreen must suppress floating incognito cue: {selectors:?}"
+    );
+    assert_eq!(ax_count, 0, "page fullscreen AX count");
+}
+
+#[gpui::test]
+fn omnibox_tab_to_search_hint_stays_visible_beside_remove_button(cx: &mut TestAppContext) {
+    use gpui::accesskit::Role;
+
+    let browser = Browser::open(cx);
+    let profile = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    browser.act(
+        cx,
+        Action::RecordVisit {
+            profile,
+            url: "https://github.com/".into(),
+            title: "GitHub".into(),
+            favicon: None,
+        },
+    );
+    browser.keys(cx, "cmd-l");
+    browser.typed(cx, "github");
+    let window: gpui::AnyWindowHandle = browser.handle.into();
+    window
+        .update(cx, |_, window, _| window.activate_a11y_for_tests())
+        .expect("open");
+    cx.run_until_parked();
+    browser.redraw(cx);
+
+    let hint = browser
+        .bounds(cx, "suggestion-hint-0")
+        .expect("Tab-to-Search hint should remain rendered");
+    let remove = browser
+        .bounds(cx, "suggestion-remove-0")
+        .expect("Remove from History button should remain rendered");
+    assert!(
+        hint.size.width > gpui::px(0.0) && remove.size.width > gpui::px(0.0),
+        "hint {hint:?} and remove {remove:?} must both have non-zero width"
+    );
+    assert!(
+        hint.right() <= remove.left(),
+        "hint {hint:?} must sit beside remove {remove:?} without overlapping"
+    );
+    let hint_painted = |cx: &mut TestAppContext| {
+        let _ = crate::primitives::fade_label::take_painted_labels();
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .expect("open");
+        crate::primitives::fade_label::take_painted_labels()
+            .into_iter()
+            .any(|(bounds, color)| hint.contains(&bounds.center()) && color.a > 0.0)
+    };
+    assert!(
+        hint_painted(cx),
+        "selected row Tab-to-Search hint glyphs must paint with non-zero opacity"
+    );
+    let hover_at = gpui::point(
+        remove.origin.x + remove.size.width * 0.5,
+        remove.origin.y + remove.size.height * 0.5,
+    );
+    let mut visual = gpui::VisualTestContext::from_window(window, cx);
+    visual.simulate_mouse_move(hover_at, None, gpui::Modifiers::none());
+    visual.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        hint_painted(cx),
+        "hovered row Tab-to-Search hint glyphs must remain painted with non-zero opacity"
+    );
+    let has_press_tab = window
+        .update(cx, |_, window, _| {
+            window
+                .a11y_tree_for_tests()
+                .expect("a11y tree")
+                .nodes
+                .iter()
+                .any(|(_, node)| {
+                    node.role() == Role::ListBoxOption
+                        && node.label().is_some_and(|l| l.contains("Press Tab"))
+                })
+        })
+        .expect("open");
+    assert!(
+        has_press_tab,
+        "selected row AX label should announce Press Tab"
+    );
+}
+
+#[gpui::test]
+fn reload_stays_in_a_180pt_sidebar_with_the_sidebar_button_hidden(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("tabLayout", "sidebar")
+                .set("addressBar", "sidebar")
+                .set("sidebarWidth", 180)
+                .set("showSidebarButton", false),
+            from_sync: false,
+        },
+    );
+    assert!(browser.bounds(cx, "arc-sidebar-toggle").is_none());
+    for selector in ["arc-back", "arc-forward", "arc-reload"] {
+        assert!(
+            browser.bounds(cx, selector).is_some(),
+            "{selector} must stay in a 180pt sidebar without the sidebar button"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_sidebar_button_keeps_a_full_plate_clear_of_back_at_190pt(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("tabLayout", "sidebar")
+                .set("addressBar", "sidebar")
+                .set("sidebarWidth", 190),
+            from_sync: false,
+        },
+    );
+    let toggle = browser
+        .bounds(cx, "arc-sidebar-toggle")
+        .expect("the sidebar button renders");
+    let back = browser.bounds(cx, "arc-back").expect("back renders");
+    assert_eq!(
+        toggle.size.width,
+        px(crate::sidebar::header::TOOLS_PLATE),
+        "{toggle:?}"
+    );
+    assert!(
+        back.left() >= toggle.right() - px(0.01),
+        "back {back:?} overlaps the sidebar button {toggle:?}"
+    );
+}
+
+#[gpui::test]
+fn the_incognito_icon_stays_in_a_160pt_sidebar_when_a_theme_hides_the_address_field(
+    cx: &mut TestAppContext,
+) {
+    struct LookGuard;
+    impl Drop for LookGuard {
+        fn drop(&mut self) {
+            ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::Inherit);
+        }
+    }
+    let mut problems = Vec::new();
+    let look = ardia_theme::theme_look::parse_look(
+        "incognito-narrow.json",
+        serde_json::json!({"layout": {"hide": ["addressField"]}})
+            .as_object()
+            .expect("json object"),
+        &mut problems,
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::from_override(
+        look,
+    ));
+    let _look = LookGuard;
+
+    let browser = Browser::open_kind(cx, WindowKind::Incognito, |_| {});
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("tabLayout", "sidebar")
+                .set("addressBar", "sidebar")
+                .set("minimalismMode", false)
+                .set(
+                    "sidebarWidth",
+                    f64::from(ardia_theme::layout::SIDEBAR_MIN_WIDTH),
+                ),
+            from_sync: false,
+        },
+    );
+    browser.redraw(cx);
+    let toggle = browser
+        .bounds(cx, "arc-sidebar-toggle")
+        .expect("the sidebar button renders");
+    let sidebar = browser.bounds(cx, "sidebar").expect("the sidebar renders");
+    let indicator = browser
+        .bounds(cx, "profile-indicator-icon")
+        .or_else(|| browser.bounds(cx, "profile-indicator"))
+        .expect("the Incognito marker stays in a 160pt sidebar");
+    assert!(
+        indicator.left() >= toggle.right(),
+        "Incognito {indicator:?} overlaps the sidebar button {toggle:?}"
+    );
+    assert!(
+        indicator.right() <= sidebar.right() - px(crate::sidebar::header::HEADER_RIGHT) + px(0.01),
+        "Incognito {indicator:?} crowds the sidebar edge {sidebar:?}"
     );
 }

@@ -9,11 +9,14 @@ import {
   ANDROID_VERSION,
   DMG,
   DMG_SIZE,
+  INTEL_DMG,
+  INTEL_VERSION,
   LINUX_NIGHTLY,
   LINUX_TARBALL,
   LINUX_VERSION,
   MIN_MACOS,
   NIGHTLY,
+  NIGHTLY_INTEL,
   RELEASES,
   REPO,
   TESTFLIGHT,
@@ -138,6 +141,36 @@ const linuxInstallCommand = "sudo ardia/install.sh";
                   <span class="btn-meta">Wet paint</span>
                 </a>
               </div>
+              <p class="platform-alt">
+                <span>Intel Mac:</span>
+                {
+                  INTEL_DMG && (
+                    <a
+                      class="link"
+                      href={INTEL_DMG}
+                      data-track="download_clicked"
+                      data-track-version={INTEL_VERSION}
+                      data-track-platform="mac"
+                      data-track-arch="x86_64"
+                      data-track-location="downloads"
+                    >
+                      Download {INTEL_VERSION}
+                    </a>
+                  )
+                }
+                <a
+                  class="link"
+                  href={NIGHTLY_INTEL}
+                  data-track="download_clicked"
+                  data-track-version="nightly"
+                  data-track-channel="nightly"
+                  data-track-platform="mac"
+                  data-track-arch="x86_64"
+                  data-track-location="downloads"
+                >
+                  Intel nightly
+                </a>
+              </p>
             </div>
             <div class="cmd-box">
               {
@@ -491,6 +524,20 @@ const linuxInstallCommand = "sudo ardia/install.sh";
   .platform-sub {
     font-size: var(--t-small);
     color: var(--ink-2);
+  }
+  .platform-alt {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    font-size: var(--t-small);
+    color: var(--ink-2);
+  }
+  .platform-alt .link {
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    color: var(--ink);
   }
   .platform-actions {
     display: flex;

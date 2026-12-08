@@ -21,11 +21,17 @@ final class PageView: ExpoView {
   var topClearance: CGFloat = 0 {
     didSet { if topClearance != oldValue { applyObscuredInsets() } }
   }
+  var pageFit = PageFit()
   var obscuresSafeTop = false {
     didSet { if obscuresSafeTop != oldValue { applyObscuredInsets() } }
   }
   var pinsSafeArea = false {
-    didSet { if pinsSafeArea != oldValue { applyObscuredInsets() } }
+    didSet {
+      if pinsSafeArea != oldValue {
+        syncPinTransformObserver()
+        applyObscuredInsets()
+      }
+    }
   }
   var parked = false {
     didSet { if parked != oldValue { MainActor.assumeIsolated { parkedChanged() } } }
@@ -48,11 +54,17 @@ final class PageView: ExpoView {
   private var wasLoading = false
   var observing = 0
   private var toneTask: Task<Void, Never>?
+  private var toneTaskGeneration = 0
+  private var toneNeedsResample = false
   private var scrollObservation: NSKeyValueObservation?
   private var contentSizeObservation: NSKeyValueObservation?
-  private let sideMargins = UIView()
   private var lastScroll: TimeInterval = 0
   private var scrollRestTask: Task<Void, Never>?
+  var isActivelyPinned = false
+  var pinWatchTask: Task<Void, Never>?
+  var pinTransformObservation: NSKeyValueObservation?
+  weak var observedPagePull: UIView?
+  var heldSafeArea: UIEdgeInsets?
   var drawnTask: Task<Void, Never>?
   var drawnSent = false
   var drawnDelivered = false
@@ -80,6 +92,8 @@ final class PageView: ExpoView {
   var summaryStage: PageSummaryStage?
   var summarySession: PageSummarySession?
   var passwordFill: PagePasswordAttempt?
+  var passwordOffer: PageLoginOfferState?
+  weak var passwordSaveBanner: PageLoginSaveBanner?
   weak var stageWebView: WKWebView?
   var stageNavigation: Int?
   var leaving: (stage: PageSummaryStage, webView: WKWebView?, wasCommitted: Bool)?
@@ -98,6 +112,11 @@ final class PageView: ExpoView {
   static func host(of pageID: String) -> PageView? {
     guard let view = hosts.object(forKey: pageID as NSString), view.registeredPageID == pageID else { return nil }
     return view
+  }
+
+  @MainActor
+  static func allHosts() -> [PageView] {
+    hosts.objectEnumerator()?.allObjects.compactMap { $0 as? PageView } ?? []
   }
 
   @MainActor
@@ -149,14 +168,40 @@ final class PageView: ExpoView {
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
     clipsToBounds = true
-    sideMargins.isUserInteractionEnabled = false
-    sideMargins.isHidden = true
-    addSubview(sideMargins)
     pinchGround.isUserInteractionEnabled = false
     pinchGround.isHidden = true
     pinchGround.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     addSubview(pinchGround)
     NotificationCenter.default.addObserver(self, selector: #selector(glassToneChanged(_:)), name: GlassTone.changed, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillChange(_:)), name: UIResponder.keyboardWillShowNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillChange(_:)), name: UIResponder.keyboardDidShowNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillChange(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillHide(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(keyboardDidHide(_:)), name: UIResponder.keyboardDidHideNotification, object: nil)
+  }
+
+  @objc private func keyboardWillChange(_ note: Notification) {
+    MainActor.assumeIsolated {
+      PageEditingState.shared.updateKeyboardVisibility(from: note)
+      updatePasswordOfferKeyboard(from: note)
+      if pinsSafeArea { applyObscuredInsets() }
+    }
+  }
+
+  @objc private func keyboardWillHide(_ note: Notification) {
+    MainActor.assumeIsolated { hidePasswordOfferForKeyboard(from: note) }
+  }
+
+  @objc private func keyboardDidHide(_ note: Notification) {
+    MainActor.assumeIsolated {
+      PageEditingState.shared.noteKeyboardHidden()
+      clearPasswordOffer()
+      if pinsSafeArea { applyObscuredInsets() }
+      guard !parked, window != nil, hostedWebView != nil else { return }
+      scheduleToneSample(after: .milliseconds(120))
+      if !drawnSent, drawnTask == nil { reportDrawnSoon() }
+      page?.resumePendingDesktopRefreshIfNeeded()
+    }
   }
 
   @objc private func glassToneChanged(_ note: Notification) {
@@ -198,7 +243,10 @@ final class PageView: ExpoView {
   private func parkedChanged() {
     if parked {
       cancelPasswordFill()
+      clearPasswordOffer()
       if let registeredPageID { PageLoginSaves.shared.pageHidden(registeredPageID) }
+      toneTaskGeneration += 1
+      toneNeedsResample = false
       toneTask?.cancel()
       toneTask = nil
       drawnTask?.cancel()
@@ -216,9 +264,16 @@ final class PageView: ExpoView {
   @MainActor
   func unbind() {
     cancelPasswordFill()
+    clearPasswordOffer()
     observing += 1
+    toneTaskGeneration += 1
+    toneNeedsResample = false
     toneTask?.cancel()
     toneTask = nil
+    pinTransformObservation?.invalidate()
+    pinTransformObservation = nil
+    observedPagePull = nil
+    releasePinnedInsets(from: hostedWebView)
     forgetHostedWebView()
     restoreHiddenCover()
     scrollObservation = nil
@@ -243,11 +298,15 @@ final class PageView: ExpoView {
   private func host(_ webView: WKWebView?) {
     guard webView !== hostedWebView || webView?.superview !== self else { return }
     if let hostedWebView, hostedWebView.superview === self {
+      releasePinnedInsets(from: hostedWebView)
       if webView !== hostedWebView, let page { PageLastFrame.keep(hostedWebView, document: page.navigationGeneration) }
       hostedWebView.removeFromSuperview()
+    } else if webView !== hostedWebView {
+      releasePinnedInsets(from: hostedWebView)
     }
     if webView !== hostedWebView {
       cancelPasswordFill()
+      clearPasswordOffer()
       endPinchNow()
       forgetHostedWebView()
     }
@@ -263,18 +322,20 @@ final class PageView: ExpoView {
     webView.frame = webViewFrame
     webView.autoresizingMask = []
     addSubview(webView)
+    bringPasswordChromeToFront()
     hostedAt = CACurrentMediaTime()
     Task { @MainActor [weak page] in page?.pageShown() }
     showLastFrame(of: webView)
     if PhoneTestBuild.isOn { NSLog("PAGELAB time page hosted %.0f", Date().timeIntervalSince1970 * 1000) }
     onPageEvent(["name": "hosted"])
+    syncPinTransformObserver()
     applyObscuredInsets()
     gestures.attach(webView, page: page)
     scrollObservation = webView.scrollView.observe(\.contentOffset, options: []) { [weak self] _, _ in
       MainActor.assumeIsolated { self?.scrollMoved() }
     }
     contentSizeObservation = webView.scrollView.observe(\.contentSize, options: []) { [weak self] _, _ in
-      MainActor.assumeIsolated { self?.keepOffsetWithinContent() }
+      MainActor.assumeIsolated { self?.contentSizeChanged() }
     }
     scheduleToneSample(after: .milliseconds(120))
     reportDrawnSoon()
@@ -321,7 +382,9 @@ final class PageView: ExpoView {
       onPageEvent(payload)
     }
     if !page.isLoading { madeGestures?.pageStoppedLoading() }
+    applyFittedViewport()
     if let passwordFill, !passwordFill.matches(page) { cancelPasswordFill() }
+    if let passwordOffer, !passwordOffer.matches(page, in: self) { clearPasswordOffer() }
     if let session = summarySession, !session.isCurrent(for: page) { dismissSummary(animated: false) }
     if summarySession == nil, pinchIsPending, pinchNavigation != page.navigationGeneration { endPinchNow() }
     if window != nil, !isPrivate, !parked { PhoneHandoff.offer(page.url, title: page.title, from: self) } else { PhoneHandoff.withdraw(self) }
@@ -334,7 +397,6 @@ final class PageView: ExpoView {
     reportDrawnSoon()
     wasLoading = page.isLoading
     sendTone(theme: page.themeColor, underPage: page.underPageBackgroundColor)
-    paintSideMargins()
   }
 
   @MainActor
@@ -356,16 +418,27 @@ final class PageView: ExpoView {
     keepOffsetWithinContent()
     lastScroll = CACurrentMediaTime()
     scheduleScrollRest()
-    guard toneTask == nil, !parked else { return }
+    guard !parked else { return }
+    if toneTask != nil {
+      toneNeedsResample = true
+      return
+    }
+    toneTaskGeneration += 1
+    let ticket = toneTaskGeneration
     toneTask = Task { @MainActor [weak self] in
+      defer { if self?.toneTaskGeneration == ticket { self?.toneTask = nil } }
       while let self, !Task.isCancelled {
-        let quiet = CACurrentMediaTime() - self.lastScroll
-        if quiet >= 0.16 { break }
-        try? await Task.sleep(for: .seconds(max(0.16 - quiet, 0.02)))
+        self.toneNeedsResample = false
+        while !Task.isCancelled {
+          let quiet = CACurrentMediaTime() - self.lastScroll
+          let held = self.hostedWebView.map(Self.isScrollActive) ?? false
+          if quiet >= 0.16, !held { break }
+          try? await Task.sleep(for: .seconds(max(0.16 - quiet, 0.05)))
+        }
+        guard !Task.isCancelled else { return }
+        await self.sampleTone()
+        guard self.toneNeedsResample, !self.parked else { return }
       }
-      guard let self, !Task.isCancelled else { return }
-      self.toneTask = nil
-      await self.sampleTone()
     }
   }
 
@@ -386,30 +459,62 @@ final class PageView: ExpoView {
       guard let webView, self.shows(webView, since: generation), let pageID = self.registeredPageID else { return }
       let scroller = webView.scrollView
       PhonePages.shared.send(pageID, "page.scrollSettled", ["y": Double(scroller.contentOffset.y + scroller.adjustedContentInset.top)])
+      if !self.drawnSent, self.drawnTask == nil, !self.parked { self.reportDrawnSoon() }
+      self.page?.resumePendingDesktopRefreshIfNeeded()
     }
   }
 
   @MainActor
   func scheduleToneSample(after delay: Duration) {
+    toneTaskGeneration += 1
+    toneNeedsResample = false
     toneTask?.cancel()
     toneTask = nil
     guard !parked else { return }
+    let ticket = toneTaskGeneration
     toneTask = Task { @MainActor [weak self] in
+      defer { if self?.toneTaskGeneration == ticket { self?.toneTask = nil } }
       try? await Task.sleep(for: delay)
       guard let self, !Task.isCancelled else { return }
-      self.toneTask = nil
-      await self.sampleTone()
+      while !Task.isCancelled {
+        self.toneNeedsResample = false
+        while !Task.isCancelled, self.hostedWebView.map(Self.isScrollActive) == true {
+          try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard !Task.isCancelled else { return }
+        await self.sampleTone()
+        guard self.toneNeedsResample, !self.parked else { return }
+        while !Task.isCancelled {
+          let quiet = CACurrentMediaTime() - self.lastScroll
+          let held = self.hostedWebView.map(Self.isScrollActive) ?? false
+          if quiet >= 0.16, !held { break }
+          try? await Task.sleep(for: .seconds(max(0.16 - quiet, 0.05)))
+        }
+      }
     }
   }
 
   @MainActor
   private func sampleTone() async {
-    guard !parked, let page, let webView = hostedWebView, webView.window != nil, !webView.isHidden, webView.url != nil,
-          !page.isLoading, madeGestures?.isSwiping != true, showsPageAtRest(webView), webView.bounds.height > toneInsets.top + toneInsets.bottom + ToneSampler.bandHeight * 4 else { return }
+    guard !Task.isCancelled, !parked, let page, let webView = hostedWebView, webView.window != nil, !webView.isHidden, webView.url != nil,
+          !page.isLoading, madeGestures?.isSwiping != true, !Self.isEditing(webView),
+          showsPageAtRest(webView), webView.bounds.height > toneInsets.top + toneInsets.bottom + ToneSampler.bandHeight * 4 else { return }
+    if Self.isScrollActive(webView) {
+      toneNeedsResample = true
+      return
+    }
     let id = page.id
     let navigation = page.navigationGeneration
-    guard let tone = await ToneSampler.sample(webView, topInset: toneInsets.top, bottomInset: toneInsets.bottom),
-          !parked, self.page?.id == id, self.page?.navigationGeneration == navigation, hostedWebView === webView, showsPageAtRest(webView) else { return }
+    let scrollSignature = PageEditingState.scrollOffsetSignature(of: webView)
+    let size = webView.bounds.size
+    let tone = await ToneSampler.sample(webView, topInset: toneInsets.top, bottomInset: toneInsets.bottom)
+    guard !Task.isCancelled, !parked, self.page?.id == id, self.page?.navigationGeneration == navigation, hostedWebView === webView,
+          !Self.isEditing(webView), showsPageAtRest(webView) else { return }
+    if Self.isScrollActive(webView) || PageEditingState.scrollOffsetSignature(of: webView) != scrollSignature || webView.bounds.size != size {
+      toneNeedsResample = true
+      return
+    }
+    guard let tone else { return }
     sampled = tone
     sendTone(theme: page.themeColor, underPage: page.underPageBackgroundColor)
   }
@@ -419,6 +524,7 @@ final class PageView: ExpoView {
     guard newWindow == nil else { return }
     MainActor.assumeIsolated {
       cancelPasswordFill()
+      clearPasswordOffer()
       if let hostedWebView, hostedWebView.superview === self, let page { PageLastFrame.keep(hostedWebView, document: page.navigationGeneration) }
     }
   }
@@ -427,6 +533,11 @@ final class PageView: ExpoView {
     super.didMoveToWindow()
     guard window != nil else {
       MainActor.assumeIsolated {
+        pinTransformObservation?.invalidate()
+        pinTransformObservation = nil
+        observedPagePull = nil
+        heldSafeArea = nil
+        releasePinnedInsets(from: hostedWebView)
         forgetHostedWebView()
         restoreHiddenCover()
         coverHandedOver = false
@@ -441,101 +552,30 @@ final class PageView: ExpoView {
       scheduleToneSample(after: .milliseconds(120))
       reportDrawnSoon()
     }
-    if pinsSafeArea { applyObscuredInsets() }
+    if pinsSafeArea {
+      syncPinTransformObserver()
+      applyObscuredInsets()
+    }
   }
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    if let hostedWebView, hostedWebView.superview === self { place(hostedWebView, in: webViewFrame) }
+    placeHostedWebView()
     MainActor.assumeIsolated {
+      layoutPasswordChrome()
       if let stage = summaryStage, stage.phase == .held, stage.pageSize != webViewFrame.size { endPinchNow() }
       if let leaving, leaving.stage.pageSize != webViewFrame.size { finishLeaving() }
     }
-    if pinsSafeArea { applyObscuredInsets() }
+    if pinsSafeArea {
+      syncPinTransformObserver()
+      applyObscuredInsets()
+    }
     MainActor.assumeIsolated { reportDrawnSoon() }
   }
 
   override func safeAreaInsetsDidChange() {
     super.safeAreaInsetsDidChange()
     if obscuresSafeTop || pinsSafeArea { applyObscuredInsets() }
-  }
-
-  private var restingSafeArea: UIEdgeInsets {
-    guard let window else { return .zero }
-    var origin = CGPoint.zero
-    var view: UIView = self
-    while let parent = view.superview {
-      origin.x += view.center.x - view.bounds.width * view.layer.anchorPoint.x - parent.bounds.origin.x
-      origin.y += view.center.y - view.bounds.height * view.layer.anchorPoint.y - parent.bounds.origin.y
-      if parent === window { break }
-      view = parent
-    }
-    let safe = window.safeAreaInsets
-    return UIEdgeInsets(
-      top: max(safe.top - origin.y, 0),
-      left: max(safe.left - origin.x, 0),
-      bottom: max(origin.y + bounds.height - window.bounds.height + safe.bottom, 0),
-      right: max(origin.x + bounds.width - window.bounds.width + safe.right, 0)
-    )
-  }
-
-  var effectiveObscuredInsets: UIEdgeInsets {
-    let top = (obscuresSafeTop ? safeAreaInsets.top : obscuredInsets.top) + topClearance
-    return UIEdgeInsets(top: top, left: 0, bottom: obscuredInsets.bottom, right: 0)
-  }
-
-  private var heldSafeArea = UIEdgeInsets.zero
-
-  private func pinnedSafeArea() -> UIEdgeInsets {
-    guard pinsSafeArea, let window else { return .zero }
-    guard bounds.width <= window.bounds.width + 0.5, bounds.height <= window.bounds.height + 0.5 else { return heldSafeArea }
-    heldSafeArea = restingSafeArea
-    return heldSafeArea
-  }
-
-  private var pinnedSides: UIEdgeInsets {
-    let pinned = pinnedSafeArea()
-    return UIEdgeInsets(top: 0, left: pinned.left, bottom: 0, right: pinned.right)
-  }
-
-  var webViewFrame: CGRect { bounds.inset(by: pinnedSides) }
-
-  private func paintSideMargins() {
-    let shown = pinnedSides.left > 0 || pinnedSides.right > 0
-    if sideMargins.isHidden == shown { sideMargins.isHidden = !shown }
-    guard shown else { return }
-    if sideMargins.frame != bounds { sideMargins.frame = bounds }
-    if sideMargins.superview === self, subviews.first !== sideMargins { sendSubviewToBack(sideMargins) }
-    let color = page?.underPageBackgroundColor ?? hostedWebView?.underPageBackgroundColor ?? .black
-    if sideMargins.backgroundColor != color { sideMargins.backgroundColor = color }
-  }
-
-  private func keepOffsetWithinContent() {
-    guard let scrollView = hostedWebView?.scrollView, !scrollView.isDragging, !scrollView.isDecelerating, !scrollView.isZooming else { return }
-    let insets = scrollView.adjustedContentInset
-    let farthest = max(scrollView.contentSize.width - scrollView.bounds.width + insets.right, -insets.left)
-    if scrollView.contentOffset.x > farthest + 0.5 { scrollView.contentOffset.x = farthest }
-  }
-
-  private func applyObscuredInsets() {
-    guard let hostedWebView, hostedWebView.superview === self else { return }
-    let pins = pinsSafeArea && window != nil
-    let pinned = pins ? pinnedSafeArea() : .zero
-    place(hostedWebView, in: webViewFrame)
-    paintSideMargins()
-    let insets = effectiveObscuredInsets
-    if hostedWebView.obscuredContentInsets != insets { hostedWebView.obscuredContentInsets = insets }
-    let scrollView = hostedWebView.scrollView
-    let adjustment: UIScrollView.ContentInsetAdjustmentBehavior = pins ? .never : .always
-    let top = topClearance + pinned.top
-    if scrollView.contentInset.top != top || scrollView.contentInset.bottom != pinned.bottom || scrollView.contentInsetAdjustmentBehavior != adjustment {
-      let restsAtTop = scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 0.5
-      scrollView.contentInsetAdjustmentBehavior = adjustment
-      scrollView.contentInset.top = top
-      scrollView.contentInset.bottom = pinned.bottom
-      scrollView.verticalScrollIndicatorInsets.top = topClearance
-      if restsAtTop { scrollView.contentOffset.y = -scrollView.adjustedContentInset.top }
-    }
   }
 
   @MainActor

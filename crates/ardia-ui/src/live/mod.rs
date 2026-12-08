@@ -3,6 +3,51 @@ pub mod feed;
 pub mod menus;
 pub mod views;
 
+use crate::msg::Msg;
+use ardia_state::live::{GithubSessionStatus, LiveErrorKind, LiveSourceId};
+use ardia_state::{Action, NewTab, WindowId};
+
+pub const GITHUB_LOGIN_URL: &str = "https://github.com/login";
+
+pub fn github_login_tab(window: &WindowId, profile: &str) -> Msg {
+    Msg::Store(Action::NewTab {
+        window: window.clone(),
+        tab: NewTab {
+            url: Some(GITHUB_LOGIN_URL.to_owned()),
+            profile: Some(ardia_state::ProfileId::from(profile.to_owned())),
+            ..NewTab::default()
+        },
+    })
+}
+
+pub fn github_fix_error_msg(
+    window: &WindowId,
+    live: &ardia_state::live::LiveState,
+    folder_id: &str,
+) -> Msg {
+    let github_signed_out = live
+        .status
+        .get(folder_id)
+        .and_then(|s| s.error.as_ref())
+        .is_some_and(|e| e.source == LiveSourceId::Github && e.kind == LiveErrorKind::SignedOut);
+    if !github_signed_out
+        || live.github_session_off
+        || live.accounts.contains_key(&LiveSourceId::Github)
+    {
+        return Msg::SettingsAt(crate::settings::rows::Pane::Automations);
+    }
+    let Some(profile) = live.folders.get(folder_id).map(|f| f.profile_id.clone()) else {
+        return Msg::SettingsAt(crate::settings::rows::Pane::Automations);
+    };
+    if matches!(
+        live.github_sessions.get(profile.as_str()),
+        Some(GithubSessionStatus::SignedIn { .. })
+    ) {
+        return Msg::SettingsAt(crate::settings::rows::Pane::Automations);
+    }
+    github_login_tab(window, profile.as_str())
+}
+
 use std::collections::{BTreeSet, HashMap};
 
 pub mod tokens {
@@ -259,15 +304,16 @@ fn word_id(segment: &str) -> Option<&str> {
 
 pub fn meeting_of(url: &str) -> Option<(MeetingProvider, String)> {
     let (h, p) = split_url(url)?;
-    let segments: Vec<&str> = p.trim_start_matches('/').split('/').collect();
     if h == "meet.google.com" {
-        let first = segments.first()?;
+        let first = p.trim_start_matches('/').split('/').next()?;
         let code = first
             .split(|c: char| !(c.is_ascii_alphabetic() || c == '-'))
             .next()?;
         return meet_code(code).map(|code| (MeetingProvider::Meet, format!("meet:{code}")));
     }
     if h == "zoom.us" || h.ends_with(".zoom.us") || h == "zoom.com" || h.ends_with(".zoom.com") {
+        let lower = p.to_ascii_lowercase();
+        let segments: Vec<&str> = lower.trim_start_matches('/').split('/').collect();
         let id = match segments.as_slice() {
             ["wc", "join", id, ..] => word_id(id),
             ["wc", number, "join", ..]
@@ -284,25 +330,76 @@ pub fn meeting_of(url: &str) -> Option<(MeetingProvider, String)> {
         ));
     }
     if is_teams(&h) {
-        let joins = p.starts_with("/l/meetup-join/")
-            || p.starts_with("/meet/")
-            || (p.starts_with("/v2/") && url.contains("meetup-join"));
+        let path = call_path(&percent_decoded(&p));
+        let v2 = path == "/v2" || path.starts_with("/v2/");
+        let decoded_url = percent_decoded(url).to_lowercase();
+        let joins = path.starts_with("/l/meetup-join/")
+            || path.starts_with("/meet/")
+            || (v2 && decoded_url.contains("meetup-join"));
         if joins {
-            let key: String = percent_decoded(&p).chars().take(160).collect();
+            let key_path = if v2 {
+                teams_join_path(&decoded_url).unwrap_or(path)
+            } else {
+                path
+            };
+            let key: String = key_path.chars().take(160).collect();
             return Some((MeetingProvider::Teams, format!("teams:{key}")));
         }
         return None;
     }
     if h.ends_with(".webex.com") {
+        let path = call_path(&p);
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let first = segments.first().copied().unwrap_or_default();
         let ok = first.starts_with("meet")
             || first.starts_with("join")
             || segments.get(1).is_some_and(|s| s.starts_with("j.php"));
         if ok {
-            return Some((MeetingProvider::Webex, format!("webex:{h}{p}")));
+            let key = match query_value(url, "mtid") {
+                Some(mtid) => format!("webex:{h}{path}?mtid={mtid}"),
+                None => format!("webex:{h}{path}"),
+            };
+            return Some((MeetingProvider::Webex, key));
         }
     }
     None
+}
+
+fn call_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+fn query_value(url: &str, name: &str) -> Option<String> {
+    let query = url.split('#').next()?.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if !form_decoded(key).eq_ignore_ascii_case(name) {
+            return None;
+        }
+        let value = form_decoded(value).trim().to_lowercase();
+        (!value.is_empty()).then_some(value)
+    })
+}
+
+fn teams_join_path(decoded_url: &str) -> Option<String> {
+    let at = decoded_url.find("/l/meetup-join/")?;
+    let rest = &decoded_url[at..];
+    let end = rest.find(['?', '&']).unwrap_or(rest.len());
+    Some(call_path(&rest[..end]))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn percent_decoded(text: &str) -> String {
@@ -311,10 +408,12 @@ fn percent_decoded(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+            && let (Some(high), Some(low)) = (
+                bytes.get(i + 1).copied().and_then(hex_value),
+                bytes.get(i + 2).copied().and_then(hex_value),
+            )
         {
-            out.push(byte);
+            out.push(high * 16 + low);
             i += 3;
             continue;
         }
@@ -322,6 +421,10 @@ fn percent_decoded(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn form_decoded(text: &str) -> String {
+    percent_decoded(&text.replace('+', " "))
 }
 
 fn links(text: &str) -> Vec<String> {
@@ -395,16 +498,18 @@ pub fn related_links(event: &CalendarEvent) -> Vec<String> {
         .collect()
 }
 
+pub fn call_key(event: &CalendarEvent) -> Option<String> {
+    join_link(event)
+        .and_then(|(link, _)| meeting_of(&link))
+        .map(|(_, key)| key)
+}
+
 pub fn event_for_call(events: &[CalendarEvent], url: &str, now: i64) -> Option<CalendarEvent> {
     let (_, key) = meeting_of(url)?;
     events
         .iter()
         .filter(|e| is_meeting(e))
-        .filter(|e| {
-            join_link(e)
-                .and_then(|(link, _)| meeting_of(&link))
-                .is_some_and(|(_, k)| k == key)
-        })
+        .filter(|e| call_key(e).is_some_and(|k| k == key))
         .min_by_key(|e| (e.start - now).abs())
         .cloned()
 }
@@ -713,6 +818,44 @@ mod tests {
             meeting_of("https://acme.webex.com/meet/pat").map(|m| m.0),
             Some(MeetingProvider::Webex)
         );
+    }
+
+    #[test]
+    fn one_call_has_one_key_whatever_its_link_carries() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            url: String,
+            key: Option<String>,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../../ardia-state/src/live/fixtures/meeting-keys.json"
+        ))
+        .expect("the shared meeting key cases parse");
+        assert!(cases.len() > 20);
+        for case in &cases {
+            assert_eq!(
+                meeting_of(&case.url).map(|(_, key)| key),
+                case.key,
+                "{}",
+                case.url
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_escapes_beside_multibyte_text_decode_without_panicking() {
+        assert_eq!(percent_decoded("m1%é"), "m1%é");
+        assert_eq!(percent_decoded("%é%"), "%é%");
+        assert_eq!(percent_decoded("é%4"), "é%4");
+        assert_eq!(percent_decoded("%C3%A9%2"), "é%2");
+        for url in [
+            "https://acme.webex.com/acme/j.php?MTID=m1%é",
+            "https://acme.webex.com/acme/j.php?%é=1&MTID=%",
+            "https://teams.microsoft.com/l/meetup-join/19%é%3",
+            "https://teams.microsoft.com/v2/?x=%é#/l/meetup-join/%",
+        ] {
+            let _ = meeting_of(url);
+        }
     }
 
     #[test]

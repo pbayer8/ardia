@@ -4,61 +4,61 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use ardia_state::actions::{Action, NewTab, PageUpdate};
-use ardia_state::ids::{TabId, WindowId};
+use ardia_state::ids::{GroupId, TabId, WindowId};
 use ardia_state::model::{LiveItem, Orientation, PageKind, TabLayout, TabPage, TabPin, TileFolder};
 use ardia_state::settings::{AfterClosingTab, SettingsPatch, TabStripMode};
 use common::{World, check_invariants};
 
-#[derive(Clone, Copy, Debug)]
-enum Shape {
-    TilesOnly,
-    TilesAndRows,
-    TilesAndPinnedGroup,
-    RowsAndPinnedGroup,
-    TileFolderAndPinnedGroup,
-    TilesRowsAndReg,
-    TilesPinnedGroupAndEmpty,
-    TileSplitRowAndPinnedGroup,
-    TileSplitRegAndPinnedGroup,
-    CollapsedPinnedGroup,
-    NestedPinnedGroups,
+#[derive(Clone, Copy)]
+enum Extra {
+    None,
+    TileFolder,
+    KeepBlank,
+    SplitTileRow,
+    SplitTileReg,
+    Collapsed,
+    Nested,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum PageMode {
-    AllLoaded,
-    IdleTiles,
-    IdlePinned,
-    IdleAll,
-    MixedAsleep,
-    DiscardedPins,
-    TwoWindowShared,
-    TwoWindowSharedIdleTiles,
-}
+type ShapeRow = (&'static str, usize, usize, usize, usize, Extra);
 
-const SHAPES: [Shape; 11] = [
-    Shape::TilesOnly,
-    Shape::TilesAndRows,
-    Shape::TilesAndPinnedGroup,
-    Shape::RowsAndPinnedGroup,
-    Shape::TileFolderAndPinnedGroup,
-    Shape::TilesRowsAndReg,
-    Shape::TilesPinnedGroupAndEmpty,
-    Shape::TileSplitRowAndPinnedGroup,
-    Shape::TileSplitRegAndPinnedGroup,
-    Shape::CollapsedPinnedGroup,
-    Shape::NestedPinnedGroups,
+const SHAPES: [ShapeRow; 11] = [
+    ("TilesOnly", 2, 0, 0, 0, Extra::None),
+    ("TilesAndRows", 2, 2, 0, 0, Extra::None),
+    ("TilesAndPinnedGroup", 2, 0, 2, 0, Extra::None),
+    ("RowsAndPinnedGroup", 0, 2, 2, 0, Extra::None),
+    ("TileFolderAndPinnedGroup", 2, 0, 2, 0, Extra::TileFolder),
+    ("TilesRowsAndReg", 2, 1, 0, 1, Extra::None),
+    ("TilesPinnedGroupAndEmpty", 2, 0, 2, 0, Extra::KeepBlank),
+    (
+        "TileSplitRowAndPinnedGroup",
+        1,
+        1,
+        2,
+        0,
+        Extra::SplitTileRow,
+    ),
+    (
+        "TileSplitRegAndPinnedGroup",
+        1,
+        0,
+        2,
+        1,
+        Extra::SplitTileReg,
+    ),
+    ("CollapsedPinnedGroup", 2, 0, 2, 1, Extra::Collapsed),
+    ("NestedPinnedGroups", 1, 0, 3, 0, Extra::Nested),
 ];
 
-const PAGE_MODES: [PageMode; 8] = [
-    PageMode::AllLoaded,
-    PageMode::IdleTiles,
-    PageMode::IdlePinned,
-    PageMode::IdleAll,
-    PageMode::MixedAsleep,
-    PageMode::DiscardedPins,
-    PageMode::TwoWindowShared,
-    PageMode::TwoWindowSharedIdleTiles,
+const PAGE_MODES: [&str; 8] = [
+    "AllLoaded",
+    "IdleTiles",
+    "IdlePinned",
+    "IdleAll",
+    "MixedAsleep",
+    "DiscardedPins",
+    "TwoWindowShared",
+    "TwoWindowSharedIdleTiles",
 ];
 
 const AFTER_MODES: [AfterClosingTab; 3] = [
@@ -67,17 +67,147 @@ const AFTER_MODES: [AfterClosingTab; 3] = [
     AfterClosingTab::TabBelow,
 ];
 
-fn set_loaded(w: &mut World, id: &TabId) {
-    let url = w.state.tabs[id].url.clone();
-    if !url.is_empty() {
-        w.act(Action::UpdatePage {
-            tab: id.clone(),
-            update: PageUpdate {
-                url: Some(url),
-                ..PageUpdate::default()
-            },
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn chance(&mut self, n: u64) -> bool {
+        self.next().is_multiple_of(n)
+    }
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[(self.next() as usize) % items.len()]
+    }
+}
+
+fn base_patch(
+    keep: bool,
+    after: AfterClosingTab,
+    new_tab_opens: &str,
+    share: bool,
+) -> SettingsPatch {
+    SettingsPatch::new()
+        .set("keepTopAppsRunning", keep)
+        .set("afterClosingTab", after)
+        .set("newTabOpens", new_tab_opens)
+        .set("shareTabsAcrossWindows", share)
+        .set("closedTopAppTiles", true)
+        .set("topAppFolders", true)
+}
+
+fn world_with(patch: Option<SettingsPatch>) -> (World, WindowId, TabId) {
+    let mut w = World::new();
+    if let Some(patch) = patch {
+        w.act(Action::UpdateSettings {
+            patch,
+            from_sync: false,
         });
     }
+    let win = w.open();
+    let blank = w.order(&win)[0].clone();
+    (w, win, blank)
+}
+
+fn open_series(w: &mut World, win: &WindowId, p: &str, n: usize, start: usize) -> Vec<TabId> {
+    (start..start + n)
+        .map(|i| w.open_tab(win, &format!("https://{p}{i}.example/")))
+        .collect()
+}
+
+fn open_named(w: &mut World, win: &WindowId, names: &[&str]) -> Vec<TabId> {
+    names
+        .iter()
+        .map(|n| w.open_tab(win, &format!("https://{n}.example/")))
+        .collect()
+}
+
+fn load_tabs(w: &mut World, ids: &[TabId]) {
+    for id in ids {
+        let url = w.state.tabs[id].url.clone();
+        if !url.is_empty() {
+            w.act(Action::UpdatePage {
+                tab: id.clone(),
+                update: PageUpdate {
+                    url: Some(url),
+                    ..PageUpdate::default()
+                },
+            });
+        }
+    }
+}
+
+fn pin_tabs(w: &mut World, tabs: &[TabId], pin: TabPin) {
+    w.act(Action::PinTabs {
+        tabs: tabs.to_vec(),
+        pin: Some(pin),
+    });
+}
+
+fn tile_folder(id: &str, name: &str) -> TabPin {
+    TabPin::Tile {
+        folder: Some(TileFolder {
+            id: id.into(),
+            name: name.into(),
+            renamed_at: None,
+        }),
+    }
+}
+
+fn group_pinned(w: &mut World, tabs: &[TabId], name: &str, collapsed: bool) -> GroupId {
+    let gid = w
+        .act(Action::GroupTabs {
+            tabs: tabs.to_vec(),
+            name: name.into(),
+            pinned: true,
+        })
+        .group
+        .unwrap();
+    if collapsed {
+        Arc::make_mut(Arc::make_mut(&mut w.state.groups).get_mut(&gid).unwrap()).collapsed = true;
+    }
+    gid
+}
+
+fn split_h(w: &mut World, tabs: &[TabId]) {
+    w.act(Action::SplitTabs {
+        tabs: tabs.to_vec(),
+        orientation: Orientation::Horizontal,
+    });
+}
+
+fn activate_seq(w: &mut World, tabs: &[&TabId]) {
+    for tab in tabs {
+        w.act(Action::ActivateTab {
+            tab: (*tab).clone(),
+        });
+    }
+}
+
+fn close_tab(w: &mut World, tab: &TabId, last_closes_window: bool) {
+    w.act(Action::CloseTabs {
+        tabs: vec![tab.clone()],
+        last_closes_window,
+    });
+}
+
+fn is_pinned(w: &World, id: &TabId) -> bool {
+    w.state.in_pinned_container(id.as_str())
+}
+
+fn is_tile(w: &World, id: &TabId) -> bool {
+    w.state
+        .tabs
+        .get(id)
+        .is_some_and(|t| t.pin.as_ref().is_some_and(TabPin::is_tile))
+}
+
+fn order_where(w: &World, win: &WindowId, pred: impl Fn(&TabId) -> bool) -> Vec<TabId> {
+    w.order(win).into_iter().filter(pred).collect()
 }
 
 fn set_page_kind(w: &mut World, ids: &[TabId], kind: PageKind, discarded: bool) {
@@ -88,10 +218,7 @@ fn set_page_kind(w: &mut World, ids: &[TabId], kind: PageKind, discarded: bool) 
             if !tab.url.is_empty() {
                 tab.page = TabPage {
                     kind: kind.clone(),
-                    wake: None,
-                    nav: None,
-                    nav_seq: 0,
-                    made_by: None,
+                    ..TabPage::ASLEEP
                 };
                 tab.live.discarded = discarded;
             }
@@ -100,348 +227,110 @@ fn set_page_kind(w: &mut World, ids: &[TabId], kind: PageKind, discarded: bool) 
 }
 
 fn describe_tab(w: &World, id: &TabId) -> String {
-    let Some(t) = w.state.tabs.get(id) else {
-        return format!("gone({id})");
-    };
-    let role = match &t.pin {
-        Some(TabPin::Tile { folder: Some(_) }) => "tfolder",
-        Some(TabPin::Tile { folder: None }) => "tile",
-        Some(TabPin::Row) => "row",
-        None if w.state.in_pinned_container(id.as_str()) => "gpin",
-        None if t.url.is_empty() => "empty",
-        None => "reg",
-    };
-    let page = match &t.page.kind {
-        PageKind::Idle => "idle",
-        PageKind::Asleep if t.live.discarded => "discarded",
-        PageKind::Asleep => "asleep",
-        PageKind::Frozen { .. } => "frozen",
-        PageKind::Loaded => "loaded",
-        PageKind::Adopted => "adopted",
-    };
-    format!("{id}:{role}:{page}")
+    w.state.tabs.get(id).map_or_else(
+        || format!("gone({id})"),
+        |t| format!("{id}:{:?}:{:?}:{}", t.pin, t.page.kind, t.live.discarded),
+    )
 }
 
 fn build_scenario(
-    keep_top_apps: bool,
+    keep: bool,
     after: AfterClosingTab,
     new_tab_opens: &str,
-    share_windows: bool,
-    shape: Shape,
-    page_mode: PageMode,
+    share: bool,
+    (_, n_tiles, n_rows, n_gpins, n_regs, extra): ShapeRow,
+    page_mode: &str,
 ) -> (World, WindowId) {
-    let mut w = World::new();
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new()
-            .set("keepTopAppsRunning", keep_top_apps)
-            .set("afterClosingTab", after)
-            .set("newTabOpens", new_tab_opens)
-            .set("shareTabsAcrossWindows", share_windows)
-            .set("closedTopAppTiles", true)
-            .set("topAppFolders", true)
-            .set("pinnedTabsReopenAtPinnedUrl", true),
-        from_sync: false,
-    });
-    let win = w.open();
-    let initial_blank = w.order(&win)[0].clone();
-    let mut tiles = Vec::new();
-    let mut rows = Vec::new();
-    let mut gpins = Vec::new();
-    let mut regs = Vec::new();
-
-    match shape {
-        Shape::TilesOnly => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let t2 = w.open_tab(&win, "https://t2.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone(), t2.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            w.close(&[&initial_blank]);
-            tiles.extend([t1, t2]);
-        }
-        Shape::TilesAndRows => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let t2 = w.open_tab(&win, "https://t2.example/");
-            let r1 = w.open_tab(&win, "https://r1.example/");
-            let r2 = w.open_tab(&win, "https://r2.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone(), t2.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            w.act(Action::PinTabs {
-                tabs: vec![r1.clone(), r2.clone()],
-                pin: Some(TabPin::Row),
-            });
-            w.close(&[&initial_blank]);
-            tiles.extend([t1, t2]);
-            rows.extend([r1, r2]);
-        }
-        Shape::TilesAndPinnedGroup => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let t2 = w.open_tab(&win, "https://t2.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone(), t2.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            w.act(Action::GroupTabs {
-                tabs: vec![g1.clone(), g2.clone()],
-                name: "Bookmarks".into(),
-                pinned: true,
-            });
-            w.close(&[&initial_blank]);
-            tiles.extend([t1, t2]);
-            gpins.extend([g1, g2]);
-        }
-        Shape::RowsAndPinnedGroup => {
-            let r1 = w.open_tab(&win, "https://r1.example/");
-            let r2 = w.open_tab(&win, "https://r2.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![r1.clone(), r2.clone()],
-                pin: Some(TabPin::Row),
-            });
-            w.act(Action::GroupTabs {
-                tabs: vec![g1.clone(), g2.clone()],
-                name: "Bookmarks".into(),
-                pinned: true,
-            });
-            w.close(&[&initial_blank]);
-            rows.extend([r1, r2]);
-            gpins.extend([g1, g2]);
-        }
-        Shape::TileFolderAndPinnedGroup => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let t2 = w.open_tab(&win, "https://t2.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            let folder = TabPin::Tile {
-                folder: Some(TileFolder {
-                    id: "f-apps".into(),
-                    name: "Apps".into(),
-                    renamed_at: None,
-                }),
-            };
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone(), t2.clone()],
-                pin: Some(folder),
-            });
-            w.act(Action::GroupTabs {
-                tabs: vec![g1.clone(), g2.clone()],
-                name: "Bookmarks".into(),
-                pinned: true,
-            });
-            w.close(&[&initial_blank]);
-            tiles.extend([t1, t2]);
-            gpins.extend([g1, g2]);
-        }
-        Shape::TilesRowsAndReg => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let t2 = w.open_tab(&win, "https://t2.example/");
-            let r1 = w.open_tab(&win, "https://r1.example/");
-            let u1 = w.open_tab(&win, "https://u1.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone(), t2.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            w.act(Action::PinTabs {
-                tabs: vec![r1.clone()],
-                pin: Some(TabPin::Row),
-            });
-            w.close(&[&initial_blank]);
-            tiles.extend([t1, t2]);
-            rows.push(r1);
-            regs.push(u1);
-        }
-        Shape::TilesPinnedGroupAndEmpty => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let t2 = w.open_tab(&win, "https://t2.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone(), t2.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            w.act(Action::GroupTabs {
-                tabs: vec![g1.clone(), g2.clone()],
-                name: "Bookmarks".into(),
-                pinned: true,
-            });
-            w.act(Action::ActivateTab {
-                tab: initial_blank.clone(),
-            });
-            tiles.extend([t1, t2]);
-            gpins.extend([g1, g2]);
-            regs.push(initial_blank);
-        }
-        Shape::TileSplitRowAndPinnedGroup => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let r1 = w.open_tab(&win, "https://r1.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            w.act(Action::PinTabs {
-                tabs: vec![r1.clone()],
-                pin: Some(TabPin::Row),
-            });
-            w.act(Action::SplitTabs {
-                tabs: vec![t1.clone(), r1.clone()],
-                orientation: Orientation::Horizontal,
-            });
-            w.act(Action::GroupTabs {
-                tabs: vec![g1.clone(), g2.clone()],
-                name: "Bookmarks".into(),
-                pinned: true,
-            });
-            w.close(&[&initial_blank]);
-            tiles.push(t1);
-            rows.push(r1);
-            gpins.extend([g1, g2]);
-        }
-        Shape::TileSplitRegAndPinnedGroup => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let u1 = w.open_tab(&win, "https://u1.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            w.act(Action::SplitTabs {
-                tabs: vec![t1.clone(), u1.clone()],
-                orientation: Orientation::Horizontal,
-            });
-            w.act(Action::GroupTabs {
-                tabs: vec![g1.clone(), g2.clone()],
-                name: "Bookmarks".into(),
-                pinned: true,
-            });
-            w.close(&[&initial_blank]);
-            w.act(Action::ActivateTab { tab: t1.clone() });
-            tiles.push(t1);
-            regs.push(u1);
-            gpins.extend([g1, g2]);
-        }
-        Shape::CollapsedPinnedGroup => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let t2 = w.open_tab(&win, "https://t2.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            let u1 = w.open_tab(&win, "https://u1.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone(), t2.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            let gid = w
-                .act(Action::GroupTabs {
-                    tabs: vec![g1.clone(), g2.clone()],
-                    name: "Bookmarks".into(),
-                    pinned: true,
-                })
-                .group
-                .unwrap();
-            if let Some(g) = Arc::make_mut(&mut w.state.groups).get_mut(&gid) {
-                Arc::make_mut(g).collapsed = true;
-            }
-            w.close(&[&initial_blank]);
-            tiles.extend([t1, t2]);
-            gpins.extend([g1, g2]);
-            regs.push(u1);
-        }
-        Shape::NestedPinnedGroups => {
-            let t1 = w.open_tab(&win, "https://t1.example/");
-            let g1 = w.open_tab(&win, "https://g1.example/");
-            let g2 = w.open_tab(&win, "https://g2.example/");
-            let g3 = w.open_tab(&win, "https://g3.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![t1.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            let parent = w
-                .act(Action::GroupTabs {
-                    tabs: vec![g1.clone(), g2.clone(), g3.clone()],
-                    name: "Root".into(),
-                    pinned: true,
-                })
-                .group
-                .unwrap();
-            let child = w
-                .act(Action::GroupTabs {
-                    tabs: vec![g2.clone(), g3.clone()],
-                    name: "Sub".into(),
-                    pinned: true,
-                })
-                .group
-                .unwrap();
-            if let Some(g) = Arc::make_mut(&mut w.state.groups).get_mut(&child) {
-                Arc::make_mut(g).parent_id = Some(parent);
-            }
-            w.close(&[&initial_blank]);
-            tiles.push(t1);
-            gpins.extend([g1, g2, g3]);
-        }
+    let (mut w, win, initial_blank) = world_with(Some(
+        base_patch(keep, after, new_tab_opens, share).set("pinnedTabsReopenAtPinnedUrl", true),
+    ));
+    let tiles = open_series(&mut w, &win, "t", n_tiles, 1);
+    let rows = open_series(&mut w, &win, "r", n_rows, 1);
+    let split_reg = matches!(extra, Extra::SplitTileReg);
+    let mut regs = if split_reg {
+        open_series(&mut w, &win, "u", n_regs, 1)
+    } else {
+        Vec::new()
+    };
+    let gpins = open_series(&mut w, &win, "g", n_gpins, 1);
+    if !split_reg {
+        regs = open_series(&mut w, &win, "u", n_regs, 1);
     }
 
-    let all_pins: Vec<TabId> = tiles
-        .iter()
-        .chain(rows.iter())
-        .chain(gpins.iter())
-        .cloned()
-        .collect();
-    for id in all_pins.iter().chain(regs.iter()) {
-        set_loaded(&mut w, id);
+    if !tiles.is_empty() {
+        let pin = if matches!(extra, Extra::TileFolder) {
+            tile_folder("f-apps", "Apps")
+        } else {
+            TabPin::TILE
+        };
+        pin_tabs(&mut w, &tiles, pin);
     }
+    if !rows.is_empty() {
+        pin_tabs(&mut w, &rows, TabPin::Row);
+    }
+    match extra {
+        Extra::SplitTileRow => split_h(&mut w, &[tiles[0].clone(), rows[0].clone()]),
+        Extra::SplitTileReg => split_h(&mut w, &[tiles[0].clone(), regs[0].clone()]),
+        _ => {}
+    }
+    if matches!(extra, Extra::Nested) {
+        let parent = group_pinned(&mut w, &gpins, "Root", false);
+        let child = group_pinned(&mut w, &gpins[1..], "Sub", false);
+        Arc::make_mut(Arc::make_mut(&mut w.state.groups).get_mut(&child).unwrap()).parent_id =
+            Some(parent);
+    } else if !gpins.is_empty() {
+        group_pinned(
+            &mut w,
+            &gpins,
+            "Bookmarks",
+            matches!(extra, Extra::Collapsed),
+        );
+    }
+    if matches!(extra, Extra::KeepBlank) {
+        activate_seq(&mut w, &[&initial_blank]);
+        regs.push(initial_blank);
+    } else {
+        w.close(&[&initial_blank]);
+    }
+    if split_reg {
+        activate_seq(&mut w, &[&tiles[0]]);
+    }
+
+    let all_pins: Vec<TabId> = tiles.iter().chain(&rows).chain(&gpins).cloned().collect();
+    load_tabs(&mut w, &all_pins);
+    load_tabs(&mut w, &regs);
 
     match page_mode {
-        PageMode::AllLoaded => {}
-        PageMode::IdleTiles => set_page_kind(&mut w, &tiles, PageKind::Idle, false),
-        PageMode::IdlePinned => {
-            let non_tiles: Vec<TabId> = rows.iter().chain(gpins.iter()).cloned().collect();
+        "AllLoaded" => {}
+        "IdleTiles" => set_page_kind(&mut w, &tiles, PageKind::Idle, false),
+        "IdlePinned" => {
+            let non_tiles: Vec<TabId> = rows.iter().chain(&gpins).cloned().collect();
             set_page_kind(&mut w, &non_tiles, PageKind::Idle, false);
         }
-        PageMode::IdleAll => {
-            let all: Vec<TabId> = w.order(&win);
+        "IdleAll" => {
+            let all = w.order(&win);
             set_page_kind(&mut w, &all, PageKind::Idle, false);
         }
-        PageMode::MixedAsleep => {
-            if all_pins.len() > 1 {
-                set_page_kind(&mut w, &all_pins[1..], PageKind::Asleep, false);
-            }
+        "MixedAsleep" if all_pins.len() > 1 => {
+            set_page_kind(&mut w, &all_pins[1..], PageKind::Asleep, false);
         }
-        PageMode::DiscardedPins => {
-            set_page_kind(&mut w, &all_pins, PageKind::Asleep, true);
-        }
-        PageMode::TwoWindowShared | PageMode::TwoWindowSharedIdleTiles => {
+        "MixedAsleep" => {}
+        "DiscardedPins" => set_page_kind(&mut w, &all_pins, PageKind::Asleep, true),
+        "TwoWindowShared" | "TwoWindowSharedIdleTiles" => {
             let win2 = w.open();
-            let w2_pins: Vec<TabId> = w
-                .order(&win2)
+            for p in order_where(&w, &win2, |t| is_pinned(&w, t))
                 .into_iter()
-                .filter(|t| w.state.in_pinned_container(t.as_str()))
-                .collect();
-            for p in w2_pins.iter().take(2) {
-                w.act(Action::ActivateTab { tab: p.clone() });
-                set_loaded(&mut w, p);
+                .take(2)
+            {
+                activate_seq(&mut w, &[&p]);
+                load_tabs(&mut w, &[p]);
             }
-            if matches!(page_mode, PageMode::TwoWindowSharedIdleTiles) {
-                let w1_tiles: Vec<TabId> = w
-                    .order(&win)
-                    .into_iter()
-                    .filter(|t| {
-                        w.state
-                            .tabs
-                            .get(t)
-                            .is_some_and(|t| t.pin.as_ref().is_some_and(TabPin::is_tile))
-                    })
-                    .collect();
+            if page_mode == "TwoWindowSharedIdleTiles" {
+                let w1_tiles = order_where(&w, &win, |t| is_tile(&w, t));
                 set_page_kind(&mut w, &w1_tiles, PageKind::Idle, false);
             }
         }
+        _ => unreachable!(),
     }
 
     (w, win)
@@ -450,16 +339,12 @@ fn build_scenario(
 fn verify_cmd_w_terminates(w: &mut World, win: &WindowId, label: &str) -> Result<(), String> {
     let keep = w.state.settings.keep_top_apps_running;
     let mut trace = Vec::new();
-    let initial_active = w.state.active_tab(win.as_str()).map(|t| t.id.clone());
+    let initial = w.state.active_tab(win.as_str()).map(|t| t.id.clone());
     let mut unloaded: HashSet<TabId> = w
         .state
         .view_tabs(win.as_str(), None)
         .into_iter()
-        .filter(|t| {
-            initial_active.as_ref() != Some(&t.id)
-                && w.state.in_pinned_container(t.id.as_str())
-                && t.is_unloaded()
-        })
+        .filter(|t| initial.as_ref() != Some(&t.id) && is_pinned(w, &t.id) && t.is_unloaded())
         .map(|t| t.id.clone())
         .collect();
     let mut left_top_apps = HashSet::new();
@@ -468,55 +353,40 @@ fn verify_cmd_w_terminates(w: &mut World, win: &WindowId, label: &str) -> Result
         if !w.state.windows.contains_key(win) {
             return Ok(());
         }
+        let fail = |msg: String, tr: &[String]| Err(format!("{label}: {msg} | trace={tr:?}"));
         let Some(active) = w.state.active_tab(win.as_str()).map(|t| t.id.clone()) else {
-            return Err(format!(
-                "{label}: lost active tab at step {step} | trace={trace:?}"
-            ));
+            return fail(format!("lost active at {step}"), &trace);
         };
         trace.push(describe_tab(w, &active));
         if unloaded.contains(&active) {
-            return Err(format!(
-                "{label}: woke unloaded pinned tab {active} at step {step} | trace={trace:?}"
-            ));
+            return fail(format!("woke unloaded {active} at {step}"), &trace);
         }
         if keep && left_top_apps.contains(&active) {
-            return Err(format!(
-                "{label}: bounced back to kept Top App {active} at step {step} | trace={trace:?}"
-            ));
+            return fail(format!("bounced to Top App {active} at {step}"), &trace);
         }
 
-        let was_pinned = w.state.in_pinned_container(active.as_str());
-        let was_tile = w
-            .state
-            .tabs
-            .get(&active)
-            .is_some_and(|t| t.pin.as_ref().is_some_and(TabPin::is_tile));
-        let was_empty_card = w
+        let was_pinned = is_pinned(w, &active);
+        let was_tile = is_tile(w, &active);
+        let was_empty = w
             .state
             .tabs
             .get(&active)
             .is_some_and(|t| w.state.is_empty_card_tab(t));
-        let has_pinned_items = w
+        let has_pinned = w
             .state
             .view_tabs(win.as_str(), None)
             .iter()
-            .any(|t| t.id != active && w.state.in_pinned_container(t.id.as_str()));
+            .any(|t| t.id != active && is_pinned(w, &t.id));
         let leaves_empty = w.state.leaves_empty_window(&active);
-        w.act(Action::CloseTabs {
-            tabs: vec![active.clone()],
-            last_closes_window: !leaves_empty,
-        });
+        close_tab(w, &active, !leaves_empty);
         check_invariants(&w.state);
 
-        if !was_pinned && !was_empty_card && has_pinned_items && !w.state.windows.contains_key(win)
-        {
-            return Err(format!(
-                "{label}: prematurely closed window on non-empty page {active} beside pinned items at step {step} | trace={trace:?}"
-            ));
+        if !was_pinned && !was_empty && has_pinned && !w.state.windows.contains_key(win) {
+            return fail(format!("closed window early on {active} at {step}"), &trace);
         }
         if w.state.windows.contains_key(win) {
             for t in w.state.view_tabs(win.as_str(), None) {
-                if w.state.in_pinned_container(t.id.as_str()) && t.is_unloaded() {
+                if is_pinned(w, &t.id) && t.is_unloaded() {
                     unloaded.insert(t.id.clone());
                 }
             }
@@ -527,37 +397,42 @@ fn verify_cmd_w_terminates(w: &mut World, win: &WindowId, label: &str) -> Result
     }
 
     Err(format!(
-        "{label}: Cmd+W did not terminate in 32 steps | trace={trace:?}"
+        "{label}: did not terminate in 32 steps | trace={trace:?}"
     ))
+}
+
+fn check_config(
+    keep: bool,
+    after: AfterClosingTab,
+    new_tab: &str,
+    share: bool,
+    shape: ShapeRow,
+    mode: &str,
+) -> Result<(), String> {
+    let (mut w, win) = build_scenario(keep, after, new_tab, share, shape, mode);
+    let label = format!(
+        "keep={keep} after={after:?} newTab={new_tab} share={share} shape={} pages={mode}",
+        shape.0
+    );
+    verify_cmd_w_terminates(&mut w, &win, &label)
 }
 
 #[test]
 fn cmd_w_always_terminates_without_looping_across_all_configurations() {
     let mut failures = Vec::new();
     let mut total = 0usize;
-
     for keep in [true, false] {
         for after in AFTER_MODES {
-            for new_tab_opens in ["page", "commandBar"] {
+            for new_tab in ["page", "commandBar"] {
                 for share in [true, false] {
                     for shape in SHAPES {
-                        for page_mode in PAGE_MODES {
-                            if !share
-                                && matches!(
-                                    page_mode,
-                                    PageMode::TwoWindowShared | PageMode::TwoWindowSharedIdleTiles
-                                )
-                            {
+                        for mode in PAGE_MODES {
+                            if !share && mode.starts_with("TwoWindow") {
                                 continue;
                             }
-                            let (mut w, win) =
-                                build_scenario(keep, after, new_tab_opens, share, shape, page_mode);
-                            let label = format!(
-                                "keep={keep} after={after:?} newTab={new_tab_opens} share={share} shape={shape:?} pages={page_mode:?}"
-                            );
                             total += 1;
-                            if let Err(err) = verify_cmd_w_terminates(&mut w, &win, &label) {
-                                failures.push(err);
+                            if let Err(e) = check_config(keep, after, new_tab, share, shape, mode) {
+                                failures.push(e);
                             }
                         }
                     }
@@ -565,10 +440,9 @@ fn cmd_w_always_terminates_without_looping_across_all_configurations() {
             }
         }
     }
-
     assert!(
         failures.is_empty(),
-        "{} / {total} Cmd+W configurations failed:\n{}",
+        "{} / {total} failed:\n{}",
         failures.len(),
         failures
             .iter()
@@ -579,649 +453,325 @@ fn cmd_w_always_terminates_without_looping_across_all_configurations() {
     );
 }
 
-#[test]
-fn cmd_w_never_loops_across_randomized_browser_states() {
-    let mut seed: u64 = 0x005E_EDC0_DE42;
-    let mut next_u64 = || {
-        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
+fn run_random_trial(r: &mut Rng, trial: usize) {
+    let keep = r.chance(2);
+    let after = r.pick(&AFTER_MODES);
+    let layout = r.pick(&[TabLayout::Sidebar, TabLayout::Top]);
+    let strip_mode = r.pick(&[
+        TabStripMode::Classic,
+        TabStripMode::Simple,
+        TabStripMode::Genius,
+    ]);
+    let new_tab_opens = r.pick(&["page", "commandBar"]);
+    let share = r.chance(2);
+    let two_windows = share && r.chance(3);
 
-    for trial in 0..1000 {
-        let keep = next_u64() % 2 == 0;
-        let after = AFTER_MODES[(next_u64() % 3) as usize];
-        let layout = if next_u64() % 2 == 0 {
-            TabLayout::Sidebar
-        } else {
-            TabLayout::Top
-        };
-        let strip_mode = match next_u64() % 3 {
-            0 => TabStripMode::Classic,
-            1 => TabStripMode::Simple,
-            _ => TabStripMode::Genius,
-        };
-        let new_tab_opens = if next_u64() % 2 == 0 {
-            "page"
-        } else {
-            "commandBar"
-        };
-        let share = next_u64() % 2 == 0;
-        let two_windows = share && next_u64() % 3 == 0;
+    let (mut w, win, initial) = world_with(Some(
+        base_patch(keep, after, new_tab_opens, share)
+            .set("tabLayout", layout)
+            .set("tabStripMode", strip_mode),
+    ));
+    let (mut tiles, mut rows, mut gpins, mut regs) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
-        let mut w = World::new();
-        w.act(Action::UpdateSettings {
-            patch: SettingsPatch::new()
-                .set("keepTopAppsRunning", keep)
-                .set("afterClosingTab", after)
-                .set("tabLayout", layout)
-                .set("tabStripMode", strip_mode)
-                .set("newTabOpens", new_tab_opens)
-                .set("shareTabsAcrossWindows", share)
-                .set("closedTopAppTiles", true)
-                .set("topAppFolders", true),
-            from_sync: false,
-        });
-        let win = w.open();
-        let initial = w.order(&win)[0].clone();
-        let mut tiles = Vec::new();
-        let mut rows = Vec::new();
-        let mut gpins = Vec::new();
-        let mut regs = Vec::new();
-
-        let count = 2 + (next_u64() % 6) as usize;
-        for i in 0..count {
-            let blank = next_u64() % 6 == 0;
-            let tab = if blank {
-                w.act(Action::NewTab {
+    for i in 0..(2 + (r.next() % 6) as usize) {
+        if r.chance(6) {
+            let tab = w
+                .act(Action::NewTab {
                     window: win.clone(),
                     tab: NewTab::default(),
                 })
                 .tab
-                .unwrap()
-            } else {
-                let id = w.open_tab(&win, &format!("https://site-{trial}-{i}.example/"));
-                set_loaded(&mut w, &id);
-                id
-            };
-            if blank {
-                regs.push(tab);
-                continue;
-            }
-            match next_u64() % 4 {
-                0 => {
-                    w.act(Action::PinTabs {
-                        tabs: vec![tab.clone()],
-                        pin: Some(TabPin::TILE),
-                    });
-                    tiles.push(tab);
-                }
-                1 => {
-                    w.act(Action::PinTabs {
-                        tabs: vec![tab.clone()],
-                        pin: Some(TabPin::Row),
-                    });
-                    rows.push(tab);
-                }
-                2 => gpins.push(tab),
-                _ => {
-                    if next_u64() % 4 == 0
-                        && let Some(t) = Arc::make_mut(&mut w.state.tabs).get_mut(&tab)
-                    {
-                        Arc::make_mut(t).live_item = Some(LiveItem {
-                            folder_id: "live-1".into(),
-                            item_id: format!("item-{i}"),
-                            completed: false,
-                        });
-                    }
-                    regs.push(tab);
-                }
-            }
-        }
-        if next_u64() % 2 == 0 {
-            w.close(&[&initial]);
-        }
-        if !gpins.is_empty() {
-            let gid = w
-                .act(Action::GroupTabs {
-                    tabs: gpins.clone(),
-                    name: "Bookmarks".into(),
-                    pinned: true,
-                })
-                .group
                 .unwrap();
-            if next_u64() % 2 == 0
-                && let Some(g) = Arc::make_mut(&mut w.state.groups).get_mut(&gid)
-            {
-                Arc::make_mut(g).collapsed = true;
+            regs.push(tab);
+            continue;
+        }
+        let tab = w.open_tab(&win, &format!("https://site-{trial}-{i}.example/"));
+        load_tabs(&mut w, std::slice::from_ref(&tab));
+        match r.next() % 4 {
+            0 => {
+                pin_tabs(&mut w, std::slice::from_ref(&tab), TabPin::TILE);
+                tiles.push(tab);
             }
-        }
-        if tiles.len() >= 2 && next_u64() % 3 == 0 {
-            let folder = TabPin::Tile {
-                folder: Some(TileFolder {
-                    id: "tf-1".into(),
-                    name: "Folder".into(),
-                    renamed_at: None,
-                }),
-            };
-            w.act(Action::PinTabs {
-                tabs: vec![tiles[0].clone(), tiles[1].clone()],
-                pin: Some(folder),
-            });
-        }
-        if !tiles.is_empty() && !rows.is_empty() && next_u64() % 3 == 0 {
-            let _ = w.try_act(Action::SplitTabs {
-                tabs: vec![tiles[0].clone(), rows[0].clone()],
-                orientation: Orientation::Horizontal,
-            });
-        } else if !tiles.is_empty() && !regs.is_empty() && next_u64() % 4 == 0 {
-            let _ = w.try_act(Action::SplitTabs {
-                tabs: vec![tiles[0].clone(), regs[0].clone()],
-                orientation: Orientation::Horizontal,
-            });
-        }
-        if two_windows {
-            let win2 = w.open();
-            let w2_pins: Vec<TabId> = w
-                .order(&win2)
-                .into_iter()
-                .filter(|t| w.state.in_pinned_container(t.as_str()))
-                .collect();
-            for p in w2_pins {
-                if next_u64() % 2 == 0 {
-                    w.act(Action::ActivateTab { tab: p.clone() });
-                    set_loaded(&mut w, &p);
+            1 => {
+                pin_tabs(&mut w, std::slice::from_ref(&tab), TabPin::Row);
+                rows.push(tab);
+            }
+            2 => gpins.push(tab),
+            _ => {
+                if r.chance(4) {
+                    Arc::make_mut(Arc::make_mut(&mut w.state.tabs).get_mut(&tab).unwrap())
+                        .live_item = Some(LiveItem {
+                        folder_id: "live-1".into(),
+                        item_id: format!("item-{i}"),
+                        completed: false,
+                    });
                 }
+                regs.push(tab);
             }
         }
+    }
+    if r.chance(2) {
+        w.close(&[&initial]);
+    }
+    if !gpins.is_empty() {
+        group_pinned(&mut w, &gpins, "Bookmarks", r.chance(2));
+    }
+    if tiles.len() >= 2 && r.chance(3) {
+        pin_tabs(&mut w, &tiles[..2], tile_folder("tf-1", "Folder"));
+    }
+    let partner = if !tiles.is_empty() && !rows.is_empty() && r.chance(3) {
+        Some(rows[0].clone())
+    } else if !tiles.is_empty() && !regs.is_empty() && r.chance(4) {
+        Some(regs[0].clone())
+    } else {
+        None
+    };
+    if let Some(partner) = partner {
+        let _ = w.try_act(Action::SplitTabs {
+            tabs: vec![tiles[0].clone(), partner],
+            orientation: Orientation::Horizontal,
+        });
+    }
+    if two_windows {
+        let win2 = w.open();
+        for p in order_where(&w, &win2, |t| is_pinned(&w, t)) {
+            if r.chance(2) {
+                activate_seq(&mut w, &[&p]);
+                load_tabs(&mut w, &[p]);
+            }
+        }
+    }
+    for id in w.order(&win) {
+        if w.state
+            .tabs
+            .get(&id)
+            .is_some_and(|t| matches!(t.page.kind, PageKind::Frozen { .. }))
+        {
+            continue;
+        }
+        let pinned = is_pinned(&w, &id);
+        let next_kind = match r.next() % 5 {
+            0 => Some((PageKind::Idle, false)),
+            1 if pinned => Some((PageKind::Asleep, false)),
+            2 => Some((PageKind::Asleep, true)),
+            _ => None,
+        };
+        if let Some((kind, discarded)) = next_kind {
+            set_page_kind(&mut w, &[id], kind, discarded);
+        }
+    }
+    let candidates = order_where(&w, &win, |id| {
+        w.state.tabs.get(id).is_some_and(|t| !t.is_unloaded())
+    });
+    if !candidates.is_empty() {
+        let pick = candidates[(r.next() as usize) % candidates.len()].clone();
+        let win_mut = Arc::make_mut(Arc::make_mut(&mut w.state.windows).get_mut(&win).unwrap());
+        let profile = win_mut.profile_id.clone();
+        win_mut.active_tab_ids.insert(profile, pick);
+    }
+    let label = format!(
+        "trial={trial} keep={keep} after={after:?} layout={layout:?} strip={strip_mode:?} newTab={new_tab_opens} twoWin={two_windows}"
+    );
+    verify_cmd_w_terminates(&mut w, &win, &label).unwrap();
+}
 
-        let order = w.order(&win);
-        for id in &order {
-            let frozen = w
-                .state
-                .tabs
-                .get(id)
-                .is_some_and(|t| matches!(t.page.kind, PageKind::Frozen { .. }));
-            if frozen {
-                continue;
-            }
-            let pinned = w.state.in_pinned_container(id.as_str());
-            match next_u64() % 5 {
-                0 => set_page_kind(&mut w, std::slice::from_ref(id), PageKind::Idle, false),
-                1 if pinned => {
-                    set_page_kind(&mut w, std::slice::from_ref(id), PageKind::Asleep, false)
-                }
-                2 => set_page_kind(&mut w, std::slice::from_ref(id), PageKind::Asleep, true),
-                _ => {}
-            }
-        }
-
-        let start_candidates: Vec<TabId> = w
-            .order(&win)
-            .into_iter()
-            .filter(|id| w.state.tabs.get(id).is_some_and(|t| !t.is_unloaded()))
-            .collect();
-        if !start_candidates.is_empty() {
-            let pick = &start_candidates[(next_u64() as usize) % start_candidates.len()];
-            if let Some(win_mut) = Arc::make_mut(&mut w.state.windows).get_mut(&win) {
-                let win_mut = Arc::make_mut(win_mut);
-                let profile = win_mut.profile_id.clone();
-                win_mut.active_tab_ids.insert(profile, pick.clone());
-            }
-        }
-
-        let label = format!(
-            "trial={trial} keep={keep} after={after:?} layout={layout:?} strip={strip_mode:?} newTab={new_tab_opens} twoWin={two_windows}"
-        );
-        if let Err(err) = verify_cmd_w_terminates(&mut w, &win, &label) {
-            panic!("{err}");
-        }
+#[test]
+fn cmd_w_never_loops_across_randomized_browser_states() {
+    let mut r = Rng(0x005E_EDC0_DE42);
+    for trial in 0..1000 {
+        run_random_trial(&mut r, trial);
     }
 }
 
 #[test]
 fn cmd_w_with_cold_top_apps_and_bookmarked_folder_never_wakes_unloaded_bookmarks() {
-    let mut w = World::new();
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new()
-            .set("keepTopAppsRunning", true)
-            .set("afterClosingTab", AfterClosingTab::PreviouslyActive)
-            .set("shareTabsAcrossWindows", true)
-            .set("closedTopAppTiles", true)
-            .set("topAppFolders", true)
+    let (mut w, win, blank) = world_with(Some(
+        base_patch(true, AfterClosingTab::PreviouslyActive, "page", true)
             .set("pinnedTabsReopenAtPinnedUrl", true),
-        from_sync: false,
-    });
-    let win = w.open();
-    let blank = w.order(&win)[0].clone();
-    let tiles: Vec<TabId> = (0..5)
-        .map(|i| w.open_tab(&win, &format!("https://app{i}.example/")))
-        .collect();
-    w.act(Action::PinTabs {
-        tabs: tiles.clone(),
-        pin: Some(TabPin::TILE),
-    });
-    let rows: Vec<TabId> = (0..2)
-        .map(|i| w.open_tab(&win, &format!("https://row{i}.example/")))
-        .collect();
-    w.act(Action::PinTabs {
-        tabs: rows.clone(),
-        pin: Some(TabPin::Row),
-    });
-    let bookmarks: Vec<TabId> = (0..10)
-        .map(|i| w.open_tab(&win, &format!("https://bookmark{i}.example/")))
-        .collect();
-    let gid = w
-        .act(Action::GroupTabs {
-            tabs: bookmarks.clone(),
-            name: "Bookmarks".into(),
-            pinned: true,
-        })
-        .group
-        .unwrap();
-    if let Some(g) = Arc::make_mut(&mut w.state.groups).get_mut(&gid) {
-        Arc::make_mut(g).collapsed = true;
-    }
+    ));
+    let tiles = open_series(&mut w, &win, "app", 5, 0);
+    let rows = open_series(&mut w, &win, "row", 2, 0);
+    let bookmarks = open_series(&mut w, &win, "bookmark", 10, 0);
+    pin_tabs(&mut w, &tiles, TabPin::TILE);
+    pin_tabs(&mut w, &rows, TabPin::Row);
+    group_pinned(&mut w, &bookmarks, "Bookmarks", true);
     set_page_kind(&mut w, &tiles, PageKind::Idle, false);
     set_page_kind(&mut w, &rows, PageKind::Asleep, false);
     set_page_kind(&mut w, &bookmarks[..1], PageKind::Idle, false);
     set_page_kind(&mut w, &bookmarks[1..], PageKind::Asleep, false);
-    w.act(Action::ActivateTab { tab: blank });
-
+    activate_seq(&mut w, &[&blank]);
     verify_cmd_w_terminates(&mut w, &win, "owner_profile_shape").unwrap();
 }
 
 #[test]
-fn cmd_w_on_top_app_split_with_regular_tab_dissolves_split_and_keeps_top_app_running() {
-    let mut w = World::new();
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("keepTopAppsRunning", true),
-        from_sync: false,
-    });
-    let win = w.open();
-    let blank = w.order(&win)[0].clone();
-    let app = w.open_tab(&win, "https://app.example/");
-    let regular = w.open_tab(&win, "https://page.example/");
-    w.act(Action::PinTabs {
-        tabs: vec![app.clone()],
-        pin: Some(TabPin::TILE),
-    });
-    set_loaded(&mut w, &app);
-    set_loaded(&mut w, &regular);
-    w.close(&[&blank]);
-    w.act(Action::SplitTabs {
-        tabs: vec![app.clone(), regular.clone()],
-        orientation: Orientation::Horizontal,
-    });
-    w.act(Action::ActivateTab { tab: app.clone() });
-    w.act(Action::CloseTabs {
-        tabs: vec![app.clone()],
-        last_closes_window: true,
-    });
-    assert_eq!(w.state.tabs[&app].page.kind, PageKind::Loaded);
-    assert!(w.state.splits.is_empty());
-    assert_eq!(w.active(&win), regular);
-    check_invariants(&w.state);
-}
+fn cmd_w_split_selection_prefers_awake_partner_and_keeps_top_app_running() {
+    let check = |cfg: Option<(bool, Option<AfterClosingTab>)>,
+                 names: &[&str],
+                 tile_n: usize,
+                 split_i: &[usize],
+                 act_i: &[usize],
+                 disc: Option<usize>,
+                 expect: usize| {
+        let patch = cfg.map(|(keep, after)| {
+            let p = SettingsPatch::new().set("keepTopAppsRunning", keep);
+            after.map_or(p.clone(), |a| p.set("afterClosingTab", a))
+        });
+        let (mut w, win, blank) = world_with(patch);
+        let t = open_named(&mut w, &win, names);
+        if tile_n > 0 {
+            pin_tabs(&mut w, &t[..tile_n], TabPin::TILE);
+        }
+        load_tabs(&mut w, &t);
+        w.close(&[&blank]);
+        let split_tabs: Vec<TabId> = split_i.iter().map(|&i| t[i].clone()).collect();
+        split_h(&mut w, &split_tabs);
+        let seq: Vec<&TabId> = act_i.iter().map(|&i| &t[i]).collect();
+        activate_seq(&mut w, &seq);
+        if let Some(d) = disc {
+            set_page_kind(&mut w, std::slice::from_ref(&t[d]), PageKind::Asleep, true);
+        }
+        close_tab(&mut w, &t[0], tile_n > 0);
+        assert_eq!(w.active(&win), t[expect]);
+        if tile_n > 0 {
+            assert!(w.state.splits.is_empty());
+        }
+        if let Some(d) = disc {
+            assert_eq!(w.state.tabs[&t[d]].page.kind, PageKind::Asleep);
+        }
+        check_invariants(&w.state);
+        (w, t)
+    };
 
-#[test]
-fn cmd_w_on_top_app_split_prefers_surviving_split_partner_over_more_recent_regular_tab() {
+    let (w, t) = check(
+        Some((true, None)),
+        &["app", "page"],
+        1,
+        &[0, 1],
+        &[0],
+        None,
+        1,
+    );
+    assert_eq!(w.state.tabs[&t[0]].page.kind, PageKind::Loaded);
     for keep in [true, false] {
         for after in AFTER_MODES {
-            let mut w = World::new();
-            w.act(Action::UpdateSettings {
-                patch: SettingsPatch::new()
-                    .set("keepTopAppsRunning", keep)
-                    .set("afterClosingTab", after),
-                from_sync: false,
-            });
-            let win = w.open();
-            let blank = w.order(&win)[0].clone();
-            let app = w.open_tab(&win, "https://app.example/");
-            let other_app = w.open_tab(&win, "https://app2.example/");
-            let partner = w.open_tab(&win, "https://partner.example/");
-            let recent = w.open_tab(&win, "https://recent.example/");
-            w.act(Action::PinTabs {
-                tabs: vec![app.clone(), other_app.clone()],
-                pin: Some(TabPin::TILE),
-            });
-            for id in [&app, &other_app, &partner, &recent] {
-                set_loaded(&mut w, id);
-            }
-            w.close(&[&blank]);
-            w.act(Action::SplitTabs {
-                tabs: vec![app.clone(), partner.clone()],
-                orientation: Orientation::Horizontal,
-            });
-            w.act(Action::ActivateTab {
-                tab: partner.clone(),
-            });
-            w.act(Action::ActivateTab {
-                tab: recent.clone(),
-            });
-            w.act(Action::ActivateTab { tab: app.clone() });
-            w.act(Action::CloseTabs {
-                tabs: vec![app.clone()],
-                last_closes_window: true,
-            });
-            assert_eq!(
-                w.active(&win),
-                partner,
-                "keep={keep} after={after:?}: split partner must be selected over more recent outside tab"
+            check(
+                Some((keep, Some(after))),
+                &["app", "app2", "partner", "recent"],
+                2,
+                &[0, 2],
+                &[2, 3, 0],
+                None,
+                2,
             );
-            assert!(w.state.splits.is_empty());
-            check_invariants(&w.state);
         }
+        check(
+            Some((keep, None)),
+            &["app", "partner", "awake"],
+            1,
+            &[0, 1],
+            &[2, 1, 0],
+            Some(1),
+            2,
+        );
     }
+    check(
+        None,
+        &["a", "discarded", "loaded"],
+        0,
+        &[0, 1, 2],
+        &[2, 1, 0],
+        Some(1),
+        2,
+    );
 }
 
 #[test]
 fn cmd_w_with_command_bar_hidden_blank_card_never_wakes_unloaded_pin() {
     for after in AFTER_MODES {
-        let mut w = World::new();
-        w.act(Action::UpdateSettings {
-            patch: SettingsPatch::new()
+        let (mut w, win, blank) = world_with(Some(
+            SettingsPatch::new()
                 .set("newTabOpens", "commandBar")
                 .set("afterClosingTab", after),
-            from_sync: false,
-        });
-        let win = w.open();
-        let blank = w.order(&win)[0].clone();
-        let row = w.open_tab(&win, "https://row.example/");
-        let page = w.open_tab(&win, "https://page.example/");
-        w.act(Action::PinTabs {
-            tabs: vec![row.clone()],
-            pin: Some(TabPin::Row),
-        });
-        set_loaded(&mut w, &page);
-        set_page_kind(&mut w, std::slice::from_ref(&row), PageKind::Asleep, false);
-        w.act(Action::ActivateTab { tab: page.clone() });
-        assert!(w.state.tabs.contains_key(&blank));
-        assert!(
-            w.state.leaves_empty_window(&page),
-            "after={after:?}: closing the only real page beside a hidden blank card and unloaded pin leaves an empty window"
-        );
+        ));
+        let t = open_named(&mut w, &win, &["row", "page"]);
+        pin_tabs(&mut w, &t[..1], TabPin::Row);
+        load_tabs(&mut w, &t[1..]);
+        set_page_kind(&mut w, &t[..1], PageKind::Asleep, false);
+        activate_seq(&mut w, &[&t[1]]);
+        assert!(w.state.tabs.contains_key(&blank) && w.state.leaves_empty_window(&t[1]));
         verify_cmd_w_terminates(&mut w, &win, &format!("commandBar_hidden_blank_{after:?}"))
             .unwrap();
     }
 }
 
 #[test]
-fn cmd_w_directional_close_on_pinned_rows_picks_adjacent_row_and_skips_collapsed_group() {
+fn cmd_w_directional_close_on_pinned_rows_skips_collapsed_groups_and_discarded_rows() {
     for (after, expected_above) in [
         (AfterClosingTab::TabAbove, true),
         (AfterClosingTab::TabBelow, false),
     ] {
-        let mut w = World::new();
-        w.act(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("afterClosingTab", after),
-            from_sync: false,
-        });
-        let win = w.open();
-        let blank = w.order(&win)[0].clone();
-        let r1 = w.open_tab(&win, "https://r1.example/");
-        let r2 = w.open_tab(&win, "https://r2.example/");
-        let r3 = w.open_tab(&win, "https://r3.example/");
-        let g1 = w.open_tab(&win, "https://g1.example/");
-        let g2 = w.open_tab(&win, "https://g2.example/");
-        w.act(Action::PinTabs {
-            tabs: vec![r1.clone(), r2.clone(), r3.clone()],
-            pin: Some(TabPin::Row),
-        });
-        let gid = w
-            .act(Action::GroupTabs {
-                tabs: vec![g1.clone(), g2.clone()],
-                name: "Bookmarks".into(),
-                pinned: true,
-            })
-            .group
-            .unwrap();
-        if let Some(g) = Arc::make_mut(&mut w.state.groups).get_mut(&gid) {
-            Arc::make_mut(g).collapsed = true;
-        }
-        for id in [&r1, &r2, &r3, &g1, &g2] {
-            set_loaded(&mut w, id);
-        }
+        let (mut w, win, blank) =
+            world_with(Some(SettingsPatch::new().set("afterClosingTab", after)));
+        let t = open_named(&mut w, &win, &["r1", "r2", "r3", "g1", "g2"]);
+        pin_tabs(&mut w, &t[..3], TabPin::Row);
+        group_pinned(&mut w, &t[3..], "Bookmarks", true);
+        load_tabs(&mut w, &t);
         w.close(&[&blank]);
-        if expected_above {
-            w.act(Action::ActivateTab { tab: r1.clone() });
-            w.act(Action::ActivateTab { tab: r3.clone() });
+        let (first, second) = if expected_above {
+            (&t[0], &t[2])
         } else {
-            w.act(Action::ActivateTab { tab: r3.clone() });
-            w.act(Action::ActivateTab { tab: r1.clone() });
-        }
-        w.act(Action::ActivateTab { tab: r2.clone() });
-        w.act(Action::CloseTabs {
-            tabs: vec![r2.clone()],
-            last_closes_window: false,
-        });
-        let expected = if expected_above {
-            r1.clone()
-        } else {
-            r3.clone()
+            (&t[2], &t[0])
         };
-        assert_eq!(
-            w.active(&win),
-            expected,
-            "after={after:?}: directional close on pinned rows selects adjacent row over more recent opposite row"
-        );
+        activate_seq(&mut w, &[first, second, &t[1]]);
+        close_tab(&mut w, &t[1], false);
+        assert_eq!(w.active(&win), *first);
         check_invariants(&w.state);
     }
 
-    let mut w = World::new();
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("afterClosingTab", AfterClosingTab::TabBelow),
-        from_sync: false,
-    });
-    let win = w.open();
-    let blank = w.order(&win)[0].clone();
-    let top = w.open_tab(&win, "https://top.example/");
-    let hidden = w.open_tab(&win, "https://hidden.example/");
-    let bottom = w.open_tab(&win, "https://bottom.example/");
-    w.act(Action::PinTabs {
-        tabs: vec![top.clone()],
-        pin: Some(TabPin::Row),
-    });
-    let gid = w
-        .act(Action::GroupTabs {
-            tabs: vec![hidden.clone()],
-            name: "Hidden".into(),
-            pinned: true,
-        })
-        .group
-        .unwrap();
-    if let Some(g) = Arc::make_mut(&mut w.state.groups).get_mut(&gid) {
-        Arc::make_mut(g).collapsed = true;
+    for mode in [0, 1, 2] {
+        let (mut w, win, blank) = world_with(Some(
+            SettingsPatch::new().set("afterClosingTab", AfterClosingTab::TabBelow),
+        ));
+        let t = open_named(&mut w, &win, &["a", "b", "c"]);
+        if mode == 0 {
+            pin_tabs(&mut w, &t[..1], TabPin::Row);
+            group_pinned(&mut w, &t[1..2], "Hidden", true);
+            pin_tabs(&mut w, &t[2..], TabPin::Row);
+        } else {
+            pin_tabs(&mut w, &t, TabPin::Row);
+        }
+        load_tabs(&mut w, &t);
+        w.close(&[&blank]);
+        activate_seq(&mut w, &[&t[0]]);
+        if mode == 1 {
+            set_page_kind(&mut w, &t[1..2], PageKind::Asleep, true);
+        }
+        close_tab(&mut w, &t[0], false);
+        assert_eq!(w.active(&win), t[if mode == 2 { 1 } else { 2 }]);
+        check_invariants(&w.state);
     }
-    w.act(Action::PinTabs {
-        tabs: vec![bottom.clone()],
-        pin: Some(TabPin::Row),
-    });
-    for id in [&top, &hidden, &bottom] {
-        set_loaded(&mut w, id);
-    }
-    w.close(&[&blank]);
-    w.act(Action::ActivateTab { tab: top.clone() });
-    w.act(Action::CloseTabs {
-        tabs: vec![top.clone()],
-        last_closes_window: false,
-    });
-    assert_eq!(
-        w.active(&win),
-        bottom,
-        "directional close skips pinned tabs hidden inside collapsed groups"
-    );
-    check_invariants(&w.state);
 }
 
 #[test]
 fn leaves_empty_window_matches_reducer_for_cold_top_app() {
-    let mut w = World::new();
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("keepTopAppsRunning", true),
-        from_sync: false,
-    });
-    let win = w.open();
-    let blank = w.order(&win)[0].clone();
-    let app = w.open_tab(&win, "https://app.example/");
-    let page = w.open_tab(&win, "https://page.example/");
-    w.act(Action::PinTabs {
-        tabs: vec![app.clone()],
-        pin: Some(TabPin::TILE),
-    });
-    set_loaded(&mut w, &page);
-    set_page_kind(&mut w, std::slice::from_ref(&app), PageKind::Idle, false);
+    let (mut w, win, blank) =
+        world_with(Some(SettingsPatch::new().set("keepTopAppsRunning", true)));
+    let t = open_named(&mut w, &win, &["app", "page"]);
+    pin_tabs(&mut w, &t[..1], TabPin::TILE);
+    load_tabs(&mut w, &t[1..]);
+    set_page_kind(&mut w, &t[..1], PageKind::Idle, false);
     w.close(&[&blank]);
-    w.act(Action::ActivateTab { tab: page.clone() });
-    assert!(w.state.leaves_empty_window(&page));
-    let leaves = w.state.leaves_empty_window(&page);
-    w.act(Action::CloseTabs {
-        tabs: vec![page.clone()],
-        last_closes_window: !leaves,
-    });
+    activate_seq(&mut w, &[&t[1]]);
+    let leaves = w.state.leaves_empty_window(&t[1]);
+    assert!(leaves);
+    close_tab(&mut w, &t[1], !leaves);
     assert!(w.state.windows.contains_key(&win));
     let new_tab = w.active(&win);
     assert!(w.state.is_empty_card_tab(&w.state.tabs[&new_tab]));
-    assert_eq!(w.state.tabs[&app].page.kind, PageKind::Idle);
+    assert_eq!(w.state.tabs[&t[0]].page.kind, PageKind::Idle);
     assert!(!w.state.leaves_empty_window(&new_tab));
-    w.act(Action::CloseTabs {
-        tabs: vec![new_tab],
-        last_closes_window: true,
-    });
+    close_tab(&mut w, &new_tab, true);
     assert!(!w.state.windows.contains_key(&win));
     check_invariants(&w.state);
-}
-
-#[test]
-fn cmd_w_on_top_app_split_with_asleep_regular_partner_selects_awake_regular_tab() {
-    for keep in [true, false] {
-        let mut w = World::new();
-        w.act(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("keepTopAppsRunning", keep),
-            from_sync: false,
-        });
-        let win = w.open();
-        let blank = w.order(&win)[0].clone();
-        let app = w.open_tab(&win, "https://app.example/");
-        let asleep_partner = w.open_tab(&win, "https://partner.example/");
-        let awake = w.open_tab(&win, "https://awake.example/");
-        w.act(Action::PinTabs {
-            tabs: vec![app.clone()],
-            pin: Some(TabPin::TILE),
-        });
-        for id in [&app, &asleep_partner, &awake] {
-            set_loaded(&mut w, id);
-        }
-        w.close(&[&blank]);
-        w.act(Action::SplitTabs {
-            tabs: vec![app.clone(), asleep_partner.clone()],
-            orientation: Orientation::Horizontal,
-        });
-        w.act(Action::ActivateTab { tab: awake.clone() });
-        w.act(Action::ActivateTab {
-            tab: asleep_partner.clone(),
-        });
-        w.act(Action::ActivateTab { tab: app.clone() });
-        set_page_kind(
-            &mut w,
-            std::slice::from_ref(&asleep_partner),
-            PageKind::Asleep,
-            true,
-        );
-        w.act(Action::CloseTabs {
-            tabs: vec![app.clone()],
-            last_closes_window: true,
-        });
-        assert_eq!(
-            w.active(&win),
-            awake,
-            "keep={keep}: closing a Top App split with an asleep regular partner selects an awake regular tab instead of waking the partner"
-        );
-        assert_eq!(w.state.tabs[&asleep_partner].page.kind, PageKind::Asleep);
-        assert!(w.state.splits.is_empty());
-        check_invariants(&w.state);
-    }
-}
-
-#[test]
-fn cmd_w_in_split_prefers_loaded_pane_over_more_recent_discarded_pane() {
-    let mut w = World::new();
-    let win = w.open();
-    let blank = w.order(&win)[0].clone();
-    let a = w.open_tab(&win, "https://a.example/");
-    let discarded = w.open_tab(&win, "https://discarded.example/");
-    let loaded = w.open_tab(&win, "https://loaded.example/");
-    for id in [&a, &discarded, &loaded] {
-        set_loaded(&mut w, id);
-    }
-    w.close(&[&blank]);
-    w.act(Action::SplitTabs {
-        tabs: vec![a.clone(), discarded.clone(), loaded.clone()],
-        orientation: Orientation::Horizontal,
-    });
-    w.act(Action::ActivateTab {
-        tab: loaded.clone(),
-    });
-    w.act(Action::ActivateTab {
-        tab: discarded.clone(),
-    });
-    w.act(Action::ActivateTab { tab: a.clone() });
-    set_page_kind(
-        &mut w,
-        std::slice::from_ref(&discarded),
-        PageKind::Asleep,
-        true,
-    );
-    w.act(Action::CloseTabs {
-        tabs: vec![a],
-        last_closes_window: false,
-    });
-    assert_eq!(
-        w.active(&win),
-        loaded,
-        "awake split survivor beats a more recently used discarded split survivor"
-    );
-    assert_eq!(w.state.tabs[&discarded].page.kind, PageKind::Asleep);
-    check_invariants(&w.state);
-}
-
-#[test]
-fn cmd_w_directional_pinned_close_prefers_awake_row_over_closer_discarded_row() {
-    for b_discarded in [true, false] {
-        let mut w = World::new();
-        w.act(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("afterClosingTab", AfterClosingTab::TabBelow),
-            from_sync: false,
-        });
-        let win = w.open();
-        let blank = w.order(&win)[0].clone();
-        let a = w.open_tab(&win, "https://a.example/");
-        let b = w.open_tab(&win, "https://b.example/");
-        let c = w.open_tab(&win, "https://c.example/");
-        w.act(Action::PinTabs {
-            tabs: vec![a.clone(), b.clone(), c.clone()],
-            pin: Some(TabPin::Row),
-        });
-        for id in [&a, &b, &c] {
-            set_loaded(&mut w, id);
-        }
-        w.close(&[&blank]);
-        w.act(Action::ActivateTab { tab: a.clone() });
-        if b_discarded {
-            set_page_kind(&mut w, std::slice::from_ref(&b), PageKind::Asleep, true);
-        }
-        w.act(Action::CloseTabs {
-            tabs: vec![a],
-            last_closes_window: false,
-        });
-        let expected = if b_discarded { c.clone() } else { b.clone() };
-        assert_eq!(
-            w.active(&win),
-            expected,
-            "b_discarded={b_discarded}: awake directional match beats closer discarded row while loaded B still wins"
-        );
-        check_invariants(&w.state);
-    }
 }

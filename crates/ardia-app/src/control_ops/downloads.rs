@@ -208,17 +208,13 @@ fn open_or_reveal(c: &AppCoordinator, p: &Value, reveal: bool) -> Result<Value, 
     if d.path.is_empty() || !std::path::Path::new(&d.path).exists() {
         return Err(gone());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let opened = if reveal {
-            ardia_engine::macos::platform::reveal_in_finder(&[std::path::PathBuf::from(&d.path)])
-                .unwrap_or(false)
-        } else {
-            c.open_download_file(&d.path)
-        };
-        if !opened {
-            return Err(gone());
-        }
+    let opened = if reveal {
+        crate::native_ui::reveal_path(&d.path)
+    } else {
+        c.open_download_file(&d.path)
+    };
+    if !opened {
+        return Err(gone());
     }
     Ok(json!({ "ok": true }))
 }

@@ -132,7 +132,7 @@ pub(crate) struct A11y {
     ///
     /// Updated by AccessKit using callbacks provided to the adapter. Can change
     /// halfway through a frame.
-    active_flag: Arc<AtomicBool>,
+    pub(crate) active_flag: Arc<AtomicBool>,
     /// Whether a11y features are active for *this specific frame*.
     ///
     /// At the start of each frame, we load [`Self::active_flag`] (using
@@ -157,7 +157,7 @@ pub(crate) struct A11y {
     last_focus_without_node: Option<FocusId>,
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
-    debug: debug::A11yDebug,
+    pub(crate) debug: debug::A11yDebug,
     #[cfg(any(test, feature = "test-support"))]
     unspoken_clickables: Vec<String>,
     /// Maps a view's [`EntityId`] to its `Render` type name
@@ -226,6 +226,7 @@ impl A11y {
     }
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
+        crate::fast::a11y::A11yLog::focusable(&mut self.nodes.fast, node_id, focus_id);
         self.focus_ids.insert(node_id, focus_id);
     }
 
@@ -260,6 +261,7 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        crate::fast::a11y::A11yLog::active_descendant(&mut self.nodes.fast, node_id);
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -275,10 +277,45 @@ impl A11y {
         }
     }
 
+    pub(crate) fn mark(&self) -> A11yMark {
+        self.nodes.mark()
+    }
+
+    pub(crate) fn rollback(&mut self, mark: &A11yMark) {
+        let removed = self.nodes.rollback(mark);
+        self.forget(&removed);
+    }
+
+    pub(crate) fn finished_node_count(&self) -> usize {
+        self.nodes.all_nodes.len()
+    }
+
+    pub(crate) fn finished_ids_since(&self, start: usize) -> Vec<NodeId> {
+        let start = start.min(self.nodes.all_nodes.len());
+        self.nodes.all_nodes[start..]
+            .iter()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    pub(crate) fn discard_finished_ids(&mut self, ids: &[NodeId]) {
+        let removed = self.nodes.discard_finished_ids(ids);
+        self.forget(&removed);
+    }
+
+    fn forget(&mut self, removed: &FxHashSet<NodeId>) {
+        for id in removed {
+            self.focus_ids.remove(id);
+            self.node_bounds.remove(id);
+            self.action_listeners.remove(id);
+        }
+    }
+
     /// Clear per-frame state and push the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
         #[cfg(any(test, feature = "test-support"))]
         self.unspoken_clickables.clear();
+        crate::fast::a11y::begin_frame(self);
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
@@ -287,6 +324,7 @@ impl A11y {
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+        crate::fast::a11y::A11yLog::end_frame(&mut self.nodes.fast);
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
@@ -298,10 +336,6 @@ impl A11y {
         #[cfg(debug_assertions)]
         self.debug.capture_node_info(&self.nodes.node_info);
         update
-    }
-
-    pub(crate) fn debug_tree_json(&self) -> Option<String> {
-        self.debug.to_json()
     }
 
     /// The element that owns a synthetic node, which handles actions sent to
@@ -338,7 +372,8 @@ impl A11y {
 /// [`Element::a11y_synthetic_children`].
 pub struct A11ySubtreeBuilder<'a> {
     parent_id: NodeId,
-    nodes: &'a mut A11yNodeBuilder,
+    pub(crate) nodes: &'a mut A11yNodeBuilder,
+    pub(crate) fast: crate::fast::a11y::SyntheticParent,
     /// Provenance of the real element whose `a11y_synthetic_children` is
     /// running.
     #[cfg(debug_assertions)]
@@ -350,6 +385,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
         Self {
             parent_id,
             nodes,
+            fast: crate::fast::a11y::SyntheticParent::default(),
             #[cfg(debug_assertions)]
             creator: debug::NodeCreator::default(),
         }
@@ -380,6 +416,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
     /// in which case the node is discarded.
     pub fn push_child(&mut self, id: NodeId, node: accesskit::Node) -> bool {
         let pushed = self.nodes.push_leaf(id, node);
+        crate::fast::a11y::SyntheticParent::leaf(&mut self.fast, id, pushed);
         #[cfg(debug_assertions)]
         if pushed {
             self.nodes.record_node_info(
@@ -397,29 +434,52 @@ impl<'a> A11ySubtreeBuilder<'a> {
 
     /// A mutable reference to the parent node.
     pub fn parent_node(&mut self) -> &mut accesskit::Node {
+        crate::fast::a11y::SyntheticParent::lend(&mut self.fast, self.nodes);
         self.nodes
             .current_node_mut()
             .expect("A11ySubtreeBuilder exists only while its element's node is on the stack")
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct A11yMark {
+    finished: usize,
+    stack: usize,
+    top_children: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+}
+
 pub(crate) struct A11yNodeBuilder {
-    ids_stack: SmallVec<[NodeId; 16]>,
-    nodes_stack: SmallVec<[accesskit::Node; 16]>,
+    pub(crate) ids_stack: SmallVec<[NodeId; 16]>,
+    pub(crate) nodes_stack: SmallVec<[accesskit::Node; 16]>,
     /// This is the exact type required by accesskit, so we can't just make it a
     /// `HashMap<NodeId, Node>` to remove the need for `seen_ids`
-    all_nodes: Vec<(NodeId, accesskit::Node)>,
-    seen_ids: FxHashSet<NodeId>,
+    pub(crate) all_nodes: Vec<(NodeId, accesskit::Node)>,
+    pub(crate) seen_ids: FxHashSet<NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
-    focus: Option<NodeId>,
+    pub(crate) focus: Option<NodeId>,
     /// If a node calls `.aria_active_descendant()`, AND an ancestor is focused,
     /// override it as the focused node. This supports the "active descendant"
     /// pattern, which allows a focused container to act as if a descendant is
     /// focused.
-    active_descendant: Option<NodeId>,
+    pub(crate) active_descendant: Option<NodeId>,
     #[cfg(debug_assertions)]
-    node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+    pub(crate) node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+    pub(crate) fast: crate::fast::a11y::A11yLog,
+}
+
+fn drop_children(node: &mut accesskit::Node, removed: &FxHashSet<NodeId>) {
+    if node.children().iter().any(|child| removed.contains(child)) {
+        let kept = node
+            .children()
+            .iter()
+            .copied()
+            .filter(|child| !removed.contains(child))
+            .collect::<Vec<_>>();
+        node.set_children(kept);
+    }
 }
 
 impl A11yNodeBuilder {
@@ -433,6 +493,74 @@ impl A11yNodeBuilder {
             active_descendant: None,
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
+            fast: Default::default(),
+        }
+    }
+
+    fn mark(&self) -> A11yMark {
+        A11yMark {
+            finished: self.all_nodes.len(),
+            stack: self.ids_stack.len(),
+            top_children: self
+                .nodes_stack
+                .last()
+                .map_or(0, |node| node.children().len()),
+            focus: self.focus,
+            active_descendant: self.active_descendant,
+        }
+    }
+
+    fn rollback(&mut self, mark: &A11yMark) -> FxHashSet<NodeId> {
+        let mut removed = FxHashSet::default();
+        if self.all_nodes.len() > mark.finished {
+            removed.extend(self.all_nodes.drain(mark.finished..).map(|(id, _)| id));
+        }
+        if self.ids_stack.len() > mark.stack {
+            removed.extend(self.ids_stack.drain(mark.stack..));
+            self.nodes_stack.truncate(mark.stack);
+        }
+        if let Some(top) = self.nodes_stack.last_mut()
+            && top.children().len() > mark.top_children
+        {
+            let kept = top.children()[..mark.top_children].to_vec();
+            top.set_children(kept);
+        }
+        self.forget_seen(&removed);
+        self.focus = mark.focus;
+        self.active_descendant = mark.active_descendant;
+        removed
+    }
+
+    fn discard_finished_ids(&mut self, ids: &[NodeId]) -> FxHashSet<NodeId> {
+        let removed: FxHashSet<NodeId> = ids.iter().copied().collect();
+        if removed.is_empty() {
+            return removed;
+        }
+        self.all_nodes.retain(|(id, _)| !removed.contains(id));
+        for (_, node) in self.all_nodes.iter_mut() {
+            drop_children(node, &removed);
+        }
+        for node in self.nodes_stack.iter_mut() {
+            drop_children(node, &removed);
+        }
+        self.forget_seen(&removed);
+        if self.focus.is_some_and(|focus| removed.contains(&focus)) {
+            self.focus = None;
+        }
+        if self
+            .active_descendant
+            .is_some_and(|descendant| removed.contains(&descendant))
+        {
+            self.active_descendant = None;
+        }
+        removed
+    }
+
+    fn forget_seen(&mut self, removed: &FxHashSet<NodeId>) {
+        for id in removed {
+            self.seen_ids.remove(id);
+            #[cfg(debug_assertions)]
+            self.node_info.remove(id);
         }
     }
 
@@ -469,6 +597,7 @@ impl A11yNodeBuilder {
         if let Some(parent) = self.nodes_stack.last_mut() {
             parent.push_child(id);
         }
+        crate::fast::a11y::A11yLog::push(&mut self.fast, id);
         self.ids_stack.push(id);
         self.nodes_stack.push(node);
         true
@@ -487,6 +616,7 @@ impl A11yNodeBuilder {
         if let Some(parent) = self.nodes_stack.last_mut() {
             parent.push_child(id);
         }
+        crate::fast::a11y::A11yLog::leaf(&mut self.fast, self.all_nodes.len());
         self.all_nodes.push((id, node));
         true
     }
@@ -501,6 +631,7 @@ impl A11yNodeBuilder {
         debug_assert!(self.ids_stack.len() > 1, "pop would remove the root node");
 
         if let (Some(id), Some(node)) = (self.ids_stack.pop(), self.nodes_stack.pop()) {
+            crate::fast::a11y::A11yLog::pop(&mut self.fast, self.all_nodes.len());
             self.all_nodes.push((id, node));
         }
     }

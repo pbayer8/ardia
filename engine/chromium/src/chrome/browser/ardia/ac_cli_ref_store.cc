@@ -21,11 +21,35 @@ constexpr size_t kRefTrim = 1000;
 
 }
 
+std::string NormalizeRef(std::string_view ref) {
+  if (ref.size() >= 2 && ref[0] == '@') {
+    ref.remove_prefix(1);
+  }
+  return std::string(ref);
+}
+
 RefStore::RefStore(content::WebContents* contents)
     : content::WebContentsUserData<RefStore>(*contents),
       content::WebContentsObserver(contents) {}
 
 RefStore::~RefStore() = default;
+
+uint64_t RefStore::MainNavSeqOf(content::WebContents* contents) {
+  if (!contents) {
+    return 1;
+  }
+  const RefStore* store = RefStore::FromWebContents(contents);
+  return store ? store->main_nav_seq() : 1;
+}
+
+std::optional<gfx::RectF> RefStore::LookupBox(std::string_view ref) const {
+  const std::string normalized = NormalizeRef(ref);
+  auto found = entries_.find(normalized);
+  if (found == entries_.end() || found->second.box.IsEmpty()) {
+    return std::nullopt;
+  }
+  return found->second.box;
+}
 
 std::string RefStore::KeyFrame(const PageModel& model, int frame) const {
   return model.frames[frame].token;
@@ -56,8 +80,9 @@ std::string RefStore::RefFor(const PageModel& model, int index) {
   return ref;
 }
 
-RefStore::Resolved RefStore::Resolve(const std::string& ref,
+RefStore::Resolved RefStore::Resolve(const std::string& raw_ref,
                                      const PageModel& model) {
+  const std::string ref = NormalizeRef(raw_ref);
   Resolved out;
   auto found = entries_.find(ref);
   if (found == entries_.end()) {
@@ -124,6 +149,7 @@ void RefStore::DidFinishNavigation(content::NavigationHandle* navigation) {
   }
   if (navigation->IsInPrimaryMainFrame()) {
     ++generation_;
+    ++main_nav_seq_;
     keys_.clear();
     entries_.clear();
     return;

@@ -24,6 +24,7 @@
 #include "ardia/core/ac_browser_internal.h"
 #include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_page_channel.h"
+#include "ardia/core/ac_resize_acks.h"
 #include "ardia/core/ac_tab_diagnostics.h"
 #include "ardia/core/ac_tab_info.h"
 #import "ardia/core/ardiacore_internal.h"
@@ -47,9 +48,20 @@ TabBridge::TabBridge(content::WebContents* contents)
   tab_ = [[ArdiaCoreTab alloc] initWithContents:contents];
   PageChannel::GetOrCreate(contents);
   WatchTabDiagnostics(contents);
+  WatchResizeAcks(contents, base::BindRepeating(&TabBridge::ResizeAcked,
+                                                weak_factory_.GetWeakPtr()));
+  load_signals_.NoteLoadingUi(contents->ShouldShowLoadingUI());
 }
 
 TabBridge::~TabBridge() = default;
+
+void TabBridge::ResizeAcked(base::TimeDelta latency) {
+  ArdiaCoreTab* tab = tab_;
+  id<ArdiaCoreTabDelegate> delegate = tab.delegate;
+  if ([delegate respondsToSelector:@selector(tab:resizeAcknowledgedAfter:)]) {
+    [delegate tab:tab resizeAcknowledgedAfter:latency.InMillisecondsF()];
+  }
+}
 
 TabBridge* TabBridge::GetOrCreate(content::WebContents* contents) {
   CreateForWebContents(contents);

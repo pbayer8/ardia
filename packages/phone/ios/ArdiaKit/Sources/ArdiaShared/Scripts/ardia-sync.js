@@ -20,6 +20,7 @@ __define("packages/sync/src/companion/index.ts", function (exports, __require) {
   __exportAll(exports, __require("packages/sync/src/scopeState.ts"));
   __exportAll(exports, __require("packages/sync/src/companion/state.ts"));
   __exportAll(exports, __require("packages/sync/src/companion/cycle.ts"));
+  __exportAll(exports, __require("packages/sync/src/companion/sendState.ts"));
   __export(exports, "companionSaveLogin", () => __require("packages/sync/src/companion/saves.ts")["companionSaveLogin"]);
   __export(exports, "buildView", () => __require("packages/sync/src/companion/view.ts")["buildView"]);
   __export(exports, "escapedBytes", () => __require("packages/sync/src/companion/logins.ts")["escapedBytes"]);
@@ -33,6 +34,7 @@ __define("packages/sync/src/companion/index.ts", function (exports, __require) {
   __export(exports, "MOST_LOGIN_BYTES", () => __require("packages/sync/src/companion/logins.ts")["MOST_LOGIN_BYTES"]);
   __export(exports, "MOST_LOGINS", () => __require("packages/sync/src/companion/logins.ts")["MOST_LOGINS"]);
   __export(exports, "ROW_OVERHEAD", () => __require("packages/sync/src/companion/logins.ts")["ROW_OVERHEAD"]);
+
 
 
 
@@ -150,24 +152,34 @@ const BASE62 = /^[0-9A-Za-z]+$/;
 const digit = (c                    ) => (c === undefined ? 0 : DIGITS.indexOf(c));
 
 function positionBetween(a        , b               )         {
-  if (b !== null && a >= b) throw new Error(`positionBetween: ${a} >= ${b}`);
-  if (b !== null) {
-    let n = 0;
-    while ((a[n] ?? "0") === b[n]) n++;
-    if (n > 0) return b.slice(0, n) + positionBetween(a.slice(n), b.slice(n));
+  let head = "";
+  for (;;) {
+    if (b !== null && a >= b) throw new Error(`positionBetween: ${a} >= ${b}`);
+    if (b !== null) {
+      let n = 0;
+      while ((a[n] ?? "0") === b[n]) n++;
+      if (n > 0) {
+        head += b.slice(0, n);
+        a = a.slice(n);
+        b = b.slice(n);
+        continue;
+      }
+    }
+    const da = digit(a[0]);
+    const db = b !== null ? digit(b[0]) : BASE;
+    if (db - da > 1) return head + DIGITS[Math.round((da + db) / 2)] ;
+    if (b !== null && b.length > 1) return head + b.slice(0, 1);
+    head += DIGITS[da] ;
+    a = a.slice(1);
+    b = null;
   }
-  const da = digit(a[0]);
-  const db = b !== null ? digit(b[0]) : BASE;
-  if (db - da > 1) return DIGITS[Math.round((da + db) / 2)] ;
-  if (b !== null && b.length > 1) return b.slice(0, 1);
-  return DIGITS[da]  + positionBetween(a.slice(1), null);
 }
 
 function assignPositions(existing                        )           {
   const tails           = [];
   const previous = new Array        (existing.length).fill(-1);
   existing.forEach((p, i) => {
-    if (p === undefined || !BASE62.test(p) || p.endsWith("0")) return;
+    if (typeof p !== "string" || !BASE62.test(p) || p.endsWith("0")) return;
     let lo = 0;
     let hi = tails.length;
     while (lo < hi) {
@@ -222,7 +234,7 @@ const { holdsBack, noteFileHealth } = __require("packages/sync/src/fileHealth.ts
 const { baseKeysWith, baseWritesUnder, dropBase, dropRecord, putBase, putRecord, visible } = __require("packages/sync/src/scopeKeys.ts");
 
 const { covered, isApplied, markApplied, raiseApplied } = __require("packages/sync/src/applied.ts");
-const { awaitsRecovery, cancelIfRaced, countReapplied, failedTargets, finishBatch, settleOwedRetirements, startApplying, takeReapplied, writeAhead } = __require("packages/sync/src/applyBatches.ts");
+const { awaitsRecovery, cancelIfRaced, countReapplied, failedTargets, finishWriteAhead, settleOwedRetirements, startApplying, takeReapplied, writeAhead } = __require("packages/sync/src/applyBatches.ts");
 const { recoverBatches } = __require("packages/sync/src/applyRecovery.ts");
 const { ingestOrder, parseSyncFile } = __require("packages/sync/src/syncFile.ts");
 const { queueOutgoing, settleDurable, settleWhenDurable, utf8Size } = __require("packages/sync/src/outgoing.ts");
@@ -525,11 +537,11 @@ async function compact(state            , transport           , scope        , d
   }
   await flush(state, transport, scope, device, now, options);
   const records                             = {};
-  const dropped           = [];
+  const dropped                          = [];
   const tombstoneTTL = Object.keys(state.extra).length ? 2 * o.tombstoneTTL : o.tombstoneTTL;
   for (const [key, record] of Object.entries(state.records)) {
     const drop = record.v === null ? now - hlcWall(record.h) > tombstoneTTL : o.expired(key, record.v, now);
-    if (drop) dropped.push(key);
+    if (drop) dropped.push([key, record.h]);
     else putOwn(records, key, record);
   }
   const vv = { ...state.vv };
@@ -537,8 +549,8 @@ async function compact(state            , transport           , scope        , d
   const payload = JSON.stringify(file);
   if (state.skippedOversized && Object.keys(state.skippedOversized).length) return false;
   if (options.maxPayloadBytes !== undefined && utf8Size(payload) > options.maxPayloadBytes) return false;
-  for (const key of dropped) dropRecord(state, key);
   const id = await transport.write(scope, payload);
+  for (const [key, h] of dropped) if (own(state.records, key)?.h === h) dropRecord(state, key);
   state.files[id] = { d: device, k: "snapshot", vv, at: now, b: payload.length };
   state.snapshotAt = now;
   await prune(state, transport, scope, retiredBy(Object.entries(state.files), id, vv, now, o.pruneGrace, "logsAndSnapshots"));
@@ -595,7 +607,7 @@ async function syncScope(args
     journalFailed ||= !!ahead?.failed;
     heldApply ||= !!ahead?.failed;
     const applied = !heldApply && !rebaseWaits && !cancelled && (await applyAdapter(state, adapter, keys, now(), 2 * (options?.tombstoneTTL ?? DEFAULTS.tombstoneTTL), applyHeld, deferred));
-    finishBatch(ahead?.batch ?? null, applied, options);
+    finishWriteAhead(ahead, applied, keys, deferred, options);
     if (applied && !deferred.size && !held) noteRebased(state, adapter);
     heldApply ||= applyHeld();
     if (!applied) for (const key of keys) if (key.startsWith(adapter.prefix)) unapplied.push(key);
@@ -1094,6 +1106,7 @@ __define("packages/sync/src/applyBatches.ts", function (exports, __require) {
   __export(exports, "cancelIfRaced", () => cancelIfRaced);
   __export(exports, "settleOwedRetirements", () => settleOwedRetirements);
   __export(exports, "finishBatch", () => finishBatch);
+  __export(exports, "finishWriteAhead", () => finishWriteAhead);
   __export(exports, "startApplying", () => startApplying);
   __export(exports, "queueRecovered", () => queueRecovered);
   __export(exports, "awaitsRecovery", () => awaitsRecovery);
@@ -1139,8 +1152,20 @@ function isApplyBatch(v         )                  {
 
 const validBatches = (v         )               => (Array.isArray(v) ? v.filter(isApplyBatch) : []);
 
-function noteBatch(state            , prefix        , keys                  , now        , options              )                    {
+                                    
+
+function heldSteps(state            , prefix        , options              ) {
+  const launch = launchOf(options);
+  const held = new Map                                           ();
+  const failed = (state.applying ?? []).filter((b) => b.f && b.l === launch && b.p === prefix).sort((a, z) => a.id - z.id);
+  for (const batch of failed) for (const [key, step] of Object.entries(batch.k)) held.set(key, { batch, step });
+  return held;
+}
+
+function noteBatch(state            , prefix        , keys                  , now        , options              )                                                  {
   const view = visible(state, prefix);
+  const held = heldSteps(state, prefix, options);
+  const covered = new Map                    ();
   const k                  = {};
   let noted = false;
   for (const key of keys) {
@@ -1148,15 +1173,22 @@ function noteBatch(state            , prefix        , keys                  , no
     const from = own(state.base, key);
     const to = view.has(key) ? canonical(view.get(key)) : ABSENT;
     if ((from ?? ABSENT) === to && !awaitsRecovery(state, key)) continue;
-    putOwn(k, key, [from ?? null, to === ABSENT ? null : to]);
+    const step       = [from ?? null, to === ABSENT ? null : to];
+    const prior = held.get(key);
+    if (prior && prior.step[0] === step[0] && prior.step[1] === step[1]) {
+      covered.set(prior.batch, (covered.get(prior.batch) ?? 0) + 1);
+      continue;
+    }
+    putOwn(k, key, step);
     noted = true;
   }
-  if (!noted) return null;
+  const heldBatches = [...covered.entries()].map(([batch, count]) => ({ batch, complete: count === Object.keys(batch.k).length }));
+  if (!noted) return { batch: null, held: heldBatches };
   const batches = (state.applying ??= []);
   const id = Math.max(now, ...batches.map((b) => b.id + 1));
   const batch             = { id, p: prefix, l: launchOf(options), at: now, k };
   batches.push(batch);
-  return batch;
+  return { batch, held: heldBatches };
 }
 
 function dropBatch(state            , batch            ) {
@@ -1164,19 +1196,21 @@ function dropBatch(state            , batch            ) {
   if (!state.applying?.length) delete state.applying;
 }
 
-                                                                       
+                                                                 
+                                                                                          
 
 async function writeAhead(state            , prefix        , keys                  , now        , options               = {})                      {
   const persist = options.persistApplying;
-  const batch = persist ? noteBatch(state, prefix, keys, now, options) : null;
-  if (!persist || !batch) return { batch: null, failed: false };
+  if (!persist) return { batch: null, held: [], failed: false };
+  const { batch, held } = noteBatch(state, prefix, keys, now, options);
+  if (!batch) return { batch: null, held, failed: false };
   try {
     await persist(batch);
-    return { batch, failed: false };
+    return { batch, held, failed: false };
   } catch (error) {
     console.warn(`[sync] couldn't journal what ${prefix} is about to apply`, error);
     dropBatch(state, batch);
-    return { batch: null, failed: true };
+    return { batch: null, held, failed: true };
   }
 }
 
@@ -1208,8 +1242,54 @@ async function settleOwedRetirements(state            , options               = 
 function finishBatch(batch                   , applied         , options               = {}) {
   if (!batch) return;
   batch.done = monotonicOf(options);
-  if (applied) batch.ok = 1;
-  else batch.f = 1;
+  if (applied) {
+    batch.ok = 1;
+    delete batch.f;
+  } else batch.f = 1;
+}
+
+function finishWriteAhead(ahead                   , applied         , keys             , deferred             , options               = {}) {
+  if (!ahead) return;
+  finishBatch(ahead.batch, applied, options);
+  for (const entry of ahead.held) {
+    finishBatch(entry.batch, applied && entry.complete && Object.keys(entry.batch.k).every((key) => keys.has(key) && !deferred.has(key)), options);
+  }
+}
+
+function dropRepeatedSteps(state            , launch        ) {
+  const earlier = (state.applying ?? []).filter((b) => b.l !== launch).sort((a, z) => a.id - z.id);
+  const latest = new Map                                           ();
+  const split = new Map                                     ();
+  const added               = [];
+  for (const batch of earlier) {
+    for (const [key, step] of Object.entries(batch.k)) {
+      const id = `${batch.p}\n${key}`;
+      const prior = latest.get(id);
+      const alike = prior && !!prior.batch.ok === !!batch.ok && !!prior.batch.r === !!batch.r;
+      if (alike && prior.step[0] === step[0] && prior.step[1] === step[1]) {
+        if (batch.r && batch.at > prior.batch.at) {
+          const existing = split.get(prior.batch)?.get(batch.at);
+          if (!existing && Object.keys(prior.batch.k).length === 1) prior.batch.at = batch.at;
+          else {
+            let byAt = split.get(prior.batch);
+            if (!byAt) split.set(prior.batch, (byAt = new Map()));
+            let moved = existing;
+            if (!moved) {
+              moved = { ...prior.batch, at: batch.at, k: {} };
+              byAt.set(batch.at, moved);
+              added.push(moved);
+            }
+            putOwn(moved.k, key, prior.step);
+            delete prior.batch.k[key];
+            latest.set(id, { batch: moved, step: prior.step });
+          }
+        }
+        delete batch.k[key];
+      } else latest.set(id, { batch, step });
+    }
+  }
+  if (added.length) state.applying?.push(...added);
+  state.applying = state.applying?.filter((b) => b.l === launch || Object.keys(b.k).length);
 }
 
 function startApplying(state            , now        , options               = {}) {
@@ -1225,6 +1305,7 @@ function startApplying(state            , now        , options               = {
     return !b.r || now - b.at < UNSEEN_KEPT_MS;
   };
   state.applying = state.applying.filter(live);
+  dropRepeatedSteps(state, launch);
   if (!state.applying.length) delete state.applying;
 }
 
@@ -1303,14 +1384,20 @@ function setBase(state            , key        , json        ) {
 
 function chainsOf(batches              , skip                          ) {
   const chains = new Map                ();
-  batches.forEach((batch, at) => {
+  let at = -1;
+  let lastId                    ;
+  for (const batch of batches) {
+    if (batch.id !== lastId) {
+      at++;
+      lastId = batch.id;
+    }
     for (const [key, [from, to]] of Object.entries(batch.k)) {
       if (skip(key)) continue;
       let chain = chains.get(key);
       if (!chain) chains.set(key, (chain = []));
       chain.push({ at, from: from ?? ABSENT, to: to ?? ABSENT, partial: !batch.ok });
     }
-  });
+  }
   return chains;
 }
 
@@ -1367,8 +1454,9 @@ async function recoverBatches(state            , prefix        , first          
     if (batches.some((b) => !b.r)) keepUnresolved(state, batches, new Set());
     return first;
   }
+  const steps = new Set(batches.map((b) => b.id)).size;
   let best               = null;
-  for (let hypothesis = 0; hypothesis <= batches.length; hypothesis++) {
+  for (let hypothesis = 0; hypothesis <= steps; hypothesis++) {
     const trial = await tryHypothesis(state, chains, hypothesis, first, extractWith);
     if (trial.matches < 0) return null;
     if (!best || trial.matches > best.matches) best = trial;
@@ -1791,7 +1879,7 @@ function dropFrom                                          (list     , scope    
   return keys.size ? list.filter((x) => x.scope !== scope || !keys.has(x.key)) : list;
 }
 
-function profileOf(app                        , profiles             , fallback               , p                           )                {
+function profileOf(profiles             , fallback               , p                           )                {
   if (p && profiles.has(p)) return p;
   return fallback;
 }
@@ -1848,7 +1936,7 @@ async function runCompanionCycle(input            )                       {
     const owner = new Map([...ids].map((id) => [id, dataOwner(app, id)]));
     const tabsOf = new Map                    ();
     for (const t of input.tabs ?? []) {
-      const p = profileOf(app, ids, fallback, t.p);
+      const p = profileOf(ids, fallback, t.p);
       if (!p) continue;
       const list = tabsOf.get(p);
       if (list) list.push(t);
@@ -1858,7 +1946,7 @@ async function runCompanionCycle(input            )                       {
     const visited = (c.visited ??= {});
     const removing = new WeakMap                       ();
     for (const v of input.visits ?? []) {
-      const p = profileOf(app, ids, fallback, v.p);
+      const p = profileOf(ids, fallback, v.p);
       if (!p || typeof v.u !== "string" || !Array.isArray(v.vt)) continue;
       const o = owner.get(p) ?? p;
       const list = visitsOf.get(o);
@@ -3087,6 +3175,50 @@ function themeOf(app            , syncId        , profileTheme         )        
   const dark = themeLookOf(t.dark, angles?.d ?? (t.dark                                       )?.angle ?? lightAngle);
   const mode = t.mode === "light" || t.mode === "dark" ? t.mode : "auto";
   return { colors, darkColors: colorsOf(t.dark), mode, look, dark };
+}
+
+});
+__define("packages/sync/src/companion/sendState.ts", function (exports, __require) {
+  __export(exports, "companionSendPublished", () => companionSendPublished);
+const { pullSettled } = __require("packages/sync/src/fileHealth.ts");
+                                                   
+const { loaded } = __require("packages/sync/src/companion/state.ts");
+const { liveProfiles } = __require("packages/sync/src/companion/view.ts");
+
+const APP = "app";
+
+                                                                              
+
+function recordPublished(state                        , key        )          {
+  if (!state) return false;
+  const record = state.records[key];
+  if (!record) return false;
+  if (state.outbox.some((op) => op.k === key)) return false;
+  if ((state.journal ?? []).some((file) => file.ops.some((op) => op.k === key))) return false;
+  if (state.skippedOversized?.[key] === record.h) return false;
+  return true;
+}
+
+function companionSendPublished(input                 )                                           {
+  const c = loaded();
+  const key = `send:${input.key}`;
+  const queued = c.sends.find((s) => s.key === key);
+  if (queued) {
+    const state = c.scopes[queued.scope];
+    if (recordPublished(state, key)) return { published: true, state: "published" };
+    const record = state?.records[key];
+    if (record && state?.skippedOversized?.[key] === record.h) {
+      return { published: false, state: "oversized" };
+    }
+    const profileId = queued.scope.startsWith("p:") ? queued.scope.slice(2) : null;
+    const appScope = c.scopes[APP];
+    if (profileId && c.pulled[APP] && appScope && pullSettled(appScope) && !liveProfiles(appScope).has(profileId)) {
+      return { published: false, state: "missingSpace" };
+    }
+    return { published: false, state: "queued" };
+  }
+  const published = Object.values(c.scopes).some((state) => recordPublished(state, key));
+  return { published, state: published ? "published" : "queued" };
 }
 
 });

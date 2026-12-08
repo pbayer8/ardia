@@ -99,8 +99,8 @@ fn the_control_socket_and_plugins_have_no_telemetry_entry_point() {
     for relative in [
         "control_protocol.rs",
         "ipc.rs",
-        "plugins/service.rs",
         "plugins/mod.rs",
+        "plugins/v3/manager.rs",
     ] {
         let Ok(source) = std::fs::read_to_string(root.join(relative)) else {
             continue;

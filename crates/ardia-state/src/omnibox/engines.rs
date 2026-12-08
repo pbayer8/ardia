@@ -1,5 +1,5 @@
 use crate::omnibox::url::{host_of, search_url_for};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,14 +11,31 @@ pub struct SearchEngine {
     pub suggest_url: Option<String>,
     pub custom: bool,
     pub extension: Option<(String, String)>,
+    pub brand_color: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CustomSearchEngine {
     pub id: String,
     pub name: String,
     pub keyword: String,
     pub url: String,
+    #[serde(
+        default,
+        deserialize_with = "string_brand_color",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub brand_color: Option<String>,
+}
+
+pub(crate) fn string_brand_color<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        Some(Value::String(color)) => Some(color),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +160,7 @@ pub fn built_in_engines() -> Vec<SearchEngine> {
             suggest_url: suggest.map(str::to_owned),
             custom: false,
             extension: None,
+            brand_color: None,
         })
         .collect()
 }
@@ -161,15 +179,116 @@ fn web_prefix(url: &str) -> bool {
         .is_some_and(|c| !c.is_whitespace() && !"/?#".contains(c))
 }
 
+const TEMPLATE_QUERY_PROBES: [&str; 2] = ["ardiaprobeone", "ardiaprobetwo"];
+const QUERY_IN_ADDRESS: &str = "Put %s after the site's address, in its path or query.";
+
+#[derive(PartialEq, Eq)]
+struct TemplateSite {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+    username: String,
+    password: Option<String>,
+}
+
+fn template_site(url: &str, probe: &str) -> Option<TemplateSite> {
+    let parsed = url::Url::parse(&url.replace("%s", probe)).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty())?.to_owned();
+    Some(TemplateSite {
+        scheme: parsed.scheme().to_owned(),
+        host,
+        port: parsed.port_or_known_default(),
+        username: parsed.username().to_owned(),
+        password: parsed.password().map(str::to_owned),
+    })
+}
+
+pub fn search_template_error(url: &str) -> Option<&'static str> {
+    if !web_prefix(url) {
+        return Some("Enter a URL that starts with http:// or https://.");
+    }
+    if !url.contains("%s") {
+        return Some("The URL must contain %s where the search terms go.");
+    }
+    let after_scheme = url.split_once("://").map_or("", |(_, rest)| rest);
+    let authority_end = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains("%s") {
+        return Some(QUERY_IN_ADDRESS);
+    }
+    let [one, two] = TEMPLATE_QUERY_PROBES.map(|probe| template_site(url, probe));
+    match (one, two) {
+        (Some(one), Some(two)) if one == two => None,
+        (Some(_), Some(_)) => Some(QUERY_IN_ADDRESS),
+        _ => Some("Enter a URL with a valid site address."),
+    }
+}
+
+pub const LEGACY_CUSTOM_KEYWORD: &str = "custom";
+
+pub fn template_host(template: &str) -> String {
+    let probe = template.replace("%s", "q");
+    let decoded = percent_encoding::percent_decode_str(&host_of(&probe))
+        .decode_utf8_lossy()
+        .to_lowercase();
+    let host = if decoded.is_ascii() {
+        url::Url::parse(&probe)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or(decoded)
+    } else {
+        decoded
+    };
+    host.strip_prefix("www.").map(str::to_owned).unwrap_or(host)
+}
+
 pub fn valid_search_template(url: &str) -> bool {
-    web_prefix(url) && url.contains("%s")
+    search_template_error(url).is_none()
+}
+
+pub fn normalize_brand_color(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Enter a hex colour like #D97757.".into());
+    }
+    match digits.len() {
+        3 => {
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for b in digits.bytes() {
+                let c = (b as char).to_ascii_uppercase();
+                out.push(c);
+                out.push(c);
+            }
+            Ok(Some(out))
+        }
+        6 => Ok(Some(format!("#{}", digits.to_ascii_uppercase()))),
+        _ => Err("Enter a hex colour like #D97757.".into()),
+    }
 }
 
 pub fn custom_engines_from(engines: &[CustomSearchEngine]) -> Vec<CustomSearchEngine> {
     engines
         .iter()
         .filter(|e| valid_search_template(&e.url))
-        .cloned()
+        .map(|e| CustomSearchEngine {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            keyword: e.keyword.clone(),
+            url: e.url.clone(),
+            brand_color: e
+                .brand_color
+                .as_deref()
+                .and_then(|c| normalize_brand_color(c).ok().flatten()),
+        })
         .collect()
 }
 
@@ -194,17 +313,19 @@ pub fn all_engines(
                 suggest_url: None,
                 custom: true,
                 extension: None,
+                brand_color: e.brand_color,
             }),
     );
     if valid_search_template(legacy_custom_url) {
         engines.push(SearchEngine {
             id: "custom".into(),
             name: "Custom".into(),
-            keyword: "custom".into(),
+            keyword: LEGACY_CUSTOM_KEYWORD.into(),
             url: legacy_custom_url.into(),
             suggest_url: None,
             custom: true,
             extension: None,
+            brand_color: None,
         });
     }
     let mut seen = std::collections::HashSet::new();
@@ -220,6 +341,7 @@ pub fn all_engines(
             suggest_url: e.suggest_url.clone().filter(|s| !s.is_empty()),
             custom: false,
             extension: Some((e.extension_id.clone(), e.extension_name.clone())),
+            brand_color: None,
         });
     }
     engines
@@ -240,7 +362,7 @@ impl SearchEngine {
     }
 
     pub fn host(&self) -> String {
-        host_of(&self.url.replace("%s", "q"))
+        template_host(&self.url)
     }
 
     pub fn suggest_request(&self, query: &str) -> Option<String> {
@@ -306,6 +428,17 @@ pub fn validate_engine(
     engines: &[SearchEngine],
     ignore_id: Option<&str>,
 ) -> Result<CustomSearchEngine, String> {
+    validate_engine_with_color(name, keyword, url, "", engines, ignore_id)
+}
+
+pub fn validate_engine_with_color(
+    name: &str,
+    keyword: &str,
+    url: &str,
+    brand_color: &str,
+    engines: &[SearchEngine],
+    ignore_id: Option<&str>,
+) -> Result<CustomSearchEngine, String> {
     let name = name.trim();
     let keyword = keyword.trim().to_lowercase();
     let url = url.trim();
@@ -318,12 +451,10 @@ pub fn validate_engine(
     if keyword.chars().any(char::is_whitespace) {
         return Err("The shortcut can't contain spaces.".into());
     }
-    if !web_prefix(url) {
-        return Err("Enter a URL that starts with http:// or https://.".into());
+    if let Some(error) = search_template_error(url) {
+        return Err(error.into());
     }
-    if !url.contains("%s") {
-        return Err("The URL must contain %s where the search terms go.".into());
-    }
+    let brand_color = normalize_brand_color(brand_color)?;
     if engines
         .iter()
         .any(|e| Some(e.id.as_str()) != ignore_id && e.keyword.to_lowercase() == keyword)
@@ -337,6 +468,7 @@ pub fn validate_engine(
         name: name.into(),
         keyword,
         url: url.into(),
+        brand_color,
     })
 }
 
@@ -351,16 +483,22 @@ mod tests {
             name: "Docs".into(),
             keyword: "d".into(),
             url: "https://docs.rs/releases/search?query=%s".into(),
+            brand_color: Some("#20808d".into()),
         }];
         let broken = vec![CustomSearchEngine {
             id: "e2".into(),
             name: "Bad".into(),
             keyword: "b".into(),
             url: "ftp://x/%s".into(),
+            brand_color: None,
         }];
         let engines = all_engines(&[custom, broken].concat(), &[], "");
         assert_eq!(engines.len(), 14);
         assert_eq!(engine_by_id(&engines, "e1").name, "Docs");
+        assert_eq!(
+            engine_by_id(&engines, "e1").brand_color.as_deref(),
+            Some("#20808D")
+        );
         assert_eq!(engine_by_id(&engines, "missing").id, "google");
         assert_eq!(
             engine_by_id(&engines, "google").search_url("a b"),
@@ -430,5 +568,86 @@ mod tests {
         );
         assert!(valid_search_template("HTTPS://x.example/%s"));
         assert!(!valid_search_template("https:///%s"));
+    }
+
+    #[test]
+    fn typed_text_never_moves_an_accepted_template_to_another_host() {
+        for (template, host) in [
+            ("https://a\\@%s/q", "a"),
+            ("https://intranet.example\\%s", "intranet.example"),
+            ("https://%65xample.com/?q=%s", "example.com"),
+            (
+                "https://user@intranet.example/find?q=%s#%s",
+                "intranet.example",
+            ),
+        ] {
+            assert!(valid_search_template(template), "{template}");
+            for typed in [
+                "evil.example",
+                "@evil.example",
+                "\\evil.example",
+                "x:1@evil.example",
+            ] {
+                let url = crate::omnibox::url::search_url_for(template, typed);
+                let landed = url::Url::parse(&url).expect("parses");
+                assert_eq!(landed.host_str(), Some(host), "{template} with {typed}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_templates_keep_the_query_out_of_the_site_address() {
+        for good in [
+            "https://docs.rs/?q=%s",
+            "http://localhost:8080/search/%s",
+            "https://user@intranet.example/find?q=%s#%s",
+            "https://[::1]:443/?q=%s",
+            "https://%65xample.com/?q=%s",
+            "https://[2001:db8::192.168.0.1]/?q=%s",
+            "https://a\\@%s/q",
+            "https://intranet.example\\%s",
+        ] {
+            assert!(valid_search_template(good), "{good}");
+        }
+        for (bad, why) in [
+            ("https://example.com:99999/?q=%s", "valid site address"),
+            ("https://example.com:port/?q=%s", "valid site address"),
+            ("https://%s.example.com/", "after the site's address"),
+            ("https://example.%s/?q=1", "after the site's address"),
+            ("https://example.com:%s/", "after the site's address"),
+            ("https://%s@example.com/", "after the site's address"),
+            ("https://evil.example%s/", "after the site's address"),
+            ("https://exa mple.com/?q=%s", "valid site address"),
+            ("https://%2Fevil.example/?q=%s", "valid site address"),
+            ("https://%zzevil.example/?q=%s", "valid site address"),
+            ("https://\\%s/", "after the site's address"),
+            ("https://\\/%s", "after the site's address"),
+            (
+                "https://\\/%s@intranet.example/",
+                "after the site's address",
+            ),
+            ("https://\\/intranet.example:%s/", "valid site address"),
+            (
+                "https://\\/a:%s@intranet.example/",
+                "after the site's address",
+            ),
+            ("https://[::1::2]/?q=%s", "valid site address"),
+            ("https://[1:2:3]/?q=%s", "valid site address"),
+            ("https://[::1/?q=%s", "valid site address"),
+            ("https://[1]/?q=%s", "valid site address"),
+        ] {
+            assert!(!valid_search_template(bad), "{bad}");
+            assert!(
+                search_template_error(bad).is_some_and(|e| e.contains(why)),
+                "{bad}: {:?}",
+                search_template_error(bad)
+            );
+            assert!(
+                validate_engine("Bad", "bad", bad, &built_in_engines(), None)
+                    .unwrap_err()
+                    .contains(why),
+                "{bad}"
+            );
+        }
     }
 }

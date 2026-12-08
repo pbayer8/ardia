@@ -6,7 +6,7 @@ extension under its name.
 
 --- a/extensions/browser/unpacked_installer.cc
 +++ b/extensions/browser/unpacked_installer.cc
-@@ -61,6 +61,10 @@
+@@ -60,6 +60,10 @@
  using extensions::Extension;
  using extensions::SharedModuleInfo;
  
@@ -17,7 +17,7 @@ extension under its name.
  namespace extensions {
  
  namespace {
-@@ -164,6 +168,13 @@
+@@ -163,6 +167,13 @@
  
    if (!IsLoadingUnpackedAllowed()) {
      ReportExtensionLoadError(kUnpackedExtensionsBlocklistedError);
@@ -31,7 +31,7 @@ extension under its name.
      return false;
    }
  
-@@ -379,6 +390,17 @@
+@@ -372,6 +383,17 @@
      return;
    }
  

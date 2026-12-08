@@ -35,9 +35,12 @@ class SwitcherKeysTests(unittest.TestCase):
 
     def test_the_close_key_is_the_one_the_shared_switcher_handles(self):
         self.assertIn('"close"', (DESKTOP / 'ac_desktop_switcher_keys.h').read_text())
-        self.assertIn('key: "escape" | "next" | "previous" | "close"', (REPO / 'packages/demo-shell/src/lifecycle.ts').read_text())
-        self.assertIn('if (e.type === "switcherKey" && e.key === "close") void closeSwitcherRow();',
-                      (REPO / 'apps/browser/src/state/sidebar/effects.ts').read_text())
+        switcher = (REPO / 'crates/ardia-ui/src/sidebar/tab_switcher.rs').read_text()
+        self.assertIn('"escape" => {', switcher)
+        self.assertIn('emit.send(Msg::command(CLOSE_ROW_ID), window, cx);', switcher)
+        commands = (REPO / 'crates/ardia-ui/src/window/commands.rs').read_text()
+        self.assertIn('if id == crate::sidebar::tab_switcher::CLOSE_ROW_ID {', commands)
+        self.assertIn('self.close_switcher_row(window, cx);', commands)
         self.assertIn('"ac_desktop_switcher_keys.h",', (DESKTOP / 'BUILD.gn').read_text())
 
 

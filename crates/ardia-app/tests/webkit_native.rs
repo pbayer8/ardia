@@ -129,7 +129,7 @@ mod macos {
                 b"<title>dialogs</title><script>alert('a'); confirm('b'); prompt('c', 'd');</script>"
                     .to_vec(),
             ),
-            "/media" => (
+            "/media" | "/media?reload" => (
                 "200 OK",
                 "text/html",
                 "",
@@ -286,8 +286,9 @@ mod macos {
                 }
             }),
         );
-        let _ = wait(5, || answer.lock().is_ok_and(|a| a.is_some()));
-        answer.lock().ok().and_then(|a| a.clone()).flatten()
+        wait(5, || answer.lock().is_ok_and(|a| a.is_some()))
+            .then(|| answer.lock().ok().and_then(|a| a.clone()).flatten())
+            .flatten()
     }
 
     fn held_offer(seen: &Seen) -> Option<String> {
@@ -744,11 +745,16 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 |event| matches!(event, WebKitEvent::Navigation(nav) if nav.theme_color.as_deref() == Some(expected)),
             )
         };
+        let loaded_with_theme = || {
+            any(
+                &seen,
+                |event| matches!(event, WebKitEvent::Navigation(nav) if !nav.loading && nav.theme_color.as_deref() == Some("#2E86DE")),
+            )
+        };
         run.check(
             "the theme fixture starts with its blue meta tint",
-            opened && window.is_some() && wait(20, || has_theme("#2E86DE")),
+            opened && window.is_some() && wait(20, loaded_with_theme),
         );
-        pump(Duration::from_millis(4000));
         for (name, script, expected) in [
             (
                 "removing the theme meta resamples the body tint",
@@ -810,6 +816,14 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         page::close(&tab);
     }
 
+    fn never_loaded(web: &AnyObject) -> bool {
+        unsafe {
+            let url: *mut AnyObject = msg_send![web, URL];
+            let loading: bool = msg_send![web, isLoading];
+            url.is_null() && !loading
+        }
+    }
+
     fn titled<'a>(seen: &'a Seen, title: &'static str) -> impl FnMut() -> bool + 'a {
         move || {
             any(
@@ -861,8 +875,14 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             return false;
         };
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-        let _ = page::open(spec(&tab, format!("{base}/"), &seen));
-        let _ = wait(20, titled(&seen, "Native test"));
+        let opened = page::open(spec(&tab, format!("{base}/"), &seen)).is_some();
+        let mut loaded_index = titled(&seen, "Native test");
+        let loaded = opened
+            && wait(20, || {
+                app.pump();
+                app.poll_parked();
+                loaded_index()
+            });
         app.refresh_site_panel(tab.clone());
         for _ in 0..20 {
             app.pump();
@@ -893,9 +913,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             }
         }
         eprintln!(
-            "asked profile and origin {asked:?}, the view's own profile {view_profile:?}, live origin {leaked:?}"
+            "loaded {loaded}, asked profile and origin {asked:?}, the view's own profile {view_profile:?}, live origin {leaked:?}"
         );
-        asked == Some(true) && view_profile.is_none() && leaked.is_none()
+        loaded && asked == Some(true) && view_profile.is_none() && leaked.is_none()
     }
 
     fn poll_ready<T>(
@@ -1196,11 +1216,12 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 |view| unsafe { objc2::rc::Retained::retain(view.0.cast::<AnyObject>()) },
             );
         page::close(&early_tab);
-        pump(Duration::from_millis(1500));
+        let first_load_decided = wait(5, || content_rules::loads_waiting() == 0);
         if rules_waiting {
             run.check(
                 "a tab closed before its first load never sends its request",
-                kept_view.is_some()
+                first_load_decided
+                    && kept_view.as_deref().is_some_and(never_loaded)
                     && !server
                         .requests
                         .lock()
@@ -1336,8 +1357,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 }
             })),
         );
-        let _ = wait(3, || main.lock().is_ok_and(|a| a.is_some()));
-        let main_answer = main.lock().ok().and_then(|a| a.clone()).flatten();
+        let main_answer = wait(3, || main.lock().is_ok_and(|a| a.is_some()))
+            .then(|| main.lock().ok().and_then(|a| a.clone()).flatten())
+            .flatten();
         run.check(
             "a command for a frame Ardia let go of never runs in the main frame",
             lost_answer == Some(None) && main_answer == Some(Value::String("undefined".into())),
@@ -1356,8 +1378,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                     }
                 })),
             );
-            let _ = wait(3, || slot.lock().is_ok_and(|a| a.is_some()));
-            slot.lock().ok().and_then(|a| a.clone()).flatten()
+            wait(3, || slot.lock().is_ok_and(|a| a.is_some()))
+                .then(|| slot.lock().ok().and_then(|a| a.clone()).flatten())
+                .flatten()
         };
         let bool_true = run_js("true");
         let bool_false = run_js("false");
@@ -1521,6 +1544,7 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             }),
         );
 
+        let before_media = seen.lock().map(|e| e.len()).unwrap_or(0);
         page::load(&tab, &format!("{base}/media"));
         let media_ready = wait(10, titled(&seen, "media"));
         let call_actions = serde_json::json!(["togglemicrophone", "togglecamera", "hangup"]);
@@ -1547,30 +1571,71 @@ true"#,
                 }),
         );
 
-        for _ in 0..3 {
-            let before = seen.lock().map(|e| e.len()).unwrap_or(0);
-            page::load(&tab, &format!("{base}/media"));
-            let _ = wait(10, || {
-                seen.lock().is_ok_and(|events| {
-                    events
-                        .iter()
-                        .skip(before)
-                        .any(|(_, e)| matches!(e, WebKitEvent::Message(m) if m.kind == "media"))
+        let seen_since = |before: usize, test: &dyn Fn(&WebKitEvent) -> bool| {
+            seen.lock()
+                .is_ok_and(|events| events.iter().skip(before).any(|(_, e)| test(e)))
+        };
+        let main_frame_media_since = |before: usize, previous: Option<&str>| {
+            seen.lock().ok().and_then(|events| {
+                events.iter().skip(before).find_map(|(_, e)| match e {
+                    WebKitEvent::Message(m)
+                        if m.kind == "media"
+                            && m.main_frame
+                            && Some(m.frame.as_str()) != previous =>
+                    {
+                        Some(m.frame.clone())
+                    }
+                    _ => None,
                 })
+            })
+        };
+        let mut previous_frame = None;
+        let first_media_reported = wait(5, || {
+            previous_frame = main_frame_media_since(before_media, None);
+            previous_frame.is_some()
+        });
+        let mut every_load_reset_its_frames = first_media_reported;
+        for path in ["/media?reload", "/media", "/media?reload"] {
+            let before = seen.lock().map(|e| e.len()).unwrap_or(0);
+            page::load(&tab, &format!("{base}{path}"));
+            let committed = wait(10, || {
+                seen_since(
+                    before,
+                    &|e: &WebKitEvent| matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with(path) && n.title == "media" && !n.loading),
+                )
             });
+            services::run(
+                &tab,
+                None,
+                "document.querySelector(\"audio\").dispatchEvent(new Event(\"play\")); true",
+                None,
+            );
+            let fresh_frame = committed
+                && wait(5, || {
+                    main_frame_media_since(before, previous_frame.as_deref()).is_some()
+                });
+            let reset = fresh_frame && services::frame_count(&tab) == 1;
+            if !reset {
+                eprintln!(
+                    "frame reset at {path}: committed {committed}, fresh frame {fresh_frame}, records {}",
+                    services::frame_count(&tab)
+                );
+            }
+            every_load_reset_its_frames &= reset;
+            previous_frame = main_frame_media_since(before, previous_frame.as_deref());
         }
         run.check(
             "frame records reset when a page commits",
-            services::frame_count(&tab) <= 1,
+            every_load_reset_its_frames,
         );
 
+        let before_again = seen.lock().map(|e| e.len()).unwrap_or(0);
         page::load(&tab, &format!("{base}/again"));
-        let _ = wait(10, || {
-            seen.lock().is_ok_and(|events| {
-                events.iter().rev().take(4).any(|(_, e)| {
-                    matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with("/again") && !n.loading)
-                })
-            })
+        let again_loaded = wait(10, || {
+            seen_since(
+                before_again,
+                &|e: &WebKitEvent| matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with("/again") && !n.loading),
+            )
         });
         page::go_back(&tab);
         pump(Duration::from_millis(500));
@@ -1616,7 +1681,8 @@ true"#,
         let restored: Seen = Arc::new(Mutex::new(Vec::new()));
         run.check(
             "reopening restores the page",
-            page::open(spec(&tab, format!("{base}/again"), &restored)).is_some()
+            again_loaded
+                && page::open(spec(&tab, format!("{base}/again"), &restored)).is_some()
                 && wait(15, || {
                     any(
                         &restored,
@@ -1681,8 +1747,9 @@ true"#,
         let origin = format!("http://127.0.0.1:{}", server.port);
         let cookie_seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let cookie_tab = TabId::new("native-cookie");
-        let _ = page::open(spec(&cookie_tab, format!("{base}/cookie"), &cookie_seen));
-        let _ = wait(10, titled(&cookie_seen, "cookie"));
+        let cookie_loaded = page::open(spec(&cookie_tab, format!("{base}/cookie"), &cookie_seen))
+            .is_some()
+            && wait(10, titled(&cookie_seen, "cookie"));
         let set = cookie_of(&cookie_tab);
         page::flush_history();
         let tab_history = history
@@ -1709,7 +1776,8 @@ true"#,
         let finished = wait(10, || cleared.lock().is_ok_and(|d| *d));
         run.check(
             "clearing browsing data removes WebKit cookies",
-            set.as_deref() == Some("\"native=1\"")
+            cookie_loaded
+                && set.as_deref() == Some("\"native=1\"")
                 && finished
                 && cookie_of(&cookie_tab).as_deref() == Some("\"\""),
         );
@@ -1740,11 +1808,12 @@ true"#,
         );
         let blocked_seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let blocked_tab = TabId::new("native-cookie-blocked");
-        let _ = page::open(spec(&blocked_tab, format!("{base}/cookie"), &blocked_seen));
-        let _ = wait(10, titled(&blocked_seen, "cookie"));
+        let blocked_loaded =
+            page::open(spec(&blocked_tab, format!("{base}/cookie"), &blocked_seen)).is_some()
+                && wait(10, titled(&blocked_seen, "cookie"));
         run.check(
             "a site with cookies blocked gets none on its first load",
-            cookie_of(&blocked_tab).as_deref() == Some("\"\""),
+            blocked_loaded && cookie_of(&blocked_tab).as_deref() == Some("\"\""),
         );
         page::close(&blocked_tab);
 
@@ -1783,8 +1852,9 @@ true"#,
                 }
             }),
         );
-        let _ = wait(5, || answer.lock().is_ok_and(|a| a.is_some()));
-        let fetched = answer.lock().ok().and_then(|a| a.clone()).flatten();
+        let fetched = wait(5, || answer.lock().is_ok_and(|a| a.is_some()))
+            .then(|| answer.lock().ok().and_then(|a| a.clone()).flatten())
+            .flatten();
         run.check(
             "an allowed popup leaves its opener's cookie block in place",
             offered && allowed_loaded && fetched.as_deref() == Some("\"\""),
@@ -1807,7 +1877,7 @@ true"#,
         );
 
         content_rules::user_filters_text("||localhost^".into());
-        let _ = wait(5, || {
+        let strict_rules_ready = wait(5, || {
             content_rules::strict_blocks("http://localhost/", None, "native-test")
         });
         let strict_seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -1816,7 +1886,7 @@ true"#,
         let _ = page::open(spec(&strict_tab, strict_url.clone(), &strict_seen));
         run.check(
             "a strictly blocked page shows the Page blocked interstitial",
-            wait(10, titled(&strict_seen, "Page blocked")),
+            strict_rules_ready && wait(10, titled(&strict_seen, "Page blocked")),
         );
         page::evaluate(
             &strict_tab,

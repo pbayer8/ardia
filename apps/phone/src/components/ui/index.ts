@@ -1,3 +1,12 @@
+import {
+  reachesTarget as reachesTargetBase,
+  slopToReach as slopToReachBase,
+  slotAround as slotAroundBase,
+  slotSide as slotSideBase,
+  type SlotBox,
+  type SlotInsets,
+} from "./hitTarget";
+import { controlSize } from "./tokens";
 export { isDarkColor } from "../../lib/color";
 export { AppIcon } from "./AppIcon";
 export { useWarningInk } from "./warningInk";
@@ -5,7 +14,12 @@ export { PrimaryButton } from "./PrimaryButton";
 export { ActionButton, actionInk, type ActionButtonProps, type ActionInk, type ActionTone, type ActionVariant } from "./ActionButton";
 export { pressedLook, Tappable, usePressStyle, type PressKind, type TappableRole } from "./pressFeedback";
 export { FieldAccessory, ToggleIconButton, type SlotLayout, type ToggleIconRole } from "./FieldControls";
-export { reachesTarget, slopToReach, slotAround, slotSide, type SlotInsets } from "./hitTarget";
+export type { SlotBox, SlotInsets };
+export const slotSide = (visual: number, minimum: number = controlSize.hitTarget) => slotSideBase(visual, minimum);
+export const slotAround = (width: number, height: number = width, minimum: number = controlSize.hitTarget) => slotAroundBase(width, height, minimum);
+export const slopToReach = (width: number, height: number = width, minimum: number = controlSize.hitTarget) => slopToReachBase(width, height, minimum);
+export const reachesTarget = (width: number, height: number, slop: SlotInsets = { top: 0, bottom: 0, left: 0, right: 0 }, minimum: number = controlSize.hitTarget) =>
+  reachesTargetBase(width, height, slop, minimum);
 export { closingGate, ModalOverlay, useModalOverlay, type OverlayTouch } from "./ModalOverlay";
 export { EmptyState, LoadingState, NoResultsState } from "./ListStates";
 export { iconRoles, type IconRole } from "./iconRoles";

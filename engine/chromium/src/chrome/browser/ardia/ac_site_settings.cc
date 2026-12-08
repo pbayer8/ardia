@@ -43,6 +43,7 @@ constexpr SettingType kTypes[] = {
     {"notifications", ContentSettingsType::NOTIFICATIONS},
     {"sound", ContentSettingsType::SOUND},
     {"autoplay", ContentSettingsType::AUTOPLAY},
+    {"autoPictureInPicture", ContentSettingsType::AUTO_PICTURE_IN_PICTURE},
     {"javascript", ContentSettingsType::JAVASCRIPT},
     {"images", ContentSettingsType::IMAGES},
     {"clipboard", ContentSettingsType::CLIPBOARD_READ_WRITE},

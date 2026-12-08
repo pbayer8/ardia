@@ -336,6 +336,7 @@ fn switching_to_another_app_closes_the_back_history_menu(cx: &mut TestAppContext
                     crate::window::page_overlays::PaneOverlayMsg::ToggleHistory {
                         tab,
                         direction: crate::window::page_overlays::HistoryDirection::Back,
+                        anchor: None,
                     },
                 ),
                 window,

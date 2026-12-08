@@ -139,6 +139,11 @@ begin
     Sleep(250);
     Waited := Waited + 250;
   end;
+  if AppInUse then
+  begin
+    Log('Ardia was still running after 30 s, so the update stops without changing it');
+    Result := 'Ardia is still running, so this update was not installed. Quit Ardia and update again.';
+  end;
 end;
 
 const

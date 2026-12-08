@@ -232,7 +232,8 @@ impl IntroWindowView {
         if muted {
             ardia_telemetry::counts::add_for(self.consent.as_ref(), "intros_music_muted", 1);
         }
-        self.host.play_intro_music(muted);
+        self.host
+            .intro_music(crate::host::IntroMusicCommand::Play { muted });
     }
 
     pub fn skip(&mut self, now: Instant) {
@@ -241,7 +242,8 @@ impl IntroWindowView {
         }
         self.exit = Some(Exit::Skipped(now));
         ardia_telemetry::counts::count("intros_skipped");
-        self.host.stop_intro_music(0.35);
+        self.host
+            .intro_music(crate::host::IntroMusicCommand::Stop { fade: 0.35 });
         self.start_exit(now);
     }
 
@@ -337,7 +339,8 @@ impl IntroWindowView {
             ardia_telemetry::counts::add_for(self.consent.as_ref(), "intros_deadline_handoffs", 1);
             if self.exit.is_none() {
                 self.exit = Some(Exit::Skipped(now));
-                self.host.stop_intro_music(0.35);
+                self.host
+                    .intro_music(crate::host::IntroMusicCommand::Stop { fade: 0.35 });
             }
             self.exit_started = true;
             self.handed_off = None;

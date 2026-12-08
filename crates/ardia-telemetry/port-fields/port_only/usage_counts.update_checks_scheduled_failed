@@ -1,1 +1,0 @@
-Scheduled update checks that ended in an error, each of which doubles the wait before the next one (up to four times the interval, at most a day)

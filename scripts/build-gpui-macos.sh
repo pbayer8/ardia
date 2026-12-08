@@ -6,7 +6,7 @@ usage() {
 Usage: scripts/build-gpui-macos.sh [options]
 
 Builds the GPUI Ardia (crates/ardia-app) and packages it as a macOS app:
-  <out>/Ardia.app/Contents/{MacOS/ardia, Helpers/ardia-plugin-host,
+  <out>/Ardia.app/Contents/{MacOS/ardia,
                             Frameworks/Chromium Framework.framework,
                             Resources/{AppIcon.icns, Ardia.sdef, Extensions/ublock,
                                        Extensions/ublock-lite-settings, ContentRules, HSTS},
@@ -27,6 +27,12 @@ Options:
                        and AppIcon.icon (scripts/release/gpui-archive.sh passes it). Either icon
                        is compiled with actool into Assets.car, so it follows the Default, Dark,
                        Clear and Tinted icon styles
+  --arch <arm64|x86_64>
+                       The Mac CPU to build for (default: $ARDIA_ARCH, else this Mac's own build). x86_64
+                       builds the Rust binaries with --target x86_64-apple-darwin (rustup adds the target),
+                       bundles the Intel engine from packages/ardiacore/prebuilt-engines-mac-x64.tsv
+                       (ArdiaCore-<key:12>-mac-x64.tar.xz; with --local-engine out/Release_GN_x64) and checks
+                       that every binary it bundles has an x86_64 slice
   --test-build         Build with the test-build feature, so a scratch copy honours test answers
                        such as ARDIA_TEST_REFUSAL_ANSWER; never for a copy anyone installs
   --out <dir>          Put Ardia.app in <dir> (default: target/gpui-app)
@@ -36,7 +42,7 @@ Options:
                        Match the prebuilt engine to <rev>'s engine key instead of HEAD's
                        (default: $ARDIACORE_ENGINE_COMMIT, then HEAD)
   --local-engine       Bundle the framework built in
-                       ~/chromium-build/chromium_git/chromium/src/out/Release_GN_arm64
+                       ~/chromium-build/chromium_git/chromium/src/out/Release_GN_arm64 (Release_GN_x64 for x86_64)
   --print-framework    Resolve the framework (downloading the prebuilt once), print its path, and stop
   --link-framework     Symlink the framework instead of cloning it, and skip signing
                        (packaging checks only: the bundle can't be moved to another Mac, and it
@@ -55,7 +61,12 @@ Environment:
   ARDIACORE_FRAMEWORK  Framework to bundle when --framework isn't given
   ARDIACORE_ENGINE_COMMIT
                        Commit whose engine key picks the prebuilt (default HEAD)
-  ARDIA_ENGINE_CACHE   Where prebuilt engines are kept, one folder per key
+  ARDIA_ARCH           The Mac CPU when --arch isn't given (arm64 or x86_64); arm64 on an Intel Mac builds
+                       --target aarch64-apple-darwin
+  ARDIACORE_ENGINE_TABLE
+                       A prebuilt-engines table to read the engine key's row from first (the Release
+                       workflow passes the table it found the Intel engine in)
+  ARDIA_ENGINE_CACHE   Where prebuilt engines are kept, one folder per key (<key:12>-mac-x64 for Intel)
                        (default: ~/Library/Caches/ardia-engines)
 
 The prebuilt engine is the row for the engine key (engine/engine-key.sh --platform macos) in
@@ -74,6 +85,7 @@ fail() {
 }
 
 release=0
+arch="${ARDIA_ARCH:-}"
 brand=dev
 test_build=0
 out=""
@@ -95,6 +107,12 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --brand=dev | --brand=release) brand="${1#--brand=}" ;;
+    --arch)
+      [[ $# -ge 2 && -n "$2" ]] || fail "--arch needs arm64 or x86_64"
+      arch="$2"
+      shift
+      ;;
+    --arch=*) arch="${1#--arch=}" ;;
     --test-build) test_build=1 ;;
     --out)
       [[ $# -ge 2 && -n "$2" ]] || fail "--out needs a folder"
@@ -135,11 +153,24 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || fail "this packages a macOS app; run it on a Mac"
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$repo/scripts/lib/releases.sh"
+if [[ -n "$arch" ]]; then
+  mac_arch "$arch" >/dev/null 2>&1 || fail "--arch (or ARDIA_ARCH) is arm64 or x86_64, got '$arch'"
+fi
+rust_target=""
+[[ -z "$arch" ]] || rust_target="$(mac_rust_target "$arch")"
 crate="$repo/crates/ardia-app"
 target_dir="${CARGO_TARGET_DIR:-$repo/target}"
 [[ "$target_dir" == /* ]] || target_dir="$repo/$target_dir"
 profile="debug"
 cargo_flags=(build -p ardia-app)
+target_flags=()
+profile_dir="$target_dir"
+if [[ -n "$rust_target" ]]; then
+  target_flags=(--target "$rust_target")
+  profile_dir="$target_dir/$rust_target"
+fi
+cargo_flags+=(${target_flags[@]+"${target_flags[@]}"})
 if [[ $release -eq 1 ]]; then
   profile="release"
   cargo_flags+=(--release)
@@ -147,8 +178,7 @@ fi
 if [[ $test_build -eq 1 ]]; then
   cargo_flags+=(--features test-build)
 fi
-binary="$target_dir/$profile/ardia"
-plugin_host="$target_dir/$profile/ardia-plugin-host"
+binary="$profile_dir/$profile/ardia"
 out="${out:-$repo/target/gpui-app}"
 [[ "$out" == /* ]] || out="$PWD/$out"
 out="${out%/}"
@@ -157,13 +187,19 @@ staging_root=""
 swap_lock="$out/.ardia-app-swap"
 holding_swap=0
 framework_name="Chromium Framework.framework"
-default_framework="$HOME/chromium-build/chromium_git/chromium/src/out/Release_GN_arm64/$framework_name"
+engine_cpu="$(mac_engine_cpu "${arch:-arm64}")"
+default_framework="$HOME/chromium-build/chromium_git/chromium/src/out/Release_GN_$engine_cpu/$framework_name"
 engine_cache="${ARDIA_ENGINE_CACHE:-$HOME/Library/Caches/ardia-engines}"
+engine_cache_suffix="$(engine_cpu_suffix "$engine_cpu")"
 prebuilt_repo="${ARDIACORE_PREBUILT_REPO:-ardia-browser/ardia}"
-prebuilt_table="packages/ardiacore/prebuilt-engines.tsv"
+prebuilt_table="packages/ardiacore/$(mac_engine_table "${arch:-arm64}")"
 
 prebuilt_row() {
   local key="$1" row=""
+  if [[ -n "${ARDIACORE_ENGINE_TABLE:-}" ]]; then
+    row="$(awk -v k="$key" '$1 == k && !found { print; found = 1 }' "$ARDIACORE_ENGINE_TABLE" 2>/dev/null || true)"
+    [[ -n "$row" ]] && { printf '%s' "$row"; return; }
+  fi
   row="$(git -C "$repo" show "$engine_commit:$prebuilt_table" 2>/dev/null | awk -v k="$key" '$1 == k && !found { print; found = 1 }')"
   [[ -n "$row" ]] || row="$(awk -v k="$key" '$1 == k && !found { print; found = 1 }' "$repo/$prebuilt_table" 2>/dev/null || true)"
   [[ -n "$row" ]] || row="$(git -C "$repo" show "origin/main:$prebuilt_table" 2>/dev/null | awk -v k="$key" '$1 == k && !found { print; found = 1 }')"
@@ -181,7 +217,7 @@ download_prebuilt() {
     engine-*) tag="$version" ;;
     *) tag="v$version" ;;
   esac
-  asset="ArdiaCore-${built:0:12}.tar.xz"
+  asset="$(mac_engine_asset "$built" "${arch:-arm64}")"
   mkdir -p "$engine_cache"
   partial="$(mktemp -d "$engine_cache/.partial-${key:0:12}.XXXXXX")"
   printf 'build-gpui-macos: downloading engine %s from %s\n' "${key:0:12}" "$tag" >&2
@@ -214,7 +250,7 @@ resolve_prebuilt() {
   [[ -x "$repo/engine/engine-key.sh" ]] || fail "engine/engine-key.sh is missing; pass --framework or --local-engine"
   key="$("$repo/engine/engine-key.sh" --platform macos "$engine_commit" 2>/dev/null)" \
     || fail "couldn't compute the engine key of $engine_commit; pass --engine-commit, --framework or --local-engine"
-  dest="$engine_cache/${key:0:12}"
+  dest="$engine_cache/${key:0:12}$engine_cache_suffix"
   if [[ ! -f "$dest/.complete" || "$(awk '{ print $1; exit }' "$dest/.complete")" != "$key" ]]; then
     row="$(prebuilt_row "$key")"
     [[ -n "$row" ]] || fail "no prebuilt engine is published for $engine_commit's engine key ${key:0:12}; \
@@ -222,7 +258,7 @@ pass --engine-commit <a commit with a published engine, e.g. origin/main>, --fra
     read -r _ version sha built <<<"$row"
     built="${built:-$key}"
     if [[ $dry -eq 1 ]]; then
-      printf '+ download engine %s (%s, ArdiaCore-%s.tar.xz) into %q\n' "${key:0:12}" "$version" "${built:0:12}" "$dest" >&2
+      printf '+ download engine %s (%s, %s) into %q\n' "${key:0:12}" "$version" "$(mac_engine_asset "$built" "${arch:-arm64}")" "$dest" >&2
     else
       [[ ! -e "$dest" ]] || rm -rf "$dest"
       download_prebuilt "$key" "$version" "$sha" "$built" "$dest"
@@ -320,31 +356,32 @@ build_icon() {
 }
 
 if [[ $skip_build -eq 0 ]]; then
-  say "building ardia-app ($profile)"
+  say "building ardia-app ($profile${rust_target:+, $rust_target})"
+  if [[ -n "$rust_target" ]] && command -v rustup >/dev/null; then
+    installed_targets="$(cd "$repo" && rustup target list --installed 2>/dev/null || true)"
+    if [[ $dry -eq 1 ]] || ! grep -qx "$rust_target" <<<"$installed_targets"; then
+      run bash -c 'cd "$1" && rustup target add "$2"' rustup-target "$repo" "$rust_target"
+    fi
+  fi
   slot=()
   [[ -z "${CI:-}" && -x "$repo/scripts/agent/locked" ]] && slot=("$repo/scripts/agent/locked" cargo --wait 1500 --)
-  host_flags=(build -p ardia-plugin-host)
-  host_env=(CARGO_TARGET_DIR="$target_dir")
-  if [[ $release -eq 1 ]]; then
-    host_flags+=(--release)
-    host_env+=(
-      CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}"
-      CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
-    )
-  fi
   link_fw=""
   if [[ $bundle_framework -eq 1 && -n "$framework" && -x "$framework/Chromium Framework" ]]; then
     link_fw="$framework/Chromium Framework"
   fi
   run ${slot[@]+"${slot[@]}"} env CARGO_TARGET_DIR="$target_dir" ARDIA_LINK_CHROMIUM_FRAMEWORK="$link_fw" cargo "${cargo_flags[@]}" --manifest-path "$repo/Cargo.toml"
-  run ${slot[@]+"${slot[@]}"} env "${host_env[@]}" cargo "${host_flags[@]}" --manifest-path "$repo/packages/plugin-broker/Cargo.toml"
 fi
 if [[ $dry -eq 0 && ! -x "$binary" ]]; then
   fail "$binary isn't built; drop --skip-build"
 fi
-if [[ $dry -eq 0 && ! -x "$plugin_host" ]]; then
-  fail "$plugin_host isn't built; drop --skip-build"
+has_arch_slice() {
+  [[ " $(lipo -archs "$1" 2>/dev/null) " == *" $2 "* ]]
+}
+if [[ $dry -eq 0 && -n "$arch" ]]; then
+  has_arch_slice "$binary" "$arch" || fail "$binary has no $arch slice ($(lipo -archs "$binary" 2>/dev/null || echo "not Mach-O"))"
+  if [[ $bundle_framework -eq 1 && -x "$framework/Chromium Framework" ]]; then
+    has_arch_slice "$framework/Chromium Framework" "$arch" || fail "$framework has no $arch slice: pass the $engine_cpu engine"
+  fi
 fi
 
 cleanup() {
@@ -378,9 +415,8 @@ else
 fi
 staging="$staging_root/Ardia.app"
 contents="$staging/Contents"
-run mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources" "$contents/Helpers"
+run mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 run cp "$binary" "$contents/MacOS/ardia"
-run cp "$plugin_host" "$contents/Helpers/ardia-plugin-host"
 embed_webkit_rules() {
   if ! UBOL_VENDOR_DIR="$ubol_vendor" bash "$crate/resources/ubol-webkit.sh"; then
     printf 'build-gpui-macos: warning: the WebKit content rules could not be built; WebKit tabs have no ad blocking\n' >&2

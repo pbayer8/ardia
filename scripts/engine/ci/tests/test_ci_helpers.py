@@ -663,6 +663,168 @@ class SyncReconcileTest(Scratch):
         self.assertEqual(result["changed"], ["chrome/l"])
         self.assertEqual(os.readlink(self.tree / "chrome/l"), "b")
 
+    def test_drop_from_base_unlinks_layer_outputs_and_prunes_empty_parents(self):
+        write(self.base / "ardia/core/old/page_script.js", "old")
+        write(self.base / "steady.cc", "steady")
+        dropped = sync_tree.drop_from_base(self.base, ["ardia/core/old/page_script.js"])
+        self.assertEqual(dropped, ["ardia/core/old/page_script.js"])
+        self.assertFalse((self.base / "ardia").exists())
+        self.assertEqual((self.base / "steady.cc").read_text(), "steady")
+
+    def test_guard_writes_refuses_overlapping_tree_and_base(self):
+        write(self.tree / "ardia/kept.cc", "kept")
+        alias = self.tmp / "tree-alias"
+        alias.symlink_to(self.tree)
+        inventory = {"files": [], "dirs": ["ardia"]}
+        for bad_base in (self.tree, self.tree / "nested", self.tree.parent, alias):
+            with self.assertRaises(SystemExit, msg=bad_base):
+                sync_tree.guard_writes(self.tree, bad_base, inventory, None)
+        self.assertEqual((self.tree / "ardia/kept.cc").read_text(), "kept")
+
+
+class SyncHydrateBaseTest(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.tree, self.base = self.tmp / "tree", self.tmp / "base"
+        self.base.mkdir()
+
+    def hydrate(self, files, previous=None, created=()):
+        return sync_tree.hydrate_base(self.tree, self.base, {"files": files, "dirs": [], "created": list(created)},
+                                      previous)
+
+    def test_a_new_patchs_untouched_step3_file_joins_the_base_from_the_tree(self):
+        write(self.tree / "components/detector.cc", "after domain substitution", 0o755)
+        self.assertEqual(self.hydrate(["components/detector.cc"], {"paths": ["chrome/other.cc"]}),
+                         ["components/detector.cc"])
+        self.assertEqual((self.base / "components/detector.cc").read_text(), "after domain substitution")
+        self.assertTrue(os.stat(self.base / "components/detector.cc").st_mode & stat.S_IXUSR)
+
+    def test_a_freshly_seeded_tree_without_a_ledger_hydrates_only_upstream_tracked_files(self):
+        write(self.tree / "chrome/new.cc", "step 3")
+        write(self.tree / "chrome/seed_created.cc", "created by earlier series")
+        result = sync_tree.hydrate_base(
+            self.tree,
+            self.base,
+            {"files": ["chrome/new.cc", "chrome/seed_created.cc"], "dirs": [], "created": []},
+            None,
+            is_tracked=lambda rel: rel == "chrome/new.cc",
+        )
+        self.assertEqual(result, ["chrome/new.cc"])
+        self.assertTrue((self.base / "chrome/new.cc").exists())
+        self.assertFalse((self.base / "chrome/seed_created.cc").exists())
+
+    def test_a_file_the_series_touched_before_is_never_taken_from_the_tree(self):
+        write(self.tree / "chrome/patched.cc", "patched by an earlier series")
+        self.assertEqual(self.hydrate(["chrome/patched.cc"], {"paths": ["chrome/patched.cc"]}), [])
+        self.assertFalse((self.base / "chrome/patched.cc").exists())
+
+    def test_the_base_keeps_its_captured_files_and_created_or_missing_ones_are_skipped(self):
+        write(self.tree / "chrome/captured.cc", "tree")
+        write(self.base / "chrome/captured.cc", "captured")
+        write(self.tree / "chrome/created.cc", "made by a patch")
+        result = self.hydrate(["chrome/captured.cc", "chrome/created.cc", "chrome/absent.cc"],
+                              created=["chrome/created.cc"])
+        self.assertEqual(result, [])
+        self.assertEqual((self.base / "chrome/captured.cc").read_text(), "captured")
+        self.assertFalse((self.base / "chrome/created.cc").exists())
+        self.assertFalse((self.base / "chrome/absent.cc").exists())
+
+    def test_a_hydrated_file_is_what_the_tree_goes_back_to_once_the_series_drops_it(self):
+        write(self.tree / "components/detector.cc", "step 3")
+        self.hydrate(["components/detector.cc"], {"paths": []})
+        write(self.tree / "components/detector.cc", "patched")
+
+        def original_of(rel):
+            p = self.base / rel
+            return p if p.exists() else None
+        result = sync_tree.reconcile(self.tree, self.tmp / "want", {"files": [], "dirs": []},
+                                     {"paths": ["components/detector.cc"]}, original_of)
+        self.assertEqual(result["restored"], ["components/detector.cc"])
+        self.assertEqual((self.tree / "components/detector.cc").read_text(), "step 3")
+
+    def test_a_mismatched_base_target_is_rejected_before_hydration(self):
+        from unittest.mock import patch
+        src = self.tmp / "cb/chromium_git/chromium/src"
+        write(src / "components/detector.cc", "mac x64 step 3")
+        write(self.base / ".ardia-series-target", json.dumps({"platform": "mac", "cpu": "arm64"}))
+        with patch.dict(os.environ, {"AC_TARGET_CPU": "x64"}), patch.object(
+            sys, "argv", ["sync_tree.py", "--src", str(src), "--base", str(self.base), "--platform", "mac"]
+        ):
+            with self.assertRaises(SystemExit):
+                sync_tree.main()
+        self.assertFalse((self.base / "components/detector.cc").exists())
+        write(self.base / ".ardia-series-target", json.dumps({"platform": "mac", "cpu": "x64"}))
+        with patch.dict(os.environ, {"AC_TARGET_CPU": "x64"}), patch.object(
+            sys, "argv", ["sync_tree.py", "--src", str(src), "--base", str(self.base), "--platform", "mac"]
+        ), patch.object(sync_tree, "hydrate_base", side_effect=RuntimeError("hydrated")) as hydrate:
+            with self.assertRaises(RuntimeError):
+                sync_tree.main()
+        self.assertTrue(hydrate.called)
+
+    def test_a_failed_reconcile_records_attempted_paths_before_writing_and_blocks_retry_hydration(self):
+        from unittest.mock import patch
+        src = self.tmp / "cb/chromium_git/chromium/src"
+        src.mkdir(parents=True)
+        ledger = src.parent / ".ardia-ci-touched.json"
+        write(ledger, json.dumps({"paths": ["chrome/existing.cc"]}))
+        write(self.base / ".ardia-series-target", json.dumps({"platform": "mac", "cpu": "arm64"}))
+        inventory = {"patches": [], "files": ["chrome/created.cc"], "dirs": [], "created": ["chrome/created.cc"], "last": "step"}
+
+        def fake_series(_env, *args):
+            if args[0] == "materialize":
+                write(pathlib.Path(args[3]) / "chrome/created.cc", "generated")
+            elif args[0] == "check":
+                raise SystemExit("check failed")
+
+        with patch.object(sync_tree.series_inventory, "inventory", return_value=inventory), \
+                patch.object(sync_tree, "run_series", side_effect=fake_series), \
+                patch.object(sys, "argv", ["sync_tree.py", "--src", str(src), "--base", str(self.base),
+                                           "--platform", "mac", "--cpu", "arm64"]):
+            with self.assertRaises(SystemExit):
+                sync_tree.main()
+
+        recorded = json.loads(ledger.read_text())
+        self.assertEqual(recorded, {"paths": ["chrome/created.cc", "chrome/existing.cc"], "layer_paths": []})
+        self.assertEqual((src / "chrome/created.cc").read_text(), "generated")
+        self.assertEqual(
+            sync_tree.hydrate_base(src, self.base, {"files": ["chrome/created.cc"], "dirs": [], "created": []}, recorded),
+            [],
+        )
+        self.assertFalse((self.base / "chrome/created.cc").exists())
+
+    def test_a_failed_first_sync_keeps_untracked_hydration_guard_until_complete(self):
+        from unittest.mock import patch
+        src = self.tmp / "cb/chromium_git/chromium/src"
+        write(src / "chrome/seed_created.cc", "seed created")
+        ledger = src.parent / ".ardia-ci-touched.json"
+        write(self.base / ".ardia-series-target", json.dumps({"platform": "mac", "cpu": "arm64"}))
+        inventory = {"patches": [], "files": ["chrome/created.cc"], "dirs": [], "created": ["chrome/created.cc"], "last": "step"}
+
+        def fake_series(_env, *args):
+            if args[0] == "materialize":
+                write(pathlib.Path(args[3]) / "chrome/created.cc", "generated")
+            elif args[0] == "check":
+                raise SystemExit("check failed")
+
+        with patch.object(sync_tree.series_inventory, "inventory", return_value=inventory), \
+                patch.object(sync_tree, "run_series", side_effect=fake_series), \
+                patch.object(sys, "argv", ["sync_tree.py", "--src", str(src), "--base", str(self.base),
+                                           "--platform", "mac", "--cpu", "arm64"]):
+            with self.assertRaises(SystemExit):
+                sync_tree.main()
+
+        recorded = json.loads(ledger.read_text())
+        self.assertEqual(recorded, {"complete": False, "paths": ["chrome/created.cc"], "layer_paths": []})
+        retry_inventory = {"patches": [], "files": ["chrome/seed_created.cc"], "dirs": [], "created": [], "last": "step"}
+        with patch.object(sync_tree.series_inventory, "inventory", return_value=retry_inventory), \
+                patch.object(sync_tree, "tracked_in_git", return_value=False), \
+                patch.object(sync_tree, "run_series", side_effect=RuntimeError("stop")):
+            with patch.object(sys, "argv", ["sync_tree.py", "--src", str(src), "--base", str(self.base),
+                                            "--platform", "mac", "--cpu", "arm64"]):
+                with self.assertRaises(RuntimeError):
+                    sync_tree.main()
+        self.assertFalse((self.base / "chrome/seed_created.cc").exists())
+
 
 class MtimeRescueTest(Scratch):
     def fake_siso(self, entries):

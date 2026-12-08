@@ -1038,3 +1038,46 @@ test("outside a rebase a value the adapter would keep isn't republished just for
   await a.sync();
   assert.equal(a.store.get("x:1"), "two");
 });
+
+test("a failed snapshot write during compact keeps expired tombstones intact", async () => {
+  const folder = new Folder();
+  const a = new Device("a", folder);
+  a.store.set("x:1", "one");
+  await a.sync();
+  folder.now += 10;
+  a.store.delete("x:1");
+  await a.sync();
+  assert.equal(a.state.records["x:1"]?.v, null);
+  folder.now += 40 * 86_400_000;
+  const failing = {
+    ...folder.transport("a"),
+    write: async () => {
+      throw new Error("disk full");
+    },
+  };
+  await assert.rejects(() => compact(a.state, failing, "s", "a", folder.now, {}, true), /disk full/);
+  assert.equal(a.state.records["x:1"]?.v, null);
+});
+
+test("compact preserves a record updated concurrently while snapshot write is in flight", async () => {
+  const folder = new Folder();
+  const a = new Device("a", folder);
+  a.store.set("x:1", "one");
+  await a.sync();
+  folder.now += 10;
+  a.store.delete("x:1");
+  await a.sync();
+  assert.equal(a.state.records["x:1"]?.v, null);
+  folder.now += 40 * 86_400_000;
+  const base = folder.transport("a");
+  const racing = {
+    ...base,
+    write: async (scope: string, payload: string) => {
+      assert.equal(a.state.records["x:1"]?.v, null);
+      a.state.records["x:1"] = { h: `${folder.now + 5}:0:a`, v: "recreated", o: ["a", 3] };
+      return base.write(scope, payload);
+    },
+  };
+  assert.equal(await compact(a.state, racing, "s", "a", folder.now, {}, true), true);
+  assert.equal(a.state.records["x:1"]?.v, "recreated");
+});

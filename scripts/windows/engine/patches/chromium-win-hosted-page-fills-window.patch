@@ -11,7 +11,22 @@
  #if BUILDFLAG(IS_MAC)
  #include "chrome/browser/ui/fullscreen_util_mac.h"
  #endif
-@@ -882,6 +886,13 @@
+@@ -766,7 +770,13 @@
+ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+     const gfx::Rect& available_space,
+     views::ProposedLayout::ChildLayoutList& child_layouts) const {
+-  if (IsInSplitView() || ShouldUseRoundedFrame()) {
++#if BUILDFLAG(IS_WIN)
++  const bool app_draws_the_card =
++      g_ardia_win_hosts_normal_windows && browser_view_->GetIsNormalType();
++#else
++  const bool app_draws_the_card = false;
++#endif
++  if (IsInSplitView() || ShouldUseRoundedFrame() || app_draws_the_card) {
+     child_layouts.emplace_back(contents_separators_.top_separator.get(), false,
+                                gfx::Rect());
+     child_layouts.emplace_back(contents_separators_.leading_separator.get(),
+@@ -882,6 +892,13 @@
  }
  
  bool MultiContentsView::ShouldUseRoundedFrame() const {

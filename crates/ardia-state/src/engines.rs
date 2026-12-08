@@ -39,6 +39,7 @@ pub const PROTECTED_VIDEO_SITES: &[&str] = &[
     "tv.youtube.com",
     "osnplus.com",
     "anghami.com",
+    "unext.jp",
 ];
 
 pub fn engine_name(engine: PageEngine) -> &'static str {
@@ -609,7 +610,7 @@ mod tests {
         );
         assert_eq!(
             streaming_sites_description(5),
-            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 26 more open in WebKit, which plays their protected video."
+            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 27 more open in WebKit, which plays their protected video."
         );
     }
 

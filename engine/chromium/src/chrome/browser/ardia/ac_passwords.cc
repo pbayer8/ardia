@@ -541,7 +541,7 @@ AC_PROFILE_CALL(ac_passwords_export) {
     return;
   }
   const std::string path = call.String("path");
-  if (path.empty() || path[0] != '/') {
+  if (!ardia::PathFromUTF8(path).IsAbsolute()) {
     return call.TakeReply().Error("an absolute path required");
   }
   ardia::WithList(
@@ -560,7 +560,7 @@ AC_PROFILE_CALL(ac_passwords_export) {
                             base::DictValue().Set("status", "reauthFailed"));
                       }
                       session.state->Export(session.delegate.get(),
-                                            base::FilePath(path),
+                                            ardia::PathFromUTF8(path),
                                             std::move(session.busy),
                                             std::move(reply));
                     },

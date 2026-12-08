@@ -473,7 +473,7 @@
  #endif  // CHROME_BROWSER_LIFETIME_BROWSER_CLOSE_MANAGER_H_
 --- a/chrome/browser/ui/BUILD.gn
 +++ b/chrome/browser/ui/BUILD.gn
-@@ -646,6 +646,10 @@
+@@ -654,6 +654,10 @@
        "//content/public/browser",
        "//extensions/buildflags",
      ]
@@ -1361,7 +1361,7 @@
                       /*treat_as_final_completion_callback=*/true,
                       approx_renderer_start_time, base::TimeTicks::Now(),
                       BeforeUnloadExecutionMode::kSync));
-@@ -18060,7 +18159,7 @@
+@@ -18062,7 +18161,7 @@
      ProcessBeforeUnloadCompleted(
          /*proceed=*/true, /*treat_as_final_completion_callback=*/true,
          approx_renderer_start_time, base::TimeTicks::Now(),
@@ -1370,7 +1370,7 @@
    }
  
    // When a frame enters pending deletion, it waits for itself and its children
-@@ -18221,12 +18320,18 @@
+@@ -18223,12 +18322,18 @@
    rfh->GetAssociatedLocalFrame()->BeforeUnload(
        is_reload, /*force_to_proceed=*/false,
        base::BindOnce(
@@ -1391,7 +1391,7 @@
                return;
              }
  
-@@ -18250,9 +18355,9 @@
+@@ -18252,9 +18357,9 @@
                  proceed, /*treat_as_final_completion_callback=*/false,
                  renderer_before_unload_start_time,
                  renderer_before_unload_end_time,
@@ -1403,7 +1403,7 @@
  }
  
  void RenderFrameHostImpl::ContinueNavigationAfterBeforeUnloadCheck(
-@@ -18270,8 +18375,8 @@
+@@ -18272,8 +18377,8 @@
    //    unblock the navigation and proceed—is the closest logical equivalent to
    //    the end of the navigation blocking phase.
    auto continue_navigation_closure = base::BindOnce(

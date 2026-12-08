@@ -541,6 +541,204 @@ fn interface_size_is_a_pop_up_of_steps_that_resizes_the_chrome_live(cx: &mut Tes
     );
 }
 
+fn interface_size_menu_in(
+    cx: &mut TestAppContext,
+    height: f32,
+) -> (
+    Browser,
+    gpui::WindowHandle<SettingsWindowView>,
+    VisualTestContext,
+) {
+    let browser = Browser::open(cx);
+    let shared: Arc<dyn UiHost> = browser.host.clone();
+    let settings = cx
+        .update(|cx| open_settings_window(shared, cx))
+        .expect("settings open")
+        .downcast::<SettingsWindowView>()
+        .expect("a settings window");
+    VisualTestContext::from_window(settings.into(), cx)
+        .simulate_resize(gpui::size(gpui::px(720.0), gpui::px(height)));
+    settings
+        .update(cx, |view, _, cx| {
+            view.select(Pane::Appearance, cx);
+            view.query = "interface size".into();
+            cx.notify();
+        })
+        .expect("open");
+    let mut visual = VisualTestContext::from_window(settings.into(), cx);
+    visual.run_until_parked();
+    click_interface_size(&mut visual);
+    assert!(
+        settings
+            .read_with(cx, |view, _| view.scale_menu)
+            .expect("open"),
+        "with no native menu the click opens Ardia's own"
+    );
+    (browser, settings, visual)
+}
+
+fn click_interface_size(visual: &mut VisualTestContext) {
+    let pop_up = visual
+        .debug_bounds("interface-size")
+        .expect("the pop-up shows");
+    visual.simulate_click(pop_up.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+}
+
+fn menu_state(
+    settings: gpui::WindowHandle<SettingsWindowView>,
+    cx: &mut TestAppContext,
+) -> (bool, bool, Option<usize>) {
+    settings
+        .update(cx, |view, window, _| {
+            (
+                view.scale_menu,
+                view.menu_focus.is_focused(window),
+                view.menu_active,
+            )
+        })
+        .expect("open")
+}
+
+fn back_to_full_size(browser: &Browser, cx: &mut TestAppContext) {
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("interfaceScale", serde_json::json!(1.0)),
+            from_sync: false,
+        },
+    );
+}
+
+#[gpui::test]
+fn every_interface_size_is_in_reach_in_a_short_settings_window_without_native_menus(
+    cx: &mut TestAppContext,
+) {
+    let (browser, settings, mut visual) = interface_size_menu_in(cx, 480.0);
+    let viewport = settings
+        .update(cx, |_, window, _| window.viewport_size())
+        .expect("open");
+    let menu = visual
+        .debug_bounds("interface-size-menu")
+        .expect("the menu shows");
+    let trigger = visual
+        .debug_bounds("interface-size")
+        .expect("the pop-up shows");
+    assert!(
+        menu.origin.y >= gpui::px(0.) && menu.origin.y + menu.size.height <= viewport.height,
+        "the menu {menu:?} stays inside the {viewport:?} window"
+    );
+    assert!(
+        menu.origin.y >= trigger.origin.y + trigger.size.height
+            || menu.origin.y + menu.size.height <= trigger.origin.y,
+        "the menu {menu:?} leaves its trigger {trigger:?} uncovered"
+    );
+    visual.simulate_event(gpui::ScrollEvent {
+        position: menu.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-2000.))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..gpui::ScrollEvent::default()
+    });
+    visual.run_until_parked();
+    let largest = visual
+        .debug_bounds("interface-size:150")
+        .expect("150% is offered");
+    assert!(
+        menu.contains(&largest.center()),
+        "150% {largest:?} scrolls into the menu {menu:?}"
+    );
+    visual.simulate_click(largest.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(browser.state().settings.interface_scale, 1.5);
+    assert!(
+        !menu_state(settings, cx).0,
+        "picking a size closes the menu"
+    );
+    back_to_full_size(&browser, cx);
+}
+
+#[gpui::test]
+fn the_fallback_menu_takes_the_keyboard_and_gives_it_back(cx: &mut TestAppContext) {
+    let (browser, settings, mut visual) = interface_size_menu_in(cx, 640.0);
+    assert_eq!(
+        menu_state(settings, cx),
+        (true, true, None),
+        "the open menu has the keyboard, on the current size"
+    );
+    visual.simulate_keystrokes("down");
+    visual.run_until_parked();
+    visual.simulate_keystrokes("down");
+    visual.run_until_parked();
+    assert_eq!(
+        menu_state(settings, cx),
+        (true, true, Some(6)),
+        "two steps down from 100% is 110%"
+    );
+    visual.simulate_keystrokes("up");
+    visual.run_until_parked();
+    assert_eq!(menu_state(settings, cx).2, Some(5), "up steps back");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    assert_eq!(browser.state().settings.interface_scale, 1.05);
+    assert_eq!(
+        menu_state(settings, cx),
+        (false, false, None),
+        "Return picks, closes and gives the keyboard back"
+    );
+    click_interface_size(&mut visual);
+    visual.simulate_keystrokes("end");
+    visual.run_until_parked();
+    assert_eq!(menu_state(settings, cx).2, Some(14), "End goes to 150%");
+    let menu = visual
+        .debug_bounds("interface-size-menu")
+        .expect("the menu shows");
+    let largest = visual
+        .debug_bounds("interface-size:150")
+        .expect("150% is offered");
+    assert!(
+        menu.contains(&largest.center()),
+        "the active size {largest:?} scrolls into the menu {menu:?}"
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        menu_state(settings, cx),
+        (false, false, None),
+        "Escape closes without picking and gives the keyboard back"
+    );
+    assert_eq!(browser.state().settings.interface_scale, 1.05);
+    back_to_full_size(&browser, cx);
+}
+
+#[gpui::test]
+fn a_click_outside_the_fallback_menu_closes_it_without_acting(cx: &mut TestAppContext) {
+    let (browser, settings, mut visual) = interface_size_menu_in(cx, 640.0);
+    let pane = settings.read_with(cx, |view, _| view.pane).expect("open");
+    visual.simulate_click(
+        gpui::point(gpui::px(12.), gpui::px(630.)),
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(
+        !menu_state(settings, cx).0,
+        "a click outside closes the menu"
+    );
+    assert_eq!(
+        settings.read_with(cx, |view, _| view.pane).expect("open"),
+        pane,
+        "the click doesn't reach what's under it"
+    );
+    click_interface_size(&mut visual);
+    assert!(menu_state(settings, cx).0, "the menu opens again");
+    click_interface_size(&mut visual);
+    assert!(
+        !menu_state(settings, cx).0,
+        "a click on its own trigger closes it and doesn't reopen it"
+    );
+    assert_eq!(browser.state().settings.interface_scale, 1.0);
+}
+
 #[gpui::test]
 fn little_ardia_fits_its_window_when_scaled(cx: &mut TestAppContext) {
     cx.update(bind_global_keybindings);

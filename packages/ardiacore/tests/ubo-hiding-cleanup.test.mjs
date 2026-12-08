@@ -285,8 +285,8 @@ test("the cleanup runs before the engines load, holds back My filters reads and 
   assert.match(script, /"µb\.loadUserFilters = async function\(\) \{\\n"\n\s+"    await ardiaCleanupGate;\\n"/);
   assert.match(script, /patch\("js\/start\.js",\n\s+"    \/\/ Prime the filtering engines before first use\.\\n",\n\s+"    await µb\.ardiaRemoveSplitHidingRules\(\);/);
   assert.match(script, /rawText = µb\.ardiaCleanHidingRules\(rawText\)\.text;/);
-  assert.match(script, /compiledMagic: 173,/);
-  assert.match(script, /selfieMagic: 173,/);
+  assert.match(script, /compiledMagic: 174,/);
+  assert.match(script, /selfieMagic: 174,/);
   assert.match(script, /selfie\/staticArdia2/);
 });
 
@@ -303,20 +303,65 @@ function startupFlow() {
     .join("");
 }
 
+function createFakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 64; i++) await Promise.resolve();
+  };
+
+  const setTimeout = (fn, ms = 0) => {
+    const id = nextId++;
+    timers.set(id, { id, at: now + Math.max(0, Number(ms) || 0), fn });
+    return id;
+  };
+
+  const clearTimeout = (id) => {
+    timers.delete(id);
+  };
+
+  const advance = async (ms) => {
+    const target = now + ms;
+    while (true) {
+      await flushMicrotasks();
+      let next = null;
+      for (const timer of timers.values()) {
+        if (timer.at <= target && (!next || timer.at < next.at || (timer.at === next.at && timer.id < next.id))) {
+          next = timer;
+        }
+      }
+      if (!next) break;
+      timers.delete(next.id);
+      now = next.at;
+      next.fn();
+    }
+    now = target;
+    await flushMicrotasks();
+  };
+
+  return { timers, setTimeout, clearTimeout, flushMicrotasks, advance };
+}
+
 function runStartup({ content = null, backupDelayMs = 0 }) {
   const writes = [];
   const storage = {};
+  const clock = createFakeClock();
+  let deadlineMs = 0;
   const context = {
     console,
     Promise,
-    setTimeout: (fn, ms) => setTimeout(fn, ms / 1000),
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
     ubolog: () => {},
     recordWrite: (text) => void writes.push(text),
     vAPI: {
       storage: {
         get: async (key) => ({ [key]: storage[key] }),
         set: async (bin) => {
-          await new Promise((r) => setTimeout(r, backupDelayMs));
+          const delay = typeof backupDelayMs === "function" ? backupDelayMs(deadlineMs) : backupDelayMs;
+          if (delay > 0) await new Promise((r) => clock.setTimeout(r, delay));
           Object.assign(storage, bin);
         },
       },
@@ -329,23 +374,62 @@ function runStartup({ content = null, backupDelayMs = 0 }) {
     },
   };
   const io = `const io = { get: ${JSON.stringify(content)} === null ? () => new Promise(() => {}) : async () => ({ content: ${JSON.stringify(content)} }), put: async (key, text) => recordWrite(text) };`;
-  vm.runInNewContext(`${io}\n${startupFlow()}\nthis.start = () => µb.ardiaRemoveSplitHidingRules();`, context);
-  return { start: context.start, writes };
+  vm.runInNewContext(`${io}\n${startupFlow()}\nthis.start = () => µb.ardiaRemoveSplitHidingRules();\nthis.deadlineMs = ardiaCleanupDeadlineMs;`, context);
+  deadlineMs = context.deadlineMs;
+  return {
+    start: context.start,
+    deadlineMs,
+    writes,
+    storage,
+    timers: clock.timers,
+    flushMicrotasks: clock.flushMicrotasks,
+    advance: clock.advance,
+  };
 }
 
-test("a storage call that never settles holds startup for the deadline only, and nothing is written after it", { timeout: 5000 }, async () => {
+test("a storage call that never settles holds startup for the deadline only, and nothing is written after it", async () => {
   const stuck = runStartup({});
-  const started = Date.now();
-  await stuck.start();
-  assert.ok(Date.now() - started < 1000, "the gate opens at the deadline");
+  let stuckSettled = false;
+  const stuckDone = stuck.start().then(() => {
+    stuckSettled = true;
+  });
+  await stuck.advance(stuck.deadlineMs - 1);
+  assert.equal(stuckSettled, false, "the gate stays closed until the deadline");
+  await stuck.advance(1);
+  await stuckDone;
+  assert.equal(stuckSettled, true, "the gate opens at the deadline");
   assert.deepEqual(stuck.writes, []);
 
-  const late = runStartup({ content: "example.test##x/*", backupDelayMs: 40 });
-  await late.start();
-  await new Promise((r) => setTimeout(r, 120));
+  const late = runStartup({ content: "example.test##x/*", backupDelayMs: (deadlineMs) => deadlineMs + 1 });
+  let lateSettled = false;
+  const lateDone = late.start().then(() => {
+    lateSettled = true;
+  });
+  await late.advance(late.deadlineMs - 1);
+  assert.equal(lateSettled, false, "a slow backup holds the gate until the deadline");
+  await late.advance(1);
+  await lateDone;
+  assert.equal(lateSettled, true, "the gate opens at the deadline even while backup is pending");
+  assert.equal(late.storage.ardiaSplitHidingRulesBackups, undefined);
+  await late.advance(1);
+  assert.deepEqual([...late.storage.ardiaSplitHidingRulesBackups], ["example.test##x/*"]);
   assert.deepEqual(late.writes, [], "a cleanup that finishes its backup after the deadline leaves My filters alone");
 
   const quick = runStartup({ content: "example.test##x/*" });
   await quick.start();
   assert.deepEqual(quick.writes, ["example.test##x/*!"], "a cleanup within the deadline writes once");
+
+  const quickDelayed = runStartup({ content: "example.test##x/*", backupDelayMs: (deadlineMs) => deadlineMs - 1 });
+  let quickDelayedSettled = false;
+  const quickDelayedDone = quickDelayed.start().then(() => {
+    quickDelayedSettled = true;
+  });
+  await quickDelayed.advance(quickDelayed.deadlineMs - 2);
+  assert.equal(quickDelayedSettled, false);
+  await quickDelayed.advance(1);
+  await quickDelayedDone;
+  assert.equal(quickDelayedSettled, true);
+  assert.deepEqual(quickDelayed.writes, ["example.test##x/*!"], "a backup that finishes before the deadline writes once");
+  await quickDelayed.advance(1);
+  assert.deepEqual(quickDelayed.writes, ["example.test##x/*!"]);
 });

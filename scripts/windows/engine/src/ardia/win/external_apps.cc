@@ -53,7 +53,8 @@ bool AskApp(const GURL& url,
             content::WebContents* web_contents,
             bool has_user_gesture,
             const std::optional<url::Origin>& initiating_origin,
-            content::WeakDocumentPtr initiator_document) {
+            content::WeakDocumentPtr initiator_document,
+            const std::u16string& program_name) {
   TabState* state =
       web_contents ? TabState::FromWebContents(web_contents) : nullptr;
   if (!state || state->key().empty()) {
@@ -112,7 +113,7 @@ bool AskingDocumentShown(const content::WeakDocumentPtr& initiator) {
 }
 
 void InstallExternalAppAsks() {
-  g_ardia_win_external_protocol_dialog = &AskApp;
+  g_ardia_external_protocol_dialog = &AskApp;
 }
 
 bool ExternalAppAlive(content::WebContents* contents, const std::string& id) {

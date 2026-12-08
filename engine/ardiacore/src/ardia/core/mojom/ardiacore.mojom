@@ -1,11 +1,14 @@
 module ardiacore.mojom;
 
+import "third_party/blink/public/mojom/tokens/tokens.mojom";
+
 interface ACRendererConfig {
   SetPageScript(string script);
 };
 
 interface ACPageHost {
   Post(string kind, string json);
+  NotePageScript(blink.mojom.DocumentToken document, int32 script_id);
 };
 
 interface ACPage {

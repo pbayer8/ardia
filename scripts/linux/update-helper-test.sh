@@ -24,7 +24,10 @@ string, a concurrent run, a relative folder and an AppImage replaced after
 Ardia started, that the reads it makes as the user hold no descriptor to its
 private copies, and that its watchdog stops a stalled step. In archlinux (default) it
 installs the AUR PKGBUILD built from the OLD tarball and checks kind is
-managed.
+managed and that the update dialog is told pacman installed it. The deb
+upgrade and the pacman install also check that the package
+still owns lib/ardia/chrome, which is how a helper from before the binary
+was renamed ardia tells what kind of install it is updating.
 
   --work DIR            build the releases and fixtures in DIR (default: a
                         temporary directory, removed afterwards)
@@ -77,6 +80,7 @@ export SOURCE_DATE_EPOCH=1700000000
 stub="$work/stub"
 mkdir -p "$stub/engine/locales"
 cp /usr/bin/sleep "$stub/engine/chrome"
+printf 'Ardia hand-off: ' >> "$stub/engine/chrome"
 chmod 0755 "$stub/engine/chrome"
 for name in chrome_crashpad_handler icudtl.dat resources.pak chrome_100_percent.pak chrome_200_percent.pak v8_context_snapshot.bin; do
   printf 'stand-in %s\n' "$name" > "$stub/engine/$name"
@@ -88,7 +92,7 @@ build_release() {
   mkdir -p "$out"
   python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import elf_fixture; open(sys.argv[2], "wb").write(elf_fixture.elf_needing("GLIBC_2.2.5", "GLIBC_2.28") + sys.argv[3].encode())' \
     "$root/scripts/linux" "$stub/libardia_app.so" "$version"
-  python3 "$root/scripts/linux/package.py" --out "$stub/engine" --app-lib "$stub/libardia_app.so" --version "$version" --without-plugin-launcher \
+  python3 "$root/scripts/linux/package.py" --out "$stub/engine" --app-lib "$stub/libardia_app.so" --version "$version" \
     --destination "$out/Ardia-$version-linux-x64.tar.xz" --deb "$out/Ardia-$version-linux-x64.deb" \
     --appimage "$out/Ardia-$version-linux-x64.AppImage" "${update_verify[@]}" >/dev/null
 }
@@ -365,6 +369,8 @@ stage valid
 expect "deb upgrade" "installed $NEW" "$(as_pkexec "$helper" install "$cases/valid")"
 expect "dpkg version after the upgrade" "${NEW/-/\~}" "$(dpkg-query -W -f='${Version}' ardia)"
 expect "VERSION after the upgrade" "$NEW" "$(installed_version)"
+expect "a helper from before the rename still finds the upgraded deb's package by lib/ardia/chrome" ardia \
+  "$(dpkg-query -S -- /usr/lib/ardia/chrome 2>/dev/null | sed -n 1p | cut -d: -f1)"
 swap_key
 stage valid
 expect "deb refuses a replay of the installed release" "failed notNewer" "$(as_pkexec "$helper" install "$cases/valid")"
@@ -423,7 +429,7 @@ swap_key
 expect "install.sh --prefix /usr names /usr/lib/ardia/ardia-update" "1" "$(grep -c '>/usr/lib/ardia/ardia-update<' /usr/share/polkit-1/actions/dev.ardia.linux.policy)"
 expect "tarball kind again" tarball "$(kind_of "$helper")"
 refusals tarball
-/usr/lib/ardia/chrome 600 &
+/usr/lib/ardia/ardia 600 &
 holder=$!
 exec 7</usr/lib/ardia/VERSION
 stage valid
@@ -503,6 +509,9 @@ su builder -c 'cd /home/builder/build && makepkg -d --noconfirm >/tmp/makepkg.lo
 pacman -U --noconfirm -dd /home/builder/build/*.pkg.tar.* >/dev/null
 got=$(su builder -c '/usr/lib/ardia/ardia-update kind')
 if [[ "$got" == managed ]]; then echo "ok   pacman install kind: managed"; else echo "FAIL pacman install kind: wanted managed, got '$got'"; exit 1; fi
+if pacman -Qqo -- /usr/lib/ardia/chrome >/dev/null 2>&1; then echo "ok   a helper from before the rename still finds the pacman install by lib/ardia/chrome"; else echo "FAIL pacman owns no lib/ardia/chrome, so a helper from before the rename reads the install as unmanaged"; exit 1; fi
+marker=$(cat /usr/lib/ardia/package-manager 2>&1 || true)
+if [[ "$marker" == pacman ]]; then echo "ok   the update dialog is told pacman installed it"; else echo "FAIL the app isn't told pacman installed Ardia: '$marker'"; exit 1; fi
 echo "all checks passed"
 CHECK
 

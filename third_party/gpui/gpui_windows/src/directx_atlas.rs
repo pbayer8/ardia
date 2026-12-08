@@ -13,14 +13,16 @@ use gpui::{
     AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub(crate) struct DirectXAtlas(pub(crate) Mutex<AtlasState<DirectXAtlasTextures>>);
 
-struct DirectXAtlasTextures {
+pub(crate) struct DirectXAtlasTextures {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    pub(crate) fast_opaque_tiles: crate::fast::opaque_tiles::OpaqueTiles,
+    pub(crate) fast_partial_uploads: crate::fast::partial::Uploads,
 }
 
 struct DirectXAtlasTexture {
@@ -40,6 +42,8 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            fast_opaque_tiles: Default::default(),
+            fast_partial_uploads: Default::default(),
         })))
     }
 
@@ -51,6 +55,11 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
+        // Dynamic textures never live in the atlas: their ids only name a
+        // texture the core's dynamic texture backend allocated.
+        if let Some(view) = crate::fast::dynamic_textures::view(id) {
+            return Some(view);
+        }
         let lock = self.0.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
@@ -61,6 +70,7 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
+        crate::fast::dynamic_textures::handle_device_lost(device, device_context);
         let mut lock = self.0.lock();
         lock.clear(|textures| {
             textures.device = device.clone();
@@ -68,6 +78,8 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            crate::fast::opaque_tiles::OpaqueTiles::clear(&mut textures.fast_opaque_tiles);
+            crate::fast::partial::Uploads::clear(&mut textures.fast_partial_uploads);
         });
     }
 }
@@ -102,10 +114,18 @@ impl AtlasBackend for DirectXAtlasTextures {
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
         texture.upload(&self.device_context, tile.bounds, bytes);
+        crate::fast::opaque_tiles::OpaqueTiles::record(
+            &mut self.fast_opaque_tiles,
+            kind,
+            &tile,
+            bytes,
+        );
+        crate::fast::partial::Uploads::record(&mut self.fast_partial_uploads, &tile);
         Ok(tile)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        crate::fast::opaque_tiles::OpaqueTiles::forget(&mut self.fast_opaque_tiles, &tile);
         let id = tile.texture_id;
 
         let textures = match id.kind {

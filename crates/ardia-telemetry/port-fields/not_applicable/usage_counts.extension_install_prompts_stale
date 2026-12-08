@@ -1,1 +1,0 @@
-Linux only: ERR_EXTENSION_PROMPT_STALE comes only from the Linux engine (ac_linux_extension_service.cc); the Mac install prompt never rejects.

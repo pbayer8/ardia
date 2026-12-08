@@ -1,4 +1,4 @@
-use super::{DrawOrder, PaintNativeView, PaintOperation, Primitive, PrimitiveKind, Scene};
+use super::{DrawOrder, PaintNativeView, PaintOperation, Primitive, Scene};
 use crate::{
     BackdropAppearance, BackdropGradients, Bounds, ContentMask, Corners, GrainTexture, Point, Rgba,
     ScaledPixels, point,
@@ -190,7 +190,7 @@ impl Scene {
         self.insert_visual_effect_or(region, Some(fallback));
     }
 
-    pub(super) fn insert_visual_effect_or(
+    pub(crate) fn insert_visual_effect_or(
         &mut self,
         region: VisualEffectRegion,
         fallback: Option<Vec<Primitive>>,
@@ -209,7 +209,7 @@ impl Scene {
                 scene.insert_visual_effect_or(routed, None)
             });
         } else if let Some(&layer) = self.layer_stack.last()
-            && let Some(layer) = self.layers.get_mut(layer)
+            && let Some(layer) = self.pending_layers.get_mut(layer)
         {
             layer.bounds = layer.bounds.join(&region.visible_bounds());
             layer.has_native_view = true;
@@ -233,10 +233,10 @@ impl Scene {
         if self.places_fallback(region.alpha, region.visible_bounds(), fallback) {
             return;
         }
-        region.order = self.primitive_bounds.insert(
+        region.order = crate::fast::beyond_window::bands::order(
+            self,
             region.visible_bounds(),
-            PrimitiveKind::NativeView,
-            PrimitiveKind::Surface,
+            self.paint_operations.len(),
         );
         let content_mask = ContentMask {
             bounds: region.content_mask,
@@ -568,7 +568,7 @@ mod tests {
             alpha: 1.,
             triangle: None,
         });
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_visual_effect(region(3, 0.));
         scene.pop_layer();
         scene.finish();

@@ -188,6 +188,7 @@ pub fn pr_item(raw: &Value, section: Option<PullRequestSection>) -> Option<LiveI
             .pointer("/comments/totalCount")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        comments_unknown: false,
         unresolved_threads: raw
             .pointer("/reviewThreads/nodes")
             .and_then(Value::as_array)
@@ -199,6 +200,7 @@ pub fn pr_item(raw: &Value, section: Option<PullRequestSection>) -> Option<LiveI
         additions: number(raw, "additions"),
         deletions: number(raw, "deletions"),
         changed_files: number(raw, "changedFiles"),
+        labels: Vec::new(),
         stack: None,
     };
     Some(LiveItem {

@@ -11,8 +11,8 @@ use gpui::{AnyElement, IntoElement, Styled, canvas};
 use crate::sidebar::strip_layout::{EDGE_FADE, TabWidths};
 
 pub const SLIDE: Duration = Duration::from_millis(200);
-pub const APPEAR: Duration = Duration::from_millis(140);
-pub const GHOST_FADE: Duration = Duration::from_millis(100);
+pub const APPEAR: Duration = Duration::from_millis(170);
+pub const GHOST_FADE: Duration = Duration::from_millis(140);
 pub const TOGGLE: Duration = Duration::from_millis(180);
 pub const TUCK_FADE: Duration = Duration::from_millis(120);
 pub const EDGE_FADE_FLOOR: f32 = 0.25;
@@ -24,7 +24,7 @@ pub fn slide_ease(t: f32) -> f32 {
 }
 
 pub fn appear_ease(t: f32) -> f32 {
-    CubicBezier::EASE_OUT.ease(f64::from(t.clamp(0.0, 1.0))) as f32
+    CubicBezier::EMIL_EASE_OUT.ease(f64::from(t.clamp(0.0, 1.0))) as f32
 }
 
 pub fn toggle_ease(t: f32) -> f32 {
@@ -341,14 +341,16 @@ impl StripMotion {
             .map_or(1.0, |at| appear_ease(progress(*at, now, APPEAR)))
     }
 
-    pub fn running(&self, now: Instant) -> bool {
+    pub fn structural_running(&self, now: Instant) -> bool {
         !self.slides.is_empty()
             || !self.appears.is_empty()
             || !self.ghosts.is_empty()
-            || self
-                .groups
-                .values()
-                .any(|(_, a, b)| a.running(now) || b.running(now))
+            || self.groups.values().any(|(_, a, _)| a.running(now))
+    }
+
+    pub fn running(&self, now: Instant) -> bool {
+        self.structural_running(now)
+            || self.groups.values().any(|(_, _, b)| b.running(now))
             || self.chip_widths.values().any(|w| w.running(now))
     }
 

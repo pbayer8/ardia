@@ -4,6 +4,7 @@ mod macros;
 
 pub mod actions;
 pub mod air_traffic;
+pub mod arrangement;
 pub mod auto_clean_up;
 pub mod automation_rules;
 pub mod bookmarks;
@@ -11,6 +12,7 @@ pub mod clean_up;
 pub mod closed;
 pub mod commands;
 pub mod ctrl_tab_keys;
+pub mod docks;
 pub mod downloads;
 pub mod duplicate_tabs;
 pub mod engines;

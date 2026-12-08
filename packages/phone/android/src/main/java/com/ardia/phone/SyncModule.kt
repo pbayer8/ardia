@@ -183,10 +183,15 @@ class SyncModule : Module() {
 
         AsyncFunction("receivers") { profileSyncId: String? -> controller.receivers(profileSyncId).map(SyncPayloads::device) }
 
-        AsyncFunction("send") Coroutine { url: String, title: String, deviceId: String, profileSyncId: String?, fromPrivateTab: Boolean ->
+        AsyncFunction("send") Coroutine { url: String, title: String, deviceId: String, profileSyncId: String?, fromPrivateTab: Boolean, key: String? ->
             val sync = controller
             val target = sync.snapshot.value.devices.firstOrNull { it.id == deviceId } ?: return@Coroutine false
-            sync.send(url, title, target, profileSyncId, fromPrivateTab = fromPrivateTab)
+            val sendKey = key?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
+            sync.send(url, title, target, profileSyncId, key = sendKey, fromPrivateTab = fromPrivateTab)
+        }
+
+        AsyncFunction("sendState") Coroutine { key: String ->
+            controller.sendState(key)
         }
 
         AsyncFunction("pinToMac") Coroutine { url: String, title: String, profileSyncId: String?, fromPrivateTab: Boolean ->

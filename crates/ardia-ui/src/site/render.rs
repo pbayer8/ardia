@@ -99,6 +99,33 @@ pub fn page_layer(
     )
 }
 
+pub fn viewport_prompt_layer(
+    c: &Chrome,
+    ui: &SiteUi,
+    viewport: Rect,
+    tab: &Tab,
+    new_tab_shown: bool,
+) -> Option<AnyElement> {
+    let place = PromptPlace {
+        page: viewport,
+        anchor: PageAnchor {
+            url_left: None,
+            sidebar_right: false,
+        },
+        new_tab_shown,
+    };
+    let data = site_page_of(c, tab);
+    let prompts = page_prompts(c, ui, &place, tab, &data)?;
+    Some(
+        div()
+            .absolute()
+            .size_full()
+            .debug_selector(|| "viewport-site-prompts".to_owned())
+            .child(prompts)
+            .into_any_element(),
+    )
+}
+
 pub fn popover_layer(
     c: &Chrome,
     ui: &SiteUi,

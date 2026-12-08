@@ -21,6 +21,7 @@ class GURL {
   }
   bool is_valid() const { return valid_; }
   bool SchemeIsHTTPOrHTTPS() const { return valid_; }
+  bool SchemeIsCryptographic() const { return valid_ && scheme_ == "https"; }
   const std::string& scheme() const { return scheme_; }
   const std::string& host() const { return host_; }
   const std::string& spec() const { return spec_; }

@@ -13,6 +13,7 @@
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
+#include "chrome/browser/ardia/ac_load_signals.h"
 #include "chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "components/favicon/core/favicon_driver_observer.h"
@@ -279,6 +280,8 @@ class ACWebContentsDelegate : public BrowserWebContentsDelegate {
   void RunFileChooser(content::RenderFrameHost* render_frame_host,
                       scoped_refptr<content::FileSelectListener> listener,
                       const blink::mojom::FileChooserParams& params) override;
+  void LoadingStateChanged(content::WebContents* source,
+                           bool should_show_loading_ui) override;
 
  private:
   base::WeakPtr<WindowHost> host_;
@@ -319,6 +322,7 @@ class TabBridge : public content::WebContentsObserver,
   bool frozen() const { return frozen_; }
   void set_frozen(bool frozen) { frozen_ = frozen; }
   void MediaAccessChanged();
+  void ResizeAcked(base::TimeDelta latency);
 
   void BlockedUrlAdded(int32_t popup_id, const GURL& url) override;
   float pinch_scale() const { return pinch_scale_; }
@@ -356,6 +360,9 @@ class TabBridge : public content::WebContentsObserver,
   int document_http_status() const { return document_http_status_; }
   void ReportWillClose();
   const GURL& favicon_url() const { return favicon_url_; }
+  void SyncLoadingUi();
+  void NotifyHistory();
+  void NotifyHistoryIfChanged();
 
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) override;
   void DidChangeVisibleSecurityState() override;
@@ -435,6 +442,7 @@ class TabBridge : public content::WebContentsObserver,
   std::vector<GURL> rule_blocked_urls_;
   int blocked_pending_ = 0;
   GURL blocked_last_url_;
+  ardia::LoadSignals load_signals_;
   bool will_close_reported_ = false;
   OpenOrigin open_;
   NSDictionary* __strong popup_features_ = nil;

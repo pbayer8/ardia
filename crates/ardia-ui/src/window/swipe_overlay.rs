@@ -204,6 +204,7 @@ struct Sprung {
     to: f32,
     started: Option<Instant>,
     spring: Spring,
+    settle: f64,
 }
 
 impl Sprung {
@@ -213,13 +214,14 @@ impl Sprung {
             to: value,
             started: None,
             spring: SNAPPY,
+            settle: 0.0,
         }
     }
 
     fn progress(&self, now: Instant) -> Option<f32> {
         let started = self.started?;
         let seconds = now.saturating_duration_since(started).as_secs_f64();
-        (seconds < self.spring.settling_time(0.001)).then(|| self.spring.value(seconds, 0.0) as f32)
+        (seconds < self.settle).then(|| self.spring.value(seconds, 0.0) as f32)
     }
 
     fn value(&self, now: Instant) -> f32 {
@@ -240,6 +242,7 @@ impl Sprung {
         self.from = self.value(now);
         self.to = to;
         self.spring = spring;
+        self.settle = spring.settling_time(0.001);
         self.started = Some(now);
     }
 }

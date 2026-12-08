@@ -1,501 +1,482 @@
+use std::ops::Deref;
 use std::time::Duration;
 
-use ardia_state::{Action, TabId};
-use gpui::{Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point, px};
+use ardia_state::model::{Orientation, TabPin};
+use ardia_state::settings::SettingsPatch;
+use ardia_state::{Action, GroupId, TabId};
+use gpui::{
+    AppContext as _, Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    PlatformInput, Point, TestAppContext, VisualTestContext, point, px,
+};
 
-use super::support::{Browser, creep, release};
+use super::support::{Browser, CLICK_REACH, creep, release, tab_row};
+use crate::sidebar::drag::{
+    DropSpot, SPLIT_HOLD_MS, SPLIT_STAGE_MS, live_drag, split_row_key, with_drag,
+};
 
-fn selector(prefix: &str, id: &str) -> &'static str {
+const STAGE_DELTA_MS: u64 = SPLIT_STAGE_MS - SPLIT_HOLD_MS;
+
+fn sel(prefix: &str, id: &str) -> &'static str {
     Box::leak(format!("{prefix}:{id}").into_boxed_str())
 }
 
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
+fn down(by: f32) -> Point<Pixels> {
+    point(px(0.), px(by))
+}
+
+fn right_side(b: Bounds<Pixels>) -> Point<Pixels> {
+    point(b.origin.x + b.size.width * 0.75, b.center().y)
 }
 
 fn at(order: &[TabId], tab: &TabId) -> usize {
     order
         .iter()
         .position(|t| t == tab)
-        .unwrap_or_else(|| panic!("{tab:?} is listed in {order:?}"))
+        .unwrap_or_else(|| panic!("{tab:?} in {order:?}"))
 }
 
-fn tabs(browser: &Browser, cx: &mut TestAppContext, count: usize) -> Vec<TabId> {
-    let tabs = (0..count)
-        .map(|i| browser.new_tab(cx, &format!("https://t{i}.test/")))
-        .collect();
-    browser.settle_rows(cx);
-    tabs
-}
+struct SteppedClock;
 
-fn row(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) -> gpui::Bounds<gpui::Pixels> {
-    browser
-        .bounds(cx, selector("tab-row", tab.as_str()))
-        .unwrap_or_else(|| panic!("row {tab:?} is on screen"))
-}
-
-fn split(browser: &Browser, cx: &mut TestAppContext, panes: &[TabId]) -> &'static str {
-    browser.act(
-        cx,
-        Action::SplitTabs {
-            tabs: panes.to_vec(),
-            orientation: ardia_state::model::Orientation::Horizontal,
-        },
-    );
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    let id = browser
-        .state()
-        .split_of(panes[0].as_str())
-        .expect("a split")
-        .id
-        .clone();
-    selector("split-row", id.as_str())
-}
-
-fn panes_of(browser: &Browser, tab: &TabId) -> Option<Vec<TabId>> {
-    browser.state().split_of(tab.as_str()).map(|s| s.tab_ids())
-}
-
-fn lift(visual: &mut VisualTestContext, from: Point<gpui::Pixels>, by: Point<gpui::Pixels>) {
-    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-    visual.simulate_mouse_move(from + by, MouseButton::Left, Modifiers::none());
-    visual.run_until_parked();
-}
-
-fn glide(visual: &mut VisualTestContext, to: Point<gpui::Pixels>) {
-    for _ in 0..2 {
-        visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-        visual.run_until_parked();
+impl Drop for SteppedClock {
+    fn drop(&mut self) {
+        crate::sidebar::motion_clock::run_freely();
     }
 }
 
-fn rest(visual: &mut VisualTestContext, on: Point<gpui::Pixels>) {
-    glide(visual, on);
-    std::thread::sleep(Duration::from_millis(
-        crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-    ));
-    visual.simulate_mouse_move(
-        on + point(px(1.), px(0.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    visual.run_until_parked();
+struct Drag(VisualTestContext);
+
+impl Drag {
+    fn move_to(&mut self, to: Point<Pixels>) {
+        self.0
+            .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        self.0.run_until_parked();
+    }
+
+    fn lift(&mut self, from: Point<Pixels>, by: Point<Pixels>) {
+        self.0
+            .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        self.move_to(from + by);
+    }
+
+    fn creep_from(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+        self.0
+            .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        creep(&mut self.0, from, to);
+    }
+
+    fn glide(&mut self, to: Point<Pixels>) {
+        self.move_to(to);
+        self.move_to(to);
+    }
+
+    fn wait(&mut self, on: Point<Pixels>, ms: u64, nudge: f32) {
+        std::thread::sleep(Duration::from_millis(ms));
+        self.move_to(on + point(px(nudge), px(0.)));
+    }
+
+    fn rest(&mut self, on: Point<Pixels>) {
+        self.glide(on);
+        self.wait(on, SPLIT_HOLD_MS + 40, 1.0);
+    }
+
+    fn hold_split(&mut self, on: Point<Pixels>) {
+        self.wait(on, STAGE_DELTA_MS + 40, 2.0);
+    }
+
+    fn wander(&mut self, on: Point<Pixels>, ms: u64) {
+        let started = std::time::Instant::now();
+        let mut step = 0;
+        while started.elapsed() < Duration::from_millis(ms) {
+            step += 1;
+            self.move_to(on + point(px(if step % 2 == 0 { -8. } else { 8. }), px(0.)));
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn idle(&mut self, ms: u64) {
+        let wait = Duration::from_millis(ms);
+        std::thread::sleep(wait);
+        self.0.executor().advance_clock(wait);
+        self.0.run_until_parked();
+    }
+
+    fn drop_at(&mut self, p: Point<Pixels>) {
+        release(&mut self.0, p);
+    }
 }
 
-fn keep_holding(visual: &mut VisualTestContext, on: Point<gpui::Pixels>) {
-    std::thread::sleep(Duration::from_millis(
-        crate::sidebar::drag::SPLIT_STAGE_MS - crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-    ));
-    visual.simulate_mouse_move(
-        on + point(px(2.), px(0.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    visual.run_until_parked();
+struct Hold<'a> {
+    b: Browser,
+    cx: &'a mut TestAppContext,
 }
 
-fn group_named(browser: &Browser, cx: &mut TestAppContext, tabs: &[TabId]) -> ardia_state::GroupId {
-    browser.act(
-        cx,
-        Action::CreateGroup {
+impl Deref for Hold<'_> {
+    type Target = Browser;
+    fn deref(&self) -> &Browser {
+        &self.b
+    }
+}
+
+impl<'a> Hold<'a> {
+    fn open(cx: &'a mut TestAppContext, count: usize) -> (Self, Vec<TabId>) {
+        for w in cx.update(|cx| cx.windows()) {
+            let _ = w.update(cx, |_, w, _| w.remove_window());
+        }
+        cx.run_until_parked();
+        let b = Browser::open(cx);
+        let tabs = (0..count)
+            .map(|i| b.new_tab(cx, &format!("https://t{i}.test/")))
+            .collect();
+        b.settle_rows(cx);
+        (Self { b, cx }, tabs)
+    }
+
+    fn split_drag(cx: &'a mut TestAppContext) -> (Self, TabId, TabId) {
+        for w in cx.update(|cx| cx.windows()) {
+            let _ = w.update(cx, |_, w, _| w.remove_window());
+        }
+        cx.run_until_parked();
+        let b = Browser::open(cx);
+        let first = b.active();
+        let second = b.new_tab(cx, "https://second.test/");
+        let patch = SettingsPatch::new()
+            .set("addressBar", "sidebar")
+            .set("newTabButtonPosition", "top");
+        b.act(
+            cx,
+            Action::UpdateSettings {
+                patch,
+                from_sync: false,
+            },
+        );
+        b.redraw(cx);
+        b.settle_rows(cx);
+        (Self { b, cx }, first, second)
+    }
+
+    fn order(&self) -> Vec<TabId> {
+        self.state()
+            .window(self.window.as_str())
+            .map(|w| w.tab_ids.clone())
+            .unwrap_or_default()
+    }
+
+    fn row(&mut self, tab: &TabId) -> Bounds<Pixels> {
+        tab_row(&self.b, self.cx, tab)
+    }
+
+    fn chip(&mut self, tab: &TabId) -> Bounds<Pixels> {
+        self.bounds(sel("split-pane", tab.as_str()))
+            .unwrap_or_else(|| panic!("chip {tab:?}"))
+    }
+
+    fn bounds(&mut self, s: &'static str) -> Option<Bounds<Pixels>> {
+        self.b.bounds(self.cx, s)
+    }
+
+    fn drag(&mut self) -> Drag {
+        Drag(VisualTestContext::from_window(self.handle.into(), self.cx))
+    }
+
+    fn act_settle(&mut self, action: Action) {
+        self.b.act(self.cx, action);
+        self.b.redraw(self.cx);
+        self.b.settle_rows(self.cx);
+    }
+
+    fn split(&mut self, panes: &[TabId]) -> &'static str {
+        self.act_settle(Action::SplitTabs {
+            tabs: panes.to_vec(),
+            orientation: Orientation::Horizontal,
+        });
+        let id = self
+            .state()
+            .split_of(panes[0].as_str())
+            .expect("split")
+            .id
+            .clone();
+        sel("split-row", id.as_str())
+    }
+
+    fn group(&mut self, tabs: &[TabId]) -> GroupId {
+        self.act_settle(Action::CreateGroup {
             tabs: tabs.to_vec(),
             name: "Work".into(),
-        },
+        });
+        self.group_id(&tabs[0]).expect("group")
+    }
+
+    fn panes(&self, tab: &TabId) -> Option<Vec<TabId>> {
+        self.state().split_of(tab.as_str()).map(|s| s.tab_ids())
+    }
+
+    fn group_tabs(&self, tab: &TabId) -> Option<Vec<TabId>> {
+        self.state()
+            .group_of(tab.as_str())
+            .map(|g| g.tab_ids.clone())
+    }
+
+    fn group_id(&self, tab: &TabId) -> Option<GroupId> {
+        self.state().group_of(tab.as_str()).map(|g| g.id.clone())
+    }
+
+    fn spot(&self) -> Option<DropSpot> {
+        with_drag(self.window.as_str(), |s| s.spot.clone())
+    }
+
+    fn splits(&self) -> bool {
+        matches!(self.spot(), Some(DropSpot::Split(..)))
+    }
+
+    fn groups(&self) -> bool {
+        matches!(self.spot(), Some(DropSpot::Group(_)))
+    }
+
+    fn hold_drop_pts(
+        &mut self,
+        from: Point<Pixels>,
+        by: Point<Pixels>,
+        onto: Point<Pixels>,
+        check: impl FnOnce(&mut VisualTestContext),
+    ) {
+        let mut d = self.drag();
+        d.lift(from, by);
+        d.rest(onto);
+        check(&mut d.0);
+        d.drop_at(onto + point(px(1.), px(0.)));
+    }
+
+    fn hold_drop(&mut self, from: &TabId, onto: &TabId) {
+        let (start, target) = (self.row(from).center(), self.row(onto).center());
+        let by = down(if start.y > target.y { -12. } else { 12. });
+        self.hold_drop_pts(start, by, target, |_| {});
+    }
+
+    fn drag_pts(
+        &mut self,
+        from: Point<Pixels>,
+        by: Point<Pixels>,
+        to: Point<Pixels>,
+        check: impl FnOnce(&mut Drag),
+    ) {
+        let mut d = self.drag();
+        d.lift(from, by);
+        d.glide(to);
+        check(&mut d);
+        d.drop_at(to);
+    }
+
+    fn start_hold(&mut self, from: &TabId, onto: &TabId) -> (Drag, Point<Pixels>) {
+        let (start, target) = (self.row(from).center(), self.row(onto).center());
+        let mut d = self.drag();
+        d.lift(start, down(-12.));
+        d.glide(target);
+        (d, target)
+    }
+
+    fn step_frame(&mut self, ms: u64) {
+        let dt = Duration::from_millis(ms);
+        crate::sidebar::motion_clock::advance(dt);
+        self.cx.executor().advance_clock(dt);
+        self.b.redraw(self.cx);
+    }
+
+    fn begin_split_drag(&mut self, source: &TabId) -> Drag {
+        let from = self.row(source).center();
+        let mut d = self.drag();
+        d.lift(from, down(14.));
+        d.glide(from + down(23.));
+        self.step_frame(160);
+        d
+    }
+
+    fn advance_to_split(&mut self, target: &TabId) {
+        self.step_frame(SPLIT_HOLD_MS + 10);
+        self.step_frame(STAGE_DELTA_MS + 10);
+        assert!(with_drag(self.window.as_str(), |s| {
+            matches!(&s.spot, Some(DropSpot::Split(id, _)) if id == target)
+        }));
+    }
+}
+
+fn assert_child_group(h: &Hold<'_>, target: &TabId, parent: &GroupId, tabs: &[TabId]) -> GroupId {
+    let state = h.state();
+    let child = state.group_of(target.as_str()).expect("group");
+    assert_eq!(
+        (child.parent_id.as_ref(), child.tab_ids.as_slice()),
+        (Some(parent), tabs)
     );
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    browser
-        .state()
-        .group_of(tabs[0].as_str())
-        .expect("a group")
-        .id
-        .clone()
-}
-
-fn hold_and_drop(browser: &Browser, cx: &mut TestAppContext, from: &TabId, onto: &TabId) {
-    let start = row(browser, cx, from);
-    let target = row(browser, cx, onto);
-    let by = if start.center().y > target.center().y {
-        -12.
-    } else {
-        12.
-    };
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, start.center(), down(by));
-    rest(&mut visual, target.center());
-    release(&mut visual, target.center() + point(px(1.), px(0.)));
-}
-
-fn down(by: f32) -> Point<gpui::Pixels> {
-    point(px(0.), px(by))
+    child.id.clone()
 }
 
 #[gpui::test]
-fn holding_a_tab_on_another_makes_a_group_with_the_target_first(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let active = browser.active();
-    let from = row(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[1]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(12.));
-    rest(&mut visual, onto.center());
-    assert!(
-        visual.debug_bounds("group-drop-ring").is_some(),
-        "the held-over row shows the group ring"
-    );
-    assert!(
-        crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.preview.is_none()),
-        "no split preview while the hold makes a group"
-    );
-    release(&mut visual, onto.center() + point(px(1.), px(0.)));
-    let state = browser.state();
-    let group = state
-        .group_of(t[1].as_str())
-        .expect("the target is grouped");
+fn holding_tabs_groups_or_reorders_and_handles_active_and_pinned_rows(cx: &mut TestAppContext) {
+    let (mut h, t) = Hold::open(cx, 4);
+    let active = h.active();
+    let (from, onto) = (h.row(&t[3]).center(), h.row(&t[1]).center());
+    let win = h.window.as_str().to_owned();
+    h.hold_drop_pts(from, down(12.), onto, |v| {
+        assert!(v.debug_bounds("group-drop-ring").is_some());
+        assert!(with_drag(&win, |s| s.preview.is_none()));
+    });
+    let state = h.state();
+    let group = state.group_of(t[1].as_str()).expect("grouped");
     assert_eq!(group.tab_ids, vec![t[1].clone(), t[3].clone()]);
-    assert!(!group.collapsed, "a new group opens expanded");
-    assert!(state.split_of(t[3].as_str()).is_none());
-    let order = order(&browser);
-    assert!(at(&order, &t[0]) < at(&order, &t[1]), "{order:?}");
-    assert_eq!(at(&order, &t[1]) + 1, at(&order, &t[3]), "{order:?}");
-    assert!(at(&order, &t[3]) < at(&order, &t[2]), "{order:?}");
-    assert_eq!(browser.active(), active, "the active tab stays active");
+    assert!(!group.collapsed && state.split_of(t[3].as_str()).is_none());
+    let ord = h.order();
+    assert!(at(&ord, &t[0]) < at(&ord, &t[1]) && at(&ord, &t[3]) < at(&ord, &t[2]));
+    assert_eq!((at(&ord, &t[1]) + 1, h.active()), (at(&ord, &t[3]), active));
+
+    let (mut h, t) = Hold::open(cx, 3);
+    h.b.act(h.cx, Action::ActivateTab { tab: t[2].clone() });
+    h.b.redraw(h.cx);
+    h.hold_drop(&t[2], &t[0]);
+    assert_eq!(h.group_tabs(&t[0]), Some(vec![t[0].clone(), t[2].clone()]));
+    assert_eq!(h.active(), t[2]);
+
+    let (mut h, t) = Hold::open(cx, 4);
+    let (from, onto) = (h.row(&t[3]).center(), h.row(&t[1]).center());
+    h.drag_pts(from, down(12.), onto, |d| {
+        assert!(d.0.debug_bounds("group-drop-ring").is_none());
+    });
+    assert!(h.group_id(&t[3]).is_none() && h.group_id(&t[1]).is_none() && h.order() != t);
+
+    let (mut h, t) = Hold::open(cx, 3);
+    h.act_settle(Action::PinTabs {
+        tabs: t[0..1].to_vec(),
+        pin: Some(TabPin::Row),
+    });
+    h.hold_drop(&t[2], &t[0]);
+    let state = h.state();
+    let group = state.group_of(t[0].as_str()).expect("group");
+    assert!(group.pinned && group.tab_ids == [t[0].clone(), t[2].clone()]);
 }
 
 #[gpui::test]
-fn holding_the_active_tab_keeps_it_active_in_its_new_group(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    browser.act(cx, Action::ActivateTab { tab: t[2].clone() });
-    browser.redraw(cx);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    rest(&mut visual, onto.center());
-    release(&mut visual, onto.center() + point(px(1.), px(0.)));
-    let state = browser.state();
-    assert_eq!(
-        state.group_of(t[0].as_str()).map(|g| g.tab_ids.clone()),
-        Some(vec![t[0].clone(), t[2].clone()])
+fn holding_with_splits_groups_whole_splits_or_opens_a_split(cx: &mut TestAppContext) {
+    let (mut h, t) = Hold::open(cx, 4);
+    let split_row = h.split(&t[2..4]);
+    let (from, onto) = (
+        h.bounds(split_row).expect("split").center(),
+        h.row(&t[0]).center(),
     );
-    assert_eq!(browser.active(), t[2]);
-}
-
-#[gpui::test]
-fn letting_go_before_the_hold_ends_only_reorders(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let from = row(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[1]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(12.));
-    glide(&mut visual, onto.center());
-    assert!(visual.debug_bounds("group-drop-ring").is_none());
-    release(&mut visual, onto.center());
-    assert!(browser.state().group_of(t[3].as_str()).is_none());
-    assert!(browser.state().group_of(t[1].as_str()).is_none());
-    assert_ne!(order(&browser), t, "the row moved");
-}
-
-#[gpui::test]
-fn holding_a_split_row_on_a_tab_groups_the_whole_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let split_row = split(&browser, cx, &[t[2].clone(), t[3].clone()]);
-    let from = browser.bounds(cx, split_row).expect("the split row");
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    rest(&mut visual, onto.center());
-    release(&mut visual, onto.center() + point(px(1.), px(0.)));
-    let state = browser.state();
+    h.hold_drop_pts(from, down(-12.), onto, |_| {});
     assert_eq!(
-        state.group_of(t[0].as_str()).map(|g| g.tab_ids.clone()),
+        h.group_tabs(&t[0]),
         Some(vec![t[0].clone(), t[2].clone(), t[3].clone()])
     );
-    assert_eq!(
-        panes_of(&browser, &t[2]),
-        Some(vec![t[2].clone(), t[3].clone()])
+    assert_eq!(h.panes(&t[2]), Some(t[2..4].to_vec()));
+
+    let (mut h, t) = Hold::open(cx, 3);
+    let split_row = h.split(&t[0..2]);
+    let (from, onto) = (
+        h.row(&t[2]).center(),
+        h.bounds(split_row).expect("split").center(),
     );
+    h.hold_drop_pts(from, down(-12.), onto, |v| {
+        assert!(v.debug_bounds("group-drop-ring").is_some());
+        assert!(v.debug_bounds("split-row-preview").is_none());
+    });
+    assert_eq!(
+        (h.group_tabs(&t[0]), h.panes(&t[0])),
+        (Some(t.clone()), Some(t[0..2].to_vec()))
+    );
+
+    let (mut h, t) = Hold::open(cx, 3);
+    h.b.hold_makes(h.cx, "split");
+    let (from, right) = (h.row(&t[2]).center(), right_side(h.row(&t[0])));
+    let win = h.window.as_str().to_owned();
+    h.hold_drop_pts(from, down(-12.), right, |v| {
+        assert!(v.debug_bounds("group-drop-ring").is_none());
+        assert!(with_drag(&win, |s| s.preview.is_some()));
+    });
+    assert!(h.group_id(&t[0]).is_none());
+    assert_eq!(h.panes(&t[0]), Some(vec![t[0].clone(), t[2].clone()]));
 }
 
 #[gpui::test]
-fn holding_a_tab_on_a_split_row_groups_the_tab_with_the_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    let split_row = split(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    let from = row(&browser, cx, &t[2]);
-    let onto = browser.bounds(cx, split_row).expect("the split row");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    rest(&mut visual, onto.center());
-    assert!(visual.debug_bounds("group-drop-ring").is_some());
-    assert!(visual.debug_bounds("split-row-preview").is_none());
-    release(&mut visual, onto.center() + point(px(1.), px(0.)));
-    let state = browser.state();
-    assert_eq!(
-        state.group_of(t[0].as_str()).map(|g| g.tab_ids.clone()),
-        Some(vec![t[0].clone(), t[1].clone(), t[2].clone()])
-    );
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[0].clone(), t[1].clone()])
-    );
+fn dragging_pane_chips_reorders_or_pulls_panes_out_of_splits(cx: &mut TestAppContext) {
+    let (mut h, t) = Hold::open(cx, 3);
+    h.split(&t[0..2]);
+    let (a, b) = (h.chip(&t[0]), h.chip(&t[1]));
+    let win = h.window.as_str().to_owned();
+    h.drag_pts(a.center(), point(px(14.), px(0.)), b.center(), |d| {
+        assert!(d.0.debug_bounds("split-pane-room").is_some());
+        assert!(d.0.debug_bounds(sel("split-pane", t[0].as_str())).is_none());
+        let chip_w = with_drag(&win, |s| s.ghost.as_ref().and_then(|g| g.chip.map(|c| c.0)));
+        assert_eq!(chip_w, Some(f32::from(a.size.width)));
+    });
+    assert_eq!(h.panes(&t[1]), Some(vec![t[1].clone(), t[0].clone()]));
+
+    for (from_i, to_i, expected) in [(1, 1, [0, 1, 2]), (0, 2, [1, 2, 0])] {
+        let (mut h, t) = Hold::open(cx, 3);
+        h.split(&t);
+        let (from, to) = (h.chip(&t[from_i]).center(), h.chip(&t[to_i]).center());
+        h.drag_pts(from, point(px(14.), px(0.)), to, |_| {});
+        assert_eq!(
+            h.panes(&t[0]),
+            Some(expected.map(|i| t[i].clone()).to_vec())
+        );
+    }
+
+    for (split_end, drag_idx, check_room) in [(2, 0, true), (3, 1, false)] {
+        let (mut h, t) = Hold::open(cx, 4);
+        h.split(&t[0..split_end]);
+        let (from, target) = (
+            h.chip(&t[drag_idx]).center(),
+            h.row(&t[3]).center() + down(8.),
+        );
+        h.drag_pts(from, down(14.), target, |d| {
+            if check_room {
+                assert!(d.0.debug_bounds("split-pane-room").is_some());
+            }
+        });
+        assert!(h.panes(&t[drag_idx]).is_none());
+        if split_end == 2 {
+            assert!(h.panes(&t[1]).is_none());
+        } else {
+            assert_eq!(h.panes(&t[0]), Some(vec![t[0].clone(), t[2].clone()]));
+        }
+        let ord = h.order();
+        assert_eq!(at(&ord, &t[3]) + 1, at(&ord, &t[drag_idx]));
+    }
 }
 
 #[gpui::test]
-fn holding_on_a_pinned_row_makes_a_pinned_group_in_its_place(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    browser.act(
-        cx,
-        Action::PinTabs {
-            tabs: vec![t[0].clone()],
-            pin: Some(ardia_state::model::TabPin::Row),
-        },
-    );
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    rest(&mut visual, onto.center());
-    release(&mut visual, onto.center() + point(px(1.), px(0.)));
-    let state = browser.state();
-    let group = state.group_of(t[0].as_str()).expect("a group");
-    assert!(group.pinned, "the group stays in the pinned rows");
-    assert_eq!(group.tab_ids, vec![t[0].clone(), t[2].clone()]);
-}
+fn dragging_or_holding_one_pane_chip_moves_only_that_pane(cx: &mut TestAppContext) {
+    let (mut h, t) = Hold::open(cx, 4);
+    let group = h.group(&t[0..2]);
+    h.split(&t[2..4]);
+    let (from, target) = (h.chip(&t[3]).center(), h.row(&t[1]).center() - down(8.));
+    h.drag_pts(from, down(-14.), target, |_| {});
+    assert_eq!(h.group_id(&t[3]), Some(group));
+    assert!(h.group_id(&t[2]).is_none() && h.panes(&t[3]).is_none());
 
-#[gpui::test]
-fn with_split_view_chosen_holding_opens_a_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    browser.hold_makes(cx, "split");
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    let right = point(onto.origin.x + onto.size.width * 0.75, onto.center().y);
-    rest(&mut visual, right);
-    assert!(visual.debug_bounds("group-drop-ring").is_none());
-    assert!(crate::sidebar::drag::with_drag(
-        browser.window.as_str(),
-        |s| s.preview.is_some()
-    ));
-    release(&mut visual, right + point(px(1.), px(0.)));
-    let state = browser.state();
-    assert!(state.group_of(t[0].as_str()).is_none());
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[0].clone(), t[2].clone()])
-    );
-}
+    let (mut h, t) = Hold::open(cx, 4);
+    h.split(&t[1..4]);
+    let (from, onto) = (h.chip(&t[3]).center(), h.row(&t[0]).center());
+    h.hold_drop_pts(from, down(-14.), onto, |v| {
+        assert!(v.debug_bounds("group-drop-ring").is_some());
+    });
+    assert_eq!(h.group_tabs(&t[0]), Some(vec![t[0].clone(), t[3].clone()]));
+    assert_eq!(h.panes(&t[1]), Some(t[1..3].to_vec()));
 
-fn chip(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) -> gpui::Bounds<gpui::Pixels> {
-    browser
-        .bounds(cx, selector("split-pane", tab.as_str()))
-        .unwrap_or_else(|| panic!("pane chip {tab:?} is on screen"))
-}
-
-#[gpui::test]
-fn dragging_a_pane_chip_sideways_reorders_the_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    split(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    let a = chip(&browser, cx, &t[0]);
-    let b = chip(&browser, cx, &t[1]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, a.center(), point(px(14.), px(0.)));
-    glide(&mut visual, b.center());
-    assert!(
-        visual.debug_bounds("split-pane-room").is_some(),
-        "the capsule makes room for the pane"
-    );
-    assert!(
-        visual
-            .debug_bounds(selector("split-pane", t[0].as_str()))
-            .is_none(),
-        "the dragged pane rides the ghost"
-    );
-    assert_eq!(
-        crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s
-            .ghost
-            .as_ref()
-            .and_then(|g| g.chip.map(|c| c.0))),
-        Some(f32::from(a.size.width)),
-        "the ghost is the pane chip"
-    );
-    release(&mut visual, b.center());
-    assert_eq!(
-        panes_of(&browser, &t[1]),
-        Some(vec![t[1].clone(), t[0].clone()])
-    );
-}
-
-#[gpui::test]
-fn a_pane_chip_let_go_in_its_own_place_changes_nothing(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    split(&browser, cx, &[t[0].clone(), t[1].clone(), t[2].clone()]);
-    let b = chip(&browser, cx, &t[1]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, b.center(), point(px(14.), px(0.)));
-    glide(&mut visual, b.center());
-    release(&mut visual, b.center());
-    assert_eq!(panes_of(&browser, &t[0]), Some(t.clone()));
-}
-
-#[gpui::test]
-fn dragging_the_first_of_three_panes_to_the_end_reorders_them(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    split(&browser, cx, &[t[0].clone(), t[1].clone(), t[2].clone()]);
-    let a = chip(&browser, cx, &t[0]);
-    let c = chip(&browser, cx, &t[2]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, a.center(), point(px(14.), px(0.)));
-    glide(&mut visual, c.center());
-    release(&mut visual, c.center());
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[1].clone(), t[2].clone(), t[0].clone()])
-    );
-}
-
-#[gpui::test]
-fn dragging_a_pane_chip_onto_the_list_takes_it_out_of_the_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    split(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    let a = chip(&browser, cx, &t[0]);
-    let onto = row(&browser, cx, &t[3]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, a.center(), down(14.));
-    let target = onto.center() + down(8.);
-    glide(&mut visual, target);
-    assert!(visual.debug_bounds("split-pane-room").is_some());
-    release(&mut visual, target);
-    let state = browser.state();
-    assert!(
-        state.split_of(t[0].as_str()).is_none(),
-        "a lone pane dissolves the split"
-    );
-    assert!(state.split_of(t[1].as_str()).is_none());
-    let order = order(&browser);
-    assert_eq!(at(&order, &t[3]) + 1, at(&order, &t[0]), "{order:?}");
-}
-
-#[gpui::test]
-fn a_pane_dragged_out_of_three_leaves_the_other_two_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    split(&browser, cx, &[t[0].clone(), t[1].clone(), t[2].clone()]);
-    let b = chip(&browser, cx, &t[1]);
-    let onto = row(&browser, cx, &t[3]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, b.center(), down(14.));
-    let target = onto.center() + down(8.);
-    glide(&mut visual, target);
-    release(&mut visual, target);
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[0].clone(), t[2].clone()])
-    );
-    assert!(browser.state().split_of(t[1].as_str()).is_none());
-    let order = order(&browser);
-    assert_eq!(at(&order, &t[3]) + 1, at(&order, &t[1]), "{order:?}");
-}
-
-#[gpui::test]
-fn a_pane_dragged_into_a_group_joins_it_alone(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    browser.act(
-        cx,
-        Action::CreateGroup {
-            tabs: vec![t[0].clone(), t[1].clone()],
-            name: "Work".into(),
-        },
-    );
-    browser.redraw(cx);
-    split(&browser, cx, &[t[2].clone(), t[3].clone()]);
-    let pane = chip(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[1]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, pane.center(), down(-14.));
-    let target = onto.center() - down(8.);
-    glide(&mut visual, target);
-    release(&mut visual, target);
-    let state = browser.state();
-    assert_eq!(
-        state.group_of(t[3].as_str()).map(|g| g.id.clone()),
-        state.group_of(t[0].as_str()).map(|g| g.id.clone())
-    );
-    assert!(
-        state.group_of(t[2].as_str()).is_none(),
-        "the other pane stays put"
-    );
-    assert!(state.split_of(t[3].as_str()).is_none());
-}
-
-#[gpui::test]
-fn a_pane_held_on_a_tab_groups_only_that_pane(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    split(&browser, cx, &[t[1].clone(), t[2].clone(), t[3].clone()]);
-    let pane = chip(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, pane.center(), down(-14.));
-    rest(&mut visual, onto.center());
-    assert!(visual.debug_bounds("group-drop-ring").is_some());
-    release(&mut visual, onto.center() + point(px(1.), px(0.)));
-    let state = browser.state();
-    assert_eq!(
-        state.group_of(t[0].as_str()).map(|g| g.tab_ids.clone()),
-        Some(vec![t[0].clone(), t[3].clone()])
-    );
-    assert_eq!(
-        panes_of(&browser, &t[1]),
-        Some(vec![t[1].clone(), t[2].clone()])
-    );
-}
-
-#[gpui::test]
-fn a_pane_dragged_onto_top_apps_is_pinned_alone(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    split(&browser, cx, &[t[1].clone(), t[2].clone()]);
-    let pane = chip(&browser, cx, &t[1]);
-    let first = order(&browser)[0].clone();
-    let top = row(&browser, cx, &first);
-    let list_top = browser
-        .bounds(cx, "clear-divider")
-        .map_or(top.origin.y, |divider| divider.origin.y);
+    let (mut h, t) = Hold::open(cx, 3);
+    h.split(&t[1..3]);
+    let pane = h.chip(&t[1]).center();
+    let first = h.order()[0].clone();
+    let top = h.row(&first);
+    let list_top = h
+        .bounds("clear-divider")
+        .map_or(top.origin.y, |d| d.origin.y);
     let target = point(top.center().x, list_top - px(4.));
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, pane.center(), down(-14.));
-    glide(&mut visual, target);
-    glide(&mut visual, target);
-    release(&mut visual, target);
-    let state = browser.state();
-    assert!(
-        state
-            .tab(t[1].as_str())
-            .and_then(|tab| tab.pin.clone())
-            .is_some_and(|pin| pin.is_tile()),
-        "the pane became a Top App"
-    );
-    assert!(state.split_of(t[2].as_str()).is_none());
+    h.drag_pts(pane, down(-14.), target, |d| d.glide(target));
+    let state = h.state();
+    let is_tile = state
+        .tab(t[1].as_str())
+        .and_then(|tab| tab.pin.clone())
+        .is_some_and(|p| p.is_tile());
+    assert!(is_tile && state.split_of(t[2].as_str()).is_none());
     assert!(
         state
             .tab(t[2].as_str())
@@ -504,894 +485,403 @@ fn a_pane_dragged_onto_top_apps_is_pinned_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn clicking_a_pane_chip_still_shows_that_pane(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 2);
-    split(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    browser.act(cx, Action::ActivateTab { tab: t[1].clone() });
-    browser.redraw(cx);
-    let a = chip(&browser, cx, &t[0]);
-    cx.executor().advance_clock(super::support::CLICK_REACH);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_mouse_down(a.center(), MouseButton::Left, Modifiers::none());
-    visual.simulate_mouse_move(
-        a.center() + point(px(3.), px(0.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    visual.run_until_parked();
-    release(&mut visual, a.center() + point(px(3.), px(0.)));
-    assert_eq!(browser.active(), t[0]);
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[0].clone(), t[1].clone()])
-    );
-    assert!(!crate::sidebar::drag::with_drag(
-        browser.window.as_str(),
-        |s| s.dragging.is_some()
-    ));
-}
+fn clicking_and_option_dragging_a_pane_chip_follow_modifiers(cx: &mut TestAppContext) {
+    let (mut h, t) = Hold::open(cx, 2);
+    h.split(&t);
+    h.b.act(h.cx, Action::ActivateTab { tab: t[1].clone() });
+    h.b.redraw(h.cx);
+    let a = h.chip(&t[0]).center();
+    h.cx.executor().advance_clock(CLICK_REACH);
+    let mut d = h.drag();
+    d.lift(a, point(px(3.), px(0.)));
+    d.drop_at(a + point(px(3.), px(0.)));
+    assert_eq!((h.active(), h.panes(&t[0])), (t[0].clone(), Some(t)));
+    assert!(!with_drag(h.window.as_str(), |s| s.dragging.is_some()));
 
-#[gpui::test]
-fn option_dragging_a_pane_chip_moves_the_whole_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    split(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    let a = chip(&browser, cx, &t[0]);
-    let onto = row(&browser, cx, &t[3]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_mouse_down(a.center(), MouseButton::Left, Modifiers::alt());
-    visual.run_until_parked();
-    visual.simulate_mouse_move(a.center() + down(14.), MouseButton::Left, Modifiers::alt());
-    visual.run_until_parked();
-    let target = onto.center() + down(8.);
-    glide(&mut visual, target);
-    release(&mut visual, target);
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[0].clone(), t[1].clone()])
-    );
-    let order = order(&browser);
-    assert!(at(&order, &t[3]) < at(&order, &t[0]), "{order:?}");
-    assert_eq!(at(&order, &t[0]) + 1, at(&order, &t[1]), "{order:?}");
-}
-
-#[gpui::test]
-fn option_pressed_and_moved_in_one_tick_moves_the_whole_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let split_row = split(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    let a = chip(&browser, cx, &t[0]);
-    let onto = row(&browser, cx, &t[3]);
-    let key = crate::sidebar::drag::split_row_key(
-        browser
-            .state()
-            .split_of(t[0].as_str())
-            .expect("a split")
-            .id
-            .as_str(),
-    );
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    let lifted = a.center() + down(14.);
-    visual.update(|window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+    for one_tick in [false, true] {
+        let (mut h, t) = Hold::open(cx, 4);
+        let split_row = h.split(&t[0..2]);
+        let (a, target) = (h.chip(&t[0]).center(), h.row(&t[3]).center() + down(8.));
+        let mut d = h.drag();
+        if one_tick {
+            let sid = h.state().split_of(t[0].as_str()).expect("split").id.clone();
+            let key = split_row_key(sid.as_str());
+            let down_ev = MouseDownEvent {
                 button: MouseButton::Left,
-                position: a.center(),
+                position: a,
                 modifiers: Modifiers::alt(),
                 click_count: 1,
                 first_mouse: false,
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                position: lifted,
+            };
+            let move_ev = MouseMoveEvent {
+                position: a + down(14.),
                 pressed_button: Some(MouseButton::Left),
                 modifiers: Modifiers::alt(),
-            }),
-            cx,
-        );
-    });
-    assert_eq!(
-        crate::sidebar::drag::live_drag(browser.window.as_str()),
-        Some(key),
-        "the press's own ⌥ picks the whole split"
-    );
-    visual.run_until_parked();
-    let target = onto.center() + down(8.);
-    glide(&mut visual, target);
-    release(&mut visual, target);
-    assert!(browser.bounds(cx, split_row).is_some());
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[0].clone(), t[1].clone()])
-    );
-    let order = order(&browser);
-    assert!(at(&order, &t[3]) < at(&order, &t[0]), "{order:?}");
-    assert_eq!(at(&order, &t[0]) + 1, at(&order, &t[1]), "{order:?}");
+            };
+            d.0.update(|w, cx| {
+                w.dispatch_event(PlatformInput::MouseDown(down_ev), cx);
+                w.dispatch_event(PlatformInput::MouseMove(move_ev), cx);
+            });
+            assert_eq!(live_drag(h.window.as_str()), Some(key));
+            d.0.run_until_parked();
+        } else {
+            d.0.simulate_mouse_down(a, MouseButton::Left, Modifiers::alt());
+            d.0.run_until_parked();
+            d.0.simulate_mouse_move(a + down(14.), MouseButton::Left, Modifiers::alt());
+            d.0.run_until_parked();
+        }
+        d.glide(target);
+        d.drop_at(target);
+        if one_tick {
+            assert!(h.bounds(split_row).is_some());
+        }
+        assert_eq!(h.panes(&t[0]), Some(t[0..2].to_vec()));
+        let ord = h.order();
+        assert!(at(&ord, &t[3]) < at(&ord, &t[0]) && at(&ord, &t[0]) + 1 == at(&ord, &t[1]));
+    }
+
+    let (mut h, t) = Hold::open(cx, 4);
+    h.split(&t[0..2]);
+    let a = h.chip(&t[0]).center();
+    let mut d = h.drag();
+    d.0.simulate_mouse_down(a, MouseButton::Left, Modifiers::alt());
+    d.0.simulate_mouse_up(a, MouseButton::Left, Modifiers::alt());
+    d.0.run_until_parked();
+    let (a, target) = (h.chip(&t[0]).center(), h.row(&t[3]).center() + down(8.));
+    d.lift(a, down(14.));
+    d.glide(target);
+    d.drop_at(target);
+    assert!(h.panes(&t[0]).is_none());
 }
 
 #[gpui::test]
-fn a_plain_press_after_an_option_press_drags_one_pane_again(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    split(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    let a = chip(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_mouse_down(a.center(), MouseButton::Left, Modifiers::alt());
-    visual.simulate_mouse_up(a.center(), MouseButton::Left, Modifiers::alt());
-    visual.run_until_parked();
-    let onto = row(&browser, cx, &t[3]);
-    let a = chip(&browser, cx, &t[0]);
-    lift(&mut visual, a.center(), down(14.));
-    let target = onto.center() + down(8.);
-    glide(&mut visual, target);
-    release(&mut visual, target);
-    assert!(browser.state().split_of(t[0].as_str()).is_none());
-}
-
-#[gpui::test]
-fn an_ungrouped_tab_held_on_a_grouped_row_makes_a_nested_group(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let parent = group_named(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    hold_and_drop(&browser, cx, &t[3], &t[0]);
-    let state = browser.state();
-    let child = state.group_of(t[0].as_str()).expect("the target's group");
-    assert_ne!(child.id, parent, "a new group, not the old one");
-    assert_eq!(child.parent_id.as_ref(), Some(&parent));
-    assert_eq!(child.tab_ids, vec![t[0].clone(), t[3].clone()]);
-    assert!(!child.collapsed);
+fn holding_a_tab_on_a_grouped_row_nests_across_sources_and_depths(cx: &mut TestAppContext) {
+    let (mut h, t) = Hold::open(cx, 4);
+    let parent = h.group(&t[0..2]);
+    h.hold_drop(&t[3], &t[0]);
+    let child_id = assert_child_group(&h, &t[0], &parent, &[t[0].clone(), t[3].clone()]);
+    assert_ne!(child_id, parent);
+    let state = h.state();
+    assert!(!state.groups[&child_id].collapsed && h.group_id(&t[1]) == Some(parent.clone()));
     assert_eq!(
-        state.group_of(t[1].as_str()).map(|g| g.id.clone()),
-        Some(parent.clone())
+        state.groups[&parent].tab_ids,
+        vec![t[0].clone(), t[3].clone(), t[1].clone()]
     );
-    assert_eq!(
-        state.groups.get(&parent).map(|g| g.tab_ids.clone()),
-        Some(vec![t[0].clone(), t[3].clone(), t[1].clone()])
-    );
-}
 
-#[gpui::test]
-fn a_tab_held_on_a_sibling_in_its_own_group_nests_them(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let parent = group_named(&browser, cx, &[t[0].clone(), t[1].clone(), t[2].clone()]);
-    hold_and_drop(&browser, cx, &t[2], &t[0]);
-    let state = browser.state();
-    let child = state.group_of(t[0].as_str()).expect("the target's group");
-    assert_eq!(child.parent_id.as_ref(), Some(&parent));
-    assert_eq!(child.tab_ids, vec![t[0].clone(), t[2].clone()]);
-    assert_eq!(
-        state.group_of(t[1].as_str()).map(|g| g.id.clone()),
-        Some(parent)
-    );
-}
+    let (mut h, t) = Hold::open(cx, 4);
+    let parent = h.group(&t[0..3]);
+    h.hold_drop(&t[2], &t[0]);
+    assert_child_group(&h, &t[0], &parent, &[t[0].clone(), t[2].clone()]);
+    assert_eq!(h.group_id(&t[1]), Some(parent));
 
-#[gpui::test]
-fn a_tab_from_another_group_held_on_a_grouped_row_nests_there(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let first = group_named(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    let second = group_named(&browser, cx, &[t[2].clone(), t[3].clone()]);
-    hold_and_drop(&browser, cx, &t[3], &t[0]);
-    let state = browser.state();
-    let child = state.group_of(t[0].as_str()).expect("the target's group");
-    assert_eq!(child.parent_id.as_ref(), Some(&first));
-    assert_eq!(child.tab_ids, vec![t[0].clone(), t[3].clone()]);
-    assert_eq!(
-        state.groups.get(&second).map(|g| g.tab_ids.clone()),
-        Some(vec![t[2].clone()])
-    );
-}
+    let (mut h, t) = Hold::open(cx, 4);
+    let (first, second) = (h.group(&t[0..2]), h.group(&t[2..4]));
+    h.hold_drop(&t[3], &t[0]);
+    assert_child_group(&h, &t[0], &first, &[t[0].clone(), t[3].clone()]);
+    assert_eq!(h.state().groups[&second].tab_ids, vec![t[2].clone()]);
 
-#[gpui::test]
-fn holding_inside_a_nested_group_nests_one_level_deeper(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let parent = group_named(&browser, cx, &[t[0].clone(), t[1].clone(), t[2].clone()]);
-    hold_and_drop(&browser, cx, &t[1], &t[0]);
-    let middle = browser
-        .state()
-        .group_of(t[0].as_str())
-        .expect("a nested group")
-        .id
-        .clone();
+    let (mut h, t) = Hold::open(cx, 4);
+    let parent = h.group(&t[0..3]);
+    h.hold_drop(&t[1], &t[0]);
+    let middle = h.group_id(&t[0]).expect("nested");
     assert_ne!(middle, parent);
-    browser.settle_rows(cx);
-    hold_and_drop(&browser, cx, &t[2], &t[0]);
-    let state = browser.state();
-    let inner = state.group_of(t[0].as_str()).expect("the innermost group");
-    assert_eq!(inner.parent_id.as_ref(), Some(&middle));
-    assert_eq!(inner.tab_ids, vec![t[0].clone(), t[2].clone()]);
-    assert_eq!(
-        state.groups.get(&middle).and_then(|g| g.parent_id.clone()),
-        Some(parent)
-    );
-}
+    h.b.settle_rows(h.cx);
+    h.hold_drop(&t[2], &t[0]);
+    assert_child_group(&h, &t[0], &middle, &[t[0].clone(), t[2].clone()]);
+    assert_eq!(h.state().groups[&middle].parent_id, Some(parent));
 
-#[gpui::test]
-fn ungrouping_the_parent_lifts_the_nested_group_up(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let parent = group_named(&browser, cx, &[t[0].clone(), t[1].clone()]);
-    hold_and_drop(&browser, cx, &t[3], &t[0]);
-    let child = browser
-        .state()
-        .group_of(t[0].as_str())
-        .expect("a nested group")
-        .id
-        .clone();
-    browser.act(
-        cx,
+    let (mut h, t) = Hold::open(cx, 4);
+    let parent = h.group(&t[0..2]);
+    h.hold_drop(&t[3], &t[0]);
+    let child = h.group_id(&t[0]).expect("nested");
+    h.b.act(
+        h.cx,
         Action::Ungroup {
             group: parent.clone(),
         },
     );
-    let state = browser.state();
-    assert!(!state.groups.contains_key(&parent));
-    let kept = state.groups.get(&child).expect("the nested group stays");
-    assert_eq!(kept.parent_id, None);
-    assert_eq!(kept.tab_ids, vec![t[0].clone(), t[3].clone()]);
-    assert!(state.group_of(t[1].as_str()).is_none());
+    let state = h.state();
+    assert!(!state.groups.contains_key(&parent) && h.group_id(&t[1]).is_none());
+    let kept = &state.groups[&child];
+    assert_eq!(
+        (&kept.parent_id, &kept.tab_ids),
+        (&None, &vec![t[0].clone(), t[3].clone()])
+    );
 }
 
 #[gpui::test]
-fn holding_past_the_group_stage_hands_over_to_a_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let right = point(onto.origin.x + onto.size.width * 0.75, onto.center().y);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    rest(&mut visual, right);
-    assert!(visual.debug_bounds("group-drop-ring").is_some());
-    keep_holding(&mut visual, right);
-    let (preview, ring) = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| {
+fn holding_past_the_group_stage_hands_over_to_a_split_and_leaving_disarms_it(
+    cx: &mut TestAppContext,
+) {
+    let (mut h, t) = Hold::open(cx, 3);
+    let (from, right) = (h.row(&t[2]).center(), right_side(h.row(&t[0])));
+    let mut d = h.drag();
+    d.lift(from, down(-12.));
+    d.rest(right);
+    assert!(d.0.debug_bounds("group-drop-ring").is_some());
+    d.hold_split(right);
+    let (preview, ring) = with_drag(h.window.as_str(), |s| {
         (
             s.preview.as_ref().map(|p| p.tab.clone()),
             s.group_preview.as_ref().map(|p| p.shown.target_value()),
         )
     });
-    assert_eq!(preview, Some(t[0].clone()), "the split preview takes over");
-    assert_eq!(ring, Some(0.0), "the group ring fades out");
-    release(&mut visual, right + point(px(2.), px(0.)));
-    let state = browser.state();
-    assert!(state.group_of(t[0].as_str()).is_none(), "no group");
-    assert_eq!(
-        panes_of(&browser, &t[0]),
-        Some(vec![t[0].clone(), t[2].clone()])
-    );
-}
+    assert_eq!((preview, ring), (Some(t[0].clone()), Some(0.0)));
+    d.drop_at(right + point(px(2.), px(0.)));
+    assert!(h.group_id(&t[0]).is_none());
+    assert_eq!(h.panes(&t[0]), Some(vec![t[0].clone(), t[2].clone()]));
 
-#[gpui::test]
-fn leaving_the_band_in_the_split_stage_disarms_it(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    rest(&mut visual, onto.center());
-    keep_holding(&mut visual, onto.center());
-    assert!(crate::sidebar::drag::with_drag(
-        browser.window.as_str(),
-        |s| matches!(s.spot, Some(crate::sidebar::drag::DropSpot::Split(..)))
-    ));
+    let (mut h, t) = Hold::open(cx, 3);
+    let onto = h.row(&t[0]);
+    let (mut d, center) = h.start_hold(&t[2], &t[0]);
+    d.wait(center, SPLIT_HOLD_MS + 40, 1.0);
+    d.hold_split(center);
+    assert!(h.splits());
     let off = point(onto.center().x, onto.origin.y + px(3.));
-    glide(&mut visual, off);
-    assert!(crate::sidebar::drag::with_drag(
-        browser.window.as_str(),
-        |s| !matches!(
-            s.spot,
-            Some(
-                crate::sidebar::drag::DropSpot::Split(..)
-                    | crate::sidebar::drag::DropSpot::Group(_)
-            )
-        )
-    ));
-    release(&mut visual, off);
-    let state = browser.state();
-    assert!(state.split_of(t[2].as_str()).is_none());
-    assert!(state.group_of(t[2].as_str()).is_none());
+    d.glide(off);
+    assert!(!h.splits() && !h.groups());
+    d.drop_at(off);
+    assert!(h.panes(&t[2]).is_none() && h.group_id(&t[2]).is_none());
 }
 
 #[gpui::test]
-fn the_owners_hold_drags_the_row_under_a_split_onto_the_next_row(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 6);
-    split(&browser, cx, &[t[1].clone(), t[2].clone()]);
-    browser.act(cx, Action::ActivateTab { tab: t[5].clone() });
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    let from = row(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[4]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(12.));
-    glide(&mut visual, onto.center());
-    let held = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.spot.clone());
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_millis(16));
-        browser.redraw(cx);
+fn the_owners_hold_under_a_split_or_pinned_rows_makes_a_group(cx: &mut TestAppContext) {
+    for pinned in [false, true] {
+        let (mut h, t) = Hold::open(cx, 6);
+        h.split(&t[1..3]);
+        if pinned {
+            h.act_settle(Action::PinTabs {
+                tabs: t[0..3].to_vec(),
+                pin: Some(TabPin::Row),
+            });
+        }
+        h.act_settle(Action::ActivateTab { tab: t[5].clone() });
+        let (from, onto) = (h.row(&t[3]).center(), h.row(&t[4]).center());
+        let mut d = h.drag();
+        d.lift(from, down(12.));
+        d.glide(onto);
+        let held = h.spot();
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(16));
+            h.b.redraw(h.cx);
+        }
+        let at = h.row(&t[4]).center();
+        d.glide(at);
+        d.rest(at);
+        assert!(h.groups(), "pinned={pinned}, before rest: {held:?}");
+        d.drop_at(at + point(px(1.), px(0.)));
+        assert_eq!(h.group_tabs(&t[4]), Some(vec![t[4].clone(), t[3].clone()]));
     }
-    let at = row(&browser, cx, &t[4]);
-    glide(&mut visual, at.center());
-    rest(&mut visual, at.center());
-    assert!(
-        crate::sidebar::drag::with_drag(browser.window.as_str(), |s| matches!(
-            s.spot,
-            Some(crate::sidebar::drag::DropSpot::Group(_))
-        )),
-        "the hold arms a group, spot before rest was {held:?}"
-    );
-    release(&mut visual, at.center() + point(px(1.), px(0.)));
-    let state = browser.state();
-    let group = state
-        .group_of(t[4].as_str())
-        .unwrap_or_else(|| panic!("a group is made: order {:?}", order(&browser)));
-    assert_eq!(group.tab_ids, vec![t[4].clone(), t[3].clone()]);
 }
 
 #[gpui::test]
-fn the_owners_hold_onto_the_first_row_under_pinned_rows_makes_a_group(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 6);
-    split(&browser, cx, &[t[1].clone(), t[2].clone()]);
-    browser.act(
-        cx,
-        Action::PinTabs {
-            tabs: vec![t[0].clone(), t[1].clone(), t[2].clone()],
-            pin: Some(ardia_state::model::TabPin::Row),
-        },
-    );
-    browser.redraw(cx);
-    browser.act(cx, Action::ActivateTab { tab: t[5].clone() });
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    let from = row(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[4]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(12.));
-    glide(&mut visual, onto.center());
-    let held = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.spot.clone());
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_millis(16));
-        browser.redraw(cx);
-    }
-    let at = row(&browser, cx, &t[4]);
-    glide(&mut visual, at.center());
-    rest(&mut visual, at.center());
-    assert!(
-        crate::sidebar::drag::with_drag(browser.window.as_str(), |s| matches!(
-            s.spot,
-            Some(crate::sidebar::drag::DropSpot::Group(_))
-        )),
-        "the hold arms a group, spot before rest was {held:?}"
-    );
-    release(&mut visual, at.center() + point(px(1.), px(0.)));
-    let state = browser.state();
-    let group = state
-        .group_of(t[4].as_str())
-        .unwrap_or_else(|| panic!("a group is made: order {:?}", order(&browser)));
-    assert_eq!(group.tab_ids, vec![t[4].clone(), t[3].clone()]);
-}
-
-#[gpui::test]
-fn an_armed_hold_survives_the_small_slip_of_a_trackpad_release(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let from = row(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[1]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(12.));
-    rest(&mut visual, onto.center());
-    assert!(visual.debug_bounds("group-drop-ring").is_some());
+fn trackpad_slip_creep_and_pinned_group_tail_drops_work(cx: &mut TestAppContext) {
+    let (mut h, t) = Hold::open(cx, 4);
+    let (from, onto) = (h.row(&t[3]).center(), h.row(&t[1]));
+    let mut d = h.drag();
+    d.lift(from, down(12.));
+    d.rest(onto.center());
+    assert!(d.0.debug_bounds("group-drop-ring").is_some());
     let slipped = point(onto.center().x, onto.origin.y + onto.size.height * 0.82);
-    visual.simulate_mouse_move(slipped, MouseButton::Left, Modifiers::none());
-    visual.run_until_parked();
-    release(&mut visual, slipped);
-    let state = browser.state();
-    assert_eq!(
-        state.group_of(t[1].as_str()).map(|g| g.tab_ids.clone()),
-        Some(vec![t[1].clone(), t[3].clone()]),
-        "the release a few points below the band still makes the group"
-    );
-}
+    d.move_to(slipped);
+    d.drop_at(slipped);
+    assert_eq!(h.group_tabs(&t[1]), Some(vec![t[1].clone(), t[3].clone()]));
 
-#[gpui::test]
-fn the_owners_first_attempt_creeps_onto_the_row_past_its_own_slot(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 5);
-    let from = row(&browser, cx, &t[1]);
-    let next = row(&browser, cx, &t[2]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
-    creep(&mut visual, from.center(), next.center());
-    rest(&mut visual, next.center());
-    assert!(
-        crate::sidebar::drag::with_drag(browser.window.as_str(), |s| matches!(
-            s.spot,
-            Some(crate::sidebar::drag::DropSpot::Group(_))
-        )),
-        "resting on the next row arms the hold there"
-    );
-    release(&mut visual, next.center() + point(px(1.), px(0.)));
-    assert_eq!(
-        browser
-            .state()
-            .group_of(t[2].as_str())
-            .map(|g| g.tab_ids.clone()),
-        Some(vec![t[2].clone(), t[1].clone()])
-    );
-}
+    let (mut h, t) = Hold::open(cx, 5);
+    let (from, next) = (h.row(&t[1]).center(), h.row(&t[2]).center());
+    let mut d = h.drag();
+    d.creep_from(from, next);
+    d.rest(next);
+    assert!(h.groups());
+    d.drop_at(next + point(px(1.), px(0.)));
+    assert_eq!(h.group_tabs(&t[2]), Some(vec![t[2].clone(), t[1].clone()]));
 
-#[gpui::test]
-fn resting_in_the_dragged_rows_own_slot_arms_nothing_like_the_old_app(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 5);
-    let before = order(&browser);
-    let from = row(&browser, cx, &t[1]);
+    let (mut h, t) = Hold::open(cx, 5);
+    let before = h.order();
+    let from = h.row(&t[1]);
     let inside = from.center() + down(f32::from(from.size.height) * 0.45);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
-    creep(&mut visual, from.center(), inside);
-    rest(&mut visual, inside);
-    assert!(visual.debug_bounds("group-drop-ring").is_none());
-    release(&mut visual, inside + point(px(1.), px(0.)));
-    assert!(browser.state().group_of(t[1].as_str()).is_none());
-    assert_eq!(order(&browser), before, "it drops back where it was");
-}
+    let mut d = h.drag();
+    d.creep_from(from.center(), inside);
+    d.rest(inside);
+    assert!(d.0.debug_bounds("group-drop-ring").is_none());
+    d.drop_at(inside + point(px(1.), px(0.)));
+    assert!(h.group_id(&t[1]).is_none() && h.order() == before);
 
-#[gpui::test]
-fn a_row_dropped_just_under_the_last_pinned_group_lands_inside_it(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 5);
-    browser.act(
-        cx,
-        Action::GroupTabs {
-            tabs: vec![t[0].clone(), t[1].clone()],
-            name: "Pinned".into(),
-            pinned: true,
-        },
-    );
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    let group = browser
-        .state()
-        .group_of(t[0].as_str())
-        .expect("a pinned group")
-        .id
-        .clone();
-    assert!(browser.state().groups.get(&group).is_some_and(|g| g.pinned));
-    let last = row(&browser, cx, &t[1]);
-    let from = row(&browser, cx, &t[4]);
+    let (mut h, t) = Hold::open(cx, 5);
+    h.act_settle(Action::GroupTabs {
+        tabs: t[0..2].to_vec(),
+        name: "Pinned".into(),
+        pinned: true,
+    });
+    let group = h.group_id(&t[0]).expect("pinned");
+    assert!(h.state().groups[&group].pinned);
+    let (last, from) = (h.row(&t[1]), h.row(&t[4]).center());
     let under = point(last.center().x, last.bottom() + px(6.));
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
-    creep(&mut visual, from.center(), under);
-    glide(&mut visual, under);
-    let spot = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.spot.clone());
-    release(&mut visual, under);
+    let mut d = h.drag();
+    d.creep_from(from, under);
+    d.glide(under);
+    let spot = h.spot();
+    d.drop_at(under);
+    assert_eq!(spot, Some(DropSpot::AfterRow(t[1].clone())));
+    assert_eq!(h.group_id(&t[4]), Some(group.clone()));
     assert_eq!(
-        spot,
-        Some(crate::sidebar::drag::DropSpot::AfterRow(t[1].clone())),
-        "the group's tail is aimed"
+        h.state().groups[&group].tab_ids,
+        vec![t[0].clone(), t[1].clone(), t[4].clone()]
     );
-    let state = browser.state();
-    assert_eq!(
-        state.group_of(t[4].as_str()).map(|g| g.id.clone()),
-        Some(group.clone()),
-        "spot at release {spot:?}"
-    );
-    assert_eq!(
-        state.groups.get(&group).map(|g| g.tab_ids.clone()),
-        Some(vec![t[0].clone(), t[1].clone(), t[4].clone()])
-    );
-}
-
-fn frames_as_the_platform_asks(browser: &Browser, cx: &mut TestAppContext, frames: usize) {
-    for _ in 0..frames {
-        std::thread::sleep(Duration::from_millis(16));
-        gpui::AppContext::update_window(cx, browser.handle.into(), |_, window, cx| {
-            window.simulate_next_frame(cx);
-        })
-        .expect("the window is open");
-        cx.run_until_parked();
-    }
-}
-
-fn lowest_drawn_edge_in(
-    browser: &Browser,
-    cx: &mut TestAppContext,
-    row: gpui::Bounds<gpui::Pixels>,
-) -> Option<gpui::Pixels> {
-    gpui::AppContext::update_window(cx, browser.handle.into(), |_, window, _| {
-        let scale = window.scale_factor();
-        window
-            .painted_quads()
-            .into_iter()
-            .map(|q| {
-                let top = px(q.bounds.origin.y.0 / scale);
-                let bottom = px((q.bounds.origin.y.0 + q.bounds.size.height.0) / scale);
-                let shown = px((q.content_mask.bounds.origin.y.0
-                    + q.content_mask.bounds.size.height.0)
-                    / scale);
-                (top, bottom, bottom.min(shown))
-            })
-            .filter(|(top, bottom, _)| {
-                *top >= row.top() - px(0.5) && *bottom <= row.bottom() + px(0.5)
-            })
-            .map(|(_, _, drawn)| drawn)
-            .reduce(gpui::Pixels::max)
-    })
-    .expect("the window is open")
 }
 
 #[gpui::test]
 fn a_held_rows_new_group_draws_its_last_frame_unclipped_with_no_more_input(
     cx: &mut TestAppContext,
 ) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 5);
-    browser.act(cx, Action::ActivateTab { tab: t[4].clone() });
-    browser.redraw(cx);
-    browser.settle_rows(cx);
+    let (mut h, t) = Hold::open(cx, 5);
+    h.act_settle(Action::ActivateTab { tab: t[4].clone() });
     std::thread::sleep(crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW);
-    frames_as_the_platform_asks(&browser, cx, 4);
-    let from = row(&browser, cx, &t[4]);
-    let onto = row(&browser, cx, &t[1]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    rest(&mut visual, onto.center());
-    release(&mut visual, onto.center() + point(px(1.), px(0.)));
-    assert_eq!(
-        browser
-            .state()
-            .group_of(t[1].as_str())
-            .map(|g| g.tab_ids.clone()),
-        Some(vec![t[1].clone(), t[4].clone()])
-    );
-    frames_as_the_platform_asks(&browser, cx, 60);
-    let held = row(&browser, cx, &t[4]);
-    let drawn = lowest_drawn_edge_in(&browser, cx, held);
+    let frames = |h: &mut Hold<'_>, n: usize| {
+        for _ in 0..n {
+            std::thread::sleep(Duration::from_millis(16));
+            h.cx.update_window(h.handle.into(), |_, w, cx| w.simulate_next_frame(cx))
+                .expect("open");
+            h.cx.run_until_parked();
+        }
+    };
+    frames(&mut h, 4);
+    h.hold_drop(&t[4], &t[1]);
+    assert_eq!(h.group_tabs(&t[1]), Some(vec![t[1].clone(), t[4].clone()]));
+    frames(&mut h, 60);
+    let held = h.row(&t[4]);
+    let drawn =
+        h.cx.update_window(h.handle.into(), |_, w, _| {
+            let s = w.scale_factor();
+            w.painted_quads()
+                .into_iter()
+                .filter_map(|q| {
+                    let (b, m) = (q.bounds, q.content_mask.bounds);
+                    let top = px(b.origin.y.0 / s);
+                    let bot = px((b.origin.y.0 + b.size.height.0) / s);
+                    let mask = px((m.origin.y.0 + m.size.height.0) / s);
+                    (top >= held.top() - px(0.5) && bot <= held.bottom() + px(0.5))
+                        .then(|| bot.min(mask))
+                })
+                .reduce(Pixels::max)
+        })
+        .expect("open");
     assert!(
-        drawn.is_some_and(|edge| edge >= held.bottom() - px(2.)),
-        "with no more input, the last frame still cuts the held row {held:?} off at {drawn:?}"
+        drawn.is_some_and(|e| e >= held.bottom() - px(2.)),
+        "{held:?} clipped at {drawn:?}"
     );
 }
 
-fn spot_now(browser: &Browser) -> Option<crate::sidebar::drag::DropSpot> {
-    crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.spot.clone())
-}
-
-fn splits_now(browser: &Browser) -> bool {
-    matches!(
-        spot_now(browser),
-        Some(crate::sidebar::drag::DropSpot::Split(..))
-    )
-}
-
-fn groups_now(browser: &Browser) -> bool {
-    matches!(
-        spot_now(browser),
-        Some(crate::sidebar::drag::DropSpot::Group(_))
-    )
-}
-
-fn wander(visual: &mut VisualTestContext, on: Point<gpui::Pixels>, for_ms: u64) {
-    let started = std::time::Instant::now();
-    let mut step = 0;
-    while started.elapsed() < Duration::from_millis(for_ms) {
-        step += 1;
-        let dx = if step % 2 == 0 { -8. } else { 8. };
-        visual.simulate_mouse_move(
-            on + point(px(dx), px(0.)),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        visual.run_until_parked();
-        std::thread::sleep(Duration::from_millis(40));
+#[gpui::test]
+fn holding_on_a_row_reaches_group_then_split_across_pointer_behaviors(cx: &mut TestAppContext) {
+    for mode in ["moving", "still", "idle"] {
+        let (mut h, t) = Hold::open(cx, 3);
+        let (mut d, on) = h.start_hold(&t[2], &t[0]);
+        match mode {
+            "moving" => d.wander(on, SPLIT_HOLD_MS + 60),
+            "still" => d.wait(on, SPLIT_HOLD_MS + 40, 1.0),
+            "idle" => d.idle(SPLIT_HOLD_MS + 40),
+            _ => unreachable!(),
+        }
+        assert!(h.groups(), "{mode}: {:?}", h.spot());
+        match mode {
+            "moving" => d.wander(on, SPLIT_STAGE_MS),
+            "still" => d.hold_split(on),
+            "idle" => d.idle(STAGE_DELTA_MS + 40),
+            _ => unreachable!(),
+        }
+        assert!(h.splits(), "{mode}: {:?}", h.spot());
+        d.drop_at(on);
+        if mode == "moving" {
+            assert_eq!(h.panes(&t[0]).map(|p| p.len()), Some(2));
+        }
     }
-}
 
-fn wait_still(visual: &mut VisualTestContext, on: Point<gpui::Pixels>, for_ms: u64, nudge: f32) {
-    std::thread::sleep(Duration::from_millis(for_ms));
-    visual.simulate_mouse_move(
-        on + point(px(nudge), px(0.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    visual.run_until_parked();
-}
-
-#[gpui::test]
-fn a_hold_that_keeps_moving_on_the_row_still_reaches_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    glide(&mut visual, onto.center());
-    wander(
-        &mut visual,
-        onto.center(),
-        crate::sidebar::drag::SPLIT_HOLD_MS + 60,
-    );
-    assert!(
-        groups_now(&browser),
-        "moving over the row shows the group first: {:?}",
-        spot_now(&browser)
-    );
-    wander(
-        &mut visual,
-        onto.center(),
-        crate::sidebar::drag::SPLIT_STAGE_MS,
-    );
-    assert!(
-        splits_now(&browser),
-        "the split timer runs from the moment the hover began, movement or not: {:?}",
-        spot_now(&browser)
-    );
-    release(&mut visual, onto.center());
-    assert_eq!(
-        panes_of(&browser, &t[0]).map(|p| p.len()),
-        Some(2),
-        "the drop commits the split it showed"
-    );
-}
-
-#[gpui::test]
-fn a_hold_kept_still_on_the_row_reaches_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    glide(&mut visual, onto.center());
-    wait_still(
-        &mut visual,
-        onto.center(),
-        crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-        1.0,
-    );
-    assert!(groups_now(&browser), "{:?}", spot_now(&browser));
-    wait_still(
-        &mut visual,
-        onto.center(),
-        crate::sidebar::drag::SPLIT_STAGE_MS - crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-        2.0,
-    );
-    assert!(splits_now(&browser), "{:?}", spot_now(&browser));
-}
-
-#[gpui::test]
-fn a_split_hold_kept_still_stays_split(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    glide(&mut visual, onto.center());
-    wander(
-        &mut visual,
-        onto.center(),
-        crate::sidebar::drag::SPLIT_STAGE_MS + 60,
-    );
-    assert!(splits_now(&browser), "{:?}", spot_now(&browser));
+    let (mut h, t) = Hold::open(cx, 3);
+    let (mut d, on) = h.start_hold(&t[2], &t[0]);
+    d.wander(on, SPLIT_STAGE_MS + 60);
+    assert!(h.splits());
     for step in 0..6 {
-        wait_still(&mut visual, onto.center(), 250, 1.0 + (step % 2) as f32);
+        d.wait(on, 250, 1.0 + (step % 2) as f32);
         for _ in 0..4 {
             std::thread::sleep(Duration::from_millis(16));
-            browser.redraw(cx);
+            h.b.redraw(h.cx);
         }
-        assert!(
-            splits_now(&browser),
-            "holding still after the split never turns it back into a group: {:?}",
-            spot_now(&browser)
-        );
+        assert!(h.splits(), "{:?}", h.spot());
     }
-}
+    d.drop_at(on);
 
-#[gpui::test]
-fn leaving_the_row_and_coming_back_starts_the_hold_again(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 4);
-    let from = row(&browser, cx, &t[3]);
-    let onto = row(&browser, cx, &t[0]);
-    let away = row(&browser, cx, &t[2]);
+    let (mut h, t) = Hold::open(cx, 4);
+    let away = h.row(&t[2]);
     let away = point(away.center().x, away.origin.y + px(2.));
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    glide(&mut visual, onto.center());
-    wander(
-        &mut visual,
-        onto.center(),
-        crate::sidebar::drag::SPLIT_STAGE_MS + 60,
-    );
-    assert!(splits_now(&browser), "{:?}", spot_now(&browser));
-    glide(&mut visual, away);
-    assert!(
-        !splits_now(&browser) && !groups_now(&browser),
-        "leaving the row ends its hold: {:?}",
-        spot_now(&browser)
-    );
-    glide(&mut visual, onto.center());
-    assert!(
-        !splits_now(&browser) && !groups_now(&browser),
-        "coming back starts over: {:?}",
-        spot_now(&browser)
-    );
-    wait_still(
-        &mut visual,
-        onto.center(),
-        crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-        1.0,
-    );
-    assert!(
-        groups_now(&browser),
-        "the group shows first again: {:?}",
-        spot_now(&browser)
-    );
-}
-
-fn idle(visual: &mut VisualTestContext, for_ms: u64) {
-    std::thread::sleep(Duration::from_millis(for_ms));
-    visual
-        .executor()
-        .advance_clock(Duration::from_millis(for_ms));
-    visual.run_until_parked();
+    let (mut d, on) = h.start_hold(&t[3], &t[0]);
+    d.wander(on, SPLIT_STAGE_MS + 60);
+    assert!(h.splits());
+    d.glide(away);
+    assert!(!h.splits() && !h.groups());
+    d.glide(on);
+    assert!(!h.splits() && !h.groups());
+    d.wait(on, SPLIT_HOLD_MS + 40, 1.0);
+    assert!(h.groups());
+    d.drop_at(on);
 }
 
 #[gpui::test]
-fn a_hold_left_alone_reaches_group_then_split_on_its_own_timers(cx: &mut TestAppContext) {
-    let browser = Browser::open(cx);
-    let t = tabs(&browser, cx, 3);
-    let from = row(&browser, cx, &t[2]);
-    let onto = row(&browser, cx, &t[0]);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from.center(), down(-12.));
-    glide(&mut visual, onto.center());
-    idle(&mut visual, crate::sidebar::drag::SPLIT_HOLD_MS + 40);
-    assert!(
-        groups_now(&browser),
-        "with no pointer event the hold's own timer shows the group: {:?}",
-        spot_now(&browser)
-    );
-    idle(
-        &mut visual,
-        crate::sidebar::drag::SPLIT_STAGE_MS - crate::sidebar::drag::SPLIT_HOLD_MS + 40,
-    );
-    assert!(
-        splits_now(&browser),
-        "and then the split: {:?}",
-        spot_now(&browser)
-    );
-}
+fn split_drag_aim_preview_and_drag_out_preserve_first_row_geometry(cx: &mut TestAppContext) {
+    crate::sidebar::motion_clock::step_by_hand();
+    let _clock = SteppedClock;
 
-fn split_drag_list(cx: &mut TestAppContext) -> (Browser, TabId, TabId) {
-    use crate::sidebar::motion_clock;
+    let (mut h, target, source) = Hold::split_drag(cx);
+    let mut d = h.begin_split_drag(&source);
+    let new_tab = h.bounds("new-tab-row").expect("New Tab").center();
+    let at = h.row(&target).center();
+    d.glide(new_tab);
+    h.step_frame(SPLIT_STAGE_MS + 10);
+    assert!(!h.groups() && !h.splits());
+    let at = point(at.x, h.row(&target).center().y);
+    d.glide(at);
+    h.advance_to_split(&target);
+    d.drop_at(at);
+    assert!(h.panes(&target).is_some());
 
-    motion_clock::step_by_hand();
-    let browser = Browser::open(cx);
-    let first = browser.active();
-    let second = browser.new_tab(cx, "https://second.test/");
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("addressBar", "sidebar")
-                .set("newTabButtonPosition", "top"),
-            from_sync: false,
-        },
-    );
-    browser.redraw(cx);
-    browser.settle_rows(cx);
-    (browser, first, second)
-}
-
-fn split_drag_frame(browser: &Browser, cx: &mut TestAppContext, elapsed: u64) {
-    let time = Duration::from_millis(elapsed);
-    crate::sidebar::motion_clock::advance(time);
-    cx.executor().advance_clock(time);
-    browser.redraw(cx);
-}
-
-#[gpui::test]
-fn split_drag_aim_stays_on_the_drawn_first_row(cx: &mut TestAppContext) {
-    use crate::sidebar::drag::{DropSpot, with_drag};
-
-    let (browser, target, source) = split_drag_list(cx);
-    let from = row(&browser, cx, &source).center();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from, down(14.));
-    glide(&mut visual, from + down(23.));
-    split_drag_frame(&browser, cx, 160);
-    let new_tab = browser.bounds(cx, "new-tab-row").expect("New Tab").center();
-    let at = row(&browser, cx, &target).center();
-    glide(&mut visual, new_tab);
-    split_drag_frame(&browser, cx, crate::sidebar::drag::SPLIT_STAGE_MS + 10);
-    assert!(with_drag(browser.window.as_str(), |s| {
-        !matches!(s.spot, Some(DropSpot::Group(_) | DropSpot::Split(..)))
-    }));
-    let at = point(at.x, row(&browser, cx, &target).center().y);
-    glide(&mut visual, at);
-    let hold = crate::sidebar::drag::SPLIT_HOLD_MS;
-    let stage = crate::sidebar::drag::SPLIT_STAGE_MS;
-    split_drag_frame(&browser, cx, hold + 10);
-    split_drag_frame(&browser, cx, stage - hold + 10);
-    assert!(with_drag(browser.window.as_str(), |s| {
-        matches!(&s.spot, Some(DropSpot::Split(id, _)) if id == &target)
-    }));
-    release(&mut visual, at);
-    assert!(panes_of(&browser, &target).is_some());
-    crate::sidebar::motion_clock::run_freely();
-}
-
-#[gpui::test]
-fn split_drag_preview_and_drop_leave_the_first_row_in_place(cx: &mut TestAppContext) {
-    use crate::sidebar::drag::{DropSpot, with_drag};
-
-    let (browser, target, source) = split_drag_list(cx);
-    let target_row = row(&browser, cx, &target);
+    let (mut h, target, source) = Hold::split_drag(cx);
+    let target_row = h.row(&target);
     let top = target_row.top();
-    let from = row(&browser, cx, &source).center();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from, down(14.));
-    glide(&mut visual, from + down(23.));
-    split_drag_frame(&browser, cx, 160);
-    let at = point(
-        target_row.origin.x + target_row.size.width * 0.75,
-        target_row.center().y,
-    );
-    glide(&mut visual, at);
-    let hold = crate::sidebar::drag::SPLIT_HOLD_MS;
-    let stage = crate::sidebar::drag::SPLIT_STAGE_MS;
-    split_drag_frame(&browser, cx, hold + 10);
-    split_drag_frame(&browser, cx, stage - hold + 10);
-    assert!(with_drag(browser.window.as_str(), |s| {
-        matches!(&s.spot, Some(DropSpot::Split(id, _)) if id == &target)
-    }));
-    split_drag_frame(&browser, cx, 160);
-    let preview_top = row(&browser, cx, &target).top();
-    release(&mut visual, at);
-    let state = browser.state();
-    let split = state.split_of(target.as_str()).expect("split created");
-    let landed = browser
-        .bounds(cx, selector("split-row", split.id.as_str()))
-        .expect("split row");
+    let mut d = h.begin_split_drag(&source);
+    let at = right_side(target_row);
+    d.glide(at);
+    h.advance_to_split(&target);
+    h.step_frame(160);
+    let preview_top = h.row(&target).top();
+    d.drop_at(at);
+    let sid = h
+        .state()
+        .split_of(target.as_str())
+        .expect("split")
+        .id
+        .clone();
+    let landed = h.bounds(sel("split-row", sid.as_str())).expect("split row");
     assert_eq!((preview_top, landed.top()), (top, top));
-    assert!(browser.bounds(cx, "sidebar-list-end-gap").is_none());
-    crate::sidebar::motion_clock::run_freely();
-}
+    assert!(h.bounds("sidebar-list-end-gap").is_none());
 
-#[gpui::test]
-fn split_drag_out_keeps_the_remaining_pane_beside_new_tab(cx: &mut TestAppContext) {
-    let (browser, first, second) = split_drag_list(cx);
-    let split_key = split(&browser, cx, &[first.clone(), second.clone()]);
-    let new_tab_top = browser.bounds(cx, "new-tab-row").expect("New Tab").top();
-    let top = browser.bounds(cx, split_key).expect("split row").top();
-    let from = chip(&browser, cx, &first).center();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    lift(&mut visual, from, down(14.));
+    let (mut h, first, second) = Hold::split_drag(cx);
+    let split_key = h.split(&[first.clone(), second.clone()]);
+    let new_tab_top = h.bounds("new-tab-row").expect("New Tab").top();
+    let top = h.bounds(split_key).expect("split row").top();
+    let from = h.chip(&first).center();
+    let mut d = h.drag();
+    d.lift(from, down(14.));
     let at = point(from.x, top + px(80.));
-    glide(&mut visual, at);
-    split_drag_frame(&browser, cx, 160);
+    d.glide(at);
+    h.step_frame(160);
     let held = (
-        browser.bounds(cx, "new-tab-row").expect("New Tab").top(),
-        browser.bounds(cx, split_key).expect("split row").top(),
+        h.bounds("new-tab-row").expect("New Tab").top(),
+        h.bounds(split_key).expect("split row").top(),
     );
-    let gap = browser.bounds(cx, "sidebar-list-end-gap");
-    release(&mut visual, at);
+    let gap = h.bounds("sidebar-list-end-gap");
+    d.drop_at(at);
     assert_eq!(held, (new_tab_top, top));
-    assert!(gap.is_some_and(
-        |gap| gap.top() >= top + crate::scale::px(ardia_theme::layout::sidebar::row_height())
-    ));
-    assert_eq!(row(&browser, cx, &second).top(), top);
-    assert!(panes_of(&browser, &first).is_none());
-    crate::sidebar::motion_clock::run_freely();
+    let min_gap = top + crate::scale::px(ardia_theme::layout::sidebar::row_height());
+    assert!(gap.is_some_and(|g| g.top() >= min_gap));
+    assert!(h.row(&second).top() == top && h.panes(&first).is_none());
 }

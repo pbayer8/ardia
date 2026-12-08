@@ -23,6 +23,7 @@
   "searchEngine": "google",
   "customSearchUrl": "",
   "customSearchEngines": [],
+  "customSiteSearches": [],
   "extensionSearchEngines": [],
   "searchSuggestions": true,
   "commandBarHistory": true,

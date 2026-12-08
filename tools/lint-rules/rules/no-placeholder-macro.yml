@@ -1,0 +1,19 @@
+id: no-placeholder-macro
+language: rust
+severity: error
+message: "placeholder or debug macro (todo!, unimplemented!, dbg!) does not belong in production code"
+note: "Implement the branch exhaustively, return a typed error, or remove the debug trace before committing."
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/**/tests/**
+  - crates/**/tests.rs
+  - crates/**/*_tests.rs
+  - crates/**/*_test.rs
+  - third_party/**
+rule:
+  all:
+    - kind: macro_invocation
+    - regex: "^(?:(?:core|std)::)?(?:todo|unimplemented|dbg)!"
+    - not:
+        matches: in-test-code

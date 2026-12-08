@@ -144,7 +144,6 @@ fn answer_parsed(
     let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (sender, receiver) = sync_channel(1);
     let usage = method == "workspace" && params.get("usage") == Some(&Value::Bool(true));
-    let method_waits_for_a_plugin = method == "plugins.call";
     let answers_later = crate::control_ops::table::find(&method)
         .filter(|entry| matches!(entry.run, crate::control_ops::table::Run::Later(_)));
     let waits = coordinator.control_wait(
@@ -152,8 +151,6 @@ fn answer_parsed(
             wait
         } else if socket_family == "cli_socket_calls_workspace" {
             APPLY_TIMEOUT
-        } else if method_waits_for_a_plugin {
-            crate::plugins::service::PLUGIN_CALL_WAIT
         } else {
             ANSWER_TIMEOUT
         },
@@ -216,46 +213,6 @@ fn answer_parsed(
                 Ok(()) => coordinator.read_devtools_endpoint(connection, done),
                 Err(problem) => done(Err(problem)),
             }
-        });
-    } else if crate::plugins::service::is_socket_method(&method) {
-        post_under(&coordinator, ticket, move |coordinator| {
-            if let Err(problem) = coordinator.control_admits(connection, &method) {
-                let _ = sender.send(Err(problem));
-                return;
-            }
-            let Some(plugins) = coordinator.plugin_service() else {
-                let _ = sender.send(Err(ControlError::new(
-                    "failed",
-                    "Plugins aren't running in this Ardia.",
-                )));
-                return;
-            };
-            let weak = coordinator.weak();
-            let asked = method.clone();
-            let ticket = crate::request_ticket::current();
-            let serving: crate::plugins::service::Serving = Box::new(move || {
-                crate::request_ticket::under(ticket.clone(), || {
-                    weak.upgrade()
-                        .is_some_and(|c| c.control_admits(connection, &asked).is_ok())
-                })
-            });
-            let write = match crate::request_ticket::admit_write() {
-                Ok(write) => write,
-                Err(problem) => {
-                    let _ = sender.send(Err(problem));
-                    return;
-                }
-            };
-            plugins.socket_method(
-                &method,
-                &params,
-                serving,
-                write,
-                Box::new(move |answer| {
-                    let _ = sender
-                        .send(answer.map_err(|(code, message)| ControlError::new(code, message)));
-                }),
-            );
         });
     } else {
         let serving = abandoned.clone();

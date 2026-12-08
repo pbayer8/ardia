@@ -69,6 +69,7 @@ public final class LoginsDriver {
     }
     Task { @MainActor in
       var unsettled = false
+      var reactivatedAfterRevoke = false
       repeat {
         again = false
         let begun = await publisher.currentEpoch
@@ -86,6 +87,10 @@ public final class LoginsDriver {
         lastInputs = inputs
         lastReport = report
         if report.superseded { again = true }
+        if !reactivatedAfterRevoke, report.decision == .revoke, report.revoke == .removed, state == .on, inputs.connection.id != nil, case .current = inputs.view {
+          reactivatedAfterRevoke = true
+          again = true
+        }
         unsettled = report.lockBusy || (state == .unknown && inputs.connection.id != nil)
         onReport?(inputs, report)
       } while again

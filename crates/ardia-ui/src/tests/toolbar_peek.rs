@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use ardia_state::Action;
+use ardia_state::model::TabLayout;
 use ardia_state::settings::SettingsPatch;
 use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, point, px};
 
@@ -403,4 +404,68 @@ fn the_page_keeps_one_size_while_the_toolbar_glides(cx: &mut TestAppContext) {
         tops.windows(2).all(|pair| pair[1] <= pair[0]) && tops.first() > tops.last(),
         "the page glides up with the toolbar: {tops:?}"
     );
+}
+
+#[gpui::test]
+fn the_floating_command_bar_leaves_a_scroll_compacted_toolbar_and_page_still(
+    cx: &mut TestAppContext,
+) {
+    for layout in [TabLayout::Sidebar, TabLayout::Top] {
+        for compact in [false, true] {
+            for (keys, patch) in [
+                (
+                    "cmd-t",
+                    SettingsPatch::new().set("newTabOpens", "commandBar"),
+                ),
+                (
+                    "cmd-l",
+                    SettingsPatch::new().set("commandBarPlacement", "centred"),
+                ),
+            ] {
+                let case = format!("{keys} in {layout:?} tabs, compact toolbar {compact}");
+                let browser = Browser::open(cx);
+                let tab = browser.active();
+                browser.act(
+                    cx,
+                    Action::SetTabLayout {
+                        window: Some(browser.window.clone()),
+                        layout,
+                    },
+                );
+                browser.act(
+                    cx,
+                    Action::UpdateSettings {
+                        patch: patch
+                            .set("hideToolbarWhileScrolling", true)
+                            .set("compactToolbar", compact),
+                        from_sync: false,
+                    },
+                );
+                let full = browser.bounds(cx, "toolbar").expect("the full toolbar");
+                browser.host.scroll_toolbar_down(&tab);
+                browser.redraw(cx);
+                with_motion(&browser.window, |motion| {
+                    assert!(motion.collapsed, "{case}");
+                    motion.start = None;
+                });
+                browser.redraw(cx);
+                let page = browser.bounds(cx, "page").expect("the page");
+                assert_eq!(page.top(), full.top() + px(STRIP_HEIGHT), "{case}");
+
+                browser.keys(cx, keys);
+                assert!(browser.view(cx, |view| view.panel().is_open()), "{case}");
+                assert!(browser.host.scrolled_down(&tab), "{case}");
+                with_motion(&browser.window, |motion| {
+                    assert!(
+                        motion.collapsed && motion.start.is_none() && !motion.peek,
+                        "{case}: the toolbar never starts to glide open"
+                    );
+                });
+                browser.redraw(cx);
+                assert!(browser.bounds(cx, "toolbar").is_none(), "{case}");
+                assert!(browser.bounds(cx, "toolbar-collapsed").is_some(), "{case}");
+                assert_eq!(browser.bounds(cx, "page"), Some(page), "{case}");
+            }
+        }
+    }
 }

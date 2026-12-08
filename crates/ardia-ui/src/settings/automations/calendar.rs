@@ -265,20 +265,22 @@ fn calendar_rows(view: &SettingsWindowView, calendar: &CalendarView) -> Vec<AnyE
             .control(popup(view, "auto:countdown", 170., false, countdown_items))
             .render(view),
     );
-    let grouped = view.state.settings.auto_group_meeting_tabs;
-    rows.push(
-        RowSpec::new("setting:automations.groupMeetingTabs")
-            .anchor("automations.groupMeetingTabs")
-            .title("Group tabs for meetings")
-            .control(toggle(view, "groupMeetingTabs", grouped, |on| {
-                Msg::Store(Action::UpdateSettings {
-                    patch: SettingsPatch::new().set("autoGroupMeetingTabs", on),
-                    from_sync: false,
-                })
-            }))
-            .render(view),
-    );
+    rows.push(group_meeting_tabs_row(view));
     rows
+}
+
+fn group_meeting_tabs_row(view: &SettingsWindowView) -> AnyElement {
+    let grouped = view.state.settings.auto_group_meeting_tabs;
+    RowSpec::new("setting:automations.groupMeetingTabs")
+        .anchor("automations.groupMeetingTabs")
+        .title("Group tabs for meetings")
+        .control(toggle(view, "groupMeetingTabs", grouped, |on| {
+            Msg::Store(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("autoGroupMeetingTabs", on),
+                from_sync: false,
+            })
+        }))
+        .render(view)
 }
 
 fn calendar_list(
@@ -312,7 +314,7 @@ fn calendar_list(
                         .bg(color_of(&calendar.color, p.text_tertiary)),
                 )
                 .title_element(
-                    Checkbox::new(
+                    Checkbox::raw(
                         SharedString::from(format!("calendar-check:{}", calendar.id)),
                         shown,
                         SharedString::from(calendar.title.clone()),
@@ -339,6 +341,16 @@ pub fn color_of(text: &str, fallback: gpui::Hsla) -> gpui::Hsla {
 }
 
 pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
+    if !view.system.calendar_source {
+        return vec![
+            block(vec![], section_header(view, None, "Calendar", None)),
+            block(
+                vec!["automations.groupMeetingTabs"],
+                group(&view.look.p, vec![group_meeting_tabs_row(view)]),
+            ),
+            block(vec![], div().into_any_element()),
+        ];
+    }
     let p = view.look.p;
     let calendar = view
         .host
@@ -407,13 +419,13 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::body()))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("No calendars found"),
+                    .child(crate::i18n::t("No calendars found")),
             )
             .child(
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::caption()))
                     .text_color(p.text_secondary)
-                    .child("Add accounts in the Calendar app."),
+                    .child(crate::i18n::t("Add accounts in the Calendar app.")),
             )
             .into_any_element()
     } else {

@@ -76,6 +76,59 @@ pub fn desktop_id(flatpak_id: Option<&str>) -> String {
     }
 }
 
+pub const XDG_SETTINGS_DESKTOPS: [&str; 12] = [
+    "Cinnamon",
+    "X-Cinnamon",
+    "ENLIGHTENMENT",
+    "KDE",
+    "DEEPIN",
+    "Deepin",
+    "deepin",
+    "LXDE",
+    "LXQt",
+    "MATE",
+    "XFCE",
+    "X-Generic",
+];
+pub const LINK_ROUTERS: [(&str, &str); 1] =
+    [("omarchy-browser.desktop", "omarchy-cmd-default-browser")];
+
+pub fn xdg_settings_has_no_backend_for(current_desktop: &str) -> bool {
+    !current_desktop.is_empty()
+        && !current_desktop
+            .split(':')
+            .any(|name| name.starts_with("GNOME") || XDG_SETTINGS_DESKTOPS.contains(&name))
+}
+
+pub fn links_open_in(
+    own_id: &str,
+    handlers: &[Option<Vec<u8>>],
+    router_destination: impl Fn(&str) -> Option<Vec<u8>>,
+) -> bool {
+    let names = |output: &[u8]| String::from_utf8_lossy(output).trim() == own_id;
+    let mut router = None;
+    for handler in handlers {
+        let Some(handler) = handler else {
+            return false;
+        };
+        if names(handler) {
+            continue;
+        }
+        let handler = String::from_utf8_lossy(handler);
+        let Some(found) = LINK_ROUTERS
+            .iter()
+            .find(|(entry, _)| *entry == handler.trim())
+        else {
+            return false;
+        };
+        if router.is_some_and(|known| known != found) {
+            return false;
+        }
+        router = Some(found);
+    }
+    router.is_none_or(|(_, resolver)| router_destination(resolver).is_some_and(|out| names(&out)))
+}
+
 pub fn says_yes(output: &[u8]) -> bool {
     String::from_utf8_lossy(output).trim() == "yes"
 }
@@ -95,18 +148,47 @@ pub mod desktop {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{LoginStatus, SystemCalls, desktop_id, says_yes};
+    use super::{
+        LoginStatus, SystemCalls, desktop_id, links_open_in, says_yes,
+        xdg_settings_has_no_backend_for,
+    };
 
     const XDG_SETTINGS_WAIT: Duration = Duration::from_secs(10);
+    const WEB_SCHEMES: [&str; 2] = ["x-scheme-handler/http", "x-scheme-handler/https"];
+
+    pub fn xdg_settings_command(args: &[&str], current_desktop: &str) -> Command {
+        let mut command = Command::new("xdg-settings");
+        command.args(args);
+        if xdg_settings_has_no_backend_for(current_desktop) {
+            command
+                .env_remove("BROWSER")
+                .env_remove("XDG_CURRENT_DESKTOP");
+        }
+        command
+    }
+
+    fn current_desktop() -> String {
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+    }
 
     fn xdg_settings(args: &[&str]) -> Option<Vec<u8>> {
-        let mut child = Command::new("xdg-settings")
-            .args(args)
+        answer(xdg_settings_command(args, &current_desktop()))
+    }
+
+    fn desktop_link_handler(scheme: &str) -> Option<Vec<u8>> {
+        let mut command = Command::new("xdg-mime");
+        command.args(["query", "default", scheme]);
+        answer(command)
+    }
+
+    fn answer(mut command: Command) -> Option<Vec<u8>> {
+        let program = command.get_program().to_string_lossy().into_owned();
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .inspect_err(|problem| log::warn!("[system] xdg-settings didn't start: {problem}"))
+            .inspect_err(|problem| log::warn!("[system] {program} didn't start: {problem}"))
             .ok()?;
         let deadline = Instant::now() + XDG_SETTINGS_WAIT;
         loop {
@@ -124,7 +206,7 @@ pub mod desktop {
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    log::warn!("[system] xdg-settings didn't answer in time");
+                    log::warn!("[system] {program} didn't answer in time");
                     return None;
                 }
             }
@@ -139,8 +221,12 @@ pub mod desktop {
 
     impl SystemCalls for DesktopSystem {
         fn is_default_browser(&self) -> bool {
-            xdg_settings(&["check", "default-web-browser", &own_id()])
-                .is_some_and(|out| says_yes(&out))
+            let id = own_id();
+            xdg_settings(&["check", "default-web-browser", &id]).is_some_and(|out| says_yes(&out))
+                && (!xdg_settings_has_no_backend_for(&current_desktop())
+                    || links_open_in(&id, &WEB_SCHEMES.map(desktop_link_handler), |resolver| {
+                        answer(Command::new(resolver))
+                    }))
         }
 
         fn set_default_browser(&self) -> bool {
@@ -775,6 +861,92 @@ mod tests {
         assert!(is_windows_default(Some("ArdiaHTM"), Some("ardiahtm")));
         assert!(!is_windows_default(Some("ArdiaHTM"), Some("ChromeHTML")));
         assert!(!is_windows_default(None, Some("ArdiaHTM")));
+    }
+
+    #[test]
+    fn xdg_settings_gets_no_desktop_hint_only_where_it_has_no_backend() {
+        for known in [
+            "GNOME",
+            "GNOME-Classic:GNOME",
+            "ubuntu:GNOME",
+            "Budgie:GNOME",
+            "KDE",
+            "XFCE",
+            "X-Cinnamon",
+            "MATE",
+            "LXQt",
+            "Deepin",
+            "",
+        ] {
+            assert!(!xdg_settings_has_no_backend_for(known), "{known}");
+        }
+        for generic in ["Hyprland", "sway", "niri", "x-generic", "COSMIC", "kde"] {
+            assert!(xdg_settings_has_no_backend_for(generic), "{generic}");
+        }
+        assert!(!xdg_settings_has_no_backend_for("X-Generic"));
+    }
+
+    #[test]
+    fn only_ardia_or_a_router_that_resolves_to_ardia_counts_as_opening_links_in_ardia() {
+        let ardia = || Some(b"ardia.desktop\n".to_vec());
+        let router = || Some(b"omarchy-browser.desktop\n".to_vec());
+        let firefox = || Some(b"firefox.desktop\n".to_vec());
+        let never = |_: &str| -> Option<Vec<u8>> { panic!("the router was asked") };
+        assert!(links_open_in("ardia.desktop", &[ardia(), ardia()], never));
+        assert!(!links_open_in(
+            "ardia.desktop",
+            &[ardia(), firefox()],
+            never
+        ));
+        assert!(!links_open_in("ardia.desktop", &[None, ardia()], never));
+        assert!(!links_open_in(
+            "dev.ardia.Ardia.desktop",
+            &[ardia(), ardia()],
+            never
+        ));
+        let asked = std::cell::Cell::new(0);
+        let asked = &asked;
+        let resolves_to = |answer: Option<Vec<u8>>| {
+            move |resolver: &str| {
+                assert_eq!(resolver, "omarchy-cmd-default-browser");
+                asked.set(asked.get() + 1);
+                answer.clone()
+            }
+        };
+        assert!(links_open_in(
+            "ardia.desktop",
+            &[router(), ardia()],
+            resolves_to(ardia())
+        ));
+        assert!(!links_open_in(
+            "ardia.desktop",
+            &[router(), router()],
+            resolves_to(firefox())
+        ));
+        assert!(!links_open_in(
+            "ardia.desktop",
+            &[router(), ardia()],
+            resolves_to(None)
+        ));
+        assert_eq!(asked.get(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_settings_drops_the_desktop_hint_and_browser_only_on_generic_desktops() {
+        let removed = |current: &str| -> Vec<String> {
+            desktop::xdg_settings_command(
+                &["check", "default-web-browser", "ardia.desktop"],
+                current,
+            )
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect()
+        };
+        assert_eq!(removed("Hyprland"), ["BROWSER", "XDG_CURRENT_DESKTOP"]);
+        assert!(removed("ubuntu:GNOME").is_empty());
+        assert!(removed("").is_empty());
     }
 
     #[cfg(any(target_os = "linux", windows))]

@@ -150,7 +150,7 @@ impl Inspection {
         if disable_of(known).is_some() && !self.enabled.lock().contains(&known) {
             self.enabled.lock().push(known);
         }
-        Ok(reply.get("result").cloned().unwrap_or(json!({})))
+        inspection_reply(&reply)
     }
 
     pub fn events(&self) -> Result<Vec<(String, Value)>, ControlError> {
@@ -445,9 +445,31 @@ pub const METHODS: &[SocketMethod] = &[
     },
 ];
 
+fn inspection_reply(reply: &Value) -> Result<Value, ControlError> {
+    if let Some(message) = super::devtools::size_refusal(reply) {
+        return Err(ControlError::new("failed", message));
+    }
+    Ok(reply.get("result").cloned().unwrap_or(json!({})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_inspection_reply_returns_an_error_instead_of_empty_result() {
+        let refused = json!({
+            "refused": "reply_too_large",
+            "message": "The reply is over the cap."
+        });
+        let problem = inspection_reply(&refused).expect_err("oversized reply must fail");
+        assert_eq!(problem.code, "failed");
+        assert_eq!(problem.message, "The reply is over the cap.");
+        assert_eq!(
+            inspection_reply(&json!({ "result": { "matched": 1 } })).expect("normal reply"),
+            json!({ "matched": 1 })
+        );
+    }
 
     #[test]
     fn stack_traces_match_the_old_apps_resolver() {

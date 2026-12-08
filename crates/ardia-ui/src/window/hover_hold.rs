@@ -191,11 +191,7 @@ pub fn address_field_held(c: &Chrome) -> bool {
         }
         _ => false,
     };
-    let sidebar_overlay = sidebar
-        && (c.host.extension_popup(&c.window.id).is_some()
-            || c.host
-                .plugins()
-                .is_some_and(|plugins| plugins.popover(&c.window.id).is_some()));
+    let sidebar_overlay = sidebar && c.host.extension_popup(&c.window.id).is_some();
     popover_held || menu_held || sidebar_overlay
 }
 

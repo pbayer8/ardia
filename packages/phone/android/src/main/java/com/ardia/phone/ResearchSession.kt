@@ -50,7 +50,9 @@ internal class ResearchSession(context: Context, val query: String, private val 
         private set
     var writer: Writer? by mutableStateOf<Writer?>(null)
         private set
-    var chatGPTFellBack = false
+    var chatGPTFellBack by mutableStateOf(false)
+        private set
+    var stoppedEarly by mutableStateOf(false)
         private set
     var geminiNanoMissing: String? by mutableStateOf<String?>(null)
         private set
@@ -82,6 +84,8 @@ internal class ResearchSession(context: Context, val query: String, private val 
         sources = emptyList()
         answer = ""
         writer = null
+        chatGPTFellBack = false
+        stoppedEarly = false
         start()
     }
 
@@ -91,6 +95,8 @@ internal class ResearchSession(context: Context, val query: String, private val 
         refusedPrivateAddress = false
         answer = ""
         writer = null
+        chatGPTFellBack = false
+        stoppedEarly = false
         phase = Phase.Writing
         task = scope.launch {
             write()
@@ -101,6 +107,17 @@ internal class ResearchSession(context: Context, val query: String, private val 
 
     fun chatGPTDisconnected() {
         if (isWritingWithChatGPT) rewrite()
+    }
+
+    fun stopEarly() {
+        if (phase !is Phase.Writing) return
+        task?.cancel()
+        task = null
+        isWritingWithChatGPT = false
+        loader.finish()
+        stoppedEarly = true
+        phase = Phase.Done
+        settle(includeRefusals = !settledOnce)
     }
 
     fun cancel() {
@@ -191,14 +208,21 @@ internal class ResearchSession(context: Context, val query: String, private val 
             isWritingWithChatGPT = true
             try {
                 val prompt = ResearchDigest.prompt(query, sources, CHATGPT_CHARACTER_BUDGET)
-                chatGPT.streamAnswer(ResearchDigest.INSTRUCTIONS, prompt) { answer = it }
+                chatGPT.streamAnswer(ResearchDigest.INSTRUCTIONS, prompt) {
+                    if (stoppedEarly) return@streamAnswer
+                    if (it.isNotBlank()) writer = Writer.ChatGPT
+                    answer = it
+                }
+                if (stoppedEarly) return
                 writer = Writer.ChatGPT
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 currentCoroutineContext().ensureActive()
+                if (stoppedEarly) return
                 answer = ""
+                writer = null
                 chatGPTFellBack = true
                 problem = (error as? ChatGPTFailure ?: ChatGPTFailure.Network).message
             } finally {
@@ -215,14 +239,21 @@ internal class ResearchSession(context: Context, val query: String, private val 
         for (share in listOf(budget, budget / 2)) {
             try {
                 val prompt = OnDeviceWriter.fit(ResearchDigest.INSTRUCTIONS, share) { ResearchDigest.prompt(query, sources, it) }
-                OnDeviceWriter.stream(ResearchDigest.INSTRUCTIONS, prompt) { answer = it }
+                OnDeviceWriter.stream(ResearchDigest.INSTRUCTIONS, prompt) {
+                    if (stoppedEarly) return@stream
+                    if (it.isNotBlank()) writer = Writer.OnDevice
+                    answer = it
+                }
+                if (stoppedEarly) return
                 writer = Writer.OnDevice
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 currentCoroutineContext().ensureActive()
+                if (stoppedEarly) return
                 answer = ""
+                writer = null
                 failure = error
             }
         }
@@ -232,6 +263,7 @@ internal class ResearchSession(context: Context, val query: String, private val 
     }
 
     private fun unanswered(problem: String?, missing: OnDeviceWriter.Availability) {
+        if (stoppedEarly) return
         val reason = if (missing == OnDeviceWriter.Availability.Downloading) "Gemini Nano is still downloading to this phone. Browse again when it’s ready." else missing.reason?.let { "$it." }
         phase = when {
             chatGPT.isConnected -> Phase.Failed(problem ?: listOfNotNull(reason, "Try again.").joinToString(" "))

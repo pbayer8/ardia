@@ -8,6 +8,7 @@
 #include "base/functional/bind.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_details.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
@@ -32,10 +33,14 @@ void TabBridge::DidStartNavigation(content::NavigationHandle* handle) {
   if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument()) {
     rule_blocked_urls_.clear();
   }
+  base::WeakPtr<TabBridge> alive = weak_factory_.GetWeakPtr();
   if (discarded_ && handle->IsInPrimaryMainFrame() &&
       !web_contents()->WasDiscarded()) {
     discarded_ = false;
     [tab_ notify:@selector(tabDidChangeDiscarded:)];
+  }
+  if (alive && handle->IsInPrimaryMainFrame()) {
+    SyncLoadingUi();
   }
 }
 
@@ -44,17 +49,24 @@ void TabBridge::TitleWasSet(content::NavigationEntry* entry) {
   [tab_ notify:@selector(tabDidChangeTitle:)];
 }
 
+void TabBridge::SyncLoadingUi() {
+  content::WebContents* contents = web_contents();
+  if (contents && load_signals_.NoteLoadingUi(contents->ShouldShowLoadingUI())) {
+    [tab_ notify:@selector(tabDidChangeLoading:)];
+  }
+}
+
 void TabBridge::DidStartLoading() {
   ScopedNotifying notifying(ScopedNotifying::Kind::kNavigation);
   EnsureFaviconObserved();
   EnsurePopupsObserved();
-  [tab_ notify:@selector(tabDidChangeLoading:)];
+  SyncLoadingUi();
 }
 
 void TabBridge::DidStopLoading() {
   ScopedNotifying notifying(ScopedNotifying::Kind::kNavigation);
   base::WeakPtr<TabBridge> alive = weak_factory_.GetWeakPtr();
-  [tab_ notify:@selector(tabDidChangeLoading:)];
+  SyncLoadingUi();
   if (alive) {
     CheckSecurity();
   }
@@ -62,7 +74,18 @@ void TabBridge::DidStopLoading() {
 
 void TabBridge::LoadProgressChanged(double progress) {
   ScopedNotifying notifying(ScopedNotifying::Kind::kNavigation);
-  [tab_ notify:@selector(tabDidChangeProgress:)];
+  base::WeakPtr<TabBridge> alive = weak_factory_.GetWeakPtr();
+  const ardia::LoadSignals::ProgressStep step = load_signals_.NoteProgressTick(
+      progress, web_contents()->ShouldShowLoadingUI());
+  if (step.progress && step.progress_before_loading) {
+    [tab_ notify:@selector(tabDidChangeProgress:)];
+  }
+  if (alive && step.loading_changed) {
+    [tab_ notify:@selector(tabDidChangeLoading:)];
+  }
+  if (alive && step.progress && !step.progress_before_loading) {
+    [tab_ notify:@selector(tabDidChangeProgress:)];
+  }
 }
 
 namespace {
@@ -201,7 +224,13 @@ void TabBridge::DidFinishNavigation(content::NavigationHandle* handle) {
   if (!alive) {
     return;
   }
-  [tab_ notify:@selector(tabDidChangeURL:)];
+  if (handle->IsInPrimaryMainFrame()) {
+    [tab_ notify:@selector(tabDidChangeURL:)];
+    if (!alive) {
+      return;
+    }
+    SyncLoadingUi();
+  }
   const int error = handle->GetNetErrorCode();
   if (alive && handle->IsInPrimaryMainFrame() && error != net::OK &&
       error != net::ERR_ABORTED) {
@@ -224,18 +253,42 @@ void TabBridge::NavigationEntryCommitted(
     document_http_status_ = load_details.http_status_code;
   }
   ScopedNotifying notifying(ScopedNotifying::Kind::kNavigation);
-  [tab_ notify:@selector(tabDidChangeNavigationState:)];
+  if (load_details.is_main_frame) {
+    NotifyHistory();
+  } else {
+    NotifyHistoryIfChanged();
+  }
 }
 
 void TabBridge::NavigationListPruned(
     const content::PrunedDetails& pruned_details) {
   ScopedNotifying notifying(ScopedNotifying::Kind::kNavigation);
-  [tab_ notify:@selector(tabDidChangeNavigationState:)];
+  NotifyHistory();
 }
 
 void TabBridge::NavigationEntriesDeleted() {
   ScopedNotifying notifying(ScopedNotifying::Kind::kNavigation);
+  NotifyHistory();
+}
+
+void TabBridge::NotifyHistory() {
+  if (content::WebContents* contents = web_contents()) {
+    content::NavigationController& controller = contents->GetController();
+    load_signals_.NoteHistory(controller.CanGoBack(), controller.CanGoForward());
+  }
   [tab_ notify:@selector(tabDidChangeNavigationState:)];
+}
+
+void TabBridge::NotifyHistoryIfChanged() {
+  content::WebContents* contents = web_contents();
+  if (!contents) {
+    return;
+  }
+  content::NavigationController& controller = contents->GetController();
+  if (load_signals_.NoteHistory(controller.CanGoBack(),
+                                controller.CanGoForward())) {
+    [tab_ notify:@selector(tabDidChangeNavigationState:)];
+  }
 }
 
 }

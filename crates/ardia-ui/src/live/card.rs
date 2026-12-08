@@ -337,7 +337,7 @@ fn pr_preview(ctx: &CardContext, folder: &str, item: &LiveItem) -> AnyElement {
                     .text_size(px(crate::primitives::tokens::type_size::tiny()))
                     .line_height(px(crate::primitives::tokens::line_height::tiny()))
                     .text_color(colors.draft)
-                    .child("Draft"),
+                    .child(crate::i18n::t("Draft")),
             )
         });
     let checks = summary.map(|summary| {
@@ -448,7 +448,7 @@ fn pr_preview(ctx: &CardContext, folder: &str, item: &LiveItem) -> AnyElement {
                         ctx.emit
                             .click(open_url(ctx, format!("{}/conflicts", item.url))),
                     )
-                    .child("Resolve Conflicts"),
+                    .child(crate::i18n::t("Resolve Conflicts")),
             )
     });
     let review = pr.review.map(|review| {
@@ -478,6 +478,53 @@ fn pr_preview(ctx: &CardContext, folder: &str, item: &LiveItem) -> AnyElement {
             )
             .child(files_text(pr.changed_files))
     });
+    let labels = (!pr.labels.is_empty()).then(|| {
+        let extra = pr.labels.len().saturating_sub(3);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .children(pr.labels.iter().take(3).map(|label| {
+                let parsed = parse_hex_color(&label.color);
+                let fill = parsed
+                    .map(|c| c.opacity(if p.dark { 0.22 } else { 0.14 }))
+                    .unwrap_or(colors.chip);
+                let border = parsed.map(|c| c.opacity(0.45)).unwrap_or(colors.badge_ring);
+                div()
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .border(px(1.))
+                    .border_color(border)
+                    .bg(fill)
+                    .text_size(px(crate::primitives::tokens::type_size::tiny()))
+                    .line_height(px(crate::primitives::tokens::line_height::tiny()))
+                    .text_color(p.text)
+                    .child(label.name.clone())
+            }))
+            .when(extra > 0, |this| {
+                this.child(
+                    div()
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border(px(1.))
+                        .border_color(colors.badge_ring)
+                        .bg(colors.chip)
+                        .text_size(px(crate::primitives::tokens::type_size::tiny()))
+                        .line_height(px(crate::primitives::tokens::line_height::tiny()))
+                        .text_color(p.text_secondary)
+                        .child(format!("+{extra}")),
+                )
+            })
+    });
+    let show_comments = !pr.comments_unknown || pr.unresolved_threads > 0;
+    let updated = (item.updated_at > 0 && diff.is_none()).then(|| {
+        div()
+            .text_size(px(crate::primitives::tokens::type_size::caption()))
+            .line_height(px(crate::primitives::tokens::line_height::caption()))
+            .text_color(p.text_secondary)
+            .child(format!("Updated {}", ago(item.updated_at, ctx.now)))
+    });
     div()
         .flex()
         .flex_col()
@@ -492,6 +539,7 @@ fn pr_preview(ctx: &CardContext, folder: &str, item: &LiveItem) -> AnyElement {
                 .line_clamp(3)
                 .child(item.title.clone()),
         )
+        .children(labels)
         .children(checks)
         .children(conflict)
         .children(review)
@@ -524,17 +572,31 @@ fn pr_preview(ctx: &CardContext, folder: &str, item: &LiveItem) -> AnyElement {
                             SymbolWeight::Regular,
                             p.text_secondary,
                         ))
-                        .child(
-                            div()
-                                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                                .line_height(px(crate::primitives::tokens::line_height::caption()))
-                                .text_color(p.text_secondary)
-                                .child(comments_text(pr.comments, pr.unresolved_threads)),
-                        ),
+                        .when(show_comments, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(crate::primitives::tokens::type_size::caption()))
+                                    .line_height(px(
+                                        crate::primitives::tokens::line_height::caption(),
+                                    ))
+                                    .text_color(p.text_secondary)
+                                    .child(comments_text(pr.comments, pr.unresolved_threads)),
+                            )
+                        }),
                 )
+                .children(updated)
                 .children(diff),
         )
         .into_any_element()
+}
+
+fn parse_hex_color(hex: &str) -> Option<Hsla> {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() != 6 {
+        return None;
+    }
+    let rgb = u32::from_str_radix(trimmed, 16).ok()?;
+    Some(rgba((rgb << 8) | 0xff).into())
 }
 
 fn doc_favicon(ctx: &CardContext, item: &LiveItem) -> crate::primitives::favicon::Favicon {

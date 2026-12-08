@@ -209,10 +209,7 @@ pub fn folder_rows(tree: &BookmarkTree, expanded: &HashSet<BookmarkId>) -> Vec<F
     for root in [tree.bar(), tree.other()] {
         let mut stack = vec![(root, 0usize)];
         while let Some((id, depth)) = stack.pop() {
-            let Some(BookmarkNode::Folder {
-                title, children, ..
-            }) = tree.get(id.as_str())
-            else {
+            let Some(node @ BookmarkNode::Folder { children, .. }) = tree.get(id.as_str()) else {
                 continue;
             };
             let has_children = children.iter().any(is_folder);
@@ -227,7 +224,7 @@ pub fn folder_rows(tree: &BookmarkTree, expanded: &HashSet<BookmarkId>) -> Vec<F
             }
             out.push(FolderRow {
                 id,
-                title: title.clone(),
+                title: node.label().to_owned(),
                 depth,
                 has_children,
             });

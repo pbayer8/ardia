@@ -297,7 +297,7 @@ class MaterialModule : Module() {
     override fun definition() = ModuleDefinition {
         Name("ArdiaPhoneMaterial")
 
-        Constants { mapOf("dynamic" to MaterialScheme.dynamic) }
+        Constants { mapOf("dynamic" to MaterialScheme.dynamic, "hasMenu" to true) }
 
         Events(CHANGE)
 
@@ -336,6 +336,22 @@ class MaterialModule : Module() {
             AsyncFunction("blur") { view: MaterialSearchBarView -> view.blurField() }.runOnQueue(Queues.MAIN)
 
             AsyncFunction("setText") { view: MaterialSearchBarView, text: String, selectsAll: Boolean? -> view.replace(text, selectsAll == true) }.runOnQueue(Queues.MAIN)
+        }
+
+        View(MaterialMenuView::class) {
+            Name("MaterialMenu")
+
+            Events("onItemSelect", "onDismiss")
+
+            Prop("expanded") { view: MaterialMenuView, value: Boolean? -> view.expandedProp = value == true }
+            Prop("preferAbove") { view: MaterialMenuView, value: Boolean? -> view.preferAboveProp = value == true }
+            Prop("items") { view: MaterialMenuView, value: List<Map<String, Any?>>? -> view.itemsProp = value ?: emptyList() }
+            Prop("appearance") { view: MaterialMenuView, value: MaterialSearchAppearanceRecord? ->
+                view.dark = value?.dark
+                view.scheme = value?.scheme
+            }
+
+            OnViewDidUpdateProps { view -> view.propsUpdated() }
         }
     }
 

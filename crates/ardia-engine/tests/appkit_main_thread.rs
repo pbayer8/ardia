@@ -471,6 +471,215 @@ mod appkit {
         Ok(())
     }
 
+    const REVEAL_CHECK_CHILD: &str = "--reveal-in-finder-child";
+    const REVEAL_TARGET: &str = "/private/tmp/ardia-reveal-check";
+
+    mod finder_stand_in {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+
+        use objc2::MainThreadMarker;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, Imp, Sel};
+        use objc2::{msg_send, sel};
+        use objc2_foundation::NSString;
+
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum Seen {
+            Returned,
+            Leading,
+            Reveal {
+                on_the_main_thread: bool,
+                paths: Vec<String>,
+            },
+            Trailing,
+        }
+
+        static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" {
+            static _dispatch_main_q: c_void;
+            fn dispatch_async_f(
+                queue: *const c_void,
+                context: *mut c_void,
+                work: extern "C" fn(*mut c_void),
+            );
+        }
+
+        pub fn note(seen: Seen) {
+            SEEN.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(seen);
+        }
+
+        pub fn seen() -> Vec<Seen> {
+            SEEN.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        extern "C" fn leading(_: *mut c_void) {
+            note(Seen::Leading);
+        }
+
+        extern "C" fn trailing(_: *mut c_void) {
+            note(Seen::Trailing);
+        }
+
+        fn on_the_main_queue(work: extern "C" fn(*mut c_void)) {
+            unsafe {
+                dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), work);
+            }
+        }
+
+        pub fn enqueue_leading_marker() {
+            on_the_main_queue(leading);
+        }
+
+        pub fn enqueue_trailing_marker() {
+            on_the_main_queue(trailing);
+        }
+
+        unsafe extern "C-unwind" fn record(_: *mut AnyObject, _: Sel, urls: *mut AnyObject) {
+            let mut paths = Vec::new();
+            if !urls.is_null() {
+                let count: usize = unsafe { msg_send![urls, count] };
+                for index in 0..count {
+                    let url: *mut AnyObject = unsafe { msg_send![urls, objectAtIndex: index] };
+                    let path: Option<Retained<NSString>> = unsafe { msg_send![url, path] };
+                    paths.push(path.map(|path| path.to_string()).unwrap_or_default());
+                }
+            }
+            note(Seen::Reveal {
+                on_the_main_thread: MainThreadMarker::new().is_some(),
+                paths,
+            });
+        }
+
+        pub fn install_for_the_process() -> Result<(), String> {
+            let workspace: *mut AnyObject =
+                unsafe { msg_send![objc2::class!(NSWorkspace), sharedWorkspace] };
+            let workspace = unsafe { workspace.as_ref() }.ok_or("no shared NSWorkspace")?;
+            let selector = sel!(activateFileViewerSelectingURLs:);
+            let method = workspace
+                .class()
+                .instance_method(selector)
+                .ok_or("NSWorkspace can't reveal files")?;
+            let stand_in = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(record)
+            };
+            unsafe { method.set_implementation(stand_in) };
+            let answered = workspace
+                .class()
+                .instance_method(selector)
+                .map(|method| method.implementation());
+            if answered.is_some_and(|answered| std::ptr::fn_addr_eq(answered, stand_in)) {
+                Ok(())
+            } else {
+                Err("Finder couldn't be stood in for, so nothing was revealed".into())
+            }
+        }
+    }
+
+    fn reveal_in_finder_child(_: MainThreadMarker) -> Result<(), String> {
+        use finder_stand_in::Seen;
+        const MOST_PUMPS: usize = 500;
+        const SETTLE_PUMPS: usize = 20;
+        ensure(
+            std::env::var_os("ARDIA_BACKGROUND").is_none(),
+            "the reveal check process runs outside background mode",
+        )?;
+        finder_stand_in::install_for_the_process()?;
+        ensure(
+            !platform::background_guard_installed(),
+            "the reveal check process has no background guard",
+        )?;
+        let target = PathBuf::from(REVEAL_TARGET);
+        finder_stand_in::enqueue_leading_marker();
+        let answer = platform::reveal_in_finder(std::slice::from_ref(&target));
+        finder_stand_in::note(Seen::Returned);
+        finder_stand_in::enqueue_trailing_marker();
+        ensure(
+            answer == Ok(true),
+            format!("the reveal was accepted ({answer:?})"),
+        )?;
+        let mut pumps = 0;
+        while !finder_stand_in::seen().contains(&Seen::Trailing) {
+            ensure(
+                pumps < MOST_PUMPS,
+                format!(
+                    "the main queue reached the trailing marker: {:?}",
+                    finder_stand_in::seen()
+                ),
+            )?;
+            unhides::pump(0.01);
+            pumps += 1;
+        }
+        for _ in 0..SETTLE_PUMPS {
+            unhides::pump(0.01);
+        }
+        let seen = finder_stand_in::seen();
+        let before_returning = seen
+            .iter()
+            .take_while(|seen| **seen != Seen::Returned)
+            .filter(|seen| matches!(seen, Seen::Reveal { .. }))
+            .count();
+        ensure(
+            before_returning == 0,
+            format!("Finder was asked while the caller was still on the stack: {seen:?}"),
+        )?;
+        ensure(
+            seen == [
+                Seen::Returned,
+                Seen::Leading,
+                Seen::Reveal {
+                    on_the_main_thread: true,
+                    paths: vec![target.display().to_string()],
+                },
+                Seen::Trailing,
+            ],
+            format!(
+                "Finder was asked exactly once, on the main thread, between the main-queue markers: {seen:?}"
+            ),
+        )
+    }
+
+    fn a_reveal_reaches_finder_only_after_the_callers_stack_unwinds(
+        _: MainThreadMarker,
+    ) -> Result<(), String> {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const MOST_WAIT: Duration = Duration::from_secs(60);
+        let this_binary = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = Command::new(this_binary)
+            .arg(REVEAL_CHECK_CHILD)
+            .env_remove("ARDIA_BACKGROUND")
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("the reveal check process didn't start: {e}"))?;
+        let deadline = Instant::now() + MOST_WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "the reveal check process finished within {MOST_WAIT:?}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        ensure(
+            status.success(),
+            format!("the reveal check process passed ({status}); its problem is printed above"),
+        )
+    }
+
     mod pane_tabs {
         use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, NSObject, Sel};
         use objc2::{ClassType, msg_send, sel};
@@ -1262,7 +1471,20 @@ mod appkit {
             eprintln!("appkit checks need the main thread");
             return 1;
         };
-        let checks: [(&str, Check); 18] = [
+        if std::env::args().nth(1).as_deref() == Some(REVEAL_CHECK_CHILD) {
+            return match reveal_in_finder_child(mtm) {
+                Ok(()) => 0,
+                Err(problem) => {
+                    eprintln!("reveal check process FAILED: {problem}");
+                    1
+                }
+            };
+        }
+        let checks: [(&str, Check); 19] = [
+            (
+                "a reveal reaches Finder only after the caller's stack unwinds",
+                a_reveal_reaches_finder_only_after_the_callers_stack_unwinds,
+            ),
             (
                 "a hosted quit asks the host with no app delegate and after one is set",
                 a_hosted_quit_asks_the_host_with_no_app_delegate_and_after_one_is_set,

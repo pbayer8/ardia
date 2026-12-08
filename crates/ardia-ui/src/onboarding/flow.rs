@@ -717,6 +717,10 @@ impl Flow {
         self.prefill_preset = !(self.redo && source == self.redo_source);
     }
 
+    pub fn follow_tile(&mut self, source: Option<Source>) {
+        self.source = source;
+    }
+
     pub fn source_patch(&self, cx: &Context) -> Map<String, Value> {
         if !self.prefill_preset || !Source::sets_up_like_browser(self.source) {
             return Map::new();

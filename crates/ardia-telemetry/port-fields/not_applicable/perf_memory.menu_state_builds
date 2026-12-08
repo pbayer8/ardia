@@ -1,1 +1,0 @@
-Main-thread work sending JS menu state over the React Native bridge. GPUI builds its menus natively from state it already holds.

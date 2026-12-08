@@ -240,6 +240,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_space_symbol_draws_its_own_bundled_glyph_without_system_symbols() {
+        for symbol in PROFILE_SYMBOLS {
+            let glyph = crate::icon_picker::symbols::fallback_icon(symbol.name)
+                .unwrap_or_else(|| panic!("{} has no bundled glyph", symbol.name));
+            assert_eq!(glyph.symbol_name(), symbol.name);
+            let tree = usvg::Tree::from_str(glyph.svg(), &usvg::Options::default())
+                .unwrap_or_else(|error| panic!("{}: {error}", symbol.name));
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(32, 32).unwrap();
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(2.0, 2.0),
+                &mut pixmap.as_mut(),
+            );
+            let inked = pixmap.pixels().iter().filter(|px| px.alpha() > 0).count();
+            assert!(inked > 32 * 32 / 20, "{} draws {inked} px", symbol.name);
+        }
+    }
+
+    #[test]
     fn badge_edge_starts_at_twenty_two_points() {
         assert_eq!(badge_edge(21.0), 0.0);
         assert_eq!(badge_edge(26.0), 0.5);

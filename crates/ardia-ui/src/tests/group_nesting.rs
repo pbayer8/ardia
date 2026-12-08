@@ -50,7 +50,7 @@ fn grouping_rows_picked_across_a_nested_group_nests_the_new_group(cx: &mut TestA
     let inner = group(&browser, cx, &[&a, &b], "Inner");
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     click(&mut visual, &b, Modifiers::none());
-    click(&mut visual, &c, Modifiers::command());
+    click(&mut visual, &c, crate::keybindings::primary_modifiers());
     browser.keys(cx, "ctrl-cmd-n");
     browser.redraw(cx);
     browser.settle_rows(cx);
@@ -262,5 +262,42 @@ fn under_a_folded_nested_group_that_ends_the_list_a_tab_can_land_in_the_parent(
     assert_eq!(
         state.groups[&work].tab_ids,
         vec![t[1].clone(), t[2].clone(), t[3].clone(), t[0].clone()]
+    );
+}
+
+#[gpui::test]
+fn the_primary_modifier_click_adds_a_top_strip_tab_to_the_selection(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let a = browser.new_tab(cx, "https://a.test/");
+    let b = browser.new_tab(cx, "https://b.test/");
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("tabLayout", "top"),
+            from_sync: false,
+        },
+    );
+    browser.act(cx, Action::ActivateTab { tab: a.clone() });
+    browser.redraw(cx);
+    let chip: &'static str = Box::leak(format!("strip-tab:{}", b.as_str()).into_boxed_str());
+    let at = browser.bounds(cx, chip).expect("the chip").center();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let primary = crate::keybindings::primary_modifiers();
+    visual.simulate_mouse_down(at, MouseButton::Left, primary);
+    visual.simulate_mouse_up(at, MouseButton::Left, primary);
+    visual.run_until_parked();
+    browser.redraw(cx);
+    let state = browser.state();
+    let picked = &state
+        .window(browser.window.as_str())
+        .expect("the window")
+        .chrome
+        .selection;
+    assert!(picked.contains(&a) && picked.contains(&b), "{picked:?}");
+    assert_eq!(
+        state
+            .active_tab(browser.window.as_str())
+            .map(|t| t.id.clone()),
+        Some(a)
     );
 }

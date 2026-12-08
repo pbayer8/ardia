@@ -190,6 +190,7 @@ fn the_group_menu_matches_the_old_sections(cx: &mut TestAppContext) {
         titles(&entries),
         [
             "New Tab in Group",
+            "Rename…",
             "Copy All Links",
             "Duplicate Group",
             "-",
@@ -202,6 +203,10 @@ fn the_group_menu_matches_the_old_sections(cx: &mut TestAppContext) {
             "Ungroup",
             "Close Group",
         ]
+    );
+    assert_eq!(
+        submenu_titles(&entries, &["Customize"]),
+        ["Add Icon…", "Color", "-", "New Nested Group"]
     );
     assert_eq!(
         submenu_titles(&entries, &["Customize", "Color"])[..4],
@@ -290,6 +295,7 @@ fn the_sidebar_and_profile_menus_match_the_old_ones(cx: &mut TestAppContext) {
             "Reopen Closed Tab",
             "-",
             "New Group",
+            "New Live Folder",
             "Sort Tabs",
             "-",
             "Browser Layout",
@@ -304,11 +310,24 @@ fn the_sidebar_and_profile_menus_match_the_old_ones(cx: &mut TestAppContext) {
         ["Sidebar on Left", "Sidebar on Right", "Top Tab Bar"]
     );
     assert!(layout.contains(&"Minimalism Mode".to_owned()));
+    assert_eq!(
+        submenu_titles(&sidebar, &["New Live Folder"]),
+        ["Pull Requests", "Documents"]
+    );
     let profiles = titles(&profile_menu(&state, &window));
     assert_eq!(
         profiles[profiles.len() - 3..],
         ["-", "New Profile…", "Manage Profiles…"]
     );
+}
+
+#[gpui::test]
+fn the_incognito_sidebar_menu_has_no_live_folder(cx: &mut TestAppContext) {
+    let browser = Browser::open_kind(cx, ardia_state::windows::WindowKind::Incognito, |_| {});
+    let state = browser.state();
+    let window = window_of(&browser, &state);
+    let sidebar = sidebar_menu(&state, &window);
+    assert!(!titles(&sidebar).contains(&"New Live Folder".to_owned()));
 }
 
 #[gpui::test]
@@ -395,7 +414,10 @@ fn prompt_buttons_send_the_answers_the_host_understands(cx: &mut TestAppContext)
     browser.click(cx, "autofill-fill");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        crate::mock::HostCall::Autofill { action, .. } if action == "accept"
+        crate::mock::HostCall::Autofill {
+            action: ardia_engine::AutofillPromptAction::Accept,
+            ..
+        }
     )));
     browser.act(
         cx,
@@ -411,7 +433,10 @@ fn prompt_buttons_send_the_answers_the_host_understands(cx: &mut TestAppContext)
     browser.click(cx, "password-not-now");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        crate::mock::HostCall::Password { action, .. } if action == "dismiss"
+        crate::mock::HostCall::Password {
+            action: ardia_engine::PasswordPromptAction::Dismiss,
+            ..
+        }
     )));
 }
 

@@ -261,7 +261,7 @@ impl Element for Marquee {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         sync_group(&self.group, &self.reset, self.iterations);
         if self.text.is_empty() {
@@ -293,7 +293,7 @@ impl Element for Marquee {
                 offset: 0.0,
             };
         }
-        let (progress, animating) = group_progress(&self.group);
+        let (progress, animating) = effective_progress(&self.group, cx.reduce_motion());
         if animating {
             window.request_animation_frame();
         }
@@ -357,6 +357,14 @@ impl Element for Marquee {
     }
 }
 
+fn effective_progress(group: &str, reduce_motion: bool) -> (f32, bool) {
+    if reduce_motion {
+        (0.0, false)
+    } else {
+        group_progress(group)
+    }
+}
+
 pub fn tabular(mut m: Marquee) -> Marquee {
     m.tabular = true;
     m
@@ -394,5 +402,20 @@ mod tests {
         assert!((glyph_alpha(1.0, 100.0, 1.0, 1.0) - 0.5 / 6.0).abs() < 1e-6);
         assert_eq!(glyph_alpha(1.0, 100.0, 0.0, 1.0), 1.0);
         assert!((glyph_alpha(99.0, 100.0, 1.0, 1.0) - 0.5 / 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reduce_motion_holds_marquee_at_zero_with_static_right_fade() {
+        let group = "reduce-motion-marquee-test";
+        sync_group(group, "track-1", -1);
+        report(group, "title", 80.0);
+        let (_, animating_normally) = effective_progress(group, false);
+        assert!(animating_normally);
+        let (progress, animating_reduced) = effective_progress(group, true);
+        assert_eq!(progress, 0.0);
+        assert!(!animating_reduced);
+        assert_eq!(edge_strengths(progress), (0.0, 1.0));
+        assert!(glyph_alpha(99.0, 100.0, 0.0, 1.0) < 1.0);
+        forget_group(group);
     }
 }

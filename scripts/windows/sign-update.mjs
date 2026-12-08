@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { createReadStream, existsSync, realpathSync } from "node:fs";
 import { lstat, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const USAGE = `usage: node scripts/windows/sign-update.mjs --manifest FILE (--key PEM | --ephemeral-key-out PUB_PEM) [--public-key PEM] [--verify-bin BIN] [--published-under PREFIX] [--package-dir DIR]
+       node scripts/windows/sign-update.mjs --release-dir DIR --version V (--key PEM | --ephemeral-key-out PUB_PEM) [--public-key PEM] [--verify-bin BIN]
 
 Signs windows-update.json into windows-update.json.sig (raw 64-byte Ed25519
 signature over the exact manifest bytes). --key is a PKCS#8 Ed25519 private key
@@ -13,11 +15,21 @@ PEM whose public half must match --public-key (default
 scripts/windows/windows-update.pem). --ephemeral-key-out generates a throwaway
 Ed25519 keypair for dry-run self-checks and writes its public PEM to PUB_PEM.
 When --verify-bin is given, self-verifies the manifest (and installers in
---package-dir, if passed) for x64 and arm64 with ardia-update-verify.`;
+--package-dir, if passed) for x64 and arm64 with ardia-update-verify.
+
+--release-dir first writes DIR/windows-update.json for release V from the
+Release workflow's Windows files in DIR: Ardia.build.json (whose version must
+be V) and each Ardia-V-windows-<cpu>-setup.exe, listed at
+<prefix>vV/Ardia-V-windows-<cpu>-setup.exe with its SHA-256 and size. It then
+signs it as above, checking those installers with --verify-bin, and writes
+DIR/windows-update.feed: the one file installed apps read, "ardia-windows-update 1"
+and a newline, the 64-byte signature, then the manifest bytes.`;
 
 export const MAX_MANIFEST_BYTES = 64 * 1024;
 export const DEFAULT_PUBLIC_KEY = fileURLToPath(new URL("./windows-update.pem", import.meta.url));
 export const DEFAULT_PUBLISHED_UNDER = "https://github.com/ardia-browser/ardia/releases/download/";
+export const WINDOWS_ENVELOPE_MAGIC = "ardia-windows-update 1\n";
+const SIGNATURE_BYTES = 64;
 const CPUS = ["x64", "arm64"];
 
 async function regularFile(path, what) {
@@ -67,7 +79,7 @@ function selfVerify({ verifyBin, publicKeyPath, manifestPath, signaturePath, pub
       "--current-build",
       "0",
     ];
-    if (packageDir) args.push("--package", resolve(join(packageDir, `Ardia-Setup-${cpu}.exe`)));
+    if (packageDir) args.push("--package", resolve(join(packageDir, basename(new URL(parsed[cpu].url).pathname))));
     const output = execFileSync(verifyBin, args, { encoding: "utf8" });
     const last = output.trim().split(/\r?\n/).at(-1) ?? "";
     if (!last.startsWith("ok ")) throw new Error(`ardia-update-verify rejected ${cpu}: ${last}`);
@@ -116,6 +128,55 @@ export async function writeWindowsSignature({
   return { manifestPath, signaturePath, publicKeyPath: verifyKeyPath };
 }
 
+export function windowsInstallerName(version, cpu) {
+  return `Ardia-${version}-windows-${cpu}-setup.exe`;
+}
+
+async function sha256Of(path) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+export async function writeWindowsManifest({ releaseDir, version, publishedUnder = DEFAULT_PUBLISHED_UNDER }) {
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+(-nightly\.[0-9]+)?$/.test(version ?? "")) throw new Error(`${version} is not an Ardia version`);
+  const identityPath = join(releaseDir, "Ardia.build.json");
+  await regularFile(identityPath, "Ardia.build.json");
+  const identity = JSON.parse(await readFile(identityPath, "utf8"));
+  if (identity.version !== version) throw new Error(`the Windows installers are Ardia ${identity.version}, not ${version}`);
+  if (!Number.isSafeInteger(identity.build) || identity.build < 1) throw new Error(`Ardia.build.json's build ${identity.build} isn't a whole number above 0`);
+  const manifest = { version, build: identity.build };
+  for (const cpu of CPUS) {
+    const name = windowsInstallerName(version, cpu);
+    const path = join(releaseDir, name);
+    if (!existsSync(path)) continue;
+    const info = await regularFile(path, name);
+    manifest[cpu] = { url: `${publishedUnder}v${version}/${name}`, sha256: await sha256Of(path), bytes: info.size };
+  }
+  if (!CPUS.some((cpu) => manifest[cpu])) throw new Error(`${releaseDir} has no ${windowsInstallerName(version, "<cpu>")}`);
+  const manifestPath = join(releaseDir, "windows-update.json");
+  await writeFile(manifestPath, `${JSON.stringify(manifest)}\n`, { mode: 0o644 });
+  return manifestPath;
+}
+
+export function windowsEnvelope(manifest, signature) {
+  if (!Buffer.isBuffer(manifest) || manifest.length === 0 || manifest.length > MAX_MANIFEST_BYTES) throw new Error("the manifest isn't 1 to 65536 bytes");
+  if (!Buffer.isBuffer(signature) || signature.length !== SIGNATURE_BYTES) throw new Error("the signature isn't 64 bytes");
+  return Buffer.concat([Buffer.from(WINDOWS_ENVELOPE_MAGIC), signature, manifest]);
+}
+
+export function openWindowsEnvelope(envelope) {
+  const magic = Buffer.from(WINDOWS_ENVELOPE_MAGIC);
+  if (!Buffer.isBuffer(envelope) || !envelope.subarray(0, magic.length).equals(magic) || envelope.length <= magic.length + SIGNATURE_BYTES) throw new Error("not a Windows update envelope");
+  return { signature: envelope.subarray(magic.length, magic.length + SIGNATURE_BYTES), manifest: envelope.subarray(magic.length + SIGNATURE_BYTES) };
+}
+
+export async function writeWindowsEnvelope({ manifestPath, signaturePath, envelopePath }) {
+  const envelope = windowsEnvelope(await readFile(manifestPath), await readFile(signaturePath));
+  await writeFile(envelopePath, envelope, { mode: 0o644 });
+  return envelopePath;
+}
+
 export function parseArguments(argv) {
   const options = { publishedUnder: DEFAULT_PUBLISHED_UNDER };
   for (let index = 0; index < argv.length; index += 1) {
@@ -133,11 +194,15 @@ export function parseArguments(argv) {
     else if (flag === "--verify-bin") options.verifyBin = resolve(value());
     else if (flag === "--published-under") options.publishedUnder = value();
     else if (flag === "--package-dir") options.packageDir = resolve(value());
+    else if (flag === "--release-dir") options.releaseDir = resolve(value());
+    else if (flag === "--version") options.version = value();
     else if (flag === "-h" || flag === "--help") options.help = true;
     else throw new Error(`unknown argument ${flag}`);
   }
   if (options.help) return options;
-  if (!options.manifestPath) throw new Error("--manifest is required");
+  if (options.releaseDir && options.manifestPath) throw new Error("pass --manifest or --release-dir, not both");
+  if (options.releaseDir && !options.version) throw new Error("--release-dir needs --version");
+  if (!options.manifestPath && !options.releaseDir) throw new Error("--manifest is required");
   if (Boolean(options.keyPath) === Boolean(options.ephemeralKeyOut)) throw new Error("pass exactly one of --key and --ephemeral-key-out");
   return options;
 }
@@ -155,7 +220,15 @@ async function main() {
     return;
   }
   try {
+    if (options.releaseDir) {
+      options.manifestPath = await writeWindowsManifest(options);
+      options.packageDir = options.releaseDir;
+    }
     const written = await writeWindowsSignature(options);
+    if (options.releaseDir) {
+      console.log(await writeWindowsEnvelope({ ...written, envelopePath: join(options.releaseDir, "windows-update.feed") }));
+      return;
+    }
     console.log(written.signaturePath);
   } catch (error) {
     console.error(`sign-update.mjs: ${error.message}`);
@@ -163,4 +236,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await main();
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await main();

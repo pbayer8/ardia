@@ -103,6 +103,8 @@ export type SyncEvent =
   | { name: "sync.incoming"; tabs: ReceivedTab[] }
   | { name: "sync.inbox"; count: number };
 
+export type SendState = "published" | "queued" | "missingSpace" | "oversized";
+
 type SyncNative = {
   addListener(eventName: "onSyncEvent", listener: (event: SyncEvent) => void): Subscription;
   status(): Promise<SyncStatus>;
@@ -124,7 +126,8 @@ type SyncNative = {
   setDeviceName(name: string): Promise<void>;
   selectProfile(profileSyncId: string | null): Promise<void>;
   receivers(profileSyncId: string | null): Promise<SyncedDevice[]>;
-  send(url: string, title: string, deviceId: string, profileSyncId: string | null, fromPrivateTab: boolean): Promise<boolean>;
+  send(url: string, title: string, deviceId: string, profileSyncId: string | null, fromPrivateTab: boolean, key: string | null): Promise<boolean>;
+  sendState?(key: string): Promise<SendState | null>;
   pinToMac(url: string, title: string, profileSyncId: string | null, fromPrivateTab: boolean): Promise<boolean>;
   clearIncoming(): Promise<void>;
   localDidChange(): void;
@@ -160,8 +163,10 @@ export const sync = {
   setDeviceName: (name: string) => native().setDeviceName(name),
   selectProfile: (profileSyncId: string | null) => native().selectProfile(profileSyncId),
   receivers: (profileSyncId: string | null = null) => native().receivers(profileSyncId),
-  send: (tab: { url: string; title: string; deviceId: string; profileSyncId?: string | null; fromPrivateTab?: boolean }) =>
-    native().send(tab.url, tab.title, tab.deviceId, tab.profileSyncId ?? null, tab.fromPrivateTab ?? false),
+  send: (tab: { url: string; title: string; deviceId: string; profileSyncId?: string | null; fromPrivateTab?: boolean; key?: string | null }) =>
+    native().send(tab.url, tab.title, tab.deviceId, tab.profileSyncId ?? null, tab.fromPrivateTab ?? false, tab.key ?? null),
+  sendState: (key: string): Promise<SendState | null> =>
+    native().sendState ? native().sendState!(key) : Promise.resolve(null),
   pinToMac: (tab: { url: string; title: string; profileSyncId?: string | null; fromPrivateTab?: boolean }) =>
     native().pinToMac(tab.url, tab.title, tab.profileSyncId ?? null, tab.fromPrivateTab ?? false),
   clearIncoming: () => native().clearIncoming(),

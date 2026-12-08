@@ -46,12 +46,6 @@ export async function setPasswordsFill(on: boolean): Promise<LoginsState | null>
   return state;
 }
 
-export async function openAutoFillSettings() {
-  try {
-    await logins.openProviderSettings();
-  } catch {}
-}
-
 export async function setPasswordsOfferToSave(on: boolean): Promise<LoginsState | null> {
   const state = await settled(() => logins.setOffersToSave(on), null);
   if (state) writes.pushed(state);

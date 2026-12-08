@@ -1,5 +1,6 @@
 use ardia_state::ProfileId;
 use ardia_state::live::{LiveAccount, LiveCommand, LiveFolder, LiveFolderKind, LiveSourceId};
+use ardia_state::{Action, WindowId};
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
 use crate::primitives::controls::{ButtonKind, PushButton, Toggle};
@@ -94,6 +95,71 @@ pub fn disconnect(view: &SettingsWindowView, source: &str) {
     if let Some(source) = source_of(source) {
         view.host.live_command(LiveCommand::Disconnect { source });
     }
+}
+
+pub fn set_github_session(view: &SettingsWindowView, argument: &str) {
+    view.host.live_command(LiveCommand::SetGithubSession {
+        on: argument == "true",
+    });
+}
+
+pub fn settings_profile(view: &SettingsWindowView) -> ProfileId {
+    let state = &view.state;
+    let fallback = || {
+        state
+            .main_window_for(None)
+            .and_then(|w| state.window(w.as_str()))
+            .map(|w| w.profile_id.clone())
+    };
+    crate::settings::panes::selected_profile(view)
+        .or_else(fallback)
+        .unwrap_or_else(|| state.last_active_profile())
+}
+
+pub fn sign_in_github(
+    view: &SettingsWindowView,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<SettingsWindowView>,
+) {
+    let profile = settings_profile(view);
+    let Some(window_id) = view
+        .state
+        .main_window_for(Some(&profile))
+        .or_else(|| view.state.main_window_for(None))
+        .map(WindowId::new)
+    else {
+        return;
+    };
+    let live = view.host.live();
+    let connected = live
+        .as_ref()
+        .is_some_and(|l| l.accounts.contains_key(&LiveSourceId::Github));
+    if connected
+        || matches!(
+            live.and_then(|l| l.github_sessions.get(profile.as_str()).cloned()),
+            Some(ardia_state::live::GithubSessionStatus::SignedIn { .. })
+        )
+    {
+        return;
+    }
+    view.emit.defer(
+        crate::live::github_login_tab(&window_id, profile.as_str()),
+        window,
+        cx,
+    );
+    view.host.dispatch(Action::FocusWindow {
+        window: window_id.clone(),
+    });
+    if let Some(handle) = crate::window::WindowRegistry::get(&window_id, cx) {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
+pub fn check_github_session(view: &SettingsWindowView) {
+    let profile = settings_profile(view);
+    view.host.live_command(LiveCommand::CheckGithubSession {
+        profile: profile.as_str().to_owned(),
+    });
 }
 
 pub fn source_icon(view: &SettingsWindowView, source: LiveSourceId, side: f32) -> AnyElement {
@@ -210,6 +276,127 @@ fn folder_group(view: &SettingsWindowView, folder: &LiveFolder) -> AnyElement {
     group(&p, rows)
 }
 
+fn github_token_button(view: &SettingsWindowView) -> AnyElement {
+    let p = view.look.p;
+    div()
+        .debug_selector(move || "account:github-token".to_owned())
+        .child(
+            PushButton::new(
+                SharedString::from("account:github-token"),
+                "Use Token\u{2026}",
+                &p,
+            )
+            .on_click(
+                view.emit
+                    .click(command("connect", LiveSourceId::Github.key())),
+            ),
+        )
+        .into_any_element()
+}
+
+fn github_controls(
+    view: &SettingsWindowView,
+    session_off: bool,
+    primary: AnyElement,
+) -> AnyElement {
+    if !session_off {
+        return primary;
+    }
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(github_token_button(view))
+        .child(primary)
+        .into_any_element()
+}
+
+fn github_session_row(view: &SettingsWindowView) -> AnyElement {
+    let p = view.look.p;
+    let live = view.host.live();
+    let status = live.as_ref().and_then(|l| {
+        let profile = settings_profile(view);
+        l.github_sessions.get(profile.as_str()).cloned()
+    });
+    let session_off = live.as_ref().is_some_and(|l| l.github_session_off);
+    match status {
+        Some(ardia_state::live::GithubSessionStatus::SignedIn { login }) => {
+            let emit = view.emit.clone();
+            let toggle = div()
+                .debug_selector(move || "account:github".to_owned())
+                .child(
+                    Toggle::new(SharedString::from("account:github"), !session_off, &p)
+                        .label(LiveSourceId::Github.name())
+                        .native(true)
+                        .on_toggle(move |on, window, cx| {
+                            emit.send(
+                                command("githubSession", if on { "true" } else { "false" }),
+                                window,
+                                cx,
+                            )
+                        }),
+                )
+                .into_any_element();
+            RowSpec::new(SharedString::from("setting:automations.github"))
+                .anchor("automations.github")
+                .icon(source_icon(view, LiveSourceId::Github, 18.))
+                .title(LiveSourceId::Github.name())
+                .description(Some(format!("Signed in on github.com as {login}")))
+                .control(github_controls(view, session_off, toggle))
+                .render(view)
+        }
+        Some(ardia_state::live::GithubSessionStatus::SignedOut) => {
+            let sign_in = div()
+                .debug_selector(move || "account:github".to_owned())
+                .child(
+                    PushButton::new(SharedString::from("account:github"), "Sign In\u{2026}", &p)
+                        .on_click(view.emit.click(command("githubSignIn", ""))),
+                )
+                .into_any_element();
+            RowSpec::new(SharedString::from("setting:automations.github"))
+                .anchor("automations.github")
+                .icon(source_icon(view, LiveSourceId::Github, 18.))
+                .title(LiveSourceId::Github.name())
+                .description(Some("Sign in on github.com to see your pull requests."))
+                .control(github_controls(view, session_off, sign_in))
+                .render(view)
+        }
+        Some(ardia_state::live::GithubSessionStatus::CheckFailed { message }) => {
+            let description = if message.is_empty() {
+                "Couldn't check github.com sign-in.".to_owned()
+            } else {
+                message
+            };
+            let retry = div()
+                .debug_selector(move || "account:github".to_owned())
+                .child(
+                    PushButton::new(SharedString::from("account:github"), "Try Again", &p)
+                        .on_click(view.emit.click(command("githubCheck", ""))),
+                )
+                .into_any_element();
+            RowSpec::new(SharedString::from("setting:automations.github"))
+                .anchor("automations.github")
+                .icon(source_icon(view, LiveSourceId::Github, 18.))
+                .title(LiveSourceId::Github.name())
+                .description(Some(description))
+                .control(github_controls(view, session_off, retry))
+                .render(view)
+        }
+        None => {
+            let row = RowSpec::new(SharedString::from("setting:automations.github"))
+                .anchor("automations.github")
+                .icon(source_icon(view, LiveSourceId::Github, 18.))
+                .title(LiveSourceId::Github.name())
+                .description(Some("Checking github.com\u{2026}"));
+            if session_off {
+                row.control(github_token_button(view)).render(view)
+            } else {
+                row.render(view)
+            }
+        }
+    }
+}
+
 fn account_row(
     view: &SettingsWindowView,
     source: LiveSourceId,
@@ -224,6 +411,9 @@ fn account_row(
         LiveSourceId::Confluence => "automations.confluence",
         LiveSourceId::Gdrive => "automations.gdrive",
     };
+    if source == LiveSourceId::Github && account.is_none() {
+        return github_session_row(view);
+    }
     let button = match account {
         Some(_) => PushButton::new(
             SharedString::from(format!("account:{key}")),

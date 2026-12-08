@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import inventory from "./boundaries.json" with { type: "json" };
-import { evaluateCalls, listenerCalls as parsedListenerCalls, messageCalls, rustTestOnlyFiles } from "../../../scripts/security/boundary-detectors.mjs";
+import { listenerCalls as parsedListenerCalls, messageCalls, rustTestOnlyFiles } from "../../../scripts/security/boundary-detectors.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const onDisk = new Map();
@@ -21,13 +21,10 @@ const walk = (dir, pick) =>
 const matches = (text, pattern) => [...text.matchAll(pattern)].map((m) => m[1]);
 const count = (text, pattern) => [...text.matchAll(pattern)].length;
 const unique = (list) => [...new Set(list)].sort();
-const notTest = (name) => !/\.test\.|\.d\.ts$/.test(name);
 
 const PAGE_SCRIPT = "packages/ardiacore/ios/page_script.js";
 
 const KIND = /^[A-Za-z0-9_.:-]+$/;
-const PLUGIN_METHOD_CASE = /case "([^"\n]*)":/g;
-const quoted = (text, pattern) => [...text.matchAll(pattern)].map((m) => m[1] ?? m[2]);
 const NATIVE_ADD_LISTENER = /(?:const|let|var)\s+(\w+)\s*=\s*(?:[\w.]+\s*&&\s*)?(?:window\.)?EventTarget\.prototype\.addEventListener\b|(\w+):\s*(?:window\.)?EventTarget\.prototype\.addEventListener\b/g;
 
 function listenerAliases(text) {
@@ -85,7 +82,7 @@ function rustAdapterImpls(text) {
   return found;
 }
 const RUST_SOCKET_AREA = /^\s*area: "([^"\n]*)",/gm;
-const RUST_TABLE_METHOD = /^\s*name: "([^".\n]*)\.[^"\n]*",/gm;
+const RUST_TABLE_METHOD = /^\s*(?:name:\s*|(?:old|custom)_(?:now|later)\s*\(\s*)"([^".\n]*)\.[^"\n]*",/gm;
 const RUST_TABLE_DIR = "crates/ardia-app/src/control_ops/";
 const ALL_RUST_FILES = walk(CRATES, (n) => n.endsWith(".rs"));
 const rustSources = (read) => {
@@ -115,30 +112,6 @@ function detectedEntries(read = readFromDisk) {
   addKinds("page-script-listener", pageListeners.filter((l) => !l.computed).map((l) => l.name), "a page script event name");
   add("page-script-listener-count", "page_script.js", { count: pageListeners.length });
 
-  for (const f of walk("apps/browser/src", (n) => /\.(ts|tsx)$/.test(n) && notTest(n))) {
-    const n = evaluateCalls(f, read(f));
-    if (n) add("evaluate-result", f.slice("apps/browser/src/".length), { count: n });
-  }
-
-  for (const f of walk("apps/browser/src/state/sync", (n) => n.endsWith(".ts") && notTest(n))) {
-    const file = f.slice("apps/browser/src/state/sync/".length);
-    for (const [, name, many] of read(f).matchAll(/^export function (\w+)\((?:(?!^export )[\s\S])*?\): (?:Adapter|ExtensionsAdapter|\(forced: boolean\) => Adapter)(\[\])? \{$/gm))
-      add(many ? "sync-adapter-set" : "sync-adapter", `${file}#${name}`);
-    for (const name of matches(read(f), /^export const (\w+): Adapter = /gm)) add("sync-adapter", `${file}#${name}`);
-  }
-
-  const channelApi = read("apps/browser/src/state/plugins/channelApi.ts");
-  addKinds("plugin-method", quoted(channelApi, PLUGIN_METHOD_CASE), "a plugin method name");
-
-  const catalog = read("apps/browser/src/state/automation/socketCatalog.ts");
-  const families = /SOCKET_FAMILIES = \[([^\]]+)\]/.exec(catalog)[1];
-  for (const family of matches(families, /"([a-z_]+)"/g)) add("socket-family", family);
-
-  for (const f of walk("apps/browser/src/state", (n) => n.endsWith(".ts") && notTest(n))) {
-    const n = count(read(f), /settings: \{ ?\.\.\.(?:s|state|before|now|prev|get\(\))\.settings\b/g);
-    if (n) add("raw-settings-write", f.slice("apps/browser/src/".length), { count: n });
-  }
-
   const rustFiles = rustSources(read);
   for (const f of rustFiles) {
     const text = read(f);
@@ -151,7 +124,7 @@ function detectedEntries(read = readFromDisk) {
     if (drops) add("rust-external-drop", file, { count: drops });
     for (const name of rustAdapterImpls(text)) add("rust-sync-adapter", `${file}#${name}`);
   }
-  const tables = rustFiles.filter((f) => f.startsWith(RUST_TABLE_DIR) && read(f).includes("SocketMethod {"));
+  const tables = rustFiles.filter((f) => f.startsWith(RUST_TABLE_DIR) && /(?:SocketMethod|socket_methods!)\s*\{/.test(read(f)));
   const areas = [...matches(read(`${CRATES}/ardia-app/src/control_protocol.rs`), RUST_SOCKET_AREA), ...tables.flatMap((f) => matches(read(f), RUST_TABLE_METHOD))];
   for (const area of unique(areas)) {
     if (KIND.test(area)) add("rust-socket-area", area, { count: areas.filter((a) => a === area).length });
@@ -204,27 +177,7 @@ test("every place page, sync, plugin, socket or other-app data enters the browse
 
 const withAdded = (additions) => (path) => readFromDisk(path) + (additions[path] ? `\n${/\.(?:m?js|tsx?)$/.test(path) ? ";\n" : ""}${additions[path]}\n` : "");
 
-const NO_ROW_TS = "apps/browser/src/state/site/contentBlocking.ts";
-const ROW_TS = "apps/browser/src/state/site/translate.ts";
-const NEW_EVALUATE = "evaluate-result:state/site/contentBlocking.ts";
-
 const PROMISED_FORMS = {
-  "TypeScript (parsed): evaluate": [
-    { form: "a plain call", code: "void web.evaluate(code);" },
-    { form: "an optional-chained receiver", code: "void web?.evaluate(code);" },
-    { form: "an optional call", code: "void web.evaluate?.(code);" },
-    { form: "a function type in the generic", code: "void web.evaluate<() => void>(code);" },
-    { form: "a nested generic", code: "void web?.evaluate<Array<Record<string, string>>>(code);" },
-    { form: "computed access by name", code: 'void web["evaluate"](code);' },
-    { form: "a destructured binding", code: "const { evaluate } = web;\nvoid evaluate(code);" },
-    { form: "a renamed destructured binding", code: "const { evaluate: run } = web;\nvoid run(code);" },
-    { form: "an alias variable", code: "const ev = web.evaluate;\nvoid ev(code);" },
-    { form: "call and apply", code: "void web.evaluate.call(web, code);\nvoid web.evaluate.apply(web, [code]);" },
-    { form: "a cast callee", code: "void (web.evaluate as (c: string) => Promise<unknown>)(code);" },
-    { form: "an alias passed through an object and destructured", code: "const kit = { look: web.evaluate };\nconst { look } = kit;\nvoid look(code);" },
-    { form: "an instantiation expression held in a variable", code: "const runFixture = web.evaluate<unknown>;\nvoid runFixture(code);" },
-    { form: "a parenthesized computed key", code: 'void web[("evaluate")](code);' },
-  ].map((f) => ({ ...f, file: NO_ROW_TS, missing: NEW_EVALUATE })).concat([{ form: "one more call in a file with a row", file: ROW_TS, code: "void webviews.get(tabId)?.evaluate?.(code);", changed: "evaluate-result:state/site/translate.ts" }]),
   "page_script.js (parsed): listeners": [
     { form: "addEventListener", code: 'window.addEventListener("fixture-a", f);', missing: "page-script-listener:fixture-a" },
     { form: "the event name on the next line", code: 'document.addEventListener(\n  "fixture-b",\n  f,\n);', missing: "page-script-listener:fixture-b" },
@@ -279,9 +232,8 @@ const PROMISED_FORMS = {
     { form: "a socket area outside the grammar fails", file: "crates/ardia-app/src/control_protocol.rs", code: '    area: "has space",', outside: '"has space"' },
     { form: "a table method in an area with a row", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    name: "splits.fixture",', changed: "rust-socket-area:splits" },
     { form: "a table method in a new area", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    name: "fixture.list",', missing: "rust-socket-area:fixture" },
-  ],
-  "Other tables (pattern)": [
-    { form: 'a plugin method case "…":', file: "apps/browser/src/state/plugins/channelApi.ts", code: 'switch (method) { case "tabs.read-all": break; }', missing: "plugin-method:tabs.read-all" },
+    { form: "a macro table method in an area with a row", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    old_now( "splits.fixture", false, "", "", list ),', changed: "rust-socket-area:splits" },
+    { form: "a macro table method in a new area", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    old_now( "fixture.list", false, "", "", list ),', missing: "rust-socket-area:fixture" },
   ],
 };
 

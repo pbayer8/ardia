@@ -371,19 +371,37 @@ pub fn parse_look(
 
 static ACTIVE: RwLock<Option<ThemeLook>> = RwLock::new(None);
 
-thread_local! {
-    static THREAD_LOOK: std::cell::RefCell<Option<Option<ThemeLook>>> =
-        const { std::cell::RefCell::new(None) };
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ThreadLook {
+    #[default]
+    Inherit,
+    Clear,
+    Override(Box<ThemeLook>),
 }
 
-pub fn set_thread_look(look: Option<Option<ThemeLook>>) {
+impl ThreadLook {
+    pub fn from_override(look: Option<ThemeLook>) -> Self {
+        match look {
+            Some(look) => Self::Override(Box::new(look)),
+            None => Self::Clear,
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_LOOK: std::cell::RefCell<ThreadLook> =
+        const { std::cell::RefCell::new(ThreadLook::Inherit) };
+}
+
+pub fn set_thread_look(look: ThreadLook) {
     THREAD_LOOK.with(|cell| *cell.borrow_mut() = look);
 }
 
 fn with_look<R>(read: impl FnOnce(Option<&ThemeLook>) -> R) -> R {
-    THREAD_LOOK.with(|cell| match cell.borrow().as_ref() {
-        Some(look) => read(look.as_ref()),
-        None => read(ACTIVE.read().unwrap_or_else(|p| p.into_inner()).as_ref()),
+    THREAD_LOOK.with(|cell| match &*cell.borrow() {
+        ThreadLook::Override(look) => read(Some(look)),
+        ThreadLook::Clear => read(None),
+        ThreadLook::Inherit => read(ACTIVE.read().unwrap_or_else(|p| p.into_inner()).as_ref()),
     })
 }
 static RADII_SET: [AtomicU32; 7] = [const { AtomicU32::new(UNTHEMED) }; 7];
@@ -423,9 +441,16 @@ fn publish_radii(look: Option<&ThemeLook>) {
 }
 
 pub fn themed_radius(name: &str) -> Option<f32> {
+    if let Some(radius) = crate::plugin_overlay::radius(name) {
+        return Some(radius);
+    }
     let index = RADII.iter().position(|(n, _, _)| *n == name)?;
     let bits = RADII_SET[index].load(Ordering::Relaxed);
     (bits != UNTHEMED).then(|| f32::from_bits(bits))
+}
+
+pub fn radius_limits() -> impl Iterator<Item = (&'static str, f32)> {
+    RADII.iter().map(|(name, _, max)| (*name, *max))
 }
 
 pub fn set_active_look(look: Option<ThemeLook>) -> bool {

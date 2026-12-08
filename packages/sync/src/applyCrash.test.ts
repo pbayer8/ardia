@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { UNSEEN_KEPT_MS } from "./applyBatches.ts";
 import { Clock } from "./hlc.ts";
 import { restoreJournal, syncScope } from "./scope.ts";
 import { emptyScope, type Adapter, type ApplyBatch, type Listing, type LogFile, type ScopeState, type Transport } from "./scopeState.ts";
@@ -36,7 +37,7 @@ class Folder {
 }
 
 type Saved = { kind: "state"; json: string; clock: string | null } | { kind: "batch"; json: string } | { kind: "journal"; json: string };
-type Mode = { replaces?: boolean; throttled?: boolean; failsAfter?: string; ignores?: (key: string) => boolean; slowApplyMs?: number; quitting?: boolean; onePerCycle?: boolean; republishes?: string; journalFails?: boolean; killedBeforeCycleRecord?: boolean; landsBeforeFailing?: boolean; whole?: boolean; writesThenFails?: boolean; retireFails?: boolean };
+type Mode = { replaces?: boolean; throttled?: boolean; failsAfter?: string; ignores?: (key: string) => boolean; slowApplyMs?: number; quitting?: boolean; onePerCycle?: boolean; republishes?: string; journalFails?: boolean; killedBeforeCycleRecord?: boolean; landsBeforeFailing?: boolean; whole?: boolean; writesThenFails?: boolean; retireFails?: boolean; declines?: boolean };
 
 class Mac {
   memory = new Map<string, unknown>();
@@ -77,6 +78,7 @@ class Mac {
       },
       apply: (visible, changed, _base, records) => {
         this.applies++;
+        if (this.mode.declines) return false;
         if (this.mode.slowApplyMs) this.tick(this.mode.slowApplyMs);
         if (this.mode.replaces) {
           this.memory = new Map([...visible].filter(([key]) => key.startsWith("b:")));
@@ -88,6 +90,7 @@ class Mac {
           if (this.mode.landsBeforeFailing) records.landed(key);
         }
         if (this.mode.writesThenFails) return false;
+        return;
       },
     };
   }
@@ -593,4 +596,236 @@ test("a batch cut short before its cycle record was saved still counts as possib
   await settle([b, a], 2);
   assert.equal(b.memory.get("b:z"), "Z1");
   assert.equal(a.memory.get("b:z"), "Z1");
+});
+
+const HERMES_STRING_LIMIT = 8_000_000;
+
+function stringifyUnderHermesLimit(value: unknown) {
+  const json = JSON.stringify(value);
+  if (json.length > HERMES_STRING_LIMIT) throw new RangeError("String length exceeds limit");
+  return json;
+}
+
+const batchWrites = (mac: Mac) => mac.saved.filter((s) => s.kind === "batch").length;
+
+async function declinedPair(keys: number, size: number) {
+  const folder = new Folder();
+  const a = new Mac("macA", folder);
+  const b = new Mac("macB", folder);
+  for (let i = 0; i < keys; i++) b.memory.set(`b:k${i}`, `${i}`.repeat(size));
+  await b.sync();
+  a.mode.declines = true;
+  return { folder, a, b };
+}
+
+test("an apply that declines every cycle keeps one write-ahead batch and a state that stays under the string limit", async () => {
+  const { a } = await declinedPair(20, 50_000);
+  const sizes: number[] = [];
+  for (let cycle = 0; cycle < 60; cycle++) {
+    a.tick(15_000);
+    await a.sync();
+    sizes.push(stringifyUnderHermesLimit(a.state).length);
+  }
+  assert.ok(a.applies >= 60, "the apply was retried every cycle");
+  assert.equal(a.state.applying?.length, 1);
+  assert.equal(Object.keys(a.state.applying![0]!.k).length, 20);
+  assert.equal(batchWrites(a), 1);
+  assert.ok(sizes[59]! - sizes[1]! < 1_000, `the state grew from ${sizes[1]} to ${sizes[59]} characters`);
+});
+
+test("a declined apply that lands on a later cycle finishes the batch it already journaled, and Chrome's save releases it", async () => {
+  const { a } = await declinedPair(3, 10);
+  for (let cycle = 0; cycle < 5; cycle++) {
+    a.tick(15_000);
+    await a.sync();
+  }
+  assert.equal(a.state.applying?.length, 1);
+  a.mode.declines = false;
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 3);
+  assert.equal(a.state.applying?.length, 1);
+  assert.equal(a.state.applying![0]!.ok, 1);
+  assert.equal(a.state.applying![0]!.f, undefined);
+  assert.equal(batchWrites(a), 1);
+  a.chromeSaves();
+  a.tick(SAVE_MS + 1);
+  await a.sync();
+  assert.equal(a.state.applying, undefined);
+});
+
+test("a declined apply journals only the keys whose target changed, and a recovered Mac still knows every value it was about to apply", async () => {
+  const { a, b } = await declinedPair(4, 10);
+  for (let cycle = 0; cycle < 3; cycle++) {
+    a.tick(15_000);
+    await a.sync();
+  }
+  for (const edit of ["one", "two", "three"]) {
+    b.memory.set("b:k0", edit);
+    b.tick(1_000);
+    await b.sync();
+    a.tick(15_000);
+    await a.sync();
+  }
+  const steps = (a.state.applying ?? []).flatMap((batch) => Object.entries(batch.k).map(([key, [, to]]) => [key, to]));
+  assert.equal(steps.filter(([key]) => key === "b:k0").length, 4);
+  assert.equal(steps.filter(([key]) => key !== "b:k0").length, 3);
+  a.killed();
+  a.mode = {};
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.get("b:k0"), "three");
+  assert.equal(a.memory.size, 4);
+});
+
+test("launches that never get to judge a declined apply don't pile up batches", async () => {
+  const { a } = await declinedPair(20, 50_000);
+  const sizes: number[] = [];
+  for (let launch = 0; launch < 30; launch++) {
+    a.mode = { declines: true, throttled: true };
+    for (let cycle = 0; cycle < 4; cycle++) {
+      a.tick(15_000);
+      await a.sync();
+    }
+    sizes.push(stringifyUnderHermesLimit(a.state).length);
+    a.killed();
+  }
+  assert.ok((a.state.applying ?? []).length <= 2, `${a.state.applying?.length} batches survived 30 launches`);
+  assert.ok(sizes[29]! - sizes[1]! < 1_000, `the state grew from ${sizes[1]} to ${sizes[29]} characters`);
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 20, "the values the Mac was about to apply still land once it can judge them");
+});
+
+test("a pile of identical batches left by an older build collapses to one on the next cycle and is still judged against what Chrome holds", async () => {
+  const { a } = await declinedPair(5, 1_000);
+  const step = (n: number): ApplyBatch["k"][string] => [null, JSON.stringify(`${n}`.repeat(1_000))];
+  const batch = (id: number): ApplyBatch => ({ id, p: "b:", l: "macA-old", at: id, f: 1, k: Object.fromEntries([0, 1, 2, 3, 4].map((n) => [`b:k${n}`, step(n)])) });
+  a.state.applying = Array.from({ length: 200 }, (_, i) => batch(i + 1));
+  a.mode = { throttled: true };
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.state.applying?.filter((b) => b.l === "macA-old").length, 1);
+  a.mode = {};
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 5);
+  assert.equal(a.state.applying?.filter((b) => b.l === "macA-old").every((b) => b.r), true);
+});
+
+test("an expired duplicate recovery batch never deletes a still-live recovery batch", async () => {
+  const { a } = await declinedPair(1, 20);
+  a.tick(UNSEEN_KEPT_MS);
+  const step: ApplyBatch["k"][string] = [null, JSON.stringify("0".repeat(20))];
+  const expiredAt = a.folder.now - UNSEEN_KEPT_MS - 1_000;
+  const liveAt = a.folder.now - 1_000;
+  a.state.applying = [
+    { id: 1, p: "b:", l: "macA-old", at: expiredAt, r: 1, k: { "b:k0": step } },
+    { id: 2, p: "b:", l: "macA-old", at: liveAt, r: 1, k: { "b:k0": step } },
+  ];
+  a.mode = { throttled: true };
+  a.tick(15_000);
+  await a.sync();
+  assert.deepEqual(a.state.applying?.filter((b) => b.l === "macA-old").map((b) => b.id), [2]);
+});
+
+test("a held failed batch stays partial when one of its keys gets a newer remote target", async () => {
+  const { a, b } = await declinedPair(2, 10);
+  a.tick(15_000);
+  await a.sync();
+  const heldBatch = a.state.applying?.find((entry) => entry.f);
+  assert.ok(heldBatch);
+  b.memory.set("b:k0", "newer-remote");
+  b.tick(1_000);
+  await b.sync();
+  a.mode = {};
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(heldBatch.ok, undefined);
+  assert.equal(heldBatch.f, 1);
+  assert.equal(a.memory.get("b:k0"), "newer-remote");
+  assert.equal(a.memory.size, 2);
+});
+
+test("collapsing two live duplicate recovery batches keeps the newer recovery deadline", async () => {
+  const { a, b } = await pairWith({ "b:t1": "T1" });
+  await remoteChange(a, b, () => a.memory.set("b:t1", "T1 renamed"));
+  b.killed();
+  a.memory.delete("b:t1");
+  a.tick(1_000);
+  await a.sync();
+  b.tick(UNSEEN_KEPT_MS);
+  const step: ApplyBatch["k"][string] = [JSON.stringify("T1"), JSON.stringify("T1 renamed")];
+  const olderAt = b.folder.now - UNSEEN_KEPT_MS + 10_000;
+  const newerAt = b.folder.now - 10_000;
+  b.state.applying = [
+    { id: 1, p: "b:", l: "b-old", at: olderAt, r: 1, k: { "b:t1": step } },
+    { id: 2, p: "b:", l: "b-old", at: newerAt, r: 1, k: { "b:t1": step } },
+  ];
+  b.mode = { ignores: (key) => key === "b:t1" };
+  await b.sync();
+  assert.equal(b.state.applying?.filter((entry) => entry.l === "b-old").length, 1);
+  b.tick(20_000);
+  b.mode = {};
+  const { published } = await b.sync();
+  assert.equal(published, 0);
+  await settle([b, a], 3);
+  assert.deepEqual(view(a), {});
+  assert.deepEqual(view(b), {});
+});
+
+test("extending a repeated key's recovery deadline never extends an unrelated key in the same older batch", async () => {
+  const { a, b } = await pairWith({ "b:t1": "T1", "b:t2": "T2" });
+  await remoteChange(a, b, () => {
+    a.memory.set("b:t1", "T1 renamed");
+    a.memory.set("b:t2", "T2 renamed");
+  });
+  b.killed();
+  b.tick(UNSEEN_KEPT_MS);
+  const s1: ApplyBatch["k"][string] = [JSON.stringify("T1"), JSON.stringify("T1 renamed")];
+  const s2: ApplyBatch["k"][string] = [JSON.stringify("T2"), JSON.stringify("T2 renamed")];
+  const olderAt = b.folder.now - UNSEEN_KEPT_MS + 10_000;
+  const newerAt = b.folder.now - 10_000;
+  b.state.applying = [
+    { id: 1, p: "b:", l: "b-old", at: olderAt, r: 1, k: { "b:t1": s1, "b:t2": s2 } },
+    { id: 2, p: "b:", l: "b-old", at: newerAt, r: 1, k: { "b:t1": s1 } },
+  ];
+  b.mode = { ignores: (key) => key === "b:t1" || key === "b:t2" };
+  await b.sync();
+  b.tick(20_000);
+  await b.sync();
+  const keptKeys = (b.state.applying ?? []).filter((entry) => entry.l === "b-old").flatMap((entry) => Object.keys(entry.k));
+  assert.deepEqual(keptKeys, ["b:t1"]);
+});
+
+test("equal-id fragments split to preserve a repeated key's deadline stay one atomic recovery hypothesis", async () => {
+  const { a, b } = await pairWith({ "b:x": "0", "b:y": "0", "b:z": "0" });
+  await remoteChange(a, b, () => {
+    a.memory.set("b:x", "1");
+    a.memory.set("b:y", "1");
+    a.memory.set("b:z", "1");
+  });
+  b.chromeSaves();
+  b.killed();
+  b.tick(UNSEEN_KEPT_MS);
+  const step: ApplyBatch["k"][string] = [JSON.stringify("0"), JSON.stringify("1")];
+  const olderAt = b.folder.now - UNSEEN_KEPT_MS + 60_000;
+  const newerAt = b.folder.now - 10_000;
+  b.state.applying = [
+    { id: 1, p: "b:", l: "b-old", at: olderAt, ok: 1, r: 1, k: { "b:x": step, "b:y": step, "b:z": step } },
+    { id: 2, p: "b:", l: "b-old", at: newerAt, ok: 1, r: 1, k: { "b:x": step } },
+  ];
+  b.mode = { ignores: (key) => key === "b:x" || key === "b:y" || key === "b:z" };
+  await b.sync();
+  assert.equal(b.state.applying?.filter((entry) => entry.l === "b-old" && entry.id === 1).length, 2);
+  b.memory.set("b:x", "0");
+  b.mode = { whole: true };
+  b.tick(1_000);
+  const { published } = await b.sync();
+  assert.equal(published, 1);
+  await settle([b, a], 3);
+  assert.equal(a.memory.get("b:x"), "0");
+  assert.equal(b.memory.get("b:x"), "0");
+  assert.equal(a.memory.get("b:y"), "1");
+  assert.equal(a.memory.get("b:z"), "1");
 });

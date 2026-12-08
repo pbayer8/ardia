@@ -185,7 +185,7 @@ import { frameTable, framesLibrary, framesRun } from "./frames-phase.mjs";
 import { LOADING_FIXTURE, summary } from "./native-summary.mjs";
 import { appIdentity, copyCachedTemplate, defaultCacheDir, fileSha256, keyProblems, lookupTemplate, sourceChanged, storePair, TEMPLATE_MAX_AGE_HOURS, templateKey, cachedAgeHours } from "./template-cache.mjs";
 import { sideLaunchEnv } from "./launch-env.mjs";
-import { GpuiControl, gpuiOps, gpuiPhaseProblems, gpuiSeedSession, isGpuiApp, readyForGpui, writeGpuiAccess } from "./gpui-driver.mjs";
+import { GpuiControl, gpuiOps, gpuiPhaseProblems, gpuiSeedSession, isGpuiApp, readyForGpui, socketPathProblem, writeGpuiAccess } from "./gpui-driver.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { values: opt } = parseArgs({
@@ -790,6 +790,8 @@ async function makeTemplates() {
 
 function freshDir(side, name) {
   const dir = join(side.dir, "data", name);
+  const tooLong = side.gpui && socketPathProblem(dir);
+  if (tooLong) throw new Error(`${side.label}: ${tooLong}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dirname(dir), { recursive: true });
   execFileSync("cp", ["-Rc", side.template, dir]);
@@ -1598,6 +1600,10 @@ if (opt.control) {
 }
 const sides = control ? [candidate, control] : [candidate];
 for (const side of sides.filter((s) => s.gpui)) for (const problem of gpuiPhaseProblems(only)) fail(`${side.label}: ${problem}`);
+for (const side of sides.filter((s) => s.gpui && !opt.seed)) {
+  const problem = socketPathProblem(side.template);
+  if (problem) fail(`${side.label}: ${problem}`);
+}
 for (const side of sides.filter((s) => !s.gpui)) if (only.has("quick")) fail(`${side.label}: the quick phase drives the GPUI app's control socket; ${side.label} isn't the GPUI app`);
 
 const saveResults = () => {

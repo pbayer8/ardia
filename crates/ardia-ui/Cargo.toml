@@ -11,6 +11,7 @@ ardia-state.workspace = true
 ardia-engine.workspace = true
 ardia-telemetry.workspace = true
 ardia-profile.workspace = true
+ardia-shell.workspace = true
 gpui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,14 +27,19 @@ image = { version = "0.25", default-features = false }
 unicode-segmentation = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 unicode-normalization = "0.1"
+sys-locale = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { workspace = true, features = ["font-kit"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 ardia-theme = { workspace = true, features = ["test-hooks"] }
 gpui = { workspace = true, features = ["test-support"] }
+proptest = "1"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform = { workspace = true, features = ["test-support", "font-kit"] }

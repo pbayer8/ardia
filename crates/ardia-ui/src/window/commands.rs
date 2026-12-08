@@ -9,6 +9,7 @@ use ardia_state::{Action, NewTab, ProfileId, ProfilePatch, TabId};
 use gpui::{Context, Window};
 use std::sync::Arc;
 
+use crate::content::nav_buttons::back_msgs;
 use crate::host::{DevToolsPanel, PageCommand, UtilityWindowKind};
 use crate::msg::{FindMsg, Msg, RenameTarget};
 use crate::pages::{OpenPlan, PageKind, plan_open};
@@ -129,18 +130,17 @@ impl BrowserWindowView {
             return;
         }
         let home = self.host.new_tab_home(&self.window_id);
-        if let Some(url) = home.url {
-            self.dispatch(
-                Action::NewTab {
-                    window: self.window_id.clone(),
-                    tab: NewTab {
-                        url: Some(url),
-                        ..NewTab::default()
-                    },
+        if let Some(url) = home.url.clone() {
+            let before = self.active_tab().map(|t| t.id.clone());
+            self.host.dispatch(Action::NewTab {
+                window: self.window_id.clone(),
+                tab: NewTab {
+                    url: Some(url),
+                    ..NewTab::default()
                 },
-                window,
-                cx,
-            );
+            });
+            self.note_opened_new_tab_home(before.as_ref(), &home);
+            self.on_store(ardia_state::Topics::ALL, window, cx);
             return;
         }
         let before = self.active_tab().map(|t| t.id.clone());
@@ -152,6 +152,7 @@ impl BrowserWindowView {
             window,
             cx,
         );
+        self.note_fresh_tab(before.clone());
         let opened = self
             .host
             .store()
@@ -205,6 +206,12 @@ impl BrowserWindowView {
         {
             ardia_telemetry::counts::count("peek_page_commands");
             return Some(page.clone());
+        }
+        if command.acts_on_peek()
+            && let Some(page) = self.focused_viewport_tab()
+        {
+            ardia_telemetry::counts::count("tab_viewport_page_commands");
+            return Some(page);
         }
         self.active_tab()
     }
@@ -629,17 +636,6 @@ impl BrowserWindowView {
             crate::sidebar::search_tabs::open(self, window, cx);
             return;
         }
-        if crate::plugins::bar_actions::parse_action_id(id).is_some() {
-            if let Some(plugins) = self.host.plugins() {
-                crate::plugins::bar_actions::run_action(
-                    plugins.as_ref(),
-                    &self.state,
-                    &self.window_id,
-                    id,
-                );
-            }
-            return;
-        }
         if let Some(run) = crate::omnibox::organize::run(&self.state, self.window_id.as_str(), id) {
             match run {
                 crate::omnibox::organize::Run::Msgs(msgs) => {
@@ -988,8 +984,11 @@ impl BrowserWindowView {
                 }
             }
             Command::Back => {
-                if let Some(tab) = tab {
-                    send(self, Msg::Back(tab), window, cx);
+                if let Some(page) = active.as_ref() {
+                    let back_to_new_tab = self.host.back_to_new_tab(&page.id);
+                    for msg in back_msgs(&self.state, page, back_to_new_tab) {
+                        send(self, msg, window, cx);
+                    }
                 }
             }
             Command::Forward => {
@@ -1255,6 +1254,12 @@ impl BrowserWindowView {
                 self.open_internal(PageKind::History, window, cx);
                 cx.notify();
             }
+            Command::PluginInspector => send(
+                self,
+                Msg::Utility(UtilityWindowKind::PluginInspector),
+                window,
+                cx,
+            ),
             Command::PinExtensions => send(self, Msg::PinDialog(true), window, cx),
             Command::AddExtension => send(
                 self,
@@ -1471,7 +1476,12 @@ impl BrowserWindowView {
             }
             Command::Cast => {
                 if let Some(tab) = tab {
-                    send(self, Msg::Cast(tab), window, cx);
+                    send(
+                        self,
+                        Msg::Cast(crate::host::CastCommand::Show(tab)),
+                        window,
+                        cx,
+                    );
                 }
             }
             Command::Share => {
@@ -1528,6 +1538,15 @@ impl BrowserWindowView {
                     self.host.page_command(tab, page_command);
                 }
             }
+            Command::InstallPageAsApp => {
+                if let Some(tab) = arg
+                    .map(ardia_state::TabId::new)
+                    .filter(|tab| self.state.tab(tab.as_str()).is_some())
+                    .or(tab)
+                {
+                    self.host.page_command(tab, PageCommand::InstallPageAsApp);
+                }
+            }
             Command::ToggleReader => {
                 if let Some(tab) = tab {
                     self.host.toggle_reader(tab);
@@ -1539,7 +1558,8 @@ impl BrowserWindowView {
                     .filter(|tab| self.state.tab(tab.as_str()).is_some())
                     .or(tab)
                 {
-                    self.host.toggle_page_engine(tab);
+                    self.host
+                        .page_engine_command(crate::host::PageEngineCommand::Toggle(tab));
                 }
             }
             Command::ReportProblem => {
@@ -1591,6 +1611,12 @@ impl BrowserWindowView {
             | Command::CaptureVisiblePage
             | Command::CaptureFullPage
             | Command::ArrangeInFront => self.host.run_app_command(window_id, id),
+            Command::Undo | Command::Redo
+                if crate::window::command_home::home(command)
+                    == crate::window::command_home::CommandHome::App =>
+            {
+                self.host.run_app_command(window_id, id)
+            }
             Command::Undo
             | Command::Redo
             | Command::Cut
@@ -1662,10 +1688,7 @@ impl BrowserWindowView {
 
 impl BrowserWindowView {
     fn close_switcher_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = crate::sidebar::tab_switcher::row_to_close(
-            self.window_id.as_str(),
-            std::time::Instant::now(),
-        ) else {
+        let Some(tab) = crate::sidebar::tab_switcher::row_to_close(self.window_id.as_str()) else {
             return;
         };
         if self.state.split_of(tab.as_str()).is_some() {

@@ -170,6 +170,7 @@ pub enum Verdict {
 pub struct Policy {
     pub own_team: Option<String>,
     pub own_code: Option<ControlPeer>,
+    pub own_executable: Option<String>,
     pub same_user_is_enough: bool,
     pub shown_in_background: bool,
 }
@@ -187,6 +188,7 @@ impl Policy {
                 _ => None,
             },
             own_code: Some(me),
+            own_executable: own_executable(),
             same_user_is_enough: test_instance && !doorbell_test.as_deref().is_some_and(truthy),
             shown_in_background: doorbell_test.as_deref() == Some(DOORBELL_SHOWN_IN_BACKGROUND),
         }
@@ -277,6 +279,53 @@ pub fn resolve(token: &PeerToken) -> ControlPeer {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn resolve_self() -> ControlPeer {
     ControlPeer::unknown(std::process::id() as i32)
+}
+
+pub const BROWSER_EXECUTABLES: &[&str] = &["ardia", "chrome"];
+
+#[cfg(target_os = "linux")]
+static OWN_EXECUTABLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn remember_own_executable() {
+    own_executable();
+}
+
+#[cfg(target_os = "linux")]
+fn own_executable() -> Option<String> {
+    OWN_EXECUTABLE
+        .get_or_init(|| {
+            std::fs::read_link("/proc/self/exe")
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok()
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn own_executable() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn launched_from_own_install(own_executable: &str, peer: &str) -> bool {
+    let own = std::path::Path::new(
+        own_executable
+            .strip_suffix(" (deleted)")
+            .unwrap_or(own_executable),
+    );
+    let peer = std::path::Path::new(peer);
+    if !own.is_absolute() || !peer.is_absolute() {
+        return false;
+    }
+    peer == own
+        || (peer.parent() == own.parent()
+            && peer
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| BROWSER_EXECUTABLES.contains(&name)))
 }
 
 pub fn start_time_in_stat(stat: &str) -> Option<u64> {
@@ -665,6 +714,63 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_install_folder_is_the_one_the_app_started_from_not_where_an_update_moved_it() {
+        remember_own_executable();
+        let started = own_executable().expect("own executable");
+        assert_eq!(
+            Policy::for_launch(false, None).own_executable.as_deref(),
+            Some(started.as_str())
+        );
+        assert!(!launched_from_own_install(
+            "/usr/lib/ardia.old-4242/ardia (deleted)",
+            "/usr/lib/ardia/ardia"
+        ));
+        assert!(launched_from_own_install(
+            "/usr/lib/ardia/ardia",
+            "/usr/lib/ardia/ardia"
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_launch_from_the_browsers_own_install_folder_is_its_own_code_across_an_update() {
+        let ours = [
+            ("/usr/lib/ardia/chrome (deleted)", "/usr/lib/ardia/ardia"),
+            ("/usr/lib/ardia/chrome (deleted)", "/usr/lib/ardia/chrome"),
+            ("/usr/lib/ardia/chrome", "/usr/lib/ardia/ardia"),
+            ("/usr/lib/ardia/ardia (deleted)", "/usr/lib/ardia/ardia"),
+            ("/opt/ardia/lib/ardia/ardia", "/opt/ardia/lib/ardia/chrome"),
+            (
+                "/home/a/build/ardia_app-1f2e",
+                "/home/a/build/ardia_app-1f2e",
+            ),
+        ];
+        for (own, peer) in ours {
+            assert!(launched_from_own_install(own, peer), "{own} {peer}");
+        }
+        let strangers = [
+            ("/usr/lib/ardia/ardia", "/usr/lib/ardia/chrome-sandbox"),
+            (
+                "/usr/lib/ardia/ardia",
+                "/usr/lib/ardia/chrome_crashpad_handler",
+            ),
+            ("/usr/lib/ardia/ardia", "/usr/lib/chromium/chrome"),
+            ("/usr/lib/ardia/ardia", "/tmp/ardia"),
+            ("/usr/lib/ardia/ardia", "/usr/lib/ardia/sub/ardia"),
+            ("/usr/lib/ardia/ardia", "ardia"),
+            ("ardia (deleted)", "ardia"),
+            (
+                "/home/a/build/ardia_app-1f2e",
+                "/home/a/build/ardia_app-9c8d",
+            ),
+        ];
+        for (own, peer) in strangers {
+            assert!(!launched_from_own_install(own, peer), "{own} {peer}");
+        }
+    }
 
     #[test]
     fn a_linux_peer_token_carries_its_start_time_so_a_reused_pid_isnt_the_same_peer() {

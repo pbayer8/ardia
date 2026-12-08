@@ -1,1 +1,0 @@
-The old app counted it only when PLATFORM_FEATURES.controlDoorbell is off (state/automation/socketDevtools.ts), which is Linux and Windows; the Mac app has the doorbell on.

@@ -1,1 +1,0 @@
-Counts React Native render-queued motion plans being merged (ListMotion.tsx); GPUI's list motion is clock-driven and queues no plans.

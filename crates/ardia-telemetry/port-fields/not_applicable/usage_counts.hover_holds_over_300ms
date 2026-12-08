@@ -1,1 +1,0 @@
-Counted inside React Native's RCTView hover patch (patches/react-native-macos@0.81.9.patch, ardia_countHover); GPUI has no RCTView.

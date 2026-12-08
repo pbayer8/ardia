@@ -146,7 +146,7 @@ def aliases_under(root, rels=None):
     def check_component(path):
         try:
             st = os.lstat(path)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return False
         if stat.S_ISLNK(st.st_mode):
             target = os.path.realpath(path)

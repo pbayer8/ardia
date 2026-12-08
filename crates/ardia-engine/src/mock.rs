@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::BrowserEngine;
 use crate::commands::*;
 use crate::error::{EngineError, EngineResult};
-use crate::events::{EngineEvent, EventBus};
+use crate::events::{EngineEvent, EventBus, PromptKey};
 use crate::policy::{
     ArmedPanel, DefaultPolicy, FileChooserAsk, FilePanelAsk, HostPolicy, NewBrowserWindow,
 };
@@ -43,6 +43,13 @@ pub enum MockCall {
     ExtensionActionStates(EngineTabId),
     SleepIfUnused(EngineTabId, f64),
     WakeIfSleeping(EngineTabId),
+    AdoptOffer(EngineWindowId, String),
+    RefuseOffer(String),
+    LinkKeys {
+        peek: String,
+        split: String,
+        tabs_open: usize,
+    },
 }
 
 enum LeaveAsker {
@@ -82,6 +89,8 @@ struct MockTab {
     target: u64,
 }
 
+type HeldComponentLoad = (Responder<Option<String>>, EngineResult<Option<String>>);
+
 #[derive(Default)]
 struct MockState {
     started: bool,
@@ -106,6 +115,9 @@ struct MockState {
     pages_pick_display_media: bool,
     tracing: bool,
     extension_popups: BTreeMap<String, String>,
+    side_panels_on_action_click: HashSet<String>,
+    no_extension_views: bool,
+    tabs_without_side_panels: HashSet<EngineTabId>,
     leave_prompts: BTreeMap<EngineTabId, LeaveAsker>,
     chosen_files: Vec<PathBuf>,
     refuses_popup_windows: bool,
@@ -121,6 +133,9 @@ struct MockState {
     profile_info_errors: HashMap<EngineProfileId, EngineError>,
     defer_tab_opens: bool,
     opening_tabs: HashMap<EngineTabId, (i32, Vec<EngineEvent>)>,
+    defer_component_loads: bool,
+    component_loads: Vec<HeldComponentLoad>,
+    offers: HashMap<String, (TabOffer, EngineProfileId)>,
 }
 
 impl MockState {
@@ -492,6 +507,12 @@ impl MockBrowserEngine {
         self.state.lock().lacks_sleep_if_unused = !natively;
     }
 
+    pub fn profile_loaded_at(&self, path: &str) -> bool {
+        self.state.lock().profiles.values().any(|profile| {
+            !profile.info.destroyed && !profile.released && profile.info.path == path
+        })
+    }
+
     pub fn set_profile_root(&self, root: impl Into<String>) {
         let root = root.into();
         let mut state = self.state.lock();
@@ -589,6 +610,30 @@ impl MockBrowserEngine {
         };
     }
 
+    pub fn set_extension_views_unsupported(&self, unsupported: bool) {
+        self.state.lock().no_extension_views = unsupported;
+    }
+
+    pub fn set_side_panel_on_action_click(&self, extension_id: &str, opens: bool) {
+        let mut state = self.state.lock();
+        if opens {
+            state
+                .side_panels_on_action_click
+                .insert(extension_id.to_owned());
+        } else {
+            state.side_panels_on_action_click.remove(extension_id);
+        }
+    }
+
+    pub fn set_tab_has_side_panels(&self, tab: EngineTabId, has: bool) {
+        let mut state = self.state.lock();
+        if has {
+            state.tabs_without_side_panels.remove(&tab);
+        } else {
+            state.tabs_without_side_panels.insert(tab);
+        }
+    }
+
     pub fn set_asks_before_leaving(&self, tab: EngineTabId, asks: bool) -> EngineResult<()> {
         self.state.lock().tab(tab)?.info.asks_before_leaving = asks;
         Ok(())
@@ -634,6 +679,41 @@ impl MockBrowserEngine {
 
     pub fn defer_tab_opens(&self, deferred: bool) {
         self.state.lock().defer_tab_opens = deferred;
+    }
+
+    fn load_component_extension_now(
+        &self,
+        profile: EngineProfileId,
+        path: &str,
+    ) -> EngineResult<Option<String>> {
+        let mut state = self.state.lock();
+        state.profile(profile)?;
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let id: String = path.bytes().fold(String::from("mock"), |mut id, b| {
+            id.push(char::from(b'a' + b % 16));
+            id
+        });
+        let id: String = id.chars().take(32).collect();
+        state
+            .profiles
+            .get_mut(&profile)
+            .expect("checked above")
+            .extensions
+            .insert(id.clone(), path.to_owned());
+        Ok(Some(id))
+    }
+
+    pub fn defer_component_loads(&self, deferred: bool) {
+        self.state.lock().defer_component_loads = deferred;
+    }
+
+    pub fn finish_component_loads(&self) {
+        let loads = std::mem::take(&mut self.state.lock().component_loads);
+        for (responder, answer) in loads {
+            responder.send(answer);
+        }
     }
 
     pub fn finish_tab_open(&self, tab: EngineTabId) {
@@ -762,6 +842,14 @@ impl MockBrowserEngine {
 
     pub fn emit(&self, event: EngineEvent) {
         self.bus.publish(event);
+    }
+
+    pub fn offer_tab(&self, offer: TabOffer, profile: EngineProfileId) {
+        self.state
+            .lock()
+            .offers
+            .insert(offer.id.clone(), (offer.clone(), profile));
+        self.bus.publish(EngineEvent::TabOffered { offer });
     }
 
     pub fn simulate_link_tab(
@@ -1122,6 +1210,17 @@ impl BrowserEngine for MockBrowserEngine {
         })
     }
 
+    fn set_link_keys(&self, peek: &str, split: &str) -> EngineResult<()> {
+        let mut state = self.state.lock();
+        let tabs_open = state.tabs.len();
+        state.calls.push(MockCall::LinkKeys {
+            peek: peek.to_owned(),
+            split: split.to_owned(),
+            tabs_open,
+        });
+        Ok(())
+    }
+
     fn set_page_script(&self, script: Option<&str>) -> EngineResult<()> {
         let mut state = self.state.lock();
         state.page_script = script.map(str::to_owned);
@@ -1294,24 +1393,15 @@ impl BrowserEngine for MockBrowserEngine {
         &self,
         profile: EngineProfileId,
         path: &str,
-    ) -> EngineResult<Option<String>> {
+    ) -> Reply<Option<String>> {
+        let answer = self.load_component_extension_now(profile, path);
         let mut state = self.state.lock();
-        state.profile(profile)?;
-        if path.is_empty() {
-            return Ok(None);
+        if !state.defer_component_loads {
+            return Reply::ready(answer);
         }
-        let id: String = path.bytes().fold(String::from("mock"), |mut id, b| {
-            id.push(char::from(b'a' + b % 16));
-            id
-        });
-        let id: String = id.chars().take(32).collect();
-        state
-            .profiles
-            .get_mut(&profile)
-            .expect("checked above")
-            .extensions
-            .insert(id.clone(), path.to_owned());
-        Ok(Some(id))
+        let (responder, reply) = Reply::channel();
+        state.component_loads.push((responder, answer));
+        reply
     }
 
     fn hold_tabs_for_cli(&self, holds: &[CliHold]) -> EngineResult<CliHoldsKept> {
@@ -1547,6 +1637,11 @@ impl BrowserEngine for MockBrowserEngine {
         profile: EngineProfileId,
         kind: ExtensionViewKind,
     ) -> EngineResult<Option<EngineTabId>> {
+        if self.state.lock().no_extension_views {
+            return Err(EngineError::Unsupported(
+                "host extension views: this engine has no popup surface",
+            ));
+        }
         if !url.starts_with("chrome-extension://") {
             return Ok(None);
         }
@@ -2006,6 +2101,56 @@ impl BrowserEngine for MockBrowserEngine {
         )
     }
 
+    fn adopt_offer(&self, window: EngineWindowId, offer: &str) -> EngineResult<EngineTabId> {
+        self.record(MockCall::AdoptOffer(window, offer.to_owned()));
+        let mut events = Vec::new();
+        let tab = {
+            let mut state = self.state.lock();
+            state.window(window)?;
+            let (offered, profile) = state
+                .offers
+                .remove(offer)
+                .ok_or_else(|| EngineError::bad_argument("no such tab offer"))?;
+            self.bus
+                .settle_prompt(&PromptKey::TabOffer(offer.to_owned()));
+            let tab = state.add_tab(
+                window,
+                &offered.url,
+                profile,
+                offered.foreground,
+                &mut events,
+            );
+            for event in &mut events {
+                if let EngineEvent::TabInserted {
+                    tab: inserted,
+                    opener,
+                    disposition,
+                    ..
+                } = event
+                    && *inserted == tab
+                {
+                    *opener = offered.opener;
+                    *disposition = crate::desktop::adopted_disposition(&offered).into();
+                }
+            }
+            tab
+        };
+        self.publish_all(events);
+        Ok(tab)
+    }
+
+    fn refuse_offer(&self, offer: &str) -> EngineResult<()> {
+        self.record(MockCall::RefuseOffer(offer.to_owned()));
+        self.state
+            .lock()
+            .offers
+            .remove(offer)
+            .ok_or_else(|| EngineError::bad_argument("no such tab offer"))?;
+        self.bus
+            .settle_prompt(&PromptKey::TabOffer(offer.to_owned()));
+        Ok(())
+    }
+
     fn tab_action(&self, tab: EngineTabId, action: TabAction) -> EngineResult<bool> {
         let mut events = Vec::new();
         let answer = {
@@ -2160,9 +2305,12 @@ impl BrowserEngine for MockBrowserEngine {
         tab: EngineTabId,
         extension_id: &str,
     ) -> EngineResult<String> {
-        self.state.lock().tab(tab)?;
+        let mut state = self.state.lock();
+        state.tab(tab)?;
         Ok(if extension_id.is_empty() {
             "none".into()
+        } else if state.side_panels_on_action_click.contains(extension_id) {
+            "sidePanel".into()
         } else {
             "popup".into()
         })
@@ -2193,9 +2341,12 @@ impl BrowserEngine for MockBrowserEngine {
     }
 
     fn side_panel_url(&self, tab: EngineTabId, extension_id: &str) -> EngineResult<Option<String>> {
-        self.state.lock().tab(tab)?;
-        Ok((!extension_id.is_empty())
-            .then(|| format!("chrome-extension://{extension_id}/panel.html")))
+        let mut state = self.state.lock();
+        state.tab(tab)?;
+        Ok(
+            (!extension_id.is_empty() && !state.tabs_without_side_panels.contains(&tab))
+                .then(|| format!("chrome-extension://{extension_id}/panel.html")),
+        )
     }
 
     fn evaluate_js(&self, tab: EngineTabId, code: &str) -> Reply<Option<Value>> {

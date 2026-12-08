@@ -3,7 +3,7 @@ use std::sync::Arc;
 use ardia_state::air_traffic::{AirTrafficConfig, LinkCondition, OpenAs, Rule, Target};
 use ardia_state::live::{LiveFolder, LiveState};
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{Action, RuleId, WindowId};
+use ardia_state::{Action, RuleId};
 use gpui::TestAppContext;
 
 use super::a11y_scenes::{Node, pane, settings_command, settings_window, tree};
@@ -15,73 +15,12 @@ use crate::host::{
 use crate::host_data::{SyncStatus, SyncedProfile};
 use crate::live::{CalendarAccess, CalendarView, SystemCalendar};
 use crate::mock::MockUiHost;
-use crate::plugins::PluginHost;
-use crate::plugins::model::{PluginNode, SettingKind, SettingRow, SettingValue, SurfaceMount};
 use crate::settings::rows::Pane;
 
 pub const VALUE_PLUGIN: &str = "demo";
 pub const VALUE_PLUGIN_TITLE: &str = "Demo";
-pub const VALUE_TOGGLE_TITLE: &str = "Read pages aloud";
-pub const VALUE_CHOICE_TITLE: &str = "Voice";
 pub const SECOND_PROFILE: &str = "Work";
 pub const ICON_NAMES: [&str; 2] = ["Classic", "Midnight"];
-
-struct ValuePlugins;
-
-impl PluginHost for ValuePlugins {
-    fn window_eligible(&self, _: &WindowId) -> bool {
-        true
-    }
-
-    fn surface_tree(&self, _: &str, _: &str) -> Option<PluginNode> {
-        None
-    }
-
-    fn mount_surface(&self, _: SurfaceMount) {}
-
-    fn unmount_surface(&self, _: &str, _: &str, _: &WindowId) {}
-
-    fn fire(
-        &self,
-        _: &str,
-        _: &str,
-        _: &WindowId,
-        _: &str,
-        _: Vec<serde_json::Value>,
-        _: bool,
-    ) -> bool {
-        false
-    }
-
-    fn open_url(&self, _: &WindowId, _: &str) {}
-
-    fn setting_rows(&self, plugin: &str) -> Vec<SettingRow> {
-        if plugin != VALUE_PLUGIN {
-            return Vec::new();
-        }
-        vec![
-            SettingRow {
-                key: "aloud".into(),
-                title: VALUE_TOGGLE_TITLE.into(),
-                description: None,
-                kind: SettingKind::Toggle,
-                value: SettingValue::Bool(true),
-            },
-            SettingRow {
-                key: "voice".into(),
-                title: VALUE_CHOICE_TITLE.into(),
-                description: None,
-                kind: SettingKind::Choice {
-                    choices: vec![
-                        ("calm".into(), "Calm".into()),
-                        ("bright".into(), "Bright".into()),
-                    ],
-                },
-                value: SettingValue::Text("calm".into()),
-            },
-        ]
-    }
-}
 
 fn configured_updater() -> UpdaterState {
     UpdaterState {
@@ -253,7 +192,6 @@ fn plugins_staged(host: &MockUiHost) {
         active: true,
         ..PluginDetail::default()
     }]);
-    host.set_plugins(Some(Arc::new(ValuePlugins) as Arc<dyn PluginHost>));
 }
 
 pub fn plugins_full(cx: &mut TestAppContext) -> Vec<Node> {

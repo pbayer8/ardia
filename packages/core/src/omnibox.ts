@@ -71,10 +71,22 @@ function matchHost(input: string): HostMatch | null {
   return isHostName(name) ? { authority, name, port } : null;
 }
 
-const JAVASCRIPT_URL = /^(?:view-source:)?javascript:/i;
+const JAVASCRIPT_URL = /^(?:view-source:[\u0000-\u0020]*)*javascript:/i;
+const DIRECT_JAVASCRIPT_URL = /^javascript:/i;
 const JAVASCRIPT_PREFIX = /^[\u0000-\u0020\u007f]*javascript:/i;
 
-export const isJavaScriptUrl = (url: string) => JAVASCRIPT_URL.test(url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, ""));
+const cleanSchemePrefix = (url: string) => url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "");
+
+export const isJavaScriptUrl = (url: string) => JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+export const isBookmarkletUrl = (url: string) => DIRECT_JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+export function pageSuggestionAction(url: string, tabId: string | undefined, openInsteadOfSwitch: boolean): "block" | "switch" | "bookmarklet" | "open" {
+  if (isJavaScriptUrl(url) && !isBookmarkletUrl(url)) return "block";
+  if (tabId && !openInsteadOfSwitch) return "switch";
+  if (isBookmarkletUrl(url)) return "bookmarklet";
+  return "open";
+}
 
 export function withoutJavaScriptScheme(text: string): string {
   let out = text;

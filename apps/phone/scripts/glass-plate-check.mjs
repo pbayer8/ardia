@@ -8,8 +8,8 @@
 // their contrast must reach --min (default 4.5). A see-through plate shows the page under it, so a busy picture
 // drags the fifth percentile far below (the owner's 22.145 screenshot reads 1.1:1). Needs ffmpeg and ffprobe.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { miniPlayerInk } from "../src/components/media/miniPlayerLook.ts";
 import { inkChannels } from "../src/lib/readableInk.ts";
 
@@ -68,4 +68,4 @@ function main() {
   process.exit(failed ? 1 : 0);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) main();

@@ -1,9 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { actionWords } from "../../lib/sharedWords";
-import { useNavigation } from "../../state/browse/hooks";
+import { useNavigation, watchPageFailure } from "../../state/browse/hooks";
 import { retryPage, retryWhenOnline } from "../../state/page/actions";
-import { failureIcon, holdFailure, NO_FAILURE, retriesWhenOnline, type FailureIcon } from "../../state/page/pageFailure";
+import { failureIcon, retriesWhenOnline, type FailureIcon } from "../../state/page/pageFailure";
 import { ActionButton, failureLayout, font, space, Symbol, useTheme, type SymbolName } from "../ui";
 import { failureRetry } from "./pageStateTokens";
 
@@ -13,9 +13,8 @@ export function PageFailureView({ tabId }: { tabId: string }) {
   const theme = useTheme();
   const live = useNavigation(tabId, (n) => n?.failure ?? null);
   const isLoading = useNavigation(tabId, (n) => n?.isLoading ?? false);
-  const hold = useRef(NO_FAILURE);
-  hold.current = holdFailure(hold.current, live, isLoading);
-  const failure = hold.current.shown;
+  const [failure, setFailure] = useState(live);
+  useEffect(() => watchPageFailure(tabId, setFailure), [tabId]);
   const waitsForNetwork = live ? retriesWhenOnline(live) : false;
   useEffect(() => (waitsForNetwork ? retryWhenOnline(tabId) : undefined), [waitsForNetwork, tabId]);
   if (!failure) return null;

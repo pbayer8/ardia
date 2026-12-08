@@ -1,6 +1,8 @@
 import argparse
+import contextlib
 import datetime
 import email.utils
+import fcntl
 import gzip
 import hashlib
 import json
@@ -8,11 +10,14 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 import urllib.request
+import xml.etree.ElementTree as ElementTree
 
 HERE = pathlib.Path(__file__).resolve().parent
 APPIMAGE_TOOLS = {
@@ -21,6 +26,7 @@ APPIMAGE_TOOLS = {
     'folder': 'appimage-tools-runtime-20251108',
 }
 APPIMAGE_MAGIC = b'AI\x02'
+BROWSER_NAME = 'ardia'
 DEB_MAINTAINER = 'Ardia <hello@ardia.dev>'
 DEB_SOURCE = 'https://github.com/ardia-browser/ardia'
 DEB_RELEASE_NOTES = 'https://ardia.dev/release-notes'
@@ -154,24 +160,65 @@ SONAME_ARCH_PACKAGES = {
 }
 ARCH_ALWAYS = ('curl', 'openssl', 'gtk3', 'ttf-liberation', 'xdg-utils')
 DEB_LOADED_AT_RUNTIME = ('libgtk-3-0t64 | libgtk-3-0', 'libsecret-1-0', 'fonts-liberation', 'xdg-utils')
+DEB_GPU_LOADED_AT_RUNTIME = ('libegl1', 'libgl1', 'libgl1-mesa-dri', 'libvulkan1', 'mesa-vulkan-drivers | vulkan-icd')
 DEB_CLI_INSTALLER = ('curl',)
 DEB_UPDATER = ('openssl',)
-DEB_RECOMMENDS = ('polkitd | policykit-1', 'pkexec | policykit-1', 'libvulkan1')
+DEB_RECOMMENDS = ('polkitd | policykit-1', 'pkexec | policykit-1')
 BROWSER_ALTERNATIVES = ('x-www-browser', 'gnome-www-browser')
-RPM_REQUIRES = ('libgtk-3.so.0()(64bit)', 'libsecret-1.so.0()(64bit)', 'liberation-fonts', 'xdg-utils', '(curl or curl-minimal)', 'openssl', 'ca-certificates')
-RPM_RECOMMENDS = ('polkit', '/usr/bin/pkexec')
-PLUGIN_LAUNCHER = 'ardia-plugin-launcher'
-PLUGIN_SANDBOX_PACKAGE = 'bubblewrap'
+RPM_GPU_LOADED_AT_RUNTIME = ('libEGL.so.1()(64bit)', 'libGL.so.1()(64bit)')
+RPM_VULKAN_LOADER = 'libvulkan.so.1'
+RPM_REQUIRES = ('libgtk-3.so.0()(64bit)', 'libsecret-1.so.0()(64bit)', 'liberation-fonts', 'xdg-utils',
+                '(curl or curl-minimal)', 'openssl', 'ca-certificates')
+RPM_RECOMMENDS = ('polkit', '/usr/bin/pkexec', '(Mesa-dri or mesa-dri-drivers)', '(libvulkan_lvp or mesa-vulkan-drivers)')
 RPM_SHARED_FOLDERS = ('/usr/share/polkit-1', '/usr/share/polkit-1/actions', '/usr/share/icons/hicolor', '/usr/share/icons/hicolor/256x256',
                       '/usr/share/icons/hicolor/256x256/apps', '/usr/share/licenses')
 RPM_PAYLOAD = 'w19T.zstdio'
+RPM_FAST_PAYLOAD = 'w1T.zstdio'
+DEB_COMPRESSION = ('-Zxz',)
+DEB_FAST_COMPRESSION = ('-Zzstd', '-z1')
+APPIMAGE_ZSTD_LEVEL = 19
+APPIMAGE_FAST_ZSTD_LEVEL = 1
+RPM_REPO_FILES = {'/etc/yum.repos.d/ardia.repo': 'ardia.repo', '/etc/zypp/repos.d/ardia.repo': 'ardia-zypper.repo'}
+RPM_REPO_FOLDERS = ('/etc/yum.repos.d', '/etc/zypp', '/etc/zypp/repos.d')
 FLATPAK_ID = 'dev.ardia.Ardia'
 FLATPAK_BRANCH = '26.08'
 FLATHUB = 'https://dl.flathub.org/repo/flathub.flatpakrepo'
-ZYPAK = {'type': 'git', 'url': 'https://github.com/refi64/zypak', 'tag': 'v2025.09', 'commit': '693a71c5ffa80ec9c9ce2ae03b1ccc493c698e53'}
+ZYPAK = {'type': 'git', 'url': 'https://github.com/refi64/zypak', 'tag': 'v2025.09', 'commit': '693a71c5ffa80ec9c9ce2ae03b1ccc493c698e53',
+         'x-checker-data': {'type': 'git', 'tag-pattern': r'^v([\d.]+)$'}}
+FLATPAK_SUMMARY = 'Browse with tabs in a sidebar'
+FLATPAK_DESCRIPTION = (
+    "Ardia is a web browser with Dia's polish and Arc's sidebar, built on Chromium with Helium's privacy patches and uBlock "
+    'Origin. It needs no account.',
+    'Tabs live in a sidebar with spaces, pinned tabs and folders. Split View puts pages side by side, Little Ardia opens '
+    'links from other apps in a small window, and the command bar finds tabs, history and bookmarks.',
+    'Import brings over bookmarks, history, passwords and open tabs from Chrome, Chromium, Brave, Edge, Vivaldi, Opera, '
+    'Helium, Firefox, LibreWolf and Zen.',
+)
+FLATPAK_KEYWORDS = ('browser', 'web', 'internet', 'tabs', 'sidebar', 'chromium', 'privacy')
+FLATPAK_BRANDING = {'light': '#f2d39b', 'dark': '#1e5141'}
+FLATPAK_SCREENSHOTS = (
+    ('sidebar-light.png', 'Pinned and open tabs in the sidebar beside the page'),
+    ('sidebar-dark.png', 'The same window with the dark theme'),
+    ('settings.png', 'Appearance settings for the theme, the tab glow and the window buttons'),
+)
+FLATPAK_SCREENSHOT_FOLDER = 'scripts/linux/flathub/screenshots'
+FLATPAK_RELEASES = 5
+FLATPAK_RELEASE_ITEMS = 5
+FLATPAK_BUILDER_PROGRESS = re.compile(r'^(Cache hit for |Building module |Committing stage |Exporting )')
+RELEASE_NOTES = HERE.parent.parent / 'apps/site/src/content/release-notes'
+RELEASES_API = 'https://api.github.com/repos/ardia-browser/ardia/releases/latest'
+RELEASE_CHECKER = {
+    'type': 'json',
+    'url': RELEASES_API,
+    'version-query': '.tag_name | sub("^v"; "")',
+    'url-query': '.assets[] | select(.name == "Ardia-" + $version + "-linux-x64.tar.xz") | .browser_download_url',
+    'timestamp-query': '.published_at',
+    'is-main-source': True,
+}
+FLATHUB_JSON = {'only-arches': ['x86_64']}
 COBALT_INI = '''[Application]
 Name=ardia
-EntryPoint=/app/lib/ardia/chrome
+EntryPoint=/app/lib/ardia/ardia
 WrapperScript=/app/bin/ardia
 ConfigDir=ardia
 ExposePids=optional
@@ -278,10 +325,6 @@ def numeric_version(version):
     return tuple(int(part) for part in version.split('.'))
 
 
-def plugin_sandbox_packages(runtime):
-    return [PLUGIN_SANDBOX_PACKAGE] if (pathlib.Path(runtime) / PLUGIN_LAUNCHER).is_file() else []
-
-
 def system_libraries(runtime):
     bundled = {path.name for path in runtime.rglob('*') if path.is_file() or path.is_symlink()}
     sonames = set()
@@ -290,7 +333,7 @@ def system_libraries(runtime):
         if path.name in OPTIONAL_LIBRARIES or not is_elf(path):
             continue
         needed = needed_libraries(path)
-        if path.name == 'chrome' and not needed:
+        if path == runtime / BROWSER_NAME and not needed:
             raise ValueError(f'readelf found no libraries that {path} needs')
         sonames.update(needed)
         glibc |= glibc_versions(path)
@@ -303,7 +346,7 @@ def deb_depends(runtime):
     if unknown:
         raise ValueError('no Debian package known for ' + ', '.join(unknown) + ': add it to SONAME_PACKAGES in scripts/linux/linux_formats.py')
     packages = [f'libc6 (>= {max(glibc, key=numeric_version)})']
-    for package in [SONAME_PACKAGES[name] for name in system] + list(DEB_LOADED_AT_RUNTIME + DEB_CLI_INSTALLER + DEB_UPDATER) + plugin_sandbox_packages(runtime):
+    for package in [SONAME_PACKAGES[name] for name in system] + list(DEB_LOADED_AT_RUNTIME + DEB_GPU_LOADED_AT_RUNTIME + DEB_CLI_INSTALLER + DEB_UPDATER):
         if package not in packages:
             packages.append(package)
     return packages
@@ -357,6 +400,23 @@ def deb_md5sums(tree):
     return ''.join(lines)
 
 
+APP_LIBRARY_NAME = 'libardia_app.so'
+PACKAGE_MANAGER_MARKER = 'package-manager'
+PACKAGE_MANAGERS = ('pacman', 'rpm', 'flatpak')
+
+
+def package_manager_line(manager):
+    if manager not in PACKAGE_MANAGERS:
+        raise ValueError(f'no package manager named {manager!r}')
+    return manager
+
+
+def mark_package_manager(runtime, manager):
+    if not (runtime / APP_LIBRARY_NAME).is_file():
+        raise ValueError(f'{runtime} has no {APP_LIBRARY_NAME} to mark as installed by {manager}')
+    (runtime / PACKAGE_MANAGER_MARKER).write_text(package_manager_line(manager) + '\n')
+
+
 def stage_usr(root, tree):
     usr = tree / 'usr'
     (usr / 'lib').mkdir(parents=True)
@@ -398,11 +458,15 @@ def arch_missing_depends(runtime, pkgbuild=ARCH_PKGBUILD):
     unknown = [name for name in system if name not in SONAME_ARCH_PACKAGES]
     if unknown:
         raise ValueError('no Arch package known for ' + ', '.join(unknown) + ': add it to SONAME_ARCH_PACKAGES in scripts/linux/linux_formats.py')
-    wanted = {SONAME_ARCH_PACKAGES[name] for name in system} | set(ARCH_ALWAYS) | set(plugin_sandbox_packages(runtime))
+    wanted = {SONAME_ARCH_PACKAGES[name] for name in system} | set(ARCH_ALWAYS)
     return sorted(wanted - pkgbuild_depends(pkgbuild))
 
 
-def build_deb(root, destination, version):
+def dpkg_deb_command(tree, destination, fast=False):
+    return ['dpkg-deb', '--root-owner-group', *(DEB_FAST_COMPRESSION if fast else DEB_COMPRESSION), '--build', str(tree), str(destination)]
+
+
+def build_deb(root, destination, version, fast=False):
     if shutil.which('dpkg-deb') is None:
         raise ValueError('dpkg-deb is required to build the .deb')
     control_version = deb_version(version)
@@ -441,7 +505,7 @@ def build_deb(root, destination, version):
         for script in ('postinst', 'prerm', 'postrm'):
             shutil.copyfile(HERE / 'deb' / script, control / script)
             (control / script).chmod(0o755)
-        subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '--build', str(tree), str(destination)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(dpkg_deb_command(tree, destination, fast), check=True, stdout=subprocess.DEVNULL)
     return destination
 
 
@@ -473,10 +537,15 @@ def rpm_scriptlet(name):
     return '\n'.join(lines).strip() + '\n'
 
 
+def rpm_gpu_requires(sonames):
+    return [*RPM_GPU_LOADED_AT_RUNTIME, *([] if RPM_VULKAN_LOADER in sonames else [f'{RPM_VULKAN_LOADER}()(64bit)'])]
+
+
 def rpm_spec(version, sonames, tree, date):
     optional = '|'.join(re.escape(name).replace('\\', '\\\\') for name in sorted(OPTIONAL_LIBRARIES))
     stamp = date.strftime('%a %b %d %Y')
-    owned = '\n'.join(f'%dir {folder}' for folder in RPM_SHARED_FOLDERS)
+    owned = '\n'.join(f'%dir {folder}' for folder in RPM_SHARED_FOLDERS + RPM_REPO_FOLDERS)
+    repositories = '\n'.join(f'%config(noreplace) {path}' for path in RPM_REPO_FILES)
     return f'''%global __requires_exclude {rpm_requires_exclude(sonames)}
 %global __requires_exclude_from ^/usr/lib/ardia/({optional})$
 %global __provides_exclude_from ^/usr/lib/ardia/.*$
@@ -495,7 +564,7 @@ Vendor: Ardia
 Packager: {DEB_MAINTAINER}
 BuildArch: x86_64
 AutoReqProv: yes
-{chr(10).join(f'Requires: {name}' for name in (*RPM_REQUIRES, *plugin_sandbox_packages(pathlib.Path(tree) / 'usr/lib/ardia')))}
+{chr(10).join(f'Requires: {name}' for name in (*RPM_REQUIRES, *rpm_gpu_requires(sonames)))}
 {chr(10).join(f'Recommends: {name}' for name in RPM_RECOMMENDS)}
 Provides: webclient
 
@@ -519,6 +588,7 @@ cp -a '{tree}/.' %{{buildroot}}/
 /usr/share/polkit-1/actions/dev.ardia.linux.policy
 /usr/share/ardia
 /usr/share/licenses/ardia
+{repositories}
 
 %changelog
 * {stamp} {DEB_MAINTAINER} - {rpm_version(version)}-1
@@ -528,11 +598,16 @@ cp -a '{tree}/.' %{{buildroot}}/
 
 def stage_rpm_tree(root, tree, version):
     usr = stage_usr(root, tree)
+    mark_package_manager(usr / 'lib/ardia', 'rpm')
     policy = usr / 'share/polkit-1/actions/dev.ardia.linux.policy'
     policy.write_text(without_update_action(policy.read_text()))
     licenses = usr / 'share/licenses/ardia'
     licenses.mkdir(parents=True)
     (licenses / 'copyright').write_text(license_text(version))
+    for path, source in RPM_REPO_FILES.items():
+        target = tree / path.lstrip('/')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(HERE / 'rpm' / source, target)
     normalize_usr(tree)
     return usr
 
@@ -541,10 +616,13 @@ def rpmbuild(tree, destination, version, payload=RPM_PAYLOAD):
     if shutil.which('rpmbuild') is None:
         raise ValueError('rpmbuild is required to build the .rpm (apt install rpm, dnf install rpm-build)')
     usr = tree / 'usr'
-    for required in ('lib/ardia/chrome', *(f'share/applications/{name}' for name in desktop_entries()), 'share/icons/hicolor/256x256/apps/ardia.png',
+    for required in (f'lib/ardia/{BROWSER_NAME}', *(f'share/applications/{name}' for name in desktop_entries()), 'share/icons/hicolor/256x256/apps/ardia.png',
                      'share/polkit-1/actions/dev.ardia.linux.policy', 'share/licenses/ardia/copyright'):
         if not (usr / required).exists():
             raise ValueError(f'the .rpm tree has no usr/{required}')
+    for path in RPM_REPO_FILES:
+        if not (tree / path.lstrip('/')).is_file():
+            raise ValueError(f'the .rpm tree has no {path}')
     date = build_date()
     with tempfile.TemporaryDirectory(prefix='ardia-rpmbuild-') as scratch:
         top = pathlib.Path(scratch)
@@ -569,11 +647,11 @@ def build_rpm(root, destination, version, payload=RPM_PAYLOAD):
         return rpmbuild(tree, destination, version, payload)
 
 
-def flatpak_manifest(source):
+def flatpak_manifest(source, bundle=True):
     if set(source) == {'dir'}:
         payload_source = {'type': 'dir', 'path': source['dir']}
     elif set(source) in ({'url', 'sha256'}, {'path', 'sha256'}) and re.fullmatch(r'[0-9a-f]{64}', source['sha256']):
-        payload_source = {'type': 'archive', **source}
+        payload_source = {'type': 'archive', **source, **({'x-checker-data': RELEASE_CHECKER} if 'url' in source else {})}
     else:
         raise ValueError(f'the Flatpak source is the release tarball, a url or path with its sha256, not {source!r}')
     return {
@@ -594,6 +672,7 @@ def flatpak_manifest(source):
                 'install -d /app/lib /app/bin',
                 'cp -a lib/ardia /app/lib/ardia',
                 'chmod 0755 /app/lib/ardia/chrome-sandbox',
+                *([f"test -f /app/lib/ardia/{APP_LIBRARY_NAME} && echo {package_manager_line('flatpak')} > /app/lib/ardia/{PACKAGE_MANAGER_MARKER}"] if bundle else []),
                 'ln -s ../lib/ardia/ardia-launch /app/bin/ardia',
                 'install -Dm644 cobalt.ini /app/etc/cobalt.ini',
                 f'sed -e "s/^Icon=ardia$/Icon={FLATPAK_ID}/" share/applications/ardia.desktop > {FLATPAK_ID}.desktop',
@@ -614,80 +693,257 @@ def flatpak_manifest(source):
     }
 
 
-def flatpak_metainfo(version, date):
-    return f'''<?xml version="1.0" encoding="UTF-8"?>
-<component type="desktop-application">
-  <id>{FLATPAK_ID}</id>
-  <name>Ardia</name>
-  <summary>Dia's polish and Arc's sidebar on Chromium</summary>
-  <developer id="dev.ardia">
-    <name>Ardia</name>
-  </developer>
-  <metadata_license>CC0-1.0</metadata_license>
-  <project_license>GPL-3.0-only</project_license>
-  <description>
-    <p>Ardia is a web browser with Dia's polish and Arc's sidebar, built on Chromium with Helium's patches. It needs no account.</p>
-    <p>Tabs live in a sidebar with spaces, pinned tabs and folders, and import brings over bookmarks, history, passwords and open tabs from Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Helium, Firefox, LibreWolf and Zen.</p>
-  </description>
-  <launchable type="desktop-id">{FLATPAK_ID}.desktop</launchable>
-  <url type="homepage">https://ardia.dev</url>
-  <url type="bugtracker">{DEB_SOURCE}/issues</url>
-  <url type="vcs-browser">{DEB_SOURCE}</url>
-  <categories>
-    <category>Network</category>
-    <category>WebBrowser</category>
-  </categories>
-  <provides>
-    <binary>ardia</binary>
-  </provides>
-  <content_rating type="oars-1.1"/>
-  <releases>
-    <release version="{version}" date="{date.strftime('%Y-%m-%d')}" type="{'development' if '-' in version else 'stable'}">
-      <url>{DEB_RELEASE_NOTES}#{version}</url>
-    </release>
-  </releases>
-</component>
-'''
+def markdown_text(markdown):
+    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', markdown)
+    return re.sub(r'\s+', ' ', text.replace('**', '').replace('`', '')).strip()
 
 
-def write_flatpak_manifest(folder, version, source):
+def first_sentence(text):
+    return re.split(r'(?<=[.!?])\s+(?=[A-Z])', text, maxsplit=1)[0]
+
+
+def release_note(version, notes=RELEASE_NOTES):
+    path = pathlib.Path(notes) / f'{version}.md'
+    match = re.match(r'---\n(.*?)\n---\n(.*)', path.read_text(), re.S) if path.is_file() else None
+    if match is None:
+        return None
+    front = dict(line.split(': ', 1) for line in match.group(1).splitlines() if ': ' in line)
+    date = front.get('date', '').strip()
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
+        return None
+    raw_bullets = []
+    collecting = False
+    for line in match.group(2).splitlines():
+        if line.startswith('- '):
+            raw_bullets.append(line[2:])
+            collecting = True
+        elif collecting and line.startswith((' ', '\t')) and line.strip():
+            raw_bullets[-1] += ' ' + line.strip()
+        else:
+            collecting = False
+    bullets = [markdown_text(bullet) for bullet in raw_bullets]
+    linux = [first_sentence(re.sub(r'\s*Thanks, .*$', '', bullet)).rstrip('.,') + '.' for bullet in bullets if bullet.startswith('On Linux')]
+    return {'date': date, 'linux': linux[:FLATPAK_RELEASE_ITEMS]}
+
+
+def stable_parts(version):
+    return numeric_version(version.split('-', 1)[0])
+
+
+def release_history(version, date, notes=RELEASE_NOTES):
+    current = stable_parts(version)
+    older = []
+    for path in pathlib.Path(notes).glob('*.md') if pathlib.Path(notes).is_dir() else ():
+        if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', path.stem) and stable_parts(path.stem) < current:
+            older.append(path.stem)
+    releases = [(version, date.strftime('%Y-%m-%d'), release_note(version, notes))]
+    for name in sorted(older, key=numeric_version, reverse=True):
+        note = release_note(name, notes)
+        if note is not None:
+            releases.append((name, note['date'], note))
+        if len(releases) == FLATPAK_RELEASES:
+            break
+    return releases
+
+
+def screenshot_url(ref, name):
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?|[0-9a-f]{40}', ref):
+        raise ValueError(f'bad screenshots ref {ref!r}: pin the screenshots to a release tag or a full commit, never a branch')
+    return f'https://raw.githubusercontent.com/ardia-browser/ardia/{ref}/{FLATPAK_SCREENSHOT_FOLDER}/{name}'
+
+
+def add_text(parent, tag, text=None, **attributes):
+    element = ElementTree.SubElement(parent, tag, attributes)
+    element.text = text
+    return element
+
+
+def flatpak_metainfo(version, date, screenshots_ref=None, notes=RELEASE_NOTES):
+    component = ElementTree.Element('component', {'type': 'desktop-application'})
+    add_text(component, 'id', FLATPAK_ID)
+    add_text(component, 'name', 'Ardia')
+    add_text(component, 'summary', FLATPAK_SUMMARY)
+    add_text(add_text(component, 'developer', id='dev.ardia'), 'name', 'Ardia')
+    add_text(component, 'metadata_license', 'CC0-1.0')
+    add_text(component, 'project_license', 'GPL-3.0-only')
+    description = add_text(component, 'description')
+    for paragraph in FLATPAK_DESCRIPTION:
+        add_text(description, 'p', paragraph)
+    add_text(component, 'launchable', f'{FLATPAK_ID}.desktop', type='desktop-id')
+    for kind, url in (('homepage', 'https://ardia.dev'), ('bugtracker', f'{DEB_SOURCE}/issues'), ('vcs-browser', DEB_SOURCE),
+                      ('contribute', f'{DEB_SOURCE}/blob/main/CONTRIBUTING.md'), ('donation', 'https://ardia.dev/#donate')):
+        add_text(component, 'url', url, type=kind)
+    branding = add_text(component, 'branding')
+    for scheme, colour in FLATPAK_BRANDING.items():
+        add_text(branding, 'color', colour, type='primary', scheme_preference=scheme)
+    screenshots = add_text(component, 'screenshots')
+    for index, (name, caption) in enumerate(FLATPAK_SCREENSHOTS):
+        screenshot = add_text(screenshots, 'screenshot', **({'type': 'default'} if index == 0 else {}))
+        add_text(screenshot, 'image', screenshot_url(screenshots_ref or f'v{version}', name))
+        add_text(screenshot, 'caption', caption)
+    categories = add_text(component, 'categories')
+    for category in ('Network', 'WebBrowser'):
+        add_text(categories, 'category', category)
+    keywords = add_text(component, 'keywords')
+    for keyword in FLATPAK_KEYWORDS:
+        add_text(keywords, 'keyword', keyword)
+    add_text(add_text(component, 'provides'), 'binary', 'ardia')
+    supports = add_text(component, 'supports')
+    for control in ('keyboard', 'pointing', 'touch'):
+        add_text(supports, 'control', control)
+    add_text(add_text(component, 'recommends'), 'display_length', '768', compare='ge')
+    add_text(add_text(component, 'content_rating', type='oars-1.1'), 'content_attribute', 'mild', id='social-info')
+    releases = add_text(component, 'releases')
+    for name, day, note in release_history(version, date, notes):
+        release = add_text(releases, 'release', version=name, date=day, type='development' if '-' in name else 'stable')
+        if note is not None and note['linux']:
+            items = add_text(add_text(release, 'description'), 'ul')
+            for item in note['linux']:
+                add_text(items, 'li', item)
+        add_text(release, 'url', f'{DEB_RELEASE_NOTES}#{name}', type='details')
+    ElementTree.indent(component, space='  ')
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ElementTree.tostring(component, encoding='unicode') + '\n'
+
+
+def release_date(version, notes=RELEASE_NOTES):
+    built = build_date()
+    note = release_note(version, notes)
+    if note is None:
+        return built
+    return min(built, datetime.datetime.strptime(note['date'], '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc))
+
+
+def write_flatpak_manifest(folder, version, source, screenshots_ref=None, bundle=True):
     rpm_version(version)
     folder.mkdir(parents=True, exist_ok=True)
     manifest = folder / f'{FLATPAK_ID}.json'
-    manifest.write_text(json.dumps(flatpak_manifest(source), indent=2) + '\n')
-    (folder / f'{FLATPAK_ID}.metainfo.xml').write_text(flatpak_metainfo(version, build_date()))
+    manifest.write_text(json.dumps(flatpak_manifest(source, bundle), indent=2) + '\n')
+    (folder / f'{FLATPAK_ID}.metainfo.xml').write_text(flatpak_metainfo(version, release_date(version), screenshots_ref))
     (folder / 'cobalt.ini').write_text(COBALT_INI)
+    (folder / 'flathub.json').write_text(json.dumps(FLATHUB_JSON, indent=2) + '\n')
     return manifest
 
 
-def build_flatpak_from_source(source, destination, version, work=None):
+@contextlib.contextmanager
+def flatpak_state_lock(state_dir):
+    with open(state_dir / '.manifest.lock', 'w') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def process_stat(pid):
+    return pathlib.Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+
+
+def process_tree(pid):
+    children = {}
+    for stat in pathlib.Path('/proc').glob('[0-9]*/stat'):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            children.setdefault(int(process_stat(stat.parent.name)[1]), []).append(int(stat.parent.name))
+    tree = [pid]
+    for parent in tree:
+        tree += children.get(parent, [])
+    return tree
+
+
+def process_running(pid):
+    try:
+        return process_stat(pid)[0] != 'Z'
+    except (OSError, IndexError):
+        return False
+
+
+def stop_flatpak_builder(builder, timeout=10):
+    tree = process_tree(builder.pid)
+    for signal_number in (signal.SIGTERM, signal.SIGKILL):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                for pid in tree:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal_number)
+                while (builder.poll() is None or any(map(process_running, tree[1:]))) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                break
+            except KeyboardInterrupt:
+                pass
+        if builder.returncode is not None and not any(map(process_running, tree[1:])):
+            return
+    builder.wait()
+
+
+def run_flatpak_builder(command):
+    started = time.monotonic()
+    lines = []
+    builder = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    try:
+        for line in builder.stdout:
+            lines.append(line)
+            if FLATPAK_BUILDER_PROGRESS.match(line):
+                print(f'flatpak-builder: {line.rstrip()}', file=sys.stderr, flush=True)
+        builder.wait()
+    except BaseException:
+        stop_flatpak_builder(builder)
+        sys.stderr.write(''.join(lines))
+        sys.stderr.flush()
+        raise
+    finally:
+        builder.stdout.close()
+    output = ''.join(lines)
+    if builder.returncode != 0:
+        sys.stderr.write(output)
+        sys.stderr.flush()
+        raise subprocess.CalledProcessError(builder.returncode, command, output=output)
+    print(f'flatpak-builder: done in {time.monotonic() - started:.1f}s', file=sys.stderr, flush=True)
+
+
+def build_flatpak_from_source(source, destination, version, work=None, screenshots_ref=None, bundle=True):
     for tool in ('flatpak', 'flatpak-builder'):
         if shutil.which(tool) is None:
             raise ValueError(f'{tool} is required to build the Flatpak (apt install flatpak flatpak-builder)')
     bus = [] if os.environ.get('DBUS_SESSION_BUS_ADDRESS') or shutil.which('dbus-run-session') is None else ['dbus-run-session', '--']
     with tempfile.TemporaryDirectory(prefix='ardia-flatpak-', dir=work) as scratch:
         folder = pathlib.Path(scratch)
+        repo = folder / 'repo'
         state_env = os.environ.get('ARDIA_FLATPAK_STATE_DIR')
-        state_dir = pathlib.Path(state_env) if state_env else folder / 'state'
+        state_dir = pathlib.Path(state_env).absolute() if state_env else folder / 'state'
         state_dir.mkdir(parents=True, exist_ok=True)
-        manifest = write_flatpak_manifest(folder / 'manifest', version, source)
-        subprocess.run(['flatpak', 'remote-add', '--user', '--if-not-exists', 'flathub', FLATHUB], check=True)
-        subprocess.run([*bus, 'flatpak-builder', '--user', '--install-deps-from=flathub', '--disable-rofiles-fuse', '--force-clean', '--default-branch=stable',
-                        f'--state-dir={state_dir}', f'--repo={folder}/repo', str(folder / 'build'), str(manifest)], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(['flatpak', 'build-bundle', f'--runtime-repo={FLATHUB}', str(folder / 'repo'), str(destination), FLATPAK_ID, 'stable'],
-                       check=True, stdout=subprocess.DEVNULL)
+        with flatpak_state_lock(state_dir):
+            manifest_folder = state_dir / 'manifest'
+            shutil.rmtree(manifest_folder, ignore_errors=True)
+            manifest = write_flatpak_manifest(manifest_folder, version, source, screenshots_ref)
+            subprocess.run(['flatpak', 'remote-add', '--user', '--if-not-exists', 'flathub', FLATHUB], check=True)
+            run_flatpak_builder([*bus, 'flatpak-builder', '--user', '--install-deps-from=flathub', '--disable-rofiles-fuse', '--force-clean', '--default-branch=stable',
+                                 '--rebuild-on-sdk-change', f'--state-dir={state_dir}', f'--repo={repo}', str(folder / 'build'), str(manifest)])
+        if bundle:
+            started = time.monotonic()
+            subprocess.run(['flatpak', 'build-bundle', f'--runtime-repo={FLATHUB}', str(repo), str(destination), FLATPAK_ID, 'stable'],
+                           check=True, stdout=subprocess.DEVNULL)
+            print(f'flatpak build-bundle: done in {time.monotonic() - started:.1f}s', file=sys.stderr)
+        else:
+            os.rename(repo, destination)
     return destination
 
 
-def build_flatpak(tarball, destination, version, work=None):
+def build_flatpak(tarball, destination, version, work=None, screenshots_ref=None):
     tarball = pathlib.Path(tarball).resolve()
     digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
-    return build_flatpak_from_source({'path': str(tarball), 'sha256': digest}, destination, version, work=work)
+    return build_flatpak_from_source({'path': str(tarball), 'sha256': digest}, destination, version, work=work, screenshots_ref=screenshots_ref)
 
 
-def build_flatpak_from_dir(root, destination, version, work=None):
+def build_flatpak_from_dir(root, destination, version, work=None, screenshots_ref=None):
     root = pathlib.Path(root).resolve()
-    return build_flatpak_from_source({'dir': str(root)}, destination, version, work=work)
+    return build_flatpak_from_source({'dir': str(root)}, destination, version, work=work, screenshots_ref=screenshots_ref)
+
+
+def export_flatpak_repo_from_dir(root, repo, version):
+    root = pathlib.Path(root).resolve()
+    repo = pathlib.Path(repo).absolute()
+    repo.parent.mkdir(parents=True, exist_ok=True)
+    return build_flatpak_from_source({'dir': str(root)}, repo, version, work=repo.parent, bundle=False)
 
 
 def appimage_tools(cache=None):
@@ -718,7 +974,12 @@ def appimage_tools(cache=None):
     return tools
 
 
-def build_appimage(root, destination, tools=None):
+def mksquashfs_command(mksquashfs, app, destination, offset, fast=False):
+    return [str(mksquashfs), str(app), str(destination), '-offset', str(offset), '-all-root', '-noappend', '-no-progress', '-quiet', '-no-xattrs',
+            '-no-fragments', '-comp', 'zstd', '-Xcompression-level', str(APPIMAGE_FAST_ZSTD_LEVEL if fast else APPIMAGE_ZSTD_LEVEL), '-b', '1048576']
+
+
+def build_appimage(root, destination, tools=None, fast=False):
     tools = tools or appimage_tools()
     with tempfile.TemporaryDirectory(prefix='ardia-appimage-') as scratch:
         app = pathlib.Path(scratch) / 'AppDir'
@@ -732,9 +993,7 @@ def build_appimage(root, destination, tools=None):
             shutil.copyfile(icon, app / 'ardia.png')
             shutil.copyfile(icon, app / '.DirIcon')
         runtime = pathlib.Path(tools['runtime']).read_bytes()
-        subprocess.run([str(tools['mksquashfs']), str(app), str(destination), '-offset', str(len(runtime)), '-all-root', '-noappend',
-                        '-no-progress', '-quiet', '-no-xattrs', '-no-fragments', '-comp', 'zstd', '-Xcompression-level', '19', '-b', '1048576'],
-                       check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(mksquashfs_command(tools['mksquashfs'], app, destination, len(runtime), fast), check=True, stdout=subprocess.DEVNULL)
         with open(destination, 'r+b') as handle:
             handle.write(runtime)
         pathlib.Path(destination).chmod(0o755)
@@ -743,7 +1002,7 @@ def build_appimage(root, destination, tools=None):
     return destination
 
 
-def from_tarball(tarball, version, rpm=None, flatpak=None):
+def from_tarball(tarball, version, rpm=None, flatpak=None, screenshots_ref=None):
     for path in (rpm, flatpak):
         if path is not None and path.exists():
             raise ValueError(f'refusing to overwrite {path}')
@@ -754,7 +1013,7 @@ def from_tarball(tarball, version, rpm=None, flatpak=None):
             build_rpm(pathlib.Path(scratch) / 'ardia', rpm, version)
             print(rpm)
     if flatpak is not None:
-        build_flatpak(tarball, flatpak, version)
+        build_flatpak(tarball, flatpak, version, screenshots_ref=screenshots_ref)
         print(flatpak)
 
 
@@ -770,6 +1029,7 @@ def main():
     tarball.add_argument('--version', required=True)
     tarball.add_argument('--rpm', type=pathlib.Path)
     tarball.add_argument('--flatpak', type=pathlib.Path)
+    tarball.add_argument('--screenshots-ref', help='the tag or full commit the Flatpak screenshot URLs are pinned to (default: v<version>)')
     rpm = commands.add_parser('rpm', help='build an .rpm from an installed tree (a folder holding usr/), as the .rpm install test does for its older build')
     rpm.add_argument('--tree', type=pathlib.Path, required=True)
     rpm.add_argument('--version', required=True)
@@ -779,14 +1039,15 @@ def main():
     flathub.add_argument('--version', required=True)
     flathub.add_argument('--sha256', required=True)
     flathub.add_argument('--out', type=pathlib.Path, required=True)
+    flathub.add_argument('--screenshots-ref', help='the tag or full commit the screenshot URLs are pinned to (default: v<version>)')
     args = parser.parse_args()
     try:
         if args.command == 'from-tarball':
-            from_tarball(args.tarball.resolve(), args.version, args.rpm and args.rpm.resolve(), args.flatpak and args.flatpak.resolve())
+            from_tarball(args.tarball.resolve(), args.version, args.rpm and args.rpm.resolve(), args.flatpak and args.flatpak.resolve(), args.screenshots_ref)
         elif args.command == 'rpm':
-            print(rpmbuild(args.tree.resolve(), args.destination.resolve(), args.version, 'w1T.zstdio' if args.fast else RPM_PAYLOAD))
+            print(rpmbuild(args.tree.resolve(), args.destination.resolve(), args.version, RPM_FAST_PAYLOAD if args.fast else RPM_PAYLOAD))
         else:
-            print(write_flatpak_manifest(args.out, args.version, {'url': release_tarball_url(args.version), 'sha256': args.sha256}))
+            print(write_flatpak_manifest(args.out, args.version, {'url': release_tarball_url(args.version), 'sha256': args.sha256}, args.screenshots_ref, bundle=False))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

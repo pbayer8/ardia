@@ -1,1 +1,0 @@
-packages/shell/ios FocusHandoff.swift holds edit keys while a JS-rendered React Native view claims focus over the bridge; GPUI moves focus in the same handler, so nothing is held or handed off.

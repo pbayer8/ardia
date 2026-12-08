@@ -23,7 +23,7 @@ pub(crate) fn surface(
     state: gpui::VisualEffectState,
     under: gpui::Rgba,
     corners: gpui::Corners<gpui::Pixels>,
-) -> impl gpui::IntoElement {
+) -> impl gpui::IntoElement + gpui::ParentElement {
     use gpui::prelude::*;
     gpui::visual_effect(backdrop.material)
         .id(id)

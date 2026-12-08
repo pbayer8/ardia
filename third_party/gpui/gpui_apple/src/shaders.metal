@@ -85,7 +85,8 @@ vertex QuadFragmentInput quad_vertex(
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  // A fast rounded-clip child draws opaque quads in its masked color pass.
+  if (*depth_scale != 0.0 && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -1436,7 +1437,7 @@ float4 background_color(PreparedBackground prepared, Background background,
       break;
     }
     case 2: {
-      float pattern_height_encoded = background.gradient_angle_or_pattern_height;
+      float pattern_height_encoded = abs(background.gradient_angle_or_pattern_height);
       float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
       float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
       float pattern_height = pattern_width + pattern_interval;
@@ -1446,7 +1447,11 @@ float4 background_color(PreparedBackground prepared, Background background,
       float2 stripe_direction = float2(cos(stripe_angle), sin(stripe_angle));
       float pattern_period = pattern_height * sin(stripe_angle);
       float threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
-      float pattern = fmod(dot(position - origin, stripe_direction), pattern_period);
+      float2 relative = position - origin;
+      if (background.gradient_angle_or_pattern_height < 0.0) {
+        relative.y = size.y - relative.y;
+      }
+      float pattern = fmod(dot(relative, stripe_direction), pattern_period);
       float distance = min(pattern, pattern_period - pattern) - threshold;
       color.a *= saturate(0.5 - distance);
       break;

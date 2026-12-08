@@ -7,12 +7,14 @@ import { offersDefaultBrowser } from "../../state/settings/settingsRules";
 import { useSyncEnabled, useSyncView } from "../../state/sync/hooks";
 import { syncedEngineName } from "../../state/sync/syncRules";
 import { showOnboarding } from "../../state/onboarding/store";
-import { exportOpenTabs, setAppLinks, setArchiveInterval, setAutoOpenKeyboard, setKeepsPlaying, setMediaSkipSeconds, setMiniPlayer, setMiniPlayerEverySpace, setSearchSuggestions, useEngines } from "../../state/settings/actions";
+import { exportOpenTabs, setAppLinks, setArchiveInterval, setKeepsPlaying, setMediaSkipSeconds, setMiniPlayer, setMiniPlayerEverySpace, setSearchSuggestions, useEngines } from "../../state/settings/actions";
 import { MEDIA_SKIP_CHOICES, type MediaSkipSeconds } from "../../state/settings/preferences";
 import { PICTURE_IN_PICTURE_COPY } from "../../state/media/copy";
 import { isSplit } from "../../state/tabs/spaces";
 import { useTabs } from "../../state/tabs/store";
 import { usePreferences } from "../../state/settings/hooks";
+import { setClearsDataOnExit } from "../../state/privacy/store";
+import { CLEAR_ON_EXIT_COPY } from "../../state/privacy/copy";
 import { settingsRouteKey, type SettingsRoute } from "../../state/settings/nav";
 import { AUTO_ARCHIVE_INTERVALS, autoArchiveTitle, type AutoArchiveInterval } from "../../state/tabs/tabModels";
 import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
@@ -49,6 +51,7 @@ function PaneForm({ title, children }: { title: string; children: ReactNode }) {
 export function ExpoGeneralPane() {
   const appLinks = useEngines((s) => s.appLinks);
   const sharing = useUsageSharing((s) => s.sharing);
+  const clearsOnExit = usePreferences((p) => p.clearsDataOnExit);
   const offersDefault = offersDefaultBrowser(useDefaultBrowser((s) => s.status));
   useWhenOpened(() => {
     void refreshDefaultBrowser();
@@ -80,6 +83,9 @@ export function ExpoGeneralPane() {
         <NavigationLink value={link({ page: "clearData" })}>
           <ExpoRowText title="Clear browsing data" description="History, cookies and cached files." />
         </NavigationLink>
+        <Toggle isOn={clearsOnExit} onIsOnChange={setClearsDataOnExit} modifiers={modifierList(settingsSwitchStyle())}>
+          <ExpoRowText title={CLEAR_ON_EXIT_COPY.title} description={CLEAR_ON_EXIT_COPY.detail} />
+        </Toggle>
         <Toggle isOn={sharing} onIsOnChange={(on) => setUsageSharing(on, "settings")} modifiers={modifierList(settingsSwitchStyle())}>
           <ExpoRowText title={PHONE_SHARING_COPY.toggle} />
         </Toggle>
@@ -135,7 +141,6 @@ export function ExpoTabsPane() {
 export function ExpoSearchPane() {
   const engineId = usePreferences((p) => p.searchEngineId);
   const suggestions = usePreferences((p) => p.searchSuggestions);
-  const keyboard = usePreferences((p) => p.autoOpensKeyboard);
   const engines = useEngines((s) => s.engines);
   const syncEnabled = useSyncEnabled();
   const synced = useSyncView().search;
@@ -150,11 +155,6 @@ export function ExpoSearchPane() {
         </NavigationLink>
         <Toggle isOn={suggestions} onIsOnChange={setSearchSuggestions} modifiers={modifierList(settingsSwitchStyle())}>
           <ExpoRowText title="Search suggestions" description="Suggestions from your search engine as you type." />
-        </Toggle>
-      </Section>
-      <Section title="New tabs">
-        <Toggle isOn={keyboard} onIsOnChange={setAutoOpenKeyboard} modifiers={modifierList(settingsSwitchStyle())}>
-          <ExpoRowText title="Auto-open keyboard" description="Start typing as soon as Ardia opens." />
         </Toggle>
       </Section>
     </PaneForm>

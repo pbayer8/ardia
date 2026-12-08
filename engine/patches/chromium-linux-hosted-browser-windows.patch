@@ -82,3 +82,54 @@
    return host_->SupportsClientFrameShadow() && UseCustomFrame();
  }
  
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -477,6 +477,36 @@
+   return browser && g_ardia_linux_borderless_frame(browser);
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++#include "ui/views/view_observer.h"
++
++extern bool g_ardia_linux_hosts_normal_windows;
++
++namespace {
++
++class ArdiaLinuxHostedSeparatorSuppressor : public views::ViewObserver {
++ public:
++  explicit ArdiaLinuxHostedSeparatorSuppressor(MultiContentsView* view)
++      : view_(view) {
++    view_->AddObserver(this);
++  }
++
++  void OnViewLayoutInvalidated(views::View* observed_view) override {
++    view_->SetShouldShowTopSeparator(false);
++  }
++
++  void OnViewIsDeleting(views::View* observed_view) override {
++    view_->RemoveObserver(this);
++    delete this;
++  }
++
++ private:
++  raw_ptr<MultiContentsView> view_;
++};
++
++}
++#endif
++
+ namespace {
+ 
+ bool ArdiaLinuxBackgroundInstance() {
+@@ -1150,6 +1180,11 @@
+   auto multi_contents_view = std::make_unique<MultiContentsView>(
+       this, std::make_unique<MultiContentsViewDelegateImpl>(*browser_));
+   multi_contents_view_ = AddChildView(std::move(multi_contents_view));
++#if BUILDFLAG(IS_LINUX)
++  if (g_ardia_linux_hosts_normal_windows && GetIsNormalType()) {
++    new ArdiaLinuxHostedSeparatorSuppressor(multi_contents_view_);
++  }
++#endif
+ 
+   set_contents_view(multi_contents_view_);
+ 

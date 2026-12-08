@@ -31,6 +31,7 @@ import {
   clearArchive,
   closeAllPrivateTabs,
   closeAllTabs,
+  forgetAllTabs,
   closeTab,
   deleteArchived,
   emptyTabs,
@@ -324,7 +325,7 @@ function stateSaveIsCurrent(save: StateSave) {
   return true;
 }
 
-export function saveTabState(id: string, saved: string | null, save: StateSave = reserveStateSave(id)): boolean {
+export function saveTabState(id: string, saved: string | null, save: StateSave = reserveStateSave(id), timing: WriteTiming = "afterFrame"): boolean {
   if (!stateSaveIsCurrent(save)) {
     labTrace(`PAGELAB page state for ${id} dropped, a newer one or a restore came first`);
     return false;
@@ -336,7 +337,8 @@ export function saveTabState(id: string, saved: string | null, save: StateSave =
   }
   if (!data().open.some((t) => t.id === id)) return false;
   stageState(tabDatabase(), id, saved);
-  flushAfterFrame();
+  if (timing === "now") flushTabWrites();
+  else flushAfterFrame();
   return true;
 }
 
@@ -425,6 +427,12 @@ export const closeEveryTab = () => {
   apply(closeAllTabs(data(), now()));
   useTabs.setState({ incognito: false });
 };
+
+export function forgetEveryTab(): boolean {
+  apply(forgetAllTabs(data()));
+  useTabs.setState({ incognito: false });
+  return flushTabWrites();
+}
 
 export const closePrivateTabs = () => {
   apply(closeAllPrivateTabs(data()));

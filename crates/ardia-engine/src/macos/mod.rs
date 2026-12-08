@@ -329,10 +329,10 @@ pub fn is_main_thread() -> bool {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
 pub struct ClassCheck {
     pub missing: Vec<String>,
     pub foreign: Vec<String>,
+    #[serde(default)]
     pub optional: Vec<String>,
 }
 
@@ -348,18 +348,28 @@ impl ClassCheck {
     }
 }
 
-pub fn class_check(library: Option<&EngineLibrary>) -> ClassCheck {
+pub fn parse_class_check(text: Option<&str>) -> Result<ClassCheck, String> {
+    let text = text.ok_or_else(|| "class check returned no response".to_owned())?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("class check returned invalid JSON: {error}"))?;
+    if !value.is_object() {
+        return Err("class check returned non-object JSON".to_owned());
+    }
+    serde_json::from_value(value)
+        .map_err(|error| format!("class check returned invalid JSON: {error}"))
+}
+
+pub fn class_check(library: Option<&EngineLibrary>) -> Result<ClassCheck, String> {
     let image = library
         .and_then(|library| CString::new(library.path().as_os_str().as_encoded_bytes()).ok());
-    take_text(unsafe {
+    let text = take_text(unsafe {
         ffi::ardia_bridge_check_classes(
             image
                 .as_ref()
                 .map_or(std::ptr::null(), |path| path.as_ptr()),
         )
-    })
-    .and_then(|text| serde_json::from_str(&text).ok())
-    .unwrap_or_default()
+    });
+    parse_class_check(text.as_deref())
 }
 
 pub const SLEEP_IF_UNUSED_SELECTOR: &str = "sleepIfUnused";
@@ -421,14 +431,17 @@ pub unsafe fn wake_tab_object_if_sleeping(tab: *mut c_void) -> bool {
 }
 
 pub fn missing_classes() -> Vec<String> {
-    class_check(None).missing
+    match class_check(None) {
+        Ok(check) => check.missing,
+        Err(error) => vec![error],
+    }
 }
 
 fn preflight(library: &'static EngineLibrary) -> Result<(), String> {
     if library.set_event_sink().is_none() {
         return Err(format!("it has no {}", abi::SET_EVENT_SINK_SYMBOL));
     }
-    let check = class_check(Some(library));
+    let check = class_check(Some(library))?;
     if !check.missing.is_empty() {
         return Err(format!("it doesn't define {}", check.missing.join(", ")));
     }
@@ -1001,11 +1014,14 @@ impl BrowserEngine for MacEngine {
         &self,
         profile: EngineProfileId,
         path: &str,
-    ) -> EngineResult<Option<String>> {
-        typed(self.profile_call(
-            profile,
-            &json!({ "op": "loadComponentExtension", "path": path }),
-        )?)
+    ) -> Reply<Option<String>> {
+        Reply::ready(
+            self.profile_call(
+                profile,
+                &json!({ "op": "loadComponentExtension", "path": path }),
+            )
+            .and_then(typed),
+        )
     }
 
     fn sleep_idle_profile(
@@ -2659,6 +2675,19 @@ mod tests {
     }
 
     #[test]
+    fn parse_class_check_rejects_none_empty_and_malformed_json() {
+        assert!(parse_class_check(None).is_err());
+        assert!(parse_class_check(Some("")).is_err());
+        assert!(parse_class_check(Some("{}")).is_err());
+        assert!(parse_class_check(Some("{\"missing\":[]}")).is_err());
+        assert!(parse_class_check(Some("[[], [], []]")).is_err());
+        assert!(parse_class_check(Some("null")).is_err());
+        let ok = parse_class_check(Some("{\"missing\":[],\"foreign\":[]}")).unwrap();
+        assert!(ok.is_clean());
+        assert!(ok.optional.is_empty());
+    }
+
+    #[test]
     fn waking_loads_only_a_sleeping_tab() {
         let awake = tab::<4>(true);
         assert!(!unsafe { wake_tab_object_if_sleeping(ptr(&awake)) });
@@ -2671,7 +2700,7 @@ mod tests {
     }
 
     #[test]
-    fn document_commit_dismisses_popup_sheets_clears_early_asks_and_declines_stale_requests() {
+    fn document_commit_dismisses_popup_sheets_and_clears_early_asks() {
         unsafe extern "C" {
             fn ardia_bridge_test_popup_external_ask_commit_cleanup(
                 out_error: *mut *mut c_char,

@@ -1,3 +1,4 @@
+import { IncognitoMark } from "../ui/IncognitoMark";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Keyboard, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
 import Animated, { useAnimatedKeyboard, useAnimatedReaction, useAnimatedScrollHandler, useAnimatedStyle, useDerivedValue, useSharedValue, type SharedValue } from "react-native-reanimated";
@@ -219,7 +220,7 @@ export function MaterialSearchResults({ scrollY }: { scrollY: SharedValue<number
   if (incognito && !typed.trim())
     return (
       <View testID="materialSearchIncognitoNote" style={[styles.group, styles.note]}>
-        <Symbol name="eyes" size={materialSize.icon} color={scheme.onSurfaceVariant} />
+        <IncognitoMark size={materialSize.icon * 2} color={scheme.onSurfaceVariant} />
         <Text style={[materialType.titleMedium, styles.noteText, { color: scheme.onSurfaceVariant }]}>You’re browsing Incognito</Text>
       </View>
     );

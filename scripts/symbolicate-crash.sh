@@ -10,9 +10,11 @@
 # scripts/publish-engine.sh uploads ArdiaCore-<tree:12>-uuids.txt (one "<uuid> <arch> <DWARF file>" row per image) and
 # ArdiaCore-<tree:12>-symbols.tar.xz (the build's dSYMs) to each engine-<tree:12> prerelease; every Mac release and
 # nightly v<version> carries Ardia-<version>-uuids.txt and Ardia-<version>-symbols.tar.xz, the app's own dSYM, packed
-# the same way. Every engine and app release is searched newest first, or --tag names one (engine-<tree:12> or
-# v<version>). Each run downloads into its own folder and moves only the image it checked into --cache (default
-# dist/engine-symbols), so runs can share a cache. Prints "<offset> <frame>" per offset and warns about any atos could
+# the same way. Intel builds have their own sidecars beside those (ArdiaCore-<tree:12>-mac-x64-uuids.txt and
+# Ardia-<version>-x86_64-uuids.txt with their -symbols.tar.xz), and every lookup searches both architectures. Every
+# engine and app release is searched newest first, or --tag names one (engine-<tree:12> or v<version>). Each run
+# downloads into its own folder and moves only the image it checked into --cache (default dist/engine-symbols), under
+# symbols/ for Apple Silicon and symbols-mac-x64/ or symbols-x86_64/ for Intel, so runs can share a cache. Prints "<offset> <frame>" per offset and warns about any atos could
 # not name.
 set -euo pipefail
 
@@ -53,9 +55,21 @@ mkdir -p "$cache"
 run="$(mktemp -d "$cache/.run.XXXXXX")"
 trap 'rm -rf "$run"' EXIT
 
+variants() {
+  case "$1" in
+    engine-*)
+      printf '%s\t%s\t%s\n' "$(engine_uuids_name "$1")" "$(engine_symbols_name "$1")" symbols
+      printf '%s\t%s\t%s\n' "$(engine_uuids_name "$1" x64)" "$(engine_symbols_name "$1" x64)" symbols-mac-x64
+      ;;
+    *)
+      printf '%s\t%s\t%s\n' "$(app_uuids_name "$1" arm64)" "$(app_symbols_name "$1" arm64)" symbols
+      printf '%s\t%s\t%s\n' "$(app_uuids_name "$1" x86_64)" "$(app_symbols_name "$1" x86_64)" symbols-x86_64
+      ;;
+  esac
+}
+
 lists_image() {
-  local candidate="$1" name sidecar
-  name="$(release_uuids_name "$candidate")"
+  local candidate="$1" name="$2" sidecar
   sidecar="$cache/$candidate/$name"
   if [ ! -f "$sidecar" ]; then
     mkdir -p "$run/$candidate" "$cache/$candidate"
@@ -66,11 +80,28 @@ lists_image() {
   [ -n "$row" ]
 }
 
-row=""
+row="" symbols_name="" symbols_dir=""
+find_in() {
+  local candidate="$1" filtered="${2+listed}" assets="${2-}" uuids symbols dir status found=1 published=0
+  while IFS=$'\t' read -r uuids symbols dir; do
+    if [ -n "$filtered" ] && [[ " $assets " != *" $uuids "* ]]; then continue; fi
+    status=0
+    lists_image "$candidate" "$uuids" || status=$?
+    [ "$status" = 2 ] || published=1
+    if [ "$status" = 0 ]; then
+      symbols_name="$symbols" symbols_dir="$dir" found=0
+      break
+    fi
+  done < <(variants "$candidate")
+  [ "$found" = 0 ] && return 0
+  [ "$published" = 1 ] && return 1
+  return 2
+}
+
 if [ -n "$tag" ]; then
   status=0
-  lists_image "$tag" || status=$?
-  [ "$status" != 2 ] || die "$tag has no $(release_uuids_name "$tag"): its symbols weren't published"
+  find_in "$tag" || status=$?
+  [ "$status" != 2 ] || die "$tag has no $(variants "$tag" | cut -f1 | paste -sd ' ' - | sed 's/ / or /'): its symbols weren't published"
   [ "$status" = 0 ] || die "$tag's symbols don't list the image $uuid"
 else
   page=1 searched=0
@@ -81,8 +112,7 @@ else
     while IFS=$'\t' read -r candidate assets; do
       [[ "$candidate" == engine-* || "$candidate" == v* ]] || continue
       searched=$((searched + 1))
-      [[ " $assets " == *" $(release_uuids_name "$candidate") "* ]] || continue
-      if lists_image "$candidate"; then
+      if find_in "$candidate" "$assets"; then
         tag="$candidate"
         break
       fi
@@ -94,16 +124,16 @@ fi
 [ -n "$row" ] || die "no engine release lists the image $uuid, and no app release does: its symbols weren't published (releases before the symbols were uploaded have none)"
 
 IFS=$'\t' read -r _ arch rel <<<"$row"
-binary="$cache/$tag/symbols/$rel"
+binary="$cache/$tag/$symbols_dir/$rel"
 if [ "$(image_uuid "$binary" "$arch" 2>/dev/null || true)" != "$uuid" ]; then
-  name="$(release_symbols_name "$tag")"
-  mkdir -p "$run/$tag/symbols"
+  name="$symbols_name"
+  mkdir -p "$run/$tag/$symbols_dir"
   gh release download "$tag" -R "$REPO" -p "$name" -D "$run/$tag" || die "couldn't download $name from $tag"
-  tar -xJf "$run/$tag/$name" -C "$run/$tag/symbols" "$rel" || die "couldn't unpack $rel from $name"
-  found="$(image_uuid "$run/$tag/symbols/$rel" "$arch" || true)"
+  tar -xJf "$run/$tag/$name" -C "$run/$tag/$symbols_dir" "$rel" || die "couldn't unpack $rel from $name"
+  found="$(image_uuid "$run/$tag/$symbols_dir/$rel" "$arch" || true)"
   [ "$found" = "$uuid" ] || die "$rel in $tag has UUID ${found:-none}, not $uuid"
   mkdir -p "$(dirname "$binary")"
-  mv -f "$run/$tag/symbols/$rel" "$binary"
+  mv -f "$run/$tag/$symbols_dir/$rel" "$binary"
 fi
 
 echo "$rel ($uuid, $arch) from $tag" >&2

@@ -621,14 +621,9 @@ impl Merging<'_> {
             Some(id)
         } else {
             let url = node.url.as_deref().filter(|url| bookmarkable(url))?;
-            let title = if node.title.is_empty() {
-                url
-            } else {
-                &node.title
-            };
             let id = self
                 .tree
-                .add_url(self.ids, parent, None, title, url, added)
+                .add_url(self.ids, parent, None, &node.title, url, added)
                 .ok()?;
             self.out.links += 1;
             Some(id)

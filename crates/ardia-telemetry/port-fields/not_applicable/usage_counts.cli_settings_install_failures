@@ -1,1 +1,0 @@
-Linux only: the Settings row that installs the command (components/settings/panes/Advanced.tsx) is replaced by the plugin rows when plugins are on, as on Mac.

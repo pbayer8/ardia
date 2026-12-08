@@ -1,0 +1,114 @@
+[
+ {
+  "url": "https://meet.google.com/abc-defg-hij",
+  "key": "meet:abc-defg-hij"
+ },
+ {
+  "url": "https://meet.google.com/ABC-DEFG-HIJ/",
+  "key": "meet:abc-defg-hij"
+ },
+ {
+  "url": "https://meet.google.com/abc-defg-hij?authuser=1&hs=179&ijlm=1700000000",
+  "key": "meet:abc-defg-hij"
+ },
+ {
+  "url": "https://meet.google.com/abc-defg-hij/?pli=1#tab",
+  "key": "meet:abc-defg-hij"
+ },
+ {
+  "url": "https://meet.google.com/landing",
+  "key": null
+ },
+ {
+  "url": "https://us02web.zoom.us/j/8123",
+  "key": "zoom:8123"
+ },
+ {
+  "url": "https://us02web.zoom.us/j/8123/?pwd=x",
+  "key": "zoom:8123"
+ },
+ {
+  "url": "https://zoom.us/J/8123?uname=y",
+  "key": "zoom:8123"
+ },
+ {
+  "url": "https://app.zoom.us/wc/8123/join?fromPWA=1",
+  "key": "zoom:8123"
+ },
+ {
+  "url": "https://zoom.us/pricing",
+  "key": null
+ },
+ {
+  "url": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_AbC%40thread.v2/0",
+  "key": "teams:/l/meetup-join/19:meeting_abc@thread.v2/0"
+ },
+ {
+  "url": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_AbC%40thread.v2/0/",
+  "key": "teams:/l/meetup-join/19:meeting_abc@thread.v2/0"
+ },
+ {
+  "url": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_AbC%40thread.v2/0?context=%7b%22Tid%22%7d&anon=true",
+  "key": "teams:/l/meetup-join/19:meeting_abc@thread.v2/0"
+ },
+ {
+  "url": "https://teams.microsoft.com/l/meetup-join/19%3aMEETING_abc%40thread.v2/0",
+  "key": "teams:/l/meetup-join/19:meeting_abc@thread.v2/0"
+ },
+ {
+  "url": "https://teams.microsoft.com/v2/?meetingjoin=true#/l/meetup-join/19:meeting_AbC@thread.v2/0?context=%7b%7d&anon=true",
+  "key": "teams:/l/meetup-join/19:meeting_abc@thread.v2/0"
+ },
+ {
+  "url": "https://teams.microsoft.com/v2/?meetingjoin=true#/l/meetup-join/19%3ameeting_AbC%40thread.v2/0",
+  "key": "teams:/l/meetup-join/19:meeting_abc@thread.v2/0"
+ },
+ {
+  "url": "https://teams.microsoft.com/v2/",
+  "key": null
+ },
+ {
+  "url": "https://teams.microsoft.com/meet/123456?p=abc",
+  "key": "teams:/meet/123456"
+ },
+ {
+  "url": "https://teams.microsoft.com/MEET/123456/?p=def",
+  "key": "teams:/meet/123456"
+ },
+ {
+  "url": "https://acme.webex.com/acme/j.php?MTID=m1a2b3",
+  "key": "webex:acme.webex.com/acme/j.php?mtid=m1a2b3"
+ },
+ {
+  "url": "https://acme.webex.com/acme/j.php?MTID=M1A2B3",
+  "key": "webex:acme.webex.com/acme/j.php?mtid=m1a2b3"
+ },
+ {
+  "url": "https://acme.webex.com/acme/j.php?%4DTID=m1a2b3",
+  "key": "webex:acme.webex.com/acme/j.php?mtid=m1a2b3"
+ },
+ {
+  "url": "https://acme.webex.com/ACME/j.php/?from=mail&mtid=M1A2B3",
+  "key": "webex:acme.webex.com/acme/j.php?mtid=m1a2b3"
+ },
+ {
+  "url": "https://acme.webex.com/acme/j.php?MTID=m9z8y7",
+  "key": "webex:acme.webex.com/acme/j.php?mtid=m9z8y7"
+ },
+ {
+  "url": "https://acme.webex.com/acme/j.php",
+  "key": "webex:acme.webex.com/acme/j.php"
+ },
+ {
+  "url": "https://acme.webex.com/acme/j.php?MTID=m1%é",
+  "key": "webex:acme.webex.com/acme/j.php?mtid=m1%é"
+ },
+ {
+  "url": "https://acme.webex.com/meet/Pat/",
+  "key": "webex:acme.webex.com/meet/pat"
+ },
+ {
+  "url": "https://acme.webex.com/meet/pat",
+  "key": "webex:acme.webex.com/meet/pat"
+ }
+]

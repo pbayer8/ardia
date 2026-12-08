@@ -416,7 +416,7 @@ export function checkRepo(root) {
   return checkTexts({ workflows, actions: readAction });
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   if (["-h", "--help"].includes(process.argv[2])) {
     const header = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1);
     console.log(header.slice(0, header.findIndex((line) => !line.startsWith("//"))).map((line) => line.replace(/^\/\/ ?/, "")).join("\n"));

@@ -67,6 +67,7 @@ export type PageViewProps = ViewProps & {
   floatingBottomRoom?: number;
   summaryLook?: PageSummaryLook;
   obscuredInsets?: PageObscuredInsets;
+  fittedBottomInset?: number;
   obscuredColors?: PageObscuredColors;
   topClearance?: number;
   obscuresSafeTop?: boolean;
@@ -237,7 +238,8 @@ export type PageEngineEvent =
   | { name: "pages.fullPagePdf" }
   | { name: "pages.scrollCapture"; outcome: string }
   | { name: "pages.scriptlets"; isPrivate: boolean }
-  | { name: "pages.tabWritesFailed" };
+  | { name: "pages.tabWritesFailed" }
+  | { name: "pages.hostHidden" };
 
 export type WebVideoOutcome = "floated" | "keptPlaying" | "playingInBackground" | "resumeRefused" | "pausedOnLeaving" | "answerLate" | "departureUndone" | "departureUndoRefused" | "pictureInPictureStarted" | "pictureInPictureRefused" | "returnedToTab";
 

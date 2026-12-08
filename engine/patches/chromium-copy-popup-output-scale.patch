@@ -1,0 +1,152 @@
+--- a/content/browser/renderer_host/render_widget_host_view_base.cc
++++ b/content/browser/renderer_host/render_widget_host_view_base.cc
+@@ -192,8 +192,49 @@
+   }
+ 
+   return true;
++}
++
++namespace {
++
++gfx::Vector2dF ArdiaSecondaryCopyScale(const gfx::Rect& source_dips,
++                                       const gfx::Size& dst_size,
++                                       float scale_factor) {
++  if (dst_size.IsEmpty() || source_dips.IsEmpty()) {
++    return gfx::Vector2dF(scale_factor, scale_factor);
++  }
++  return gfx::Vector2dF(
++      static_cast<float>(dst_size.width()) / source_dips.width(),
++      static_cast<float>(dst_size.height()) / source_dips.height());
++}
++
++gfx::Vector2d ArdiaSecondaryCopyOffset(const gfx::Rect& source_dips,
++                                       const gfx::Point& offset_dips,
++                                       const gfx::Size& dst_size,
++                                       float scale_factor) {
++  const gfx::Vector2dF scale =
++      ArdiaSecondaryCopyScale(source_dips, dst_size, scale_factor);
++  const gfx::Point visible_dips(
++      offset_dips.x() > source_dips.x() ? offset_dips.x() - source_dips.x() : 0,
++      offset_dips.y() > source_dips.y() ? offset_dips.y() - source_dips.y()
++                                        : 0);
++  return gfx::ScaleToFlooredPoint(visible_dips, scale.x(), scale.y())
++      .OffsetFromOrigin();
+ }
+ 
++gfx::RectF ArdiaSecondaryDestRect(const gfx::Rect& source_dips,
++                                  const gfx::Rect& secondary_dips,
++                                  const gfx::Size& dst_size,
++                                  float scale_factor) {
++  const gfx::Vector2dF scale =
++      ArdiaSecondaryCopyScale(source_dips, dst_size, scale_factor);
++  return gfx::RectF((secondary_dips.x() - source_dips.x()) * scale.x(),
++                    (secondary_dips.y() - source_dips.y()) * scale.y(),
++                    secondary_dips.width() * scale.x(),
++                    secondary_dips.height() * scale.y());
++}
++
++}
++
+ void RenderWidgetHostViewBase::CopyMainAndPopupFromSurface(
+     base::WeakPtr<RenderWidgetHostImpl> main_host,
+     base::WeakPtr<DelegatedFrameHost> main_frame_host,
+@@ -253,19 +294,34 @@
+ 
+   const gfx::Point offset_dips =
+       PointAtOffsetFromOrigin(secondary_location - parent_location);
+-  const gfx::Vector2d offset_physical =
+-      ScaleToFlooredPoint(offset_dips, scale_factor).OffsetFromOrigin();
++  const gfx::Rect source_dips =
++      src_subrect.IsEmpty() && main_view
++          ? gfx::Rect(main_view->GetViewBounds().size())
++          : src_subrect;
++  const gfx::Rect secondary_subrect =
++      source_dips - offset_dips.OffsetFromOrigin();
++  const gfx::Vector2d offset_physical = ArdiaSecondaryCopyOffset(
++      source_dips, offset_dips, dst_size, scale_factor);
++  const std::optional<gfx::RectF> unbounded_dest =
++      unbounded_window
++          ? std::optional<gfx::RectF>(ArdiaSecondaryDestRect(
++                source_dips,
++                gfx::Rect(offset_dips, unbounded_window->GetBounds().size()),
++                dst_size, scale_factor))
++          : std::nullopt;
+ 
+   // Queue up the request for the MAIN frame image first, but with a
+   // callback that launches a second request for the secondary image.
+   auto main_image_done_callback = base::BindOnce(
+       [](base::OnceCallback<void(const content::CopyFromSurfaceResult&)>
+              final_callback,
+-         const gfx::Vector2d offset, const bool was_capturing_popup,
++         const gfx::Vector2d offset,
++         const std::optional<gfx::RectF> unbounded_dest,
++         const bool was_capturing_popup,
+          base::WeakPtr<RenderWidgetHostImpl> main_host,
+          base::WeakPtr<RenderWidgetHostImpl> popup_host,
+          base::WeakPtr<DelegatedFrameHost> popup_frame_host,
+-         const gfx::Rect src_subrect, const gfx::Size dst_size,
++         const gfx::Rect secondary_subrect, const gfx::Size dst_size,
+          bool is_copy_request_secure, base::TimeDelta timeout,
+          const content::CopyFromSurfaceResult& main_result) {
+         RenderWidgetHostViewBase* main_view =
+@@ -293,6 +349,7 @@
+             [](base::OnceCallback<void(const content::CopyFromSurfaceResult&)>
+                    final_callback,
+                const gfx::Vector2d offset,
++               const std::optional<gfx::RectF> unbounded_dest,
+                const content::CopyFromSurfaceResult& main_result,
+                const content::CopyFromSurfaceResult& popup_result) {
+               // If main_result is not available, there is nothing to combine
+@@ -306,18 +363,27 @@
+                 // Draw secondary image into main_image only if secondary_image
+                 // is valid.
+                 SkCanvas canvas(main_result->bitmap, SkSurfaceProps{});
+-                canvas.drawImage(popup_result->bitmap.asImage(), offset.x(),
+-                                 offset.y());
++                if (unbounded_dest) {
++                  canvas.drawImageRect(
++                      popup_result->bitmap.asImage(),
++                      SkRect::MakeXYWH(unbounded_dest->x(), unbounded_dest->y(),
++                                       unbounded_dest->width(),
++                                       unbounded_dest->height()),
++                      SkSamplingOptions(SkFilterMode::kLinear));
++                } else {
++                  canvas.drawImage(popup_result->bitmap.asImage(), offset.x(),
++                                   offset.y());
++                }
+               }
+ 
+               std::move(final_callback).Run(main_result);
+             },
+-            std::move(final_callback), offset, main_result);
++            std::move(final_callback), offset, unbounded_dest, main_result);
+ 
+         // Second, request the secondary image.
+         if (was_capturing_popup) {
+           CHECK(has_popup);
+-          gfx::Rect popup_subrect(src_subrect - offset);
++          gfx::Rect popup_subrect(secondary_subrect);
+           popup_frame_host->CopyFromCompositingSurface(
+               popup_subrect, dst_size, is_copy_request_secure, timeout,
+               std::move(popup_done_callback));
+@@ -327,7 +393,7 @@
+           CHECK(
+               base::FeatureList::IsEnabled(blink::features::kUnboundedElement),
+               base::NotFatalUntil::M158);
+-          gfx::Rect popup_subrect(src_subrect - offset);
++          gfx::Rect popup_subrect(secondary_subrect);
+           // TODO(crbug.com/390329792): Plumb `is_copy_request_secure` to
+           // `UnboundedSurfaceWindow::CopyFromSurface` if needed.
+           unbounded_window->CopyFromSurface(popup_subrect, dst_size, timeout,
+@@ -335,8 +401,9 @@
+           return;
+         }
+       },
+-      std::move(callback), offset_physical, has_popup, main_host, popup_host,
+-      popup_frame_host, src_subrect, dst_size, is_copy_request_secure, timeout);
++      std::move(callback), offset_physical, unbounded_dest, has_popup, main_host,
++      popup_host, popup_frame_host, secondary_subrect, dst_size,
++      is_copy_request_secure, timeout);
+ 
+   // Request the main image (happens first).
+   main_frame_host->CopyFromCompositingSurface(

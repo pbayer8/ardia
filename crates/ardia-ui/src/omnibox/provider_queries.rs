@@ -25,13 +25,11 @@ pub fn discover_providers(
     state: &BrowserState,
     window: &WindowId,
 ) -> Vec<ActiveProvider> {
-    let mut plugins: Vec<PluginProvider> = Vec::new();
-    if !private_window(state, window) {
-        if let Some(plugin_host) = host.plugins() {
-            plugins = plugin_host.omnibox_providers(window);
-        }
-        plugins.extend(host.hook_omnibox_providers());
-    }
+    let plugins: Vec<PluginProvider> = if private_window(state, window) {
+        Vec::new()
+    } else {
+        host.hook_omnibox_providers()
+    };
     active_providers(state, window, &plugins, &|key| {
         host.automation_approved(key)
     })
@@ -59,13 +57,7 @@ pub fn query_providers<V: 'static>(
                 .query_hook_omnibox_provider(&id, &query)
                 .map(Result::ok)
                 .boxed_local(),
-            ProviderQuery::Plugin => match host.plugins() {
-                Some(plugins) => plugins
-                    .query_omnibox_provider(&id, &query)
-                    .map(Result::ok)
-                    .boxed_local(),
-                None => continue,
-            },
+            ProviderQuery::Plugin => continue,
             ProviderQuery::Remote { url, template } => {
                 let host = Arc::clone(host);
                 let profile = profile.clone();

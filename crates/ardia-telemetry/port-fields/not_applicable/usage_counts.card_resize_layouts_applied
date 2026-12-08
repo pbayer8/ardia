@@ -1,1 +1,0 @@
-The settled callback of React Native's onLayout debounce (ContentCard.tsx); GPUI lays out every frame and has no settle-measure step.

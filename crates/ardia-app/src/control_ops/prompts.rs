@@ -206,10 +206,12 @@ fn respond_autofill(c: &AppCoordinator, _: u64, params: &Value) -> Result<Value,
     let state = c.store().snapshot();
     let tab = tab_of(&state, params.get("tab"))?;
     let id = params.get("id").and_then(Value::as_i64).unwrap_or(0);
-    let decision = params
-        .get("decision")
-        .and_then(Value::as_str)
-        .unwrap_or("dismiss");
+    let decision = autofill_action(
+        params
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("dismiss"),
+    );
     let showing = {
         let bridge = c.bridge.lock();
         bridge.prompts.entries(&tab).iter().any(
@@ -229,7 +231,7 @@ fn respond_autofill(c: &AppCoordinator, _: u64, params: &Value) -> Result<Value,
         ));
     };
     engine
-        .resolve_autofill_prompt(live, id, autofill_action(decision))
+        .resolve_autofill_prompt(live, id, decision)
         .map_err(|_| ControlError::new("failed", CLOSED))?;
     if c.bridge.lock().prompts.clear_autofill(&tab, Some(id)) {
         c.publish_prompts(&tab);

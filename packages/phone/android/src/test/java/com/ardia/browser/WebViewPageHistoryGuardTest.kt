@@ -107,4 +107,25 @@ class WebViewPageHistoryGuardTest {
         page.scrolled(webView, 1300)
         assertEquals(ScrollDirection.Down, page.state.value.scrollDirection)
     }
+
+    @Test
+    fun oneWayScrollingAdvancesScrollRevisionWithoutStateChange() {
+        page.scrolled(webView, 0)
+        page.scrolled(webView, 500)
+        val afterFirst = page.scrollRevision.value
+        val stateAfterFirst = page.state.value
+        assertEquals(ScrollDirection.Down, stateAfterFirst.scrollDirection)
+        assertEquals(false, stateAfterFirst.isScrolledToTop)
+
+        page.scrolled(webView, 1100)
+        assertEquals(stateAfterFirst, page.state.value)
+        assertEquals(afterFirst + 1, page.scrollRevision.value)
+
+        page.scrolled(webView, 1700)
+        assertEquals(stateAfterFirst, page.state.value)
+        assertEquals(afterFirst + 2, page.scrollRevision.value)
+
+        page.innerScrolled(webView, TouchScrollers.InnerScroll(scroller = "7", offset = 400.0, atEnd = false))
+        assertEquals(afterFirst + 3, page.scrollRevision.value)
+    }
 }

@@ -437,6 +437,7 @@ pub fn freeze_event(hang: &Hang, uptime: Duration) -> Map<String, Value> {
         "uptime".into(),
         bucket(&UPTIMES, uptime.as_secs() / 60).into(),
     );
+    crate::freeze::describe(hang.app_active, hang.samples, &hang.stack, &mut fields);
     fields
 }
 

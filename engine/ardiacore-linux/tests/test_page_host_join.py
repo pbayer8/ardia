@@ -8,6 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'src'
 DESKTOP_SOURCE = SOURCE.parents[1] / 'ardiacore-desktop' / 'src'
+LAYER_SOURCE = SOURCE.parents[1] / 'chromium' / 'src'
 HOST = SOURCE / 'ardia/linux/ac_linux_host.cc'
 FILES = [SOURCE / 'ardia/linux' / f'ac_linux_{name}.cc' for name in ['page_lease', 'security', 'history_zoom', 'theme', 'page_status', 'page_state']]
 FIXTURE = ROOT / 'tests/fixtures/page_state.h'
@@ -29,6 +30,7 @@ PRELUDE = r'''
 #include "ardia/linux/ac_linux_page_state.h"
 #include "ardia/linux/ac_linux_page_commits.h"
 #include "ardia/linux/ac_linux_tab_bindings.h"
+#include "chrome/browser/ardia/ac_load_signals.h"
 #include <set>
 #include <functional>
 #include <string_view>
@@ -131,6 +133,7 @@ class TabBinding : public content::WebContentsObserver {
   std::string key_;
   uint64_t contents_generation_ = 1;
   ardiacore::LinuxPageCommits commits_;
+  ardia::LoadSignals reported_;
   std::unique_ptr<ardiacore::LinuxPageState> page_;
   base::WeakPtrFactory<TabBinding> weak_factory_{this};
 };
@@ -528,7 +531,7 @@ class PageHostJoinTests(unittest.TestCase):
         test = directory / 'join.cc'
         test.write_text(PRELUDE + '\n'.join(methods) + TESTS)
         cls.binary = directory / 'join'
-        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-no-pie', '-I', str(directory), '-I', str(SOURCE), '-I', str(DESKTOP_SOURCE), '-I', str(ROOT / 'tests'), *map(str, FILES), str(test), '-o', str(cls.binary)], check=True, text=True, timeout=120)
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-no-pie', '-I', str(directory), '-I', str(SOURCE), '-I', str(DESKTOP_SOURCE), '-I', str(LAYER_SOURCE), '-I', str(ROOT / 'tests'), *map(str, FILES), str(test), '-o', str(cls.binary)], check=True, text=True, timeout=120)
 
     @classmethod
     def tearDownClass(cls):

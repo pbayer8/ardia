@@ -88,6 +88,43 @@ impl PathTiles {
         &self.curves
     }
 
+    /// These tiles moved by `delta` device pixels, as gpui-fast's layers
+    /// move what they reuse. Curves keep their shape: only their end points
+    /// carry a position.
+    pub(crate) fn translated(&self, delta: Point<f32>) -> Self {
+        let mv = |p: Point<f32>| point(p.x + delta.x, p.y + delta.y);
+        Self {
+            bounds: Bounds {
+                origin: point(
+                    self.bounds.origin.x + ScaledPixels(delta.x),
+                    self.bounds.origin.y + ScaledPixels(delta.y),
+                ),
+                size: self.bounds.size,
+            },
+            tiles: self
+                .tiles
+                .iter()
+                .map(|tile| PathTile {
+                    top_left: mv(tile.top_left),
+                    bottom_right: mv(tile.bottom_right),
+                    reference: mv(tile.reference),
+                    curves_top_left: mv(tile.curves_top_left),
+                    curves_bottom_right: mv(tile.curves_bottom_right),
+                    ..*tile
+                })
+                .collect(),
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: mv(curve.p0),
+                    p1: mv(curve.p1),
+                    ..*curve
+                })
+                .collect(),
+        }
+    }
+
     /// Drops the tiles that lie entirely outside `mask`.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         self.tiles.retain(|tile| {
@@ -380,7 +417,8 @@ impl Binner {
         let mut length = 0.0;
         self.input.clear();
         self.input.extend(curves.iter().map(|curve| {
-            let curve = curve.scaled(scale);
+            // fast: end points on the grid fast::layers moves paths into layers on.
+            let curve = crate::fast::layers::paint::snap_curve(curve.scaled(scale));
             // The extents of a monotone curve can be computed from its endpoints.
             min.x = min.x.fast_min(curve.min_x());
             max.x = max.x.fast_max(curve.max_x());

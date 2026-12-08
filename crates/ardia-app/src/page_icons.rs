@@ -187,8 +187,8 @@ pub fn inked_page_icon_key(key: &str) -> String {
     format!("page|{key}")
 }
 
-fn forget_unanswered(
-    asked: &mut HashMap<String, Option<PageIcon>>,
+fn forget_unanswered<S: std::hash::BuildHasher>(
+    asked: &mut HashMap<String, Option<PageIcon>, S>,
     profile: &ProfileId,
     pages: &[String],
 ) {

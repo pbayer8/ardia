@@ -208,6 +208,7 @@ pub struct Choice {
     pub separator_before: bool,
     pub enabled: bool,
     pub destructive: bool,
+    pub verbatim: bool,
     pub icon: Option<crate::primitives::icons::Icon>,
     pub msg: Msg,
 }
@@ -220,9 +221,15 @@ impl Choice {
             separator_before: false,
             enabled: true,
             destructive: false,
+            verbatim: false,
             icon: None,
             msg,
         }
+    }
+
+    pub fn verbatim(mut self) -> Choice {
+        self.verbatim = true;
+        self
     }
 
     pub fn after_separator(mut self, separated: bool) -> Choice {
@@ -250,7 +257,7 @@ pub fn menu_list(
     let p = view.look.p;
     let menu_id = SharedString::from(format!("popup-menu:{id}"));
     let selector = menu_id.clone();
-    popover(menu_id, false, width, &p)
+    popover(menu_id, p.glass, width, &p)
         .debug_selector(move || selector.to_string())
         .children(items.into_iter().enumerate().flat_map(|(index, item)| {
             let emit = view.emit.clone();
@@ -259,11 +266,12 @@ pub fn menu_list(
             if item.separator_before && index > 0 {
                 out.push(separator(&p).into_any_element());
             }
-            let mut row = MenuRow::new(
-                SharedString::from(format!("popup-item:{id}:{index}")),
-                item.label,
-                &p,
-            );
+            let row_id = SharedString::from(format!("popup-item:{id}:{index}"));
+            let mut row = if item.verbatim {
+                MenuRow::raw(row_id, item.label, &p)
+            } else {
+                MenuRow::new(row_id, item.label, &p)
+            };
             if let Some(glyph) = item.icon {
                 row = row.icon(glyph);
             }
@@ -310,18 +318,24 @@ pub fn popup_styled(
     native: bool,
 ) -> AnyElement {
     let p = view.look.p;
-    let label = items
+    let (label, verbatim) = items
         .iter()
         .find(|item| item.checked)
-        .map(|item| item.label.clone())
+        .map(|item| (item.label.clone(), item.verbatim))
         .unwrap_or_default();
     let open = view.menu.as_deref() == Some(id) && !disabled;
     let selector = format!("popup:{id}");
+    let popup_id = SharedString::from(format!("popup:{id}"));
+    let trigger = if verbatim {
+        PopUp::raw(popup_id, label, &p)
+    } else {
+        PopUp::new(popup_id, label, &p)
+    };
     div()
         .relative()
         .child(
             div().debug_selector(move || selector).child(
-                PopUp::new(SharedString::from(format!("popup:{id}")), label, &p)
+                trigger
                     .label(match id {
                         "auto:countdown" => "Countdown to next meeting",
                         "auto:fallbackGroup" => "Tab group",
@@ -336,13 +350,22 @@ pub fn popup_styled(
                         items
                             .iter()
                             .map(|item| {
-                                crate::primitives::pop_up_menu::PopUpChoice::new(
-                                    item.label.clone(),
-                                    item.checked,
-                                    vec![item.msg.clone()],
-                                )
-                                .separated(item.separator_before)
-                                .enabled(item.enabled)
+                                let choice = if item.verbatim {
+                                    crate::primitives::pop_up_menu::PopUpChoice::raw(
+                                        item.label.clone(),
+                                        item.checked,
+                                        vec![item.msg.clone()],
+                                    )
+                                } else {
+                                    crate::primitives::pop_up_menu::PopUpChoice::new(
+                                        item.label.clone(),
+                                        item.checked,
+                                        vec![item.msg.clone()],
+                                    )
+                                };
+                                choice
+                                    .separated(item.separator_before)
+                                    .enabled(item.enabled)
                             })
                             .collect(),
                         Msg::Command(menu_command(id)),

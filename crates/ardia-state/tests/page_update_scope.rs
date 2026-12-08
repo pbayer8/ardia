@@ -100,6 +100,10 @@ fn a_same_url_update_that_wakes_a_sleeping_page_is_not_progress_only() {
         !woke.page_details_only,
         "a page that changed kind needs the engine to reconcile"
     );
+    assert!(
+        woke.topics.contains(Topics::TABS),
+        "a tab that gained a page is a tab change for tab watchers"
+    );
 }
 
 #[test]

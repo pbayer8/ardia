@@ -179,6 +179,7 @@ mod mac {
     use std::ffi::{CString, c_void};
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     use block2::RcBlock;
@@ -193,7 +194,7 @@ mod mac {
     struct Item {
         uuid: String,
         download: Option<Retained<AnyObject>>,
-        progress: Option<Retained<AnyObject>>,
+        progress: Option<ProgressWatch>,
         web: Option<Weak<WKWebView>>,
         url: String,
         referrer: Option<String>,
@@ -232,6 +233,40 @@ mod mac {
             })
         }
     }
+
+    struct ProgressWatch {
+        progress: Retained<AnyObject>,
+        observer: Retained<DownloadDelegate>,
+    }
+
+    impl ProgressWatch {
+        fn start(progress: Retained<AnyObject>, observer: Retained<DownloadDelegate>) -> Self {
+            unsafe {
+                let _: () = msg_send![
+                    &*progress,
+                    addObserver: &*observer,
+                    forKeyPath: &*NSString::from_str(PROGRESS_KEY_PATH),
+                    options: 1usize,
+                    context: std::ptr::null_mut::<c_void>()
+                ];
+            }
+            Self { progress, observer }
+        }
+    }
+
+    impl Drop for ProgressWatch {
+        fn drop(&mut self) {
+            unsafe {
+                let _: () = msg_send![
+                    &*self.progress,
+                    removeObserver: &*self.observer,
+                    forKeyPath: &*NSString::from_str(PROGRESS_KEY_PATH)
+                ];
+            }
+        }
+    }
+
+    const PROGRESS_KEY_PATH: &str = "completedUnitCount";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct FileIdentity {
@@ -314,10 +349,27 @@ mod mac {
         }
     }
 
+    pub(super) struct TickLatch(AtomicBool);
+
+    impl TickLatch {
+        pub(super) const fn new() -> Self {
+            Self(AtomicBool::new(false))
+        }
+
+        pub(super) fn arm(&self) -> bool {
+            !self.0.swap(true, Ordering::AcqRel)
+        }
+
+        pub(super) fn release(&self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    static TICK_QUEUED: TickLatch = TickLatch::new();
+
     thread_local! {
         static ITEMS: RefCell<HashMap<String, Item>> = RefCell::new(HashMap::new());
         static DELEGATE: RefCell<Option<Retained<DownloadDelegate>>> = const { RefCell::new(None) };
-        static TICK_QUEUED: Cell<bool> = const { Cell::new(false) };
         static RESUME_HOSTS: RefCell<HashMap<(String, bool), Retained<WKWebView>>> = RefCell::new(HashMap::new());
         static DESTINATIONS: RefCell<HashMap<u64, Destination>> = RefCell::new(HashMap::new());
         static NEXT_DESTINATION: Cell<u64> = const { Cell::new(0) };
@@ -394,7 +446,7 @@ mod mac {
                 _change: Option<&AnyObject>,
                 _context: *mut c_void,
             ) {
-                if TICK_QUEUED.with(|q| q.replace(true)) {
+                if !TICK_QUEUED.arm() {
                     return;
                 }
                 unsafe {
@@ -409,7 +461,7 @@ mod mac {
 
             #[unsafe(method(ardiaDownloadTick))]
             fn tick(&self) {
-                TICK_QUEUED.with(|q| q.set(false));
+                TICK_QUEUED.release();
                 progress_tick();
             }
         }
@@ -487,37 +539,16 @@ mod mac {
             let _: () = msg_send![download, setDelegate: &*delegate];
         }
         let progress: Option<Retained<AnyObject>> = unsafe { msg_send![download, progress] };
-        if let Some(progress) = &progress {
-            unsafe {
-                let _: () = msg_send![
-                    &**progress,
-                    addObserver: &*delegate,
-                    forKeyPath: &*NSString::from_str("completedUnitCount"),
-                    options: 1usize,
-                    context: std::ptr::null_mut::<c_void>()
-                ];
-            }
-        }
+        let watch = progress.map(|progress| ProgressWatch::start(progress, delegate));
         with_item(key, |item| {
             item.download = Some(download.retain());
-            item.progress = progress;
+            item.progress = watch;
         });
     }
 
     fn detach(key: &str) {
-        let Some(delegate) = delegate() else {
-            return;
-        };
         with_item(key, |item| {
-            if let Some(progress) = item.progress.take() {
-                unsafe {
-                    let _: () = msg_send![
-                        &*progress,
-                        removeObserver: &*delegate,
-                        forKeyPath: &*NSString::from_str("completedUnitCount")
-                    ];
-                }
-            }
+            item.progress = None;
             item.download = None;
         });
     }
@@ -573,7 +604,7 @@ mod mac {
                 if item.phase != Phase::Running {
                     return false;
                 }
-                let Some(progress) = &item.progress else {
+                let Some(ProgressWatch { progress, .. }) = &item.progress else {
                     return false;
                 };
                 let done: i64 = unsafe { msg_send![&**progress, completedUnitCount] };
@@ -1187,6 +1218,32 @@ pub fn count() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn background_progress_changes_coalesce_into_one_tick_and_rearm_after_each_tick() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        let latch = Arc::new(super::mac::TickLatch::new());
+        let (round, rounds) = mpsc::channel::<()>();
+        let (dispatched, dispatches) = mpsc::channel::<usize>();
+        let background = Arc::clone(&latch);
+        let observer = std::thread::spawn(move || {
+            for () in rounds {
+                let queued = (0..5).filter(|_| background.arm()).count();
+                if dispatched.send(queued).is_err() {
+                    return;
+                }
+            }
+        });
+        for _ in 0..3 {
+            round.send(()).unwrap();
+            assert_eq!(dispatches.recv().unwrap(), 1);
+            latch.release();
+        }
+        drop(round);
+        observer.join().unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_classes_match_their_protocols() {

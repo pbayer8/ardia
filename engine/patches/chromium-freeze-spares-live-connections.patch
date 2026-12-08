@@ -65,7 +65,7 @@ diff --git a/components/performance_manager/freezing/freezing_policy.cc b/compon
    } else if (is_freezing_enabled_by_user_ &&
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -1618,6 +1618,7 @@
+@@ -1632,6 +1632,7 @@
      "reduce_accept_language/reduce_accept_language_throttle.cc",
      "reduce_accept_language/reduce_accept_language_throttle.h",
      "renderer_host/agent_scheduling_group_host.cc",

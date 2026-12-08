@@ -10,7 +10,6 @@
 #include "ardia/win/tab_events.h"
 #include "base/functional/bind.h"
 #include "base/process/kill.h"
-#include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
@@ -133,16 +132,25 @@ void TabState::SendNavigation() {
   if (http_status_) {
     data.Set("httpStatus", http_status_);
   }
-  if (std::optional<SkColor> color = contents->GetThemeColor()) {
-    data.Set("themeColor",
-             base::StringPrintf("#%02x%02x%02x", SkColorGetR(*color),
-                                SkColorGetG(*color), SkColorGetB(*color)));
-    data.Set("themeColorSource", "meta");
+  if (std::optional<page_theme::Sample> theme = page_theme::Shown(
+          contents->GetThemeColor(),
+          sampled_theme_.For(contents->GetPrimaryMainFrame()))) {
+    data.Set("themeColor", theme->color);
+    data.Set("themeColorSource", theme->source);
   } else {
     data.Set("themeColor", base::Value());
     data.Set("themeColorSource", base::Value());
   }
   Send("navigation", std::move(data));
+}
+
+void TabState::SetSampledTheme(std::optional<page_theme::Sample> sample,
+                               content::WeakDocumentPtr document) {
+  content::WebContents* contents = web_contents();
+  if (contents && sampled_theme_.Take(std::move(sample), std::move(document),
+                                      contents->GetPrimaryMainFrame())) {
+    NoteNavigation();
+  }
 }
 
 void TabState::SendMedia() {
@@ -169,6 +177,11 @@ void TabState::DidFinishNavigation(content::NavigationHandle* handle) {
   }
   if (!handle->IsInPrimaryMainFrame()) {
     return;
+  }
+  if (handle->HasCommitted() && handle->IsSameDocument()) {
+    if (PageLinks* links = PageLinks::FromWebContents(web_contents())) {
+      links->ResampleTheme();
+    }
   }
   if (handle->HasCommitted() && !handle->IsSameDocument()) {
     const net::HttpResponseHeaders* headers = handle->GetResponseHeaders();

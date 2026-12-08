@@ -45,10 +45,11 @@ const ANDROID_SEGMENT_TICK = 34;
 
 export const selectionHaptic = () =>
   android
-    ? performAndroidHapticsAsync(Number(Platform.Version) >= ANDROID_SEGMENT_TICK ? AndroidHaptics.Segment_Tick : AndroidHaptics.Clock_Tick)
+    ? performAndroidHapticsAsync(atLeast(ANDROID_SEGMENT_TICK) ? AndroidHaptics.Segment_Tick : AndroidHaptics.Clock_Tick)
     : selectionAsync();
 
-export const confirmHaptic = () => (android ? performAndroidHapticsAsync(AndroidHaptics.Confirm) : impactAsync(ImpactFeedbackStyle.Light));
+export const confirmHaptic = () =>
+  android ? performAndroidHapticsAsync(atLeast(ANDROID_CONFIRM) ? AndroidHaptics.Confirm : AndroidHaptics.Virtual_Key) : impactAsync(ImpactFeedbackStyle.Light);
 
 export const shareLinkList = (links: LinkText, title: string) => Share.share({ message: links, title });
 

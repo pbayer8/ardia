@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub struct Scratch {
     pub dir: tempfile::TempDir,
@@ -25,7 +27,7 @@ pub fn plugin_folder(
     std::fs::create_dir_all(folder.join("bin")).unwrap();
     let listed: Vec<String> = programs
         .iter()
-        .map(|p| format!(r#"{{"name":"{p}","path":"bin/{p}"}}"#))
+        .map(|p| format!(r#"{{"name":"{p}","path":"bin/{}"}}"#, program_file(p)))
         .collect();
     let text = format!(
         r#"{{"manifest":2,"name":"{name}","title":"{name}","version":"{version}","contributes":{{"programs":[{}]}}}}"#,
@@ -33,11 +35,29 @@ pub fn plugin_folder(
     );
     std::fs::write(folder.join(MANIFEST_FILE), &text).unwrap();
     for program in programs {
-        let path = folder.join("bin").join(program);
-        std::fs::write(&path, format!("#!/bin/sh\necho {program} {version}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = folder.join("bin").join(program_file(program));
+        write_script(&path, &format!("{program} {version}"));
     }
     (folder, text)
+}
+
+pub fn program_file(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.cmd")
+    } else {
+        name.to_owned()
+    }
+}
+
+#[cfg(unix)]
+pub fn write_script(path: &Path, says: &str) {
+    std::fs::write(path, format!("#!/bin/sh\necho {says}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(windows)]
+pub fn write_script(path: &Path, says: &str) {
+    std::fs::write(path, format!("@echo {says}\r\n")).unwrap();
 }
 
 pub fn programs_of(names: &[&str]) -> Vec<Program> {
@@ -45,7 +65,7 @@ pub fn programs_of(names: &[&str]) -> Vec<Program> {
         .iter()
         .map(|n| Program {
             name: (*n).to_owned(),
-            path: format!("bin/{n}"),
+            path: format!("bin/{}", program_file(n)),
         })
         .collect()
 }
@@ -70,7 +90,48 @@ fn install_version(
 }
 
 fn bin_target(s: &Scratch, program: &str) -> Option<String> {
-    link_target(&s.places.bin_dir.join(program))
+    Bin::open(&s.places, false)
+        .ok()?
+        .target_bytes(program)
+        .and_then(|target| String::from_utf8(target).ok())
+}
+
+fn bin_entry(s: &Scratch, program: &str) -> PathBuf {
+    s.places.bin_dir.join(os::launcher_file(program))
+}
+
+#[cfg(unix)]
+fn run_from_path(s: &Scratch, program: &str) -> String {
+    std::fs::read_to_string(bin_entry(s, program)).unwrap()
+}
+
+#[cfg(windows)]
+fn runnable_path(path: &Path) -> String {
+    crate::plugins::os_fs::strip_verbatim_str(&path.to_string_lossy())
+}
+
+#[cfg(windows)]
+fn run_from_path(s: &Scratch, program: &str) -> String {
+    let ran = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(runnable_path(&bin_entry(s, program)))
+        .output()
+        .unwrap();
+    eprintln!(
+        "{} exited {:?}: {}",
+        bin_entry(s, program).display(),
+        ran.status,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    String::from_utf8_lossy(&ran.stdout).into_owned()
+}
+
+fn shadow_in(dir: &Path, name: &str) -> PathBuf {
+    if cfg!(windows) {
+        dir.join(format!("{name}.exe"))
+    } else {
+        dir.join(name)
+    }
 }
 
 #[test]
@@ -83,23 +144,26 @@ fn installing_copies_seals_and_links_into_the_bin_folder() {
     assert_eq!(link_target(&current), Some(linked.version.clone()));
     assert!(linked.version.starts_with("1.0.0-"));
     assert_eq!(
-        bin_target(&s, "kit"),
-        Some(
-            s.places
+        bin_target(&s, "kit").map(String::into_bytes),
+        Some(os::path_bytes(
+            &s.places
                 .plugin_store("kit")
-                .join("current/bin/kit")
-                .display()
-                .to_string()
-        )
+                .join(CURRENT)
+                .join("bin")
+                .join(program_file("kit"))
+        ))
     );
-    let via_link = std::fs::read_to_string(s.places.bin_dir.join("kit")).unwrap();
-    assert!(via_link.contains("kit 1.0.0"));
+    assert!(run_from_path(&s, "kit").contains("kit 1.0.0"));
     let copied = s
         .places
         .plugin_store("kit")
         .join(&linked.version)
-        .join("bin/kit");
+        .join("bin")
+        .join(program_file("kit"));
+    #[cfg(unix)]
     assert_eq!(std::fs::metadata(&copied).unwrap().mode() & 0o777, 0o555);
+    #[cfg(windows)]
+    assert!(std::fs::metadata(&copied).unwrap().permissions().readonly());
     assert!(
         s.places
             .plugin_store("kit")
@@ -116,11 +180,10 @@ fn installing_copies_seals_and_links_into_the_bin_folder() {
 fn conflicts_are_refused_with_the_old_copy() {
     let s = scratch();
     std::fs::create_dir_all(&s.places.bin_dir).unwrap();
-    std::fs::write(s.places.bin_dir.join("taken"), b"mine").unwrap();
+    std::fs::write(bin_entry(&s, "taken"), b"mine").unwrap();
     std::fs::create_dir_all(s.root.join("system")).unwrap();
-    let hidden = s.root.join("system/ls");
-    std::fs::write(&hidden, b"").unwrap();
-    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hidden = shadow_in(&s.root.join("system"), "ls");
+    write_script(&hidden, "system ls");
     let linked = install_version(&s, "kit", "1.0.0", &["kit", "taken", "ls"]).unwrap();
     assert_eq!(linked.linked, vec!["kit".to_owned()]);
     assert_eq!(linked.refused["taken"].cause, Cause::Taken);
@@ -139,10 +202,7 @@ fn conflicts_are_refused_with_the_old_copy() {
             hidden.display()
         )
     );
-    assert_eq!(
-        std::fs::read(s.places.bin_dir.join("taken")).unwrap(),
-        b"mine"
-    );
+    assert_eq!(std::fs::read(bin_entry(&s, "taken")).unwrap(), b"mine");
     let other = install_version(&s, "other", "1.0.0", &["kit"]).unwrap();
     assert!(other.linked.is_empty());
     assert_eq!(other.refused["kit"].cause, Cause::OtherPlugin);
@@ -166,26 +226,18 @@ fn updates_keep_the_previous_version_and_a_refused_update_keeps_the_old_one() {
         link_target(&store.join(PREVIOUS)),
         Some(first.version.clone())
     );
-    assert!(
-        std::fs::read_to_string(s.places.bin_dir.join("kit"))
-            .unwrap()
-            .contains("1.1.0")
-    );
+    assert!(run_from_path(&s, "kit").contains("1.1.0"));
     let third = install_version(&s, "kit", "1.2.0", &["kit"]).unwrap();
     assert!(!store.join(&first.version).exists());
     assert_eq!(link_target(&store.join(PREVIOUS)), Some(second.version));
 
-    std::fs::write(s.places.bin_dir.join("extra"), b"mine").unwrap();
+    std::fs::write(bin_entry(&s, "extra"), b"mine").unwrap();
     let held = install_version(&s, "kit", "2.0.0", &["kit", "extra"]).unwrap();
     assert!(held.linked.is_empty());
     assert_eq!(held.kept, Some(third.version.clone()));
     assert_eq!(held.refused["extra"].cause, Cause::Taken);
     assert_eq!(link_target(&store.join(CURRENT)), Some(third.version));
-    assert!(
-        std::fs::read_to_string(s.places.bin_dir.join("kit"))
-            .unwrap()
-            .contains("1.2.0")
-    );
+    assert!(run_from_path(&s, "kit").contains("1.2.0"));
 }
 
 #[test]
@@ -211,8 +263,9 @@ fn programs_that_go_away_are_unlinked_and_withdraw_and_remove_clean_up() {
     assert!(link_target(&s.places.plugin_store("tool").join(CURRENT)).is_some());
 }
 
+#[cfg(unix)]
 #[test]
-fn links_and_reserved_names_in_a_plugin_are_refused() {
+fn links_in_a_plugin_are_refused() {
     let s = scratch();
     let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
     std::os::unix::fs::symlink("/etc/hosts", folder.join("hosts")).unwrap();
@@ -231,7 +284,12 @@ fn links_and_reserved_names_in_a_plugin_are_refused() {
         error,
         "hosts is a link; a plugin's programs may not contain links"
     );
-    std::fs::remove_file(folder.join("hosts")).unwrap();
+}
+
+#[test]
+fn reserved_names_and_changed_manifests_in_a_plugin_are_refused() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
     std::fs::create_dir(folder.join(LEASES)).unwrap();
     let error = install(
         "kit",
@@ -271,10 +329,14 @@ fn links_and_reserved_names_in_a_plugin_are_refused() {
     .unwrap();
     assert_eq!(
         error,
-        "its program bin/missing isn't an executable file in its folder"
+        format!(
+            "its program bin/{} isn't an executable file in its folder",
+            program_file("missing")
+        )
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn scratch_instances_only_link_inside_their_data_folder() {
     let s = scratch();
@@ -332,6 +394,7 @@ fn scratch_instances_only_link_inside_their_data_folder() {
     assert_eq!(real.confined, None);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_shared_bin_folder_is_refused() {
     let s = scratch();
@@ -374,6 +437,7 @@ fn registry_claims_and_names() {
     );
 }
 
+#[cfg(unix)]
 fn official_tool(s: &Scratch) -> (PathBuf, String, String, Vec<Program>) {
     use crate::plugins::official::tests::{fetch_from, good_archive, manifest, pin_entry};
     let archive = good_archive("kit");
@@ -388,6 +452,7 @@ fn official_tool(s: &Scratch) -> (PathBuf, String, String, Vec<Program>) {
     (fetched.copy, id, approved, programs)
 }
 
+#[cfg(unix)]
 #[test]
 fn an_official_copy_whose_program_was_rewritten_after_its_check_is_never_copied_to_path() {
     let s = scratch();
@@ -428,6 +493,7 @@ fn an_official_copy_whose_program_was_rewritten_after_its_check_is_never_copied_
     assert!(!tampered.places.bin_dir.join("kit").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn an_installed_official_program_whose_bytes_changed_is_staged_again_not_reused() {
     let s = scratch();
@@ -478,5 +544,573 @@ fn an_installed_official_program_whose_bytes_changed_is_staged_again_not_reused(
         std::fs::read(std::fs::canonicalize(s.places.bin_dir.join("kit")).unwrap()).unwrap(),
         original,
         "PATH runs the archive's bytes"
+    );
+}
+
+#[test]
+fn a_launcher_keeps_running_whatever_version_is_current() {
+    let s = scratch();
+    install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    let before = bin_target(&s, "kit").expect("a launcher of ours");
+    assert!(run_from_path(&s, "kit").contains("kit 1.0.0"));
+    install_version(&s, "kit", "1.1.0", &["kit"]).unwrap();
+    assert_eq!(
+        bin_target(&s, "kit"),
+        Some(before),
+        "the launcher itself never changes; only the current pointer moves"
+    );
+    assert!(run_from_path(&s, "kit").contains("kit 1.1.0"));
+    withdraw("kit", &s.places, false);
+    assert!(!bin_entry(&s, "kit").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_launcher_someone_else_wrote_is_never_taken_as_ours() {
+    let s = scratch();
+    let target = os::path_bytes(
+        &s.places
+            .plugin_store("kit")
+            .join(CURRENT)
+            .join("bin")
+            .join("kit.cmd"),
+    );
+    std::fs::create_dir_all(&s.places.bin_dir).unwrap();
+    std::fs::create_dir_all(&s.places.store).unwrap();
+    let ours = os::launcher_text(&target, &s.places.store, &s.places.bin_dir).unwrap();
+    std::fs::write(
+        bin_entry(&s, "kit"),
+        format!("{ours}@echo and something else\r\n"),
+    )
+    .unwrap();
+    let linked = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    assert_eq!(linked.refused["kit"].cause, Cause::Taken);
+    let mut sneaky = target;
+    sneaky.extend_from_slice(b"\" & del C:\\x");
+    assert!(os::launcher_text(&sneaky, &s.places.store, &s.places.bin_dir).is_none());
+    let elsewhere = os::path_bytes(Path::new(r"C:\elsewhere\kit\current\kit.cmd"));
+    assert!(os::launcher_text(&elsewhere, &s.places.store, &s.places.bin_dir).is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_update_refused_before_it_switches_keeps_the_old_pointer() {
+    let s = scratch();
+    let first = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    std::fs::write(bin_entry(&s, "extra"), b"mine").unwrap();
+    let held = install_version(&s, "kit", "2.0.0", &["kit", "extra"]).unwrap();
+    assert_eq!(held.kept, Some(first.version.clone()));
+    assert_eq!(
+        link_target(&s.places.plugin_store("kit").join(CURRENT)),
+        Some(first.version)
+    );
+    assert!(run_from_path(&s, "kit").contains("kit 1.0.0"));
+}
+
+#[test]
+fn a_launcher_reaches_the_store_by_an_ascii_path_from_its_own_folder() {
+    assert_eq!(
+        os::cmd::climb(
+            "C:/Users/José/AppData/Local/Ardia/bin",
+            "C:/Users/José/AppData/Local/Ardia/Programs"
+        )
+        .as_deref(),
+        Some("..\\Programs\\")
+    );
+    assert_eq!(
+        os::cmd::climb("C:/Data/bin/deeper", "c:/data/Programs").as_deref(),
+        Some("..\\..\\Programs\\")
+    );
+    assert_eq!(os::cmd::climb("C:/a/bin", "D:/a/Programs"), None);
+    assert_eq!(os::cmd::climb("C:/a/bin", "C:/Josée/Programs"), None);
+    assert_eq!(os::cmd::climb("C:/a/bin", "C:/a/100%/Programs"), None);
+}
+
+#[test]
+fn a_launcher_clears_and_checks_the_version_before_it_runs_anything() {
+    let text = os::cmd::text("kit", CURRENT, "bin/kit.cmd", "..\\Programs\\").unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = |wanted: &dyn Fn(&str) -> bool| lines.iter().position(|line| wanted(line)).unwrap();
+    let cleared = at(&|line| line == "@set \"ARDIA_VERSION=\"");
+    let read = at(&|line| line.starts_with("@set /p ARDIA_VERSION="));
+    let checked = at(&|line| line.starts_with("@for %%c in (0 1 2"));
+    let refused = at(&|line| line == "@if not \"!ARDIA_REST!\"==\"#\" exit /b 1");
+    let closed = at(&|line| line == "@endlocal");
+    let ran = at(&|line| line.contains("%ARDIA_VERSION%\\bin\\kit.cmd"));
+    assert!(
+        cleared < read && read < checked && checked < refused && refused < closed && closed < ran
+    );
+    assert_eq!(
+        text.matches("%~dp0..\\Programs\\kit\\current").count(),
+        1,
+        "current is read once, and the value read is the value checked and run"
+    );
+    assert!(!text.contains("findstr"));
+    assert!(
+        !lines[ran].contains('!'),
+        "the run line has no delayed expansion to trip on"
+    );
+    assert!(text.starts_with("@setlocal DisableDelayedExpansion\r\n"));
+    assert_eq!(os::cmd::marker_of(&text), Some("kit/current/bin/kit.cmd"));
+    assert!(text.is_ascii());
+    for hostile in [
+        "bin/a&b.cmd",
+        "bin/%x%.cmd",
+        "bin/../x.cmd",
+        "bin/a\"b.cmd",
+        "bin/é.cmd",
+    ] {
+        assert_eq!(
+            os::cmd::text("kit", CURRENT, hostile, ""),
+            None,
+            "{hostile}"
+        );
+    }
+}
+
+#[test]
+fn only_a_plain_version_folder_name_counts_as_a_version() {
+    for good in [
+        "1.0.0-abcdef012345",
+        "0.0.0-ab",
+        "2.1.0-abc-r1234567",
+        "1.0+build",
+    ] {
+        assert!(os::cmd::is_version(good), "{good}");
+    }
+    for bad in [
+        "",
+        ".",
+        "..",
+        "-1",
+        ".hidden",
+        "1.0 & calc",
+        "1.0\\..",
+        "a/b",
+        "C:x",
+        "1%x%",
+        "é",
+    ] {
+        assert!(!os::cmd::is_version(bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_launcher_that_cant_be_created_never_removes_what_was_there() {
+    let s = scratch();
+    std::fs::create_dir_all(&s.places.bin_dir).unwrap();
+    std::fs::create_dir_all(s.places.plugin_store("kit")).unwrap();
+    let entry = bin_entry(&s, "kit");
+    std::fs::write(&entry, b"someone else's").unwrap();
+    let target = os::path_bytes(
+        &s.places
+            .plugin_store("kit")
+            .join(CURRENT)
+            .join("bin")
+            .join(program_file("kit")),
+    );
+    let bin = Bin::open(&s.places, false).unwrap();
+    assert!(!os::write_launcher(
+        &bin.entry("kit"),
+        &target,
+        &s.places.store
+    ));
+    assert_eq!(std::fs::read(&entry).unwrap(), b"someone else's");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_launcher_refuses_a_current_pointer_that_isnt_a_plain_version() {
+    let s = scratch();
+    let linked = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    let pointer = s.places.plugin_store("kit").join(CURRENT);
+    let run = |preset: Option<&str>| {
+        let mut command = std::process::Command::new("cmd");
+        command.arg("/C").arg(runnable_path(&bin_entry(&s, "kit")));
+        if let Some(preset) = preset {
+            command.env("ARDIA_VERSION", preset);
+        }
+        command.output().unwrap()
+    };
+    for hostile in [
+        "..\\..\\evil\r\n",
+        "1.0.0 & echo pwned\r\n",
+        "%COMSPEC%\r\n",
+        "\r\n",
+        "",
+    ] {
+        std::fs::write(&pointer, hostile).unwrap();
+        let ran = run(Some(&linked.version));
+        assert!(!ran.status.success(), "{hostile:?}");
+        assert!(
+            !String::from_utf8_lossy(&ran.stdout).contains("kit 1.0.0"),
+            "{hostile:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&ran.stdout).contains("pwned"),
+            "{hostile:?}"
+        );
+    }
+    std::fs::write(&pointer, format!("{}\r\n", linked.version)).unwrap();
+    assert!(String::from_utf8_lossy(&run(Some("..\\..")).stdout).contains("kit 1.0.0"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_bin_folder_others_may_write_is_refused() {
+    let s = scratch();
+    std::fs::create_dir_all(&s.places.bin_dir).unwrap();
+    let granted = std::process::Command::new("icacls")
+        .arg(&s.places.bin_dir)
+        .args(["/grant", "*S-1-1-0:(M)"])
+        .output()
+        .unwrap();
+    assert!(granted.status.success());
+    let linked = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    assert!(linked.linked.is_empty());
+    assert_eq!(linked.refused["kit"].cause, Cause::BinShared);
+}
+
+#[test]
+fn a_windows_launcher_is_never_shadowed_by_a_runnable_file_beside_it() {
+    assert_eq!(
+        os::cmd::shadowing_extensions(".COM;.EXE;.BAT;.CMD;.PS1"),
+        vec![".com", ".exe", ".bat", ".ps1"]
+    );
+    assert!(os::cmd::shadowing_extensions("").contains(&".exe".to_owned()));
+    assert!(os::cmd::shadowing_extensions("").contains(&".ps1".to_owned()));
+    assert_eq!(
+        os::cmd::shadowing_extensions(".EXE;;bad;.%X%;.cmd"),
+        vec![".exe", ".ps1"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_program_with_an_exe_beside_its_launcher_is_refused() {
+    let s = scratch();
+    std::fs::create_dir_all(&s.places.bin_dir).unwrap();
+    let beside = s.places.bin_dir.join("kit.exe");
+    std::fs::write(&beside, b"someone else's").unwrap();
+    let linked = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    assert!(linked.linked.is_empty());
+    assert_eq!(linked.refused["kit"].cause, Cause::Taken);
+    assert!(
+        linked.refused["kit"].reason.contains("kit.exe"),
+        "{}",
+        linked.refused["kit"].reason
+    );
+    assert!(!bin_entry(&s, "kit").exists());
+}
+
+#[test]
+fn a_launcher_that_appears_after_the_check_is_never_overwritten() {
+    let s = scratch();
+    install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    let bin = Bin::open(&s.places, false).unwrap();
+    let target = os::path_bytes(
+        &s.places
+            .plugin_store("kit")
+            .join(CURRENT)
+            .join("bin")
+            .join(program_file("other")),
+    );
+    let appeared = bin_entry(&s, "other");
+    std::fs::write(&appeared, b"someone else's").unwrap();
+    let refused =
+        commit_link(&bin, "other", &s.places.bin_dir, &target, &Seen::Absent).unwrap_err();
+    assert_eq!(refused.cause, Cause::Taken);
+    assert_eq!(std::fs::read(&appeared).unwrap(), b"someone else's");
+    let checked = bin.target_bytes("kit").unwrap();
+    let ours = bin_entry(&s, "kit");
+    std::fs::remove_file(&ours).unwrap();
+    std::fs::write(&ours, b"swapped in").unwrap();
+    let refused = commit_link(
+        &bin,
+        "kit",
+        &s.places.bin_dir,
+        &target,
+        &Seen::Present(checked),
+    )
+    .unwrap_err();
+    assert_eq!(refused.cause, Cause::Taken);
+    assert_eq!(std::fs::read(&ours).unwrap(), b"swapped in");
+}
+
+#[test]
+fn a_rollback_leaves_a_launcher_another_installer_replaced_alone() {
+    let s = scratch();
+    install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    let bin = Bin::open(&s.places, false).unwrap();
+    let before = bin.target_bytes("kit").unwrap();
+    let store = s.places.plugin_store("kit").join(CURRENT).join("bin");
+    let ours = os::path_bytes(&store.join(program_file("other")));
+    let written = commit_link(
+        &bin,
+        "kit",
+        &s.places.bin_dir,
+        &ours,
+        &Seen::Present(before.clone()),
+    )
+    .unwrap();
+    assert_eq!(written, LinkedOne::Written(ours.clone()));
+    let theirs = os::path_bytes(&store.join(program_file("theirs")));
+    assert_eq!(bin.swap("kit", &ours, &theirs), Swapped::Done);
+    assert!(!put_back_launcher(
+        &bin,
+        "kit",
+        &written,
+        Some((&before, &bin.store))
+    ));
+    assert_eq!(bin.target_bytes("kit"), Some(theirs.clone()));
+    let fresh = commit_link(&bin, "fresh", &s.places.bin_dir, &ours, &Seen::Absent).unwrap();
+    assert_eq!(bin.swap("fresh", &ours, &theirs), Swapped::Done);
+    assert!(!put_back_launcher(&bin, "fresh", &fresh, None));
+    assert_eq!(bin.target_bytes("fresh"), Some(theirs.clone()));
+    assert!(put_back_launcher(
+        &bin,
+        "kit",
+        &LinkedOne::Kept,
+        Some((&before, &bin.store))
+    ));
+    assert_eq!(bin.target_bytes("kit"), Some(theirs));
+    let undone = commit_link(&bin, "undone", &s.places.bin_dir, &ours, &Seen::Absent).unwrap();
+    assert!(put_back_launcher(&bin, "undone", &undone, None));
+    assert_eq!(bin.exists("undone"), Some(false));
+    assert!(!put_back_launcher(&bin, "undone", &undone, None));
+    assert!(
+        hidden_leftovers(&s).is_empty(),
+        "{:?}",
+        hidden_leftovers(&s)
+    );
+}
+
+fn hidden_leftovers(s: &Scratch) -> Vec<String> {
+    std::fs::read_dir(&s.places.bin_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with('.') && !name.ends_with(".lock"))
+        .collect()
+}
+
+#[test]
+fn a_launcher_replaced_between_the_check_and_the_swap_is_never_overwritten() {
+    let s = scratch();
+    install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    let bin = Bin::open(&s.places, false).unwrap();
+    let checked = bin.target_bytes("kit").unwrap();
+    let target = os::path_bytes(
+        &s.places
+            .plugin_store("kit")
+            .join(CURRENT)
+            .join("bin")
+            .join(program_file("other")),
+    );
+    let ours = bin_entry(&s, "kit");
+    let swapped = bin.swap_after("kit", &checked, &target, || {
+        std::fs::remove_file(&ours).unwrap();
+        std::fs::write(&ours, b"swapped in").unwrap();
+    });
+    assert_eq!(swapped, Swapped::Changed);
+    assert_eq!(std::fs::read(&ours).unwrap(), b"swapped in");
+    assert!(
+        hidden_leftovers(&s).is_empty(),
+        "{:?}",
+        hidden_leftovers(&s)
+    );
+    std::fs::remove_file(&ours).unwrap();
+    let swapped = bin.swap_after("kit", &checked, &target, || {});
+    assert_eq!(swapped, Swapped::Changed);
+    assert!(!ours.exists());
+    assert!(
+        hidden_leftovers(&s).is_empty(),
+        "{:?}",
+        hidden_leftovers(&s)
+    );
+}
+
+#[test]
+fn a_checked_launcher_is_swapped_in_place_with_nothing_left_behind() {
+    let s = scratch();
+    install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    let bin = Bin::open(&s.places, false).unwrap();
+    let checked = bin.target_bytes("kit").unwrap();
+    let target = os::path_bytes(
+        &s.places
+            .plugin_store("kit")
+            .join(CURRENT)
+            .join("bin")
+            .join(program_file("other")),
+    );
+    assert_eq!(bin.swap("kit", &checked, &target), Swapped::Done);
+    assert_eq!(bin.target_bytes("kit"), Some(target.clone()));
+    assert!(
+        hidden_leftovers(&s).is_empty(),
+        "{:?}",
+        hidden_leftovers(&s)
+    );
+    assert_eq!(bin.swap("kit", &checked, &target), Swapped::Changed);
+    assert_eq!(bin.target_bytes("kit"), Some(target));
+    assert!(
+        hidden_leftovers(&s).is_empty(),
+        "{:?}",
+        hidden_leftovers(&s)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_whose_launcher_fails_after_the_switch_rolls_current_back() {
+    let s = scratch();
+    let first = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    std::fs::set_permissions(&s.places.bin_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let held = install_version(&s, "kit", "2.0.0", &["kit", "extra"]);
+    std::fs::set_permissions(&s.places.bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let held = held.unwrap();
+    assert_eq!(held.refused["extra"].cause, Cause::Io);
+    assert!(held.linked.is_empty());
+    assert_eq!(held.kept, Some(first.version.clone()));
+    assert_eq!(
+        link_target(&s.places.plugin_store("kit").join(CURRENT)),
+        Some(first.version)
+    );
+    assert!(run_from_path(&s, "kit").contains("kit 1.0.0"));
+    assert!(!bin_entry(&s, "extra").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_launcher_runs_from_a_profile_folder_with_accents() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(dir.path()).unwrap();
+    let root = real.join("José");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut places = Places::new(root.join("Programs"), root.join("bin"));
+    places.shadowable = vec![root.join("system")];
+    places.confined = Some(real);
+    let s = Scratch { dir, root, places };
+    let linked = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    assert_eq!(linked.linked, vec!["kit".to_owned()]);
+    let launcher = std::fs::read(bin_entry(&s, "kit")).unwrap();
+    assert!(
+        launcher.is_ascii(),
+        "the launcher never spells out the accented folder"
+    );
+    let ran = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(runnable_path(&bin_entry(&s, "kit")))
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).contains("kit 1.0.0"),
+        "{ran:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_program_never_hides_a_system_tool_of_any_pathext_kind() {
+    let s = scratch();
+    let system = s.root.join("system");
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::write(system.join("certmgr.msc"), b"console").unwrap();
+    std::fs::write(system.join("helper.vbs"), b"script").unwrap();
+    let linked = install_version(&s, "kit", "1.0.0", &["kit", "certmgr", "helper"]).unwrap();
+    assert_eq!(linked.linked, vec!["kit".to_owned()]);
+    assert_eq!(linked.refused["certmgr"].cause, Cause::Shadowed);
+    assert!(linked.refused["certmgr"].reason.contains("certmgr.msc"));
+    assert_eq!(linked.refused["helper"].cause, Cause::Shadowed);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_bin_folder_reached_through_a_junction_is_refused() {
+    let s = scratch();
+    let real = s.root.join("real-bin");
+    std::fs::create_dir_all(&real).unwrap();
+    let junction = s.root.join("bin");
+    let made = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(runnable_path(&junction))
+        .arg(runnable_path(&real))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let linked = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    assert!(linked.linked.is_empty());
+    assert_eq!(linked.refused["kit"].cause, Cause::BinFolder);
+    assert!(std::fs::read_dir(&real).unwrap().next().is_none());
+}
+
+#[test]
+fn a_reused_copy_always_has_a_private_lease_folder() {
+    let s = scratch();
+    let first = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    let copy = s.places.plugin_store("kit").join(&first.version);
+    std::fs::remove_dir(copy.join(LEASES)).unwrap();
+    let again = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    assert_eq!(again.version, first.version);
+    assert!(is_real_folder(&copy.join(LEASES)));
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(copy.join(LEASES)).unwrap().mode() & 0o777,
+        0o700
+    );
+    std::fs::remove_dir(copy.join(LEASES)).unwrap();
+    std::fs::write(copy.join(LEASES), b"not a folder").unwrap();
+    let restaged = install_version(&s, "kit", "1.0.0", &["kit"]).unwrap();
+    assert_ne!(restaged.version, first.version);
+    assert!(is_real_folder(
+        &s.places
+            .plugin_store("kit")
+            .join(&restaged.version)
+            .join(LEASES)
+    ));
+}
+
+#[test]
+fn a_program_path_a_cmd_launcher_cant_spell_is_refused_up_front() {
+    assert!(os::cmd::launchable("bin/kit.cmd"));
+    assert!(os::cmd::launchable("tools/v1.2/kit-cli.exe"));
+    for hostile in [
+        "bin/a&b.cmd",
+        "bin/100%.exe",
+        "bin/é.cmd",
+        "bin/a!b.exe",
+        "bin/../kit.cmd",
+        "bin//kit.cmd",
+        "c:/kit.cmd",
+    ] {
+        assert!(!os::cmd::launchable(hostile), "{hostile}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_install_refuses_an_unlaunchable_program_before_switching() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
+    let id = "id-kit";
+    let error = install(
+        "kit",
+        &folder,
+        id,
+        &approval_hash(&text, id),
+        Some("1.0.0"),
+        &[Program {
+            name: "kit".into(),
+            path: "bin/a&b.cmd".into(),
+        }],
+        &s.places,
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("bin/a&b.cmd"), "{error}");
+    assert_eq!(
+        link_target(&s.places.plugin_store("kit").join(CURRENT)),
+        None
     );
 }

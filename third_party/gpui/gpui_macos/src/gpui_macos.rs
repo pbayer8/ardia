@@ -7,6 +7,7 @@
 mod display;
 mod display_link;
 mod events;
+mod fast;
 mod keyboard;
 mod metal_prewarm;
 mod pasteboard;
@@ -50,6 +51,7 @@ pub use platform::MacPlatform;
 pub use window::external_drag_source::external_drag_sources_in_flight;
 #[doc(hidden)]
 pub use window::gesture_forwarding::monitor_gesture;
+pub use window::layout_writes::{Writer as LayoutWriter, observe_layout_write_bursts};
 pub use window::native_views::{observe_native_view_hiding, observe_native_view_input};
 
 #[doc(hidden)]

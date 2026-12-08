@@ -300,9 +300,22 @@ pub enum SleepOutcome {
     Asleep,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextTick {
+    Idle,
+    Immediate,
+    At(Millis),
+}
+
 impl BusyBook {
-    pub(crate) fn next_tick_at(&self) -> Option<Option<Millis>> {
-        (!self.unsupported && !self.ticking).then(|| self.last_tick_at.map(|at| at + BUSY_TICK_MS))
+    pub(crate) fn next_tick_at(&self) -> NextTick {
+        if self.unsupported || self.ticking {
+            return NextTick::Idle;
+        }
+        match self.last_tick_at {
+            Some(at) => NextTick::At(at + BUSY_TICK_MS),
+            None => NextTick::Immediate,
+        }
     }
 }
 
@@ -312,7 +325,8 @@ impl AppCoordinator {
     }
 
     pub(crate) fn shown_family(&self, state: &BrowserState) -> HashSet<TabId> {
-        let shown: Vec<TabId> = crate::tab_lifecycle::shown_everywhere(state)
+        let shown: Vec<TabId> = self
+            .shown_or_mounted_everywhere(state)
             .into_iter()
             .collect();
         ardia_state::pin_share::with_shared_family(state, &shown)

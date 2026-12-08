@@ -79,11 +79,11 @@ fn every_old_event_and_field_is_sent_not_applicable_or_listed_as_not_yet() {
     }
     assert!(
         unaccounted.is_empty(),
-        "the old app sends these but nothing in crates/ names them; send them under the old name, or add a file for each under crates/ardia-telemetry/port-fields/not_applicable/ (holding the reason) or not_yet/: {unaccounted:?}"
+        "the old app sends these but nothing in crates/ names them; send them under the old name, or add each to not_applicable (holding the reason) or not_yet in crates/ardia-telemetry/port-fields.json: {unaccounted:?}"
     );
     assert!(
         now_sent.is_empty(),
-        "these are named in crates/ now; delete their files from crates/ardia-telemetry/port-fields/not_yet/: {now_sent:?}"
+        "these are named in crates/ now; remove them from not_yet in crates/ardia-telemetry/port-fields.json: {now_sent:?}"
     );
 }
 
@@ -183,7 +183,6 @@ fn a_full_usage_snapshot_carries_every_old_key_the_port_measures() {
         poster: Some(poster.clone()),
         continuing: false,
         launch_props: Map::new(),
-        io_dir: None,
     });
     counts::count("tabs_opened");
     ardia_telemetry::emit_usage(ardia_telemetry::consent_now().as_ref());

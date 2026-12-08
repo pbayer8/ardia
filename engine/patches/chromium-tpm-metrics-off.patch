@@ -1,6 +1,6 @@
 --- a/chrome/browser/metrics/chrome_browser_main_extra_parts_metrics.cc
 +++ b/chrome/browser/metrics/chrome_browser_main_extra_parts_metrics.cc
-@@ -1011,7 +1011,7 @@
+@@ -1018,7 +1018,7 @@
  }
  #endif  // BUILDFLAG(IS_ANDROID)
  
@@ -9,7 +9,7 @@
  // The startup TPM benchmark performs synchronous hardware crypto operations
  // that are invariant for a given machine. Subsample heavily on Stable, while
  // leaving pre-Stable channels unsampled for faster regression detection.
-@@ -1032,7 +1032,7 @@
+@@ -1039,7 +1039,7 @@
    }
    NOTREACHED();
  }
@@ -18,7 +18,7 @@
  
  ChromeBrowserMainExtraPartsMetrics::ChromeBrowserMainExtraPartsMetrics()
      : display_count_(0) {}
-@@ -1173,7 +1173,7 @@
+@@ -1180,7 +1180,7 @@
    }
  #endif  // BUILDFLAG(IS_WIN)
  
@@ -27,7 +27,7 @@
    // Deliberately delayed and sampled to avoid contending with early crypto and
    // DBSC operations right after startup. The measurement runs slow TPM
    // operations, which must not block shutdown.
-@@ -1187,7 +1187,7 @@
+@@ -1194,7 +1194,7 @@
                         unexportable_keys::GetDefaultConfig()),
          base::Seconds(45));
    }

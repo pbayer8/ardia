@@ -16,6 +16,7 @@
 #include "ardia/win/kept_pages.h"
 #include "ardia/win/page_links.h"
 #include "ardia/win/tab_events.h"
+#include "ardia/win/webui/webui_host_internal.h"
 #include "base/containers/span.h"
 #include "base/barrier_callback.h"
 #include "base/functional/bind.h"
@@ -1079,6 +1080,46 @@ void ExternalAppForgetCall(content::WebContents* contents,
   std::move(reply).Run(Ok());
 }
 
+void ExecuteExtensionActionCall(content::WebContents* contents,
+                                const base::DictValue& args,
+                                Reply reply) {
+  base::ListValue values;
+  values.Append(Text(args, "extensionId"));
+  const std::string shown = webui::ExecuteExtensionAction(contents, &values);
+  if (shown.empty()) {
+    std::move(reply).Run(Error("an extension id is required"));
+    return;
+  }
+  base::DictValue answer;
+  answer.Set("result", shown);
+  std::move(reply).Run(std::move(answer));
+}
+
+void ActionStatesCall(content::WebContents* contents,
+                      const base::DictValue& args,
+                      Reply reply) {
+  const base::ListValue* ids = args.FindList("ids");
+  std::optional<base::DictValue> states =
+      ids ? webui::ExtensionActionStatesOf(contents, *ids) : std::nullopt;
+  if (!states) {
+    std::move(reply).Run(Error("at most 64 valid extension ids are required"));
+    return;
+  }
+  base::DictValue answer;
+  answer.Set("result", std::move(*states));
+  std::move(reply).Run(std::move(answer));
+}
+
+void SidePanelUrlCall(content::WebContents* contents,
+                      const base::DictValue& args,
+                      Reply reply) {
+  const std::string url =
+      webui::ExtensionSidePanelUrl(contents, Text(args, "extensionId"));
+  base::DictValue answer;
+  answer.Set("result", url.empty() ? base::Value() : base::Value(url));
+  std::move(reply).Run(std::move(answer));
+}
+
 using Method = void (*)(content::WebContents* contents,
                         const base::DictValue& args,
                         Reply reply);
@@ -1116,6 +1157,9 @@ constexpr NamedMethod kMethods[] = {
     {"resolveUnresponsive", &ResolveUnresponsive},
     {"externalAppAlive", &ExternalAppAliveCall},
     {"externalAppForget", &ExternalAppForgetCall},
+    {"executeExtensionAction", &ExecuteExtensionActionCall},
+    {"actionStates", &ActionStatesCall},
+    {"sidePanelUrl", &SidePanelUrlCall},
 };
 
 }

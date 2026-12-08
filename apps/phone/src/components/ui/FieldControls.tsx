@@ -6,14 +6,16 @@ import { usePressStyle } from "./pressFeedback";
 import { GlyphPressFace, type PressDims } from "./PressInPlace";
 import { Symbol } from "./Symbol";
 import type { SymbolName } from "./symbolPaths";
-import { glyphSlot } from "./tokens";
+import { controlSize, glyphSlot } from "./tokens";
 
 export type SlotLayout = "slot" | "slop";
 
 type SlotProps = { visual?: number; layout?: SlotLayout; style?: StyleProp<ViewStyle> };
 
 function slotPlacement(visual: number, layout: SlotLayout) {
-  return layout === "slot" ? { box: slotAround(visual), slop: undefined } : { box: { width: visual, height: visual, alignItems: "center" as const, justifyContent: "center" as const }, slop: slopToReach(visual) };
+  return layout === "slot"
+    ? { box: slotAround(visual, visual, controlSize.hitTarget), slop: undefined }
+    : { box: { width: visual, height: visual, alignItems: "center" as const, justifyContent: "center" as const }, slop: slopToReach(visual, visual, controlSize.hitTarget) };
 }
 
 type FieldAccessoryProps = SlotProps & {

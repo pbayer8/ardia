@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, existsSync, openSync, realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import { copyFile, mkdir, mkdtemp, open, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { inflateSync } from "node:zlib";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { SHELL_PREFIX, closeAllApps, killAllAppsNow, launchArdia, launchArguments, launchEnvironment } from "./lib/ardia.mjs";
 import { connectCdp, evaluate } from "./lib/cdp.mjs";
 import { errorText, js, nonce, until, withDeadline } from "./lib/util.mjs";
@@ -20,7 +20,7 @@ a temporary folder, launches ardia/bin/ardia headless (ozone headless, SwiftShad
 ARDIA_BACKGROUND=1, a throwaway profile and HOME, the sandbox on) without
 --ardia-ui-dir, and checks:
 
-  ldd               lib/ardia/chrome has no unresolved libraries
+  ldd               lib/ardia/ardia has no unresolved libraries
   shell-ui          chrome://ardia/ renders the bundled production UI from lib/ardia/ardia-ui
   bootstrap         the native bootstrap reports appBuild "linux-host"
   native-tab        a native tab loads a local HTTP fixture, visibly, without window.__ardiaHost
@@ -81,7 +81,7 @@ const DESKTOP_ENTRIES = ["ardia.desktop", ...WINDOW_DESKTOP_ENTRIES];
 const STAGED_FILES = [
   { path: "usr/bin/ardia", mode: 0o755 },
   ...DESKTOP_ENTRIES.map((name) => ({ path: `usr/share/applications/${name}`, mode: 0o644 })),
-  { path: "usr/lib/ardia/chrome", mode: 0o755 },
+  { path: "usr/lib/ardia/ardia", mode: 0o755 },
   { path: "usr/lib/ardia/ardia-ui/index.html", mode: 0o644 },
   { path: "usr/share/polkit-1/actions/dev.ardia.linux.policy", mode: 0o644 },
 ];
@@ -163,6 +163,7 @@ export function debLayoutProblems(listing, fields) {
     else if (!check(entry)) problems.push(`${path} ${message} (${entry.mode} ${entry.owner})`);
   };
   for (const [path, entry] of entries) if (entry.owner !== "root/root") problems.push(`${path} is owned by ${entry.owner}, not root`);
+  expect("./usr/lib/ardia/ardia", (e) => e.mode === "-rwxr-xr-x", "is not 0755");
   expect("./usr/lib/ardia/chrome", (e) => e.mode === "-rwxr-xr-x", "is not 0755");
   expect("./usr/lib/ardia/ardia-launch", (e) => e.mode === "-rwxr-xr-x", "is not 0755");
   expect("./usr/bin/ardia", (e) => e.target === "../lib/ardia/ardia-launch", "is not a link to ../lib/ardia/ardia-launch");
@@ -188,6 +189,7 @@ export function rpmLayoutProblems(listing, fields) {
     else if (!check(entry)) problems.push(`${path} ${message} (${entry.mode} ${entry.owner})`);
   };
   for (const [path, entry] of entries) if (entry.owner !== "root/root") problems.push(`${path} is owned by ${entry.owner}, not root`);
+  expect("/usr/lib/ardia/ardia", (e) => e.mode === "-rwxr-xr-x", "is not 0755");
   expect("/usr/lib/ardia/chrome", (e) => e.mode === "-rwxr-xr-x", "is not 0755");
   expect("/usr/lib/ardia/ardia-launch", (e) => e.mode === "-rwxr-xr-x", "is not 0755");
   expect("/usr/lib/ardia/chrome-sandbox", (e) => e.mode === "-rwsr-xr-x", "is not setuid root 4755");
@@ -670,7 +672,7 @@ class Smoke {
     this.root = { tar: join(into, "ardia"), deb: join(into, "usr"), rpm: join(into, "usr"), appimage: join(into, "squashfs-root") }[this.format];
     this.launcher = { tar: join(this.root, "bin", "ardia"), deb: join(this.root, "bin", "ardia"), rpm: join(this.root, "bin", "ardia"), appimage: join(this.root, "AppRun") }[this.format];
     this.runtime = join(this.root, "lib", "ardia");
-    this.chrome = join(this.runtime, "chrome");
+    this.chrome = join(this.runtime, "ardia");
     for (const path of [this.launcher, this.chrome, join(this.runtime, "ardia-launch"), join(this.runtime, "ardia-ui", "index.html"), ...(this.format === "tar" ? [join(this.root, "install.sh")] : [])]) {
       if (!(await fileInfo(path))?.isFile) throw new Error(`the package has no ${path.slice(into.length + 1)}`);
     }
@@ -872,9 +874,9 @@ class Smoke {
     const policy = await readFile(join(stage, "usr/share/polkit-1/actions/dev.ardia.linux.policy")).catch(() => null);
     const packaged = await readFile(join(this.root, "share/polkit-1/actions/dev.ardia.linux.policy")).catch(() => null);
     if (!policy || !packaged || !policy.equals(packaged)) problems.push("the staged polkit policy differs from the package's");
-    const chrome = await fileInfo(join(stage, "usr/lib/ardia/chrome"));
+    const chrome = await fileInfo(join(stage, "usr/lib/ardia/ardia"));
     const original = await fileInfo(this.chrome);
-    if (chrome && original && chrome.size !== original.size) problems.push("the staged chrome differs in size from the package's");
+    if (chrome && original && chrome.size !== original.size) problems.push("the staged ardia binary differs in size from the package's");
     const stray = (await readdir(stage)).filter((name) => name !== "usr");
     if (stray.length) problems.push(`install.sh staged outside usr/: ${stray.join(", ")}`);
     if (problems.length) throw Object.assign(new Error(problems.join("; ")), { detail: entries });
@@ -1319,6 +1321,6 @@ async function cli(argv) {
   return ok ? 0 : 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   process.exitCode = await cli(process.argv.slice(2));
 }

@@ -1,1 +1,0 @@
-The old app saved the session mark separately before records were durable (syncFiles.ts); GPUI writes the mark in the same journal commit as the records (sync_engine session_marks.rs, commits.rs), so there is no separate save to refuse.

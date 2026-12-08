@@ -1,1 +1,0 @@
-Counted only where the shell draws above native pages or the host lacks the first-frame wait (newTabSinksUnderPages in apps/browser/src/state/windows/card.ts), so never on the Mac. GPUI paints native page views in element order, so the lingering New Tab card always sits under the page.

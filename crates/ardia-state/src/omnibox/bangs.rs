@@ -440,6 +440,7 @@ mod tests {
             name: "Docs".into(),
             keyword: "gh".into(),
             url: "https://docs.rs/releases/search?query=%s".into(),
+            brand_color: None,
         }];
         let bangs = Bangs::bundled().with_custom(&engines);
         let hit = bangs.find("!gh serde json").unwrap();
@@ -466,6 +467,7 @@ mod tests {
             name: "Bad".into(),
             keyword: "bad".into(),
             url: "javascript:alert(1)".into(),
+            brand_color: None,
         }];
         let skipped = bundled.with_custom(&invalid);
         assert!(shares_bundled(&skipped.0));
@@ -475,6 +477,7 @@ mod tests {
             name: "Docs".into(),
             keyword: "gh".into(),
             url: "https://docs.rs/releases/search?query=%s".into(),
+            brand_color: None,
         }];
         let layered = bundled.with_custom(&valid);
         assert_eq!(layered.0.len(), bundled.0.len() + 1);

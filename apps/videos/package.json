@@ -5,7 +5,6 @@
   "scripts": {
     "render": "scripts/deliver.sh",
     "studio": "remotion studio",
-    "test": "node --no-warnings --test scripts/beats.test.mts",
     "typecheck": "tsrs --noEmit"
   },
   "dependencies": {

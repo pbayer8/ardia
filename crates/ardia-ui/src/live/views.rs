@@ -242,7 +242,7 @@ pub fn calendar_preview(
                 .text_size(px(crate::primitives::tokens::type_size::body()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child("Today"),
+                .child(crate::i18n::t("Today")),
         )
         .child(
             div()
@@ -303,7 +303,7 @@ pub fn calendar_preview(
             .text_color(p.accent)
             .cursor_pointer()
             .on_click(emit.click(Msg::Calendar(CalendarCommand::OpenPrivacySettings)))
-            .child("Open System Settings")
+            .child(crate::i18n::t("Open System Settings"))
     };
     let body: AnyElement = match preview_body(view, now) {
         PreviewBody::SignIn { blocked: true } => div()
@@ -344,7 +344,7 @@ pub fn calendar_preview(
                     .gap(px(8.))
                     .child(div().size(px(7.)).rounded(px(2.)).bg(hex_color(&e.color)))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child(super::alert_title(e).to_owned()))
-                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(p.text_tertiary).child("All day"))
+                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(p.text_tertiary).child(crate::i18n::t("All day")))
             }))
             .children(timed.iter().map(|e| {
                 let link = join_link(e);
@@ -610,8 +610,7 @@ pub fn meeting_alert(
             )
         });
     Some(
-        div()
-            .id("meeting-alert")
+        crate::primitives::controls::glass_panel("meeting-alert", p.glass, 16., p)
             .debug_selector(|| "meeting-alert".into())
             .absolute()
             .left(px(origin.0))
@@ -621,11 +620,6 @@ pub fn meeting_alert(
             .flex()
             .flex_col()
             .gap(px(8.))
-            .rounded(px(16.))
-            .bg(p.popover_fill)
-            .border(px(0.5))
-            .border_color(p.popover_border)
-            .shadow(crate::primitives::controls::panel_shadows(p))
             .occlude()
             .child(
                 div()

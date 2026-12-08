@@ -1,0 +1,36 @@
+name: Feature request
+description: Something Ardia should do, or do differently.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you want
+      description: What Ardia should do, and where you'd use it. One feature per issue.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it helps
+      description: What you do today instead, and what this saves you.
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: App
+      options:
+        - Mac
+        - iPhone
+        - Android
+        - Windows
+        - Linux
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: Reference or screenshots
+      description: Drag files in. If Dia or Arc already does it, a recording of how they do it is the best spec.

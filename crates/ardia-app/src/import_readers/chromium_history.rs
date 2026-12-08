@@ -86,6 +86,24 @@ mod tests {
     }
 
     #[test]
+    fn a_history_file_linked_out_of_the_profile_is_never_read() {
+        let outside = tempfile::tempdir().unwrap();
+        let history = outside.path().join("History");
+        super::super::sqlite::write_database(
+            &history,
+            "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, hidden INTEGER, last_visit_time INTEGER);\
+             INSERT INTO urls VALUES (1, 'https://secret.example/', 'Secret', 1, 0, 13300000000000000);",
+        );
+        let profile = tempfile::tempdir().unwrap();
+        if !super::super::link_file(&history, &profile.path().join("History")) {
+            return;
+        }
+        assert!(super::super::read_regular(&profile.path().join("History"), 1 << 20).is_err());
+        assert!(read(profile.path()).is_err());
+        assert_eq!(read(outside.path()).unwrap().len(), 1);
+    }
+
+    #[test]
     fn cancelling_mid_history_order_by_interrupts_query_and_allows_subsequent_read() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
@@ -95,12 +113,7 @@ mod tests {
                    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
                    INSERT INTO urls SELECT i, 'https://example.com/' || i, 'Page ' || i, 1, 0, \
                    13300000000000000 + ((i * 2654435761) % 3000) * 1000000 FROM n;";
-        let made = std::process::Command::new("/usr/bin/sqlite3")
-            .arg(dir.path().join("History"))
-            .arg(sql)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        super::super::sqlite::write_database(&dir.path().join("History"), sql);
 
         let hits = Arc::new(AtomicUsize::new(0));
         let hook_hits = Arc::clone(&hits);

@@ -1,0 +1,15 @@
+id: no-broad-allow
+language: rust
+severity: error
+message: "broad #[allow(...)] silences compiler or clippy guardrails instead of fixing the root cause"
+note: "Refactor the code to satisfy the lint (split complex functions, replace bool soup with a discriminated union, or narrow to a justified single-item attribute)."
+files:
+  - crates/**/*.rs
+ignores:
+  - third_party/**
+rule:
+  all:
+    - any:
+        - kind: attribute_item
+        - kind: inner_attribute_item
+    - regex: "^#!?\\[\\s*allow\\s*\\((?:[^)\\]]*,\\s*)?\\s*(warnings|clippy::(all|pedantic|complexity|perf|cognitive_complexity|too_many_lines|struct_excessive_bools|fn_params_excessive_bools))\\b"

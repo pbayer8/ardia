@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use ardia_state::air_traffic::{AirTrafficConfig, LinkCondition, OpenAs};
 use ardia_state::link_routing::ConditionKind;
+use ardia_state::live::{GithubSessionStatus, LiveState};
 use ardia_state::windows::WindowKind;
 use ardia_state::{ProfileId, RuleId};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
@@ -20,8 +21,20 @@ use crate::{UiHost, bind_global_keybindings, open_settings_window};
 fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
     cx.update(bind_global_keybindings);
     let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
+    let window = host
+        .open_window(WindowKind::Main, Some("https://example.com"))
         .expect("a main window");
+    let profile = host
+        .store()
+        .snapshot()
+        .window(window.as_str())
+        .expect("the main window")
+        .profile_id
+        .clone();
+    let mut live = LiveState::default();
+    live.github_sessions
+        .insert(profile.as_str().to_owned(), GithubSessionStatus::SignedOut);
+    host.set_live(live);
     let shared: Arc<dyn UiHost> = host.clone();
     let handle = cx
         .update(|cx| open_settings_window(shared, cx))
@@ -253,7 +266,7 @@ fn testing_a_link_reads_like_the_old_preview(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn connect_sheets_open_per_account_and_close_on_cancel(cx: &mut TestAppContext) {
-    let (_, handle) = settings(cx);
+    let (host, handle) = settings(cx);
     click(cx, handle, "account:confluence");
     assert!(shows(cx, handle, "connect-site"));
     assert!(shows(cx, handle, "connect-user"));
@@ -261,11 +274,68 @@ fn connect_sheets_open_per_account_and_close_on_cancel(cx: &mut TestAppContext) 
     click(cx, handle, "connect-cancel");
     assert!(!shows(cx, handle, "connect-token"));
     click(cx, handle, "account:github");
-    assert!(shows(cx, handle, "connect-client-id"));
-    assert!(shows(cx, handle, "device-go"));
-    type_into(cx, handle, Field::Token, "ghp_x");
-    click(cx, handle, "connect-go");
-    assert!(shows(cx, handle, "connect-error"));
+    assert!(!shows(cx, handle, "connect-client-id"));
+    assert!(!shows(cx, handle, "device-go"));
+    let window = host
+        .store()
+        .snapshot()
+        .main_window_for(None)
+        .expect("the main window")
+        .clone();
+    let snapshot = host.store().snapshot();
+    let opened = snapshot.view_tabs(window.as_str(), None);
+    assert!(
+        opened
+            .iter()
+            .any(|tab| tab.url == crate::live::GITHUB_LOGIN_URL),
+        "the GitHub row opens the github.com login page"
+    );
+}
+
+#[gpui::test]
+fn github_session_off_opens_token_sheet_and_failed_check_retries(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    let window = host
+        .store()
+        .snapshot()
+        .main_window_for(None)
+        .expect("the main window")
+        .clone();
+    let profile = host
+        .store()
+        .snapshot()
+        .window(window.as_str())
+        .expect("the main window")
+        .profile_id
+        .clone();
+    let mut live = LiveState {
+        github_session_off: true,
+        ..Default::default()
+    };
+    live.github_sessions.insert(
+        profile.as_str().to_owned(),
+        GithubSessionStatus::SignedIn {
+            login: "octo".to_owned(),
+        },
+    );
+    host.set_live(live);
+    let _ = handle.update(cx, |_, _, cx| cx.notify());
+    assert!(shows(cx, handle, "account:github-token"));
+    click(cx, handle, "account:github-token");
+    assert!(shows(cx, handle, "connect-token"));
+    click(cx, handle, "connect-cancel");
+
+    let mut failed = LiveState::default();
+    failed.github_sessions.insert(
+        profile.as_str().to_owned(),
+        GithubSessionStatus::CheckFailed {
+            message: "offline".to_owned(),
+        },
+    );
+    host.set_live(failed);
+    let _ = handle.update(cx, |_, _, cx| cx.notify());
+    assert!(shows(cx, handle, "account:github"));
+    click(cx, handle, "account:github");
 }
 
 #[test]
@@ -365,4 +435,95 @@ fn fallback_picks_keep_the_group_only_for_the_same_profile() {
             "x".into()
         }
     }));
+}
+
+#[test]
+fn group_choices_localize_fallbacks_and_keep_explicit_names_verbatim() {
+    use ardia_state::closed::{ParkedGroup, ParkedPins};
+    use ardia_state::groups::TabGroup;
+
+    let mut state = crate::mock::fresh_state();
+    let profile = state.profile_order[0].clone();
+    let ids = ardia_state::IdGen::new(1);
+    state
+        .apply(
+            ardia_state::Action::OpenWindow {
+                kind: ardia_state::windows::WindowKind::Main,
+                profile: Some(profile.clone()),
+                url: None,
+                frame: None,
+            },
+            1,
+            &ids,
+        )
+        .expect("open window");
+    let win = state.focus_order[0].clone();
+    state
+        .apply(
+            ardia_state::Action::NewTab {
+                window: win.clone(),
+                tab: ardia_state::actions::NewTab::default(),
+            },
+            2,
+            &ids,
+        )
+        .expect("blank tab");
+    let tab_id = state.active_tab(win.as_str()).expect("active").id.clone();
+
+    let unnamed_live: TabGroup = serde_json::from_value(serde_json::json!({
+        "id": "g-unnamed-live",
+        "name": "",
+        "windowId": win.as_str(),
+        "profileId": profile.as_str(),
+        "tabIds": [tab_id.as_str()],
+        "createdAt": 1
+    }))
+    .expect("unnamed live group");
+    let named_live: TabGroup = serde_json::from_value(serde_json::json!({
+        "id": "g-named-live",
+        "name": "New Group",
+        "windowId": win.as_str(),
+        "profileId": profile.as_str(),
+        "tabIds": [],
+        "createdAt": 2
+    }))
+    .expect("named live group");
+    let groups_map = std::sync::Arc::make_mut(&mut state.groups);
+    groups_map.insert(unnamed_live.id.clone(), std::sync::Arc::new(unnamed_live));
+    groups_map.insert(named_live.id.clone(), std::sync::Arc::new(named_live));
+
+    let unnamed_parked: ParkedGroup =
+        serde_json::from_value(serde_json::json!({ "id": "p-unnamed", "name": "" }))
+            .expect("unnamed parked");
+    let named_parked: ParkedGroup =
+        serde_json::from_value(serde_json::json!({ "id": "p-named", "name": "Tab Group" }))
+            .expect("named parked");
+    std::sync::Arc::make_mut(&mut state.persisted)
+        .parked_pins
+        .insert(
+            profile.clone(),
+            ParkedPins {
+                tabs: Vec::new(),
+                groups: vec![unnamed_parked, named_parked],
+                splits: None,
+            },
+        );
+
+    let choices = crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        super::rules::group_choices_in(&state, &profile, None, "ruleGroup")
+    });
+    let labels: Vec<(String, bool)> = choices
+        .into_iter()
+        .skip(1)
+        .map(|c| (c.label.to_string(), c.verbatim))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("新建分组".to_owned(), true),
+            ("New Group".to_owned(), true),
+            ("标签页组".to_owned(), true),
+            ("Tab Group".to_owned(), true),
+        ]
+    );
 }

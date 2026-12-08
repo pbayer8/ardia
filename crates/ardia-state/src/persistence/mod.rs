@@ -10,6 +10,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
+pub const PRIVATE_FOLDER_MODE: u32 = 0o700;
+pub const SHARED_PARENT_MODE: u32 = 0o755;
+
 pub use guard::{JsonProblem, Limits};
 
 pub const DATA_DIR_ENV: &str = "ARDIA_DATA_DIR";
@@ -157,6 +161,49 @@ pub fn aside_name(name: &str, now: i64, n: u64) -> String {
     )
 }
 
+fn private_new_file() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+    }
+    options
+}
+
+fn create_private_root(root: &Path) -> io::Result<()> {
+    if root.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let mut parents = fs::DirBuilder::new();
+        parents.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            parents.mode(SHARED_PARENT_MODE);
+        }
+        parents.create(parent)?;
+    }
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(PRIVATE_FOLDER_MODE);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    match builder.create(root) {
+        Err(problem) if problem.kind() != io::ErrorKind::AlreadyExists => Err(problem),
+        _ => Ok(()),
+    }
+}
+
 fn plain_name(name: &str) -> Result<&str, PersistError> {
     let ok = !name.is_empty()
         && name != "."
@@ -168,6 +215,30 @@ fn plain_name(name: &str) -> Result<&str, PersistError> {
     } else {
         Err(PersistError::BadName(name.to_owned()))
     }
+}
+
+fn keep_aside_link(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(io::Error::from)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rename_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic no-replace rename unsupported on this platform",
+    ))
 }
 
 impl DataDir {
@@ -230,37 +301,16 @@ impl DataDir {
 
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), PersistError> {
-        self.write_document(name, bytes, false)
-    }
-
-    pub(crate) fn write_private_atomic(
-        &self,
-        name: &str,
-        bytes: &[u8],
-    ) -> Result<(), PersistError> {
-        self.write_document(name, bytes, true)
-    }
-
-    fn write_document(&self, name: &str, bytes: &[u8], private: bool) -> Result<(), PersistError> {
         ardia_profile::strict::blocking(ardia_profile::strict::Blocking::File);
         let target = self.path(name)?;
-        fs::create_dir_all(&self.root)?;
+        create_private_root(&self.root)?;
         let temp = self.root.join(format!(
             ".{name}.{}.{}.tmp",
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let staged = (|| {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            if private {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            #[cfg(not(unix))]
-            let _ = private;
-            let mut file = options.open(&temp)?;
+            let mut file = private_new_file().open(&temp)?;
             file.write_all(bytes)?;
             file.sync_all()
         })()
@@ -272,9 +322,7 @@ impl DataDir {
                 #[cfg(any(test, feature = "test-hooks"))]
                 pause_here(&PAUSE_AFTER_ADMISSION, &self.root);
                 fs::rename(&temp, &target)?;
-                if let Ok(dir) = File::open(&self.root) {
-                    let _ = dir.sync_all();
-                }
+                sync_dir(&self.root)?;
                 Ok(())
             })
         });
@@ -284,62 +332,205 @@ impl DataDir {
         written
     }
 
-    #[cfg_attr(debug_assertions, track_caller)]
-    pub fn create_new(&self, name: &str, bytes: &[u8]) -> Result<bool, PersistError> {
-        ardia_profile::strict::blocking(ardia_profile::strict::Blocking::File);
-        let target = self.path(name)?;
-        fs::create_dir_all(&self.root)?;
-        self.fence.commit(|| {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-            {
-                Ok(mut file) => {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
+    fn publish_staged_new_with<L, R>(
+        &self,
+        temp: &Path,
+        target: &Path,
+        link: &L,
+        rename_excl: &R,
+    ) -> Result<bool, PersistError>
+    where
+        L: Fn(&Path, &Path) -> io::Result<()>,
+        R: Fn(&Path, &Path) -> io::Result<()>,
+    {
+        self.fence.commit(|| match link(temp, target) {
+            Ok(()) => {
+                if let Err(e) = sync_dir(&self.root) {
+                    let _ = fs::remove_file(target);
+                    return Err(e);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(_) => match rename_excl(temp, target) {
+                Ok(()) => {
+                    if let Err(e) = sync_dir(&self.root) {
+                        let _ = fs::remove_file(target);
+                        return Err(e);
+                    }
                     Ok(true)
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            }
+                Err(rename_err) => Err(rename_err),
+            },
         })
     }
 
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn create_new(&self, name: &str, bytes: &[u8]) -> Result<bool, PersistError> {
+        self.create_new_with(name, bytes, &keep_aside_link, &rename_no_replace)
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn create_new_with<L, R>(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        link: &L,
+        rename_excl: &R,
+    ) -> Result<bool, PersistError>
+    where
+        L: Fn(&Path, &Path) -> io::Result<()>,
+        R: Fn(&Path, &Path) -> io::Result<()>,
+    {
+        ardia_profile::strict::blocking(ardia_profile::strict::Blocking::File);
+        let target = self.path(name)?;
+        create_private_root(&self.root)?;
+        let temp = self.root.join(format!(
+            ".{name}.new.{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let staged = (|| {
+            let mut file = private_new_file().open(&temp)?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        })()
+        .map_err(PersistError::from);
+        if let Err(e) = staged {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+        let created = self.publish_staged_new_with(&temp, &target, link, rename_excl);
+        let _ = fs::remove_file(&temp);
+        match created {
+            Err(PersistError::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                self.fence.commit(|| {
+                    let mut file = match private_new_file().open(&target) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                        Err(e) => return Err(e),
+                    };
+                    let write = (|| {
+                        file.write_all(bytes)?;
+                        file.sync_all()?;
+                        drop(file);
+                        sync_dir(&self.root)
+                    })();
+                    if let Err(e) = write {
+                        let _ = fs::remove_file(&target);
+                        return Err(e);
+                    }
+                    Ok(true)
+                })
+            }
+            other => other,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn keep_aside(&self, name: &str, now: i64) -> Result<Option<String>, PersistError> {
+        self.keep_aside_with(name, now, keep_aside_link, rename_no_replace)
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn keep_aside_with<L, R>(
+        &self,
+        name: &str,
+        now: i64,
+        link: L,
+        rename_excl: R,
+    ) -> Result<Option<String>, PersistError>
+    where
+        L: Fn(&Path, &Path) -> io::Result<()>,
+        R: Fn(&Path, &Path) -> io::Result<()>,
+    {
+        ardia_profile::strict::blocking(ardia_profile::strict::Blocking::File);
         let Some(mut source) = open_regular(&self.path(name)?)? else {
             return Ok(None);
         };
-        for _ in 0..ASIDE_ATTEMPTS {
-            let aside = aside_name(name, now, ASIDE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1);
-            let mut copy = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(self.path(&aside)?)
-            {
-                Ok(copy) => copy,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let copied = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
-            if let Err(e) = copied {
-                let _ = fs::remove_file(self.path(&aside)?);
-                return Err(e.into());
-            }
-            return Ok(Some(aside));
+        let temp = self.root.join(format!(
+            ".{name}.aside.{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let staged = (|| {
+            let mut copy = private_new_file().open(&temp)?;
+            io::copy(&mut source, &mut copy)?;
+            copy.sync_all()
+        })()
+        .map_err(PersistError::from);
+        if let Err(e) = staged {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
         }
-        Err(PersistError::Io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "no free name for a kept-aside copy",
-        )))
+        let placed = (|| {
+            for _ in 0..ASIDE_ATTEMPTS {
+                let aside =
+                    aside_name(name, now, ASIDE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1);
+                let target = self.path(&aside)?;
+                let created =
+                    match self.publish_staged_new_with(&temp, &target, &link, &rename_excl) {
+                        Err(PersistError::Io(ref e))
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                            ) =>
+                        {
+                            self.fence.commit(|| {
+                                let mut copy = match private_new_file().open(&target) {
+                                    Ok(file) => file,
+                                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                        return Ok(false);
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                let write = (|| {
+                                    let mut staged = fs::File::open(&temp)?;
+                                    io::copy(&mut staged, &mut copy)?;
+                                    copy.sync_all()?;
+                                    drop(copy);
+                                    sync_dir(&self.root)
+                                })();
+                                if let Err(e) = write {
+                                    let _ = fs::remove_file(&target);
+                                    return Err(e);
+                                }
+                                Ok(true)
+                            })?
+                        }
+                        other => other?,
+                    };
+                if created {
+                    return Ok(Some(aside));
+                }
+            }
+            Err(PersistError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "no free name for a kept-aside copy",
+            )))
+        })();
+        let _ = fs::remove_file(&temp);
+        placed
     }
 
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn remove(&self, name: &str) -> Result<bool, PersistError> {
-        match fs::remove_file(self.path(name)?) {
-            Ok(()) => Ok(true),
+        ardia_profile::strict::blocking(ardia_profile::strict::Blocking::File);
+        let target = self.path(name)?;
+        self.fence.commit(|| match fs::remove_file(&target) {
+            Ok(()) => {
+                sync_dir(&self.root)?;
+                Ok(true)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+            Err(e) => Err(e),
+        })
     }
 
     pub fn list(&self, prefix: &str) -> Vec<String> {
@@ -352,6 +543,30 @@ impl DataDir {
             .collect();
         names.sort();
         names
+    }
+}
+
+fn sync_dir(root: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = root;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = File::open(root)?;
+        match dir.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -386,6 +601,26 @@ pub fn versioned(mut value: Value, field: &str, version: u64) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn state_files_and_their_folder_are_private_whatever_the_umask_allows() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ardia-gpui");
+        let data = DataDir::new(&root);
+        data.write_atomic("session.json", b"{}").unwrap();
+        assert_eq!(mode(&root), PRIVATE_FOLDER_MODE);
+        assert_eq!(mode(&root.join("session.json")), PRIVATE_FILE_MODE);
+        fs::set_permissions(root.join("session.json"), fs::Permissions::from_mode(0o664)).unwrap();
+        data.write_atomic("session.json", b"{\"v\":1}").unwrap();
+        assert_eq!(mode(&root.join("session.json")), PRIVATE_FILE_MODE);
+        assert!(data.create_new("onboarding.json", b"{}").unwrap());
+        assert_eq!(mode(&root.join("onboarding.json")), PRIVATE_FILE_MODE);
+        let aside = data.keep_aside("session.json", 1).unwrap().unwrap();
+        assert_eq!(mode(&root.join(aside)), PRIVATE_FILE_MODE);
+    }
 
     #[test]
     fn a_write_still_running_when_the_fence_closes_is_dropped_not_renamed_in() {
@@ -482,6 +717,132 @@ mod tests {
         assert!(data.keep_aside("session.json", 1).is_err());
         std::fs::create_dir(dir.path().join("folder.json")).unwrap();
         assert!(data.read("folder.json", 100).is_err());
+    }
+
+    #[test]
+    fn keep_aside_publishes_atomically_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::new(dir.path());
+        data.write_atomic("session.json", b"original-payload")
+            .unwrap();
+        assert!(data.create_new("backup.json", b"first-backup").unwrap());
+        assert!(!data.create_new("backup.json", b"second-backup").unwrap());
+        assert_eq!(
+            data.read("backup.json", 64).unwrap().unwrap(),
+            b"first-backup"
+        );
+
+        let unsupported = |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let aside = data
+                .keep_aside_with("session.json", 42, unsupported, rename_no_replace)
+                .unwrap()
+                .unwrap();
+            assert_eq!(data.read(&aside, 64).unwrap().unwrap(), b"original-payload");
+            let temps: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                .collect();
+            assert!(temps.is_empty(), "temp file cleaned up: {temps:?}");
+
+            let collision_attempts = std::sync::atomic::AtomicUsize::new(0);
+            let collided = std::sync::Mutex::new(None::<PathBuf>);
+            let collide_first = |src: &Path, dst: &Path| {
+                if collision_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    fs::write(dst, b"other-writer-copy")?;
+                    *collided.lock().unwrap() = Some(dst.to_path_buf());
+                }
+                rename_no_replace(src, dst)
+            };
+            let second_aside = data
+                .keep_aside_with("session.json", 42, unsupported, collide_first)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                data.read(&second_aside, 64).unwrap().unwrap(),
+                b"original-payload"
+            );
+            let collided_path = collided.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                fs::read(&collided_path).unwrap(),
+                b"other-writer-copy",
+                "atomic no-replace rename must never overwrite an existing destination"
+            );
+        }
+
+        let denied = |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "hard link denied on non-posix volume",
+            ))
+        };
+        let uncategorized = |_: &Path, _: &Path| Err(io::Error::other("hard link not supported"));
+        assert!(
+            data.create_new_with(
+                "fallback-uncat.json",
+                b"windows-fat-fallback",
+                &uncategorized,
+                &unsupported
+            )
+            .unwrap()
+        );
+        assert!(
+            !data
+                .create_new_with(
+                    "fallback-uncat.json",
+                    b"overwrite-attempt",
+                    &denied,
+                    &unsupported
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            data.read("fallback-uncat.json", 64).unwrap().unwrap(),
+            b"windows-fat-fallback"
+        );
+
+        let fallback_aside = data
+            .keep_aside_with("session.json", 42, denied, unsupported)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            data.read(&fallback_aside, 64).unwrap().unwrap(),
+            b"original-payload"
+        );
+
+        let before_failed_entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let err = data.keep_aside_with("session.json", 42, denied, denied);
+        assert!(
+            matches!(err, Err(PersistError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied),
+            "genuine rename error must propagate: {err:?}"
+        );
+        let after_failed_entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            after_failed_entries.len(),
+            before_failed_entries.len(),
+            "failed publication leaves no partial aside or temp files: {after_failed_entries:?}"
+        );
+        assert!(
+            after_failed_entries
+                .iter()
+                .all(|name| !name.contains(".tmp")),
+            "failed publication cleans up temp files: {after_failed_entries:?}"
+        );
     }
 
     #[test]

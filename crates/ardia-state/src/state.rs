@@ -4,7 +4,7 @@ use crate::closed::{ClearedTabs, ClosedEntry, ClosedLists, ParkedPins};
 use crate::downloads::DownloadList;
 use crate::groups::{self, Groups, TabGroup};
 use crate::history::History;
-use crate::ids::{ProfileId, SplitId, TabId, WindowId};
+use crate::ids::{GroupId, ProfileId, SplitId, TabId, WindowId};
 use crate::json::Fields;
 use crate::model::{EffectiveLayout, Millis, PageKind, SidebarSide, TabLayout, TabPin};
 use crate::omnibox::engines::{SearchEngine, all_engines, engine_by_id, extension_engine_id};
@@ -21,13 +21,32 @@ use crate::windows::{BrowserWindow, WindowKind};
 use ardia_theme::{LookSource, PageFrame, Theme};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 pub type ProfileMap = IndexMap<ProfileId, Arc<Profile>>;
 pub type WindowMap = IndexMap<WindowId, Arc<BrowserWindow>>;
 pub type TabMap = IndexMap<TabId, Arc<Tab>>;
 pub type SplitMap = IndexMap<SplitId, Arc<SplitView>>;
+
+type SplitLookup = OnceLock<(Arc<SplitMap>, HashMap<String, SplitId>)>;
+type GroupLookup = OnceLock<(Arc<Groups>, HashMap<String, GroupId>)>;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FastLookups {
+    splits: Arc<SplitLookup>,
+    groups: Arc<GroupLookup>,
+}
+
+impl FastLookups {
+    pub(crate) fn reset_splits(&mut self) {
+        self.splits = Arc::new(OnceLock::new());
+    }
+
+    pub(crate) fn reset_groups(&mut self) {
+        self.groups = Arc::new(OnceLock::new());
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Persisted {
@@ -64,6 +83,7 @@ pub struct BrowserState {
     pub private_site_mutes: Arc<IndexMap<WindowId, IndexMap<String, bool>>>,
     pub persisted: Arc<Persisted>,
     pub deselected: Arc<crate::auto_clean_up::Deselected>,
+    pub(crate) lookups: FastLookups,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +147,7 @@ fn sanitized_splits(splits: IndexMap<SplitId, SplitView>, tabs: &TabMap) -> (Spl
     let panes = |count: usize| count + 1;
     let mut discarded = 0;
     let mut used: HashSet<TabId> = HashSet::new();
-    let mut out = SplitMap::new();
+    let mut out = SplitMap::default();
     for (id, view) in splits {
         let before = panes(view.pane_count());
         let listed = view.tab_ids();
@@ -205,6 +225,7 @@ impl BrowserState {
             private_site_mutes,
             persisted,
             deselected,
+            lookups: _,
         } = self;
         Arc::ptr_eq(profiles, &other.profiles)
             && Arc::ptr_eq(profile_order, &other.profile_order)
@@ -241,7 +262,7 @@ impl BrowserState {
             profiles.insert(p.id.clone(), Arc::new(p));
         }
         let profile_ok = |p: &ProfileId| profiles.contains_key(p);
-        let mut tabs: TabMap = TabMap::new();
+        let mut tabs: TabMap = TabMap::default();
         for (id, mut tab) in data.tabs {
             if !data.windows.contains_key(&tab.window_id) || !profile_ok(&tab.profile_id) {
                 discarded += 1;
@@ -257,7 +278,7 @@ impl BrowserState {
             .into_iter()
             .map(|(id, g)| (id, Arc::new(g)))
             .collect();
-        let mut windows = WindowMap::new();
+        let mut windows = WindowMap::default();
         for (id, mut w) in data.windows {
             let mut members: Vec<TabId> = Vec::with_capacity(w.tab_ids.len());
             for t in &w.tab_ids {
@@ -566,11 +587,84 @@ impl BrowserState {
     }
 
     pub fn split_of(&self, tab: &str) -> Option<&Arc<SplitView>> {
+        if self.splits.is_empty() {
+            return None;
+        }
+        let cached = self.lookups.splits.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.splits.len() * 2);
+            for (sid, s) in self.splits.iter() {
+                for slot in &s.slots {
+                    for t in slot.tab_ids() {
+                        map.entry(t.as_str().to_owned())
+                            .or_insert_with(|| sid.clone());
+                    }
+                }
+            }
+            (Arc::clone(&self.splits), map)
+        });
+        if Arc::ptr_eq(&cached.0, &self.splits) {
+            return cached.1.get(tab).and_then(|sid| self.splits.get(sid));
+        }
         self.splits.values().find(|s| s.contains(tab))
     }
 
     pub fn group_of(&self, tab: &str) -> Option<&Arc<TabGroup>> {
+        if self.groups.is_empty() {
+            return None;
+        }
+        let cached = self.lookups.groups.get_or_init(|| {
+            let mut depth_map: HashMap<&str, (usize, &GroupId)> =
+                HashMap::with_capacity(self.groups.len() * 3);
+            for (gid, g) in self.groups.iter() {
+                let d = groups::depth(&self.groups, gid.as_str());
+                for t in &g.tab_ids {
+                    if depth_map
+                        .get(t.as_str())
+                        .is_none_or(|(prev_d, _)| d >= *prev_d)
+                    {
+                        depth_map.insert(t.as_str(), (d, gid));
+                    }
+                }
+            }
+            let map = depth_map
+                .into_iter()
+                .map(|(t, (_, gid))| (t.to_owned(), gid.clone()))
+                .collect();
+            (Arc::clone(&self.groups), map)
+        });
+        if Arc::ptr_eq(&cached.0, &self.groups) {
+            return cached.1.get(tab).and_then(|gid| self.groups.get(gid));
+        }
         groups::innermost_group_of(&self.groups, tab).and_then(|g| self.groups.get(&g))
+    }
+
+    pub fn fresh_tab_untouched(&self, tab: &str) -> bool {
+        let Some(found) = self.tabs.get(tab) else {
+            return false;
+        };
+        self.active_tab(found.window_id.as_str())
+            .is_some_and(|active| active.id == found.id)
+            && found.url.is_empty()
+            && found.pin.is_none()
+            && found.live.navigation.is_none()
+            && !found.live.loading
+            && !found.live.can_go_back
+            && !found.live.can_go_forward
+            && !found.live.peek
+            && self.split_of(tab).is_none()
+            && self.group_of(tab).is_none()
+    }
+
+    pub fn fresh_tab_returns_to(&self, tab: &str, previous: &str) -> bool {
+        let (Some(found), Some(back)) = (self.tabs.get(tab), self.tabs.get(previous)) else {
+            return false;
+        };
+        found.id != back.id
+            && back.window_id == found.window_id
+            && back.profile_id == found.profile_id
+            && !back.live.peek
+            && (back.page.has_page() || crate::pin_share::holder_of(self, &back.id).is_none())
+            && self.fresh_tab_untouched(tab)
     }
 
     pub fn cleaned_tabs_for(&self, window: &str) -> &[crate::closed::ClosedTab] {
@@ -818,15 +912,10 @@ impl BrowserState {
         ardia_theme::layout::shown_sidebar_width(self.settings.sidebar_width as f32, window_width)
     }
 
-    pub fn page_frame(
-        &self,
-        window: &str,
-        window_radius: f32,
-        drawn_window_radius: f32,
-    ) -> PageFrame {
+    pub fn page_frame(&self, window: &str, window_radius: f32) -> PageFrame {
         let full_screen = self.windows.get(window).is_some_and(|w| w.is_full_screen());
         let inset = self.page_frame_inset_in(window, full_screen);
-        PageFrame::concentric(inset, window_radius, drawn_window_radius)
+        PageFrame::concentric(inset, window_radius)
     }
 
     pub fn engine_profile(&self, profile: &ProfileId) -> String {

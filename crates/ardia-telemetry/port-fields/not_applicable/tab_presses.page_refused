@@ -1,1 +1,0 @@
-The old WebKit view subclass refused mouse events that hit-tested elsewhere (WebKitWebView.swift); GPUI uses a plain WKWebView with no such override.

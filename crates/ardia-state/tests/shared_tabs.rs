@@ -207,3 +207,35 @@ fn clearing_a_window_keeps_the_shared_copy_of_a_tab_that_plays_sound_in_another_
     assert!(w.state.tabs.contains_key(&song));
     check_invariants(&w.state);
 }
+
+#[test]
+fn shared_unpinned_tab_page_updates_propagate_to_frozen_mirror() {
+    let mut w = World::new();
+    let a = w.open();
+    let b = w.open();
+    share(&mut w, true);
+    let page = w.open_tab(&a, "page.com");
+    let copy = copy_of(&w, &b, "https://page.com").expect("frozen mirror in window 2");
+    assert_eq!(
+        w.state.tabs[&copy].page.kind,
+        PageKind::Frozen {
+            holder: page.clone()
+        }
+    );
+    w.act(Action::UpdatePage {
+        tab: page.clone(),
+        update: ardia_state::actions::PageUpdate {
+            title: Some("New Page Title".into()),
+            favicon: Some(Some("https://page.com/icon.png".into())),
+            security: Some(ardia_state::tabs::SecurityState::Secure),
+            ..Default::default()
+        },
+    });
+    for tab_id in [&page, &copy] {
+        let tab = &w.state.tabs[tab_id];
+        assert_eq!(tab.title, "New Page Title");
+        assert_eq!(tab.favicon.as_deref(), Some("https://page.com/icon.png"));
+        assert_eq!(tab.live.security, ardia_state::tabs::SecurityState::Secure);
+    }
+    check_invariants(&w.state);
+}

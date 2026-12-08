@@ -4,6 +4,7 @@ use ardia_state::TabId;
 use serde_json::{Map, Value, json};
 
 use super::redact::{redact_text, redact_url};
+use super::source_maps::safe_whole;
 use super::table::{Done, Run, SocketMethod};
 use super::targets::{Serving, tab_of};
 use crate::coordinator::AppCoordinator;
@@ -23,6 +24,24 @@ const MAX_COORDINATE: f64 = 100_000.0;
 const MAX_WHEEL_DELTA: f64 = 10_000.0;
 const MAX_TEXT_LENGTH: usize = 4096;
 const MAX_KEY_LENGTH: usize = 32;
+
+pub const PLUGIN_LOCAL_PAGE: &str =
+    "Plugins can't read a tab showing a file on this computer or a privileged page.";
+pub const PLUGIN_FILE_ISOLATION_UNCONFIRMED: &str =
+    "This Ardia engine build can't enforce file-page isolation for plugin page reads.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageReader {
+    Anyone,
+    Plugin,
+}
+
+pub fn plugin_refuses_tab(state: &ardia_state::BrowserState, tab: &TabId) -> bool {
+    state.tab(tab.as_str()).is_none_or(|tab| {
+        crate::plugins::v3::env::shows_local_file(&tab.url)
+            || crate::plugins::v3::host::browser::disallowed_url(&tab.url)
+    })
+}
 
 pub struct EngineTab {
     pub tab: TabId,
@@ -95,6 +114,27 @@ fn with_tab(tab: &TabId, answer: Value) -> Value {
     Value::Object(out)
 }
 
+fn shape_page_answer(
+    tab: &TabId,
+    reader: PageReader,
+    mut answer: Value,
+) -> Result<Value, ControlError> {
+    if reader == PageReader::Plugin {
+        let confirmed = answer
+            .as_object_mut()
+            .and_then(|fields| fields.remove("allowFilePages"))
+            .and_then(|value| value.as_bool())
+            == Some(false);
+        if !confirmed {
+            return Err(ControlError::new(
+                "unsupported",
+                PLUGIN_FILE_ISOLATION_UNCONFIRMED,
+            ));
+        }
+    }
+    Ok(with_tab(tab, answer))
+}
+
 fn target_tab(
     c: &AppCoordinator,
     params: &Value,
@@ -107,6 +147,12 @@ fn target_tab(
     Ok((target, Serving::new(c, connection, method)))
 }
 
+struct Forward {
+    method: &'static str,
+    engine_call: &'static str,
+    keys: &'static [&'static str],
+}
+
 fn forward(
     c: &AppCoordinator,
     connection: u64,
@@ -114,13 +160,47 @@ fn forward(
     done: Done,
     method: &'static str,
     engine_call: &'static str,
-    keys: &[&str],
+    keys: &'static [&'static str],
 ) {
+    forward_as(
+        c,
+        connection,
+        params,
+        done,
+        Forward {
+            method,
+            engine_call,
+            keys,
+        },
+        PageReader::Anyone,
+    );
+}
+
+fn forward_with_transform(
+    c: &AppCoordinator,
+    connection: u64,
+    params: Value,
+    done: Done,
+    route: Forward,
+    reader: PageReader,
+    transform: fn(Value) -> Value,
+) {
+    let Forward {
+        method,
+        engine_call,
+        keys,
+    } = route;
     let (target, serving) = match target_tab(c, &params, method, connection) {
         Ok(found) => found,
         Err(problem) => return done(Err(problem)),
     };
     let mut args = Map::new();
+    if reader == PageReader::Plugin {
+        if plugin_refuses_tab(&c.store().snapshot(), &target.tab) {
+            return done(Err(ControlError::new("refused", PLUGIN_LOCAL_PAGE)));
+        }
+        args.insert("allowFilePages".into(), json!(false));
+    }
     args.insert("owner".into(), json!(super::devtools::owner_of(connection)));
     defined(&params, keys, &mut args);
     let tab = target.tab.clone();
@@ -130,9 +210,20 @@ fn forward(
         &target,
         args,
         serving,
-        move |answer| Ok(with_tab(&tab, answer)),
+        move |answer| shape_page_answer(&tab, reader, answer).map(transform),
         done,
     );
+}
+
+fn forward_as(
+    c: &AppCoordinator,
+    connection: u64,
+    params: Value,
+    done: Done,
+    route: Forward,
+    reader: PageReader,
+) {
+    forward_with_transform(c, connection, params, done, route, reader, |v| v);
 }
 
 fn point_problem(params: &Value) -> Option<ControlError> {
@@ -148,41 +239,202 @@ fn point_problem(params: &Value) -> Option<ControlError> {
     })
 }
 
+const SNAPSHOT: Forward = Forward {
+    method: "tabs.snapshot",
+    engine_call: "ac_cli_snapshot",
+    keys: &[
+        "maxRefs",
+        "maxTextBytes",
+        "interactiveOnly",
+        "wholePage",
+        "occlusion",
+        "sinceGen",
+        "maxDeltaBytes",
+    ],
+};
+
+const PAGE_DELTA: Forward = Forward {
+    method: "tabs.pageDelta",
+    engine_call: "ac_cli_page_delta",
+    keys: &[
+        "sinceGen",
+        "maxRefs",
+        "maxTextBytes",
+        "interactiveOnly",
+        "wholePage",
+        "occlusion",
+        "maxDeltaBytes",
+    ],
+};
+
+const NETWORK_DELTA: Forward = Forward {
+    method: "tabs.networkDelta",
+    engine_call: "ac_cli_network_delta",
+    keys: &["after", "generation", "limit"],
+};
+
+const WAIT_SETTLED: Forward = Forward {
+    method: "tabs.waitSettled",
+    engine_call: "ac_cli_wait_settled",
+    keys: &[
+        "timeoutMs",
+        "quietMs",
+        "longRequestMs",
+        "maxInflight",
+        "idle",
+        "frame",
+    ],
+};
+
+const ACT: Forward = Forward {
+    method: "tabs.act",
+    engine_call: "ac_cli_act",
+    keys: &[
+        "action",
+        "ref",
+        "x",
+        "y",
+        "force",
+        "button",
+        "clickCount",
+        "modifiers",
+        "text",
+        "clear",
+        "submit",
+        "key",
+        "code",
+        "url",
+        "settle",
+        "timeoutMs",
+        "quietMs",
+        "longRequestMs",
+        "maxInflight",
+        "idle",
+        "frame",
+        "observePage",
+        "sinceGen",
+        "maxRefs",
+        "maxTextBytes",
+        "maxDeltaBytes",
+        "interactiveOnly",
+        "wholePage",
+        "occlusion",
+        "consoleLimit",
+        "networkLimit",
+    ],
+};
+
+pub fn redact_network_delta(mut value: Value) -> Value {
+    if let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) {
+        for entry in entries {
+            if let Some(url) = entry.get("url").and_then(Value::as_str).map(str::to_owned) {
+                entry["url"] = json!(redact_url(&url, false));
+            }
+        }
+    }
+    value
+}
+
+fn redact_console_delta(mut value: Value) -> Value {
+    if let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) {
+        for entry in entries {
+            if let Some(text) = entry.get("text").and_then(Value::as_str).map(str::to_owned) {
+                entry["text"] = json!(redact_text(&text, false));
+            }
+            if let Some(source) = entry
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                entry["source"] = json!(redact_url(&source, false));
+            }
+        }
+    }
+    value
+}
+
+pub fn redact_act_reply(mut value: Value) -> Value {
+    if let Some(console) = value.get_mut("consoleDelta").map(Value::take) {
+        value["consoleDelta"] = redact_console_delta(console);
+    }
+    if let Some(network) = value.get_mut("networkDelta").map(Value::take) {
+        value["networkDelta"] = redact_network_delta(network);
+    }
+    value
+}
+
 fn snapshot(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
-    forward(
+    forward_as(c, connection, params, done, SNAPSHOT, PageReader::Anyone);
+}
+
+fn page_delta(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+    let reader = if connection == 0 {
+        PageReader::Plugin
+    } else {
+        PageReader::Anyone
+    };
+    forward_as(c, connection, params, done, PAGE_DELTA, reader);
+}
+
+fn network_delta(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+    let reader = if connection == 0 {
+        PageReader::Plugin
+    } else {
+        PageReader::Anyone
+    };
+    forward_with_transform(
         c,
         connection,
         params,
         done,
-        "tabs.snapshot",
-        "ac_cli_snapshot",
-        &[
-            "maxRefs",
-            "maxTextBytes",
-            "interactiveOnly",
-            "wholePage",
-            "occlusion",
-        ],
+        NETWORK_DELTA,
+        reader,
+        redact_network_delta,
     );
 }
 
 fn wait_settled(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
-    forward(
+    forward_as(
         c,
         connection,
         params,
         done,
-        "tabs.waitSettled",
-        "ac_cli_wait_settled",
-        &[
-            "timeoutMs",
-            "quietMs",
-            "longRequestMs",
-            "maxInflight",
-            "idle",
-            "frame",
-        ],
+        WAIT_SETTLED,
+        PageReader::Anyone,
     );
+}
+
+pub fn plugin_reads_page(method: &str) -> bool {
+    method == SNAPSHOT.method
+        || method == PAGE_DELTA.method
+        || method == NETWORK_DELTA.method
+        || method == WAIT_SETTLED.method
+        || method == ACT.method
+}
+
+pub fn read_page_for_plugin(c: &AppCoordinator, method: &str, params: Value, done: Done) {
+    if method == ACT.method {
+        return act_as(c, 0, params, done, PageReader::Plugin);
+    }
+    if method == NETWORK_DELTA.method {
+        return forward_with_transform(
+            c,
+            0,
+            params,
+            done,
+            NETWORK_DELTA,
+            PageReader::Plugin,
+            redact_network_delta,
+        );
+    }
+    let route = if method == WAIT_SETTLED.method {
+        WAIT_SETTLED
+    } else if method == PAGE_DELTA.method {
+        PAGE_DELTA
+    } else {
+        SNAPSHOT
+    };
+    forward_as(c, 0, params, done, route, PageReader::Plugin);
 }
 
 fn hit_test(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
@@ -233,10 +485,19 @@ fn click(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
 
 fn screenshot(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let mut params = params;
+    if params.get("clip").is_some() && params.get("ref").is_some() {
+        return done(Err(ControlError::new(
+            "bad_request",
+            "Give clip or ref, not both.",
+        )));
+    }
     if let Some(clip) = params.get("clip").cloned() {
         params["clip"] = json!({
             "x": clip["x"], "y": clip["y"], "width": clip["width"], "height": clip["height"],
         });
+    }
+    if let Some(edge) = safe_whole(params.get("maxEdge")) {
+        params["maxEdge"] = json!(edge);
     }
     forward(
         c,
@@ -245,8 +506,104 @@ fn screenshot(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
         done,
         "tabs.screenshot",
         "ac_cli_screenshot",
-        &["format", "quality", "clip", "scale"],
+        &[
+            "format",
+            "quality",
+            "clip",
+            "ref",
+            "scale",
+            "maxEdge",
+            "freshFrame",
+            "marks",
+            "ifHashMatches",
+        ],
     );
+}
+
+pub fn checked_act_params(params: &Value) -> Result<(), ControlError> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (has_ref, has_x, has_y) = (
+        params.get("ref").is_some(),
+        params.get("x").is_some(),
+        params.get("y").is_some(),
+    );
+    if has_x != has_y || (has_ref && has_x) {
+        return Err(bad("Give a ref, or a point as x and y, not both."));
+    }
+    match action {
+        "click" if !has_ref && !has_x => Err(bad("click needs a ref or a point as x and y.")),
+        "type" if params.get("text").and_then(Value::as_str).is_none() => {
+            Err(bad("type needs text."))
+        }
+        "press"
+            if params
+                .get("key")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty) =>
+        {
+            Err(bad("press needs key."))
+        }
+        "navigate"
+            if params
+                .get("url")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty) =>
+        {
+            Err(bad("navigate needs url."))
+        }
+        "click" | "type" | "press" | "navigate" => Ok(()),
+        _ => Err(bad("action must be click, type, press or navigate.")),
+    }
+}
+
+fn act_as(c: &AppCoordinator, connection: u64, mut params: Value, done: Done, reader: PageReader) {
+    let state = c.store().snapshot();
+    if let Err(problem) = tab_of(&state, params.get("tab")) {
+        return done(Err(problem));
+    }
+    if let Err(problem) = checked_act_params(&params) {
+        return done(Err(problem));
+    }
+    if reader == PageReader::Plugin
+        && params.get("action").and_then(Value::as_str) == Some("navigate")
+        && params
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.to_ascii_lowercase().starts_with("file://"))
+    {
+        return done(Err(ControlError::new("refused", PLUGIN_LOCAL_PAGE)));
+    }
+    for key in [
+        "clickCount",
+        "modifiers",
+        "timeoutMs",
+        "quietMs",
+        "longRequestMs",
+        "maxInflight",
+        "sinceGen",
+        "maxRefs",
+        "maxTextBytes",
+        "maxDeltaBytes",
+        "consoleLimit",
+        "networkLimit",
+    ] {
+        if let Some(n) = safe_whole(params.get(key)) {
+            params[key] = json!(n);
+        }
+    }
+    forward_with_transform(c, connection, params, done, ACT, reader, redact_act_reply);
+}
+
+fn act(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+    let reader = if connection == 0 {
+        PageReader::Plugin
+    } else {
+        PageReader::Anyone
+    };
+    act_as(c, connection, params, done, reader);
 }
 
 fn refusal_code(code: &str) -> &'static str {
@@ -952,7 +1309,191 @@ fn snapshot_params() -> Value {
         "occlusion".into(),
         flag("Hit-test elements in view to find covered ones (default true)"),
     );
+    p.insert(
+        "sinceGen".into(),
+        int(
+            "Return an incremental diff since this snapshotGen when available, falling back to a full snapshot when stale or oversized",
+            0,
+            9_007_199_254_740_991,
+        ),
+    );
+    p.insert(
+        "maxDeltaBytes".into(),
+        int(
+            "Fall back to a full snapshot if the incremental diff would exceed this many bytes (default 262144)",
+            4096,
+            262144,
+        ),
+    );
     object(p, &["tab"])
+}
+
+fn page_delta_params() -> Value {
+    snapshot_params()
+}
+
+fn network_delta_params() -> Value {
+    let mut p = Map::new();
+    p.insert("tab".into(), tab_param());
+    p.insert(
+        "after".into(),
+        int(
+            "The next of the previous reply; 0 or absent reads the whole ring",
+            0,
+            9_007_199_254_740_991,
+        ),
+    );
+    p.insert(
+        "generation".into(),
+        int(
+            "The generation of the previous reply",
+            0,
+            9_007_199_254_740_991,
+        ),
+    );
+    p.insert("limit".into(), int("At most this many entries", 1, 200));
+    object(p, &["tab"])
+}
+
+fn act_params() -> Value {
+    let mut p = Map::new();
+    p.insert("tab".into(), tab_param());
+    p.insert(
+        "action".into(),
+        json!({ "type": "string", "enum": ["click", "type", "press", "navigate"], "description": "Action to perform atomically before settling and observing" }),
+    );
+    p.insert(
+        "ref".into(),
+        json!({ "type": "string", "pattern": "^@?e[0-9]{1,9}$", "description": "A ref from tabs.snapshot (e12 or @e12)" }),
+    );
+    p.insert("x".into(), coord());
+    p.insert("y".into(), coord());
+    p.insert(
+        "force".into(),
+        flag("Click even when something covers the element"),
+    );
+    p.insert(
+        "button".into(),
+        json!({ "type": "string", "enum": ["left", "right", "middle"], "description": "Which button for click (default left)" }),
+    );
+    p.insert("clickCount".into(), int("1, 2 or 3 for click", 1, 3));
+    p.insert(
+        "modifiers".into(),
+        int(
+            "Alt 1, Ctrl 2, Meta/Command 4, Shift 8, added together",
+            0,
+            15,
+        ),
+    );
+    p.insert(
+        "text".into(),
+        json!({ "type": "string", "description": "Text to insert for type (at most 4096 bytes)" }),
+    );
+    p.insert(
+        "clear".into(),
+        flag("Select all and clear before typing (type only)"),
+    );
+    p.insert(
+        "submit".into(),
+        flag("Press Enter after typing (type only)"),
+    );
+    p.insert(
+        "key".into(),
+        json!({ "type": "string", "description": "Key name or character for press (Enter, Tab, Escape, a...)" }),
+    );
+    p.insert(
+        "code".into(),
+        json!({ "type": "string", "description": "Optional DOM key code for press (Enter, KeyA...)" }),
+    );
+    p.insert(
+        "url".into(),
+        json!({ "type": "string", "description": "Destination URL for navigate" }),
+    );
+    p.insert(
+        "settle".into(),
+        flag("Wait for settle quiescence after the action (default true)"),
+    );
+    p.insert(
+        "timeoutMs".into(),
+        int("Settle timeout in ms (default 5000)", 100, 60000),
+    );
+    p.insert(
+        "quietMs".into(),
+        int("Network quiet window in ms (default 250)", 0, 5000),
+    );
+    p.insert(
+        "longRequestMs".into(),
+        int(
+            "Requests longer than this don't hold settle (default 10000)",
+            500,
+            60000,
+        ),
+    );
+    p.insert(
+        "maxInflight".into(),
+        int(
+            "Requests that may still run during settle (default 0)",
+            0,
+            16,
+        ),
+    );
+    p.insert(
+        "idle".into(),
+        flag("Wait for main-thread idle during settle (default true)"),
+    );
+    p.insert(
+        "frame".into(),
+        flag("Wait for next frame commit during settle (default true)"),
+    );
+    p.insert(
+        "observePage".into(),
+        flag("Compute pageDelta after settling (default true)"),
+    );
+    p.insert(
+        "sinceGen".into(),
+        int(
+            "Baseline snapshotGen for pageDelta",
+            0,
+            9_007_199_254_740_991,
+        ),
+    );
+    p.insert(
+        "maxRefs".into(),
+        int("Max refs to read for pageDelta (default 400)", 1, 2000),
+    );
+    p.insert(
+        "maxTextBytes".into(),
+        int("Max text bytes for pageDelta (default 65536)", 1024, 524288),
+    );
+    p.insert(
+        "maxDeltaBytes".into(),
+        int(
+            "Max serialized pageDelta bytes (default 131072)",
+            4096,
+            262144,
+        ),
+    );
+    p.insert(
+        "interactiveOnly".into(),
+        flag("Only diff interactive elements in pageDelta"),
+    );
+    p.insert(
+        "wholePage".into(),
+        flag("Diff whole page even when a modal dialog is open"),
+    );
+    p.insert(
+        "occlusion".into(),
+        flag("Run occlusion checks during pageDelta (default false)"),
+    );
+    p.insert(
+        "consoleLimit".into(),
+        int("Max consoleDelta entries to return (default 50)", 1, 200),
+    );
+    p.insert(
+        "networkLimit".into(),
+        int("Max networkDelta entries to return (default 50)", 1, 200),
+    );
+    object(p, &["tab", "action"])
 }
 
 fn wait_params() -> Value {
@@ -1032,9 +1573,12 @@ fn screenshot_params() -> Value {
     p.insert("tab".into(), tab_param());
     p.insert(
         "format".into(),
-        json!({ "type": "string", "enum": ["jpeg", "png"], "description": "Image format (default jpeg)" }),
+        json!({ "type": "string", "enum": ["jpeg", "png", "webp"], "description": "Image format (default jpeg)" }),
     );
-    p.insert("quality".into(), int("JPEG quality (default 80)", 1, 100));
+    p.insert(
+        "quality".into(),
+        int("JPEG or WebP quality (default 80)", 1, 100),
+    );
     let mut clip = Map::new();
     clip.insert("x".into(), coord());
     clip.insert("y".into(), coord());
@@ -1050,6 +1594,30 @@ fn screenshot_params() -> Value {
     p.insert(
         "scale".into(),
         json!({ "type": "number", "minimum": 0.1, "maximum": 4, "description": "Scale the image (default 1, the screen's pixels)" }),
+    );
+    p.insert(
+        "maxEdge".into(),
+        int(
+            "Shrink on the GPU so the longest edge is at most this many pixels (64 to 8192)",
+            64,
+            8192,
+        ),
+    );
+    p.insert(
+        "freshFrame".into(),
+        json!({ "type": "boolean", "description": "Ask the page for a fresh compositor frame before copying a visible tab; false reuses the active surface only when a frame has already committed for the current frame tree (default true)" }),
+    );
+    p.insert(
+        "ref".into(),
+        json!({ "type": "string", "pattern": "^@?e[0-9]{1,9}$", "description": "Crop directly on the GPU to this ref's box from tabs.snapshot (mutually exclusive with clip)" }),
+    );
+    p.insert(
+        "marks".into(),
+        json!({ "type": "boolean", "description": "Draw numbered Set-of-Marks boxes onto the copied bitmap with Skia without touching the page DOM, and return their output-scaled boxes" }),
+    );
+    p.insert(
+        "ifHashMatches".into(),
+        json!({ "type": "string", "pattern": "^[0-9a-fA-F]{1,64}$", "description": "Skip encoding and return unchanged: true when the post-scale/post-overlay bitmapHash matches this hash" }),
     );
     object(p, &["tab"])
 }
@@ -1170,8 +1738,35 @@ pub const METHODS: &[SocketMethod] = &[
         mutates: false,
         description: "The tab's page as a compact list of elements read from Chromium's accessibility tree across every frame (cross-site iframes and closed shadow roots included), each with a ref, role, accessible name, box in CSS pixels from the viewport's top left and a fingerprint of its role and name. When a modal dialog is open, only the topmost one is listed (scope: modal) unless wholePage. Interactive elements in view are hit-tested: one covered by something else says occludedBy with the covering element's ref. Refs stay the same for the same element; one whose element was replaced is found again by role and name when it's used",
         params: snapshot_params,
-        result: "{tab, generation, viewport, scope, modal?, focused?, refs, truncated, counts, occlusion}",
+        result: "{tab, generation, snapshotGen, frameId?, mainNavSeq, viewport, scope, modal?, focused?, refs?, added?, removed?, changed?, unchanged?, fullRequired?, truncated?, counts?, occlusion?}",
         run: Run::Later(snapshot),
+        wait: ENGINE_WAIT,
+    },
+    SocketMethod {
+        name: "tabs.pageDelta",
+        mutates: false,
+        description: "Incremental accessibility-tree diff since an earlier snapshotGen on the exact same ref space, returning added, removed and changed elements or fullRequired: true when stale, navigated or oversized",
+        params: page_delta_params,
+        result: "{tab, snapshotGen, sinceGen?, frameId, mainNavSeq, generation, unchanged, fullRequired, reason?, url, title, modal?, focused?, scope, viewport, added, removed, changed}",
+        run: Run::Later(page_delta),
+        wait: ENGINE_WAIT,
+    },
+    SocketMethod {
+        name: "tabs.networkDelta",
+        mutates: false,
+        description: "Failed (net error or HTTP 4xx/5xx) and slow (>= 2000 ms) network loads recorded in the tab's built-in ring buffer since a watermark, with URLs stripped of userinfo, query and fragment",
+        params: network_delta_params,
+        result: "{tab, entries, generation, reset, next, last, dropped, withheld, failed, slow, more}",
+        run: Run::Later(network_delta),
+        wait: ENGINE_WAIT,
+    },
+    SocketMethod {
+        name: "tabs.act",
+        mutates: true,
+        description: "Atomically run one action (click, type, press or navigate), wait for settle quiescence and presentation, and return consoleDelta, networkDelta, jsDialog and pageDelta captured from before-action watermarks in one round trip",
+        params: act_params,
+        result: "{tab, ok, action, inputDelivered, presented, url, title, navigated, navigatedUrl, jsDialog, details?, settle?, consoleDelta, networkDelta, pageDelta}",
+        run: Run::Later(act),
         wait: ENGINE_WAIT,
     },
     SocketMethod {
@@ -1204,9 +1799,9 @@ pub const METHODS: &[SocketMethod] = &[
     SocketMethod {
         name: "tabs.screenshot",
         mutates: false,
-        description: "A screenshot of the tab's page copied from its compositor surface, which works when the tab isn't on screen, its window is minimized or covered or on another Space, or the screen is locked; the page is asked for a fresh frame first. JPEG (quality 80) unless format is png",
+        description: "A screenshot of the tab's page copied from its compositor surface, which works when the tab isn't on screen, its window is minimized or covered or on another Space, or the screen is locked. By default it asks the page for a fresh frame first; pass freshFrame false to reuse the active surface on a visible tab whose frame tree has already committed, and maxEdge to downscale on the GPU. JPEG (quality 80) unless format is png or webp",
         params: screenshot_params,
-        result: "{tab, data, format, width, height, hidden, freshFrame}",
+        result: "{tab, data?, format?, unchanged?, bitmapHash?, hash?, boxes?, width, height, hidden, freshFrame}",
         run: Run::Later(screenshot),
         wait: ENGINE_WAIT,
     },
@@ -1308,5 +1903,105 @@ mod tests {
         assert_eq!(errors["console"].as_array().unwrap().len(), 1);
         assert_eq!(errors["console"][0]["message"], "token=[redacted]");
         assert_eq!(errors["nextSeq"], 10);
+    }
+
+    #[test]
+    fn plugin_page_reads_require_engine_file_isolation_confirmation() {
+        let tab = TabId::new("t1");
+        for unconfirmed in [
+            json!({ "generation": 1, "refs": [] }),
+            json!({ "generation": 1, "allowFilePages": true }),
+            json!({ "generation": 1, "allowFilePages": "false" }),
+        ] {
+            let error = shape_page_answer(&tab, PageReader::Plugin, unconfirmed).unwrap_err();
+            assert_eq!(error.code, "unsupported");
+            assert_eq!(error.message, PLUGIN_FILE_ISOLATION_UNCONFIRMED);
+        }
+        let confirmed = shape_page_answer(
+            &tab,
+            PageReader::Plugin,
+            json!({ "generation": 1, "allowFilePages": false }),
+        )
+        .unwrap();
+        assert_eq!(confirmed, json!({ "tab": "t1", "generation": 1 }));
+        let cli = shape_page_answer(&tab, PageReader::Anyone, json!({ "generation": 1 })).unwrap();
+        assert_eq!(cli, json!({ "tab": "t1", "generation": 1 }));
+    }
+
+    #[test]
+    fn act_params_check_basic_shape() {
+        assert!(checked_act_params(&json!({ "action": "click", "ref": "@e1" })).is_ok());
+        assert!(checked_act_params(&json!({ "action": "click", "x": 12, "y": 34 })).is_ok());
+        assert!(
+            checked_act_params(&json!({ "action": "type", "text": "hello", "ref": "e2" })).is_ok()
+        );
+        assert!(checked_act_params(&json!({ "action": "press", "key": "Enter" })).is_ok());
+        assert!(
+            checked_act_params(&json!({ "action": "navigate", "url": "https://example.com/" }))
+                .is_ok()
+        );
+        for bad_req in [
+            json!({ "action": "click" }),
+            json!({ "action": "click", "ref": "e1", "x": 1, "y": 2 }),
+            json!({ "action": "click", "x": 1 }),
+            json!({ "action": "type" }),
+            json!({ "action": "press", "key": "" }),
+            json!({ "action": "navigate", "url": "" }),
+            json!({ "action": "scroll" }),
+        ] {
+            assert_eq!(
+                checked_act_params(&bad_req).unwrap_err().code,
+                "bad_request"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_reads_page_covers_new_track_b_methods_and_redacts_secrets() {
+        assert!(plugin_reads_page("tabs.snapshot"));
+        assert!(plugin_reads_page("tabs.pageDelta"));
+        assert!(plugin_reads_page("tabs.networkDelta"));
+        assert!(plugin_reads_page("tabs.waitSettled"));
+        assert!(plugin_reads_page("tabs.act"));
+
+        let redacted_net = redact_network_delta(json!({
+            "entries": [{
+                "seq": 1,
+                "url": "https://user:pass@api.example/v1?token=secret#frag",
+                "status": 500
+            }]
+        }));
+        assert_eq!(redacted_net["entries"][0]["url"], "https://api.example/v1");
+
+        let redacted_act = redact_act_reply(json!({
+            "ok": true,
+            "consoleDelta": {
+                "entries": [{
+                    "seq": 1,
+                    "text": "Authorization: Bearer s3cr3t-token",
+                    "source": "https://user:pw@app.example/main.js?key=abc"
+                }]
+            },
+            "networkDelta": {
+                "entries": [{
+                    "seq": 2,
+                    "url": "https://u:p@api.example/pay?secret=1"
+                }]
+            }
+        }));
+        assert_eq!(
+            redacted_act["consoleDelta"]["entries"][0]["source"],
+            "https://app.example/main.js"
+        );
+        assert!(
+            !redacted_act["consoleDelta"]["entries"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("s3cr3t-token")
+        );
+        assert_eq!(
+            redacted_act["networkDelta"]["entries"][0]["url"],
+            "https://api.example/pay"
+        );
     }
 }

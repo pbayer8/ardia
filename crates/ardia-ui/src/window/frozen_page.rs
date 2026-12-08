@@ -20,12 +20,13 @@ pub fn is_frozen(tab: &Tab) -> bool {
 
 fn still(picture: Option<Arc<Image>>) -> Option<AnyElement> {
     picture.map(|image| {
+        let id = image.id;
         img(image)
             .absolute()
             .inset_0()
             .size_full()
             .object_fit(ObjectFit::Cover)
-            .debug_selector(|| "ardia.pagePicture".into())
+            .debug_selector(move || format!("ardia.pagePicture:{id}"))
             .into_any_element()
     })
 }
@@ -33,10 +34,11 @@ fn still(picture: Option<Arc<Image>>) -> Option<AnyElement> {
 pub fn frozen_page(c: &Chrome, tab: &TabId, picture: Option<Arc<Image>>) -> AnyElement {
     let wash = window_colors(c.look.dark).frozen_wash;
     let tab = tab.clone();
+    let selector = format!("frozen-page:{tab}");
     div()
         .id("frozen-page")
         .a11y_button(BRING_HERE_LABEL)
-        .debug_selector(|| "frozen-page".into())
+        .debug_selector(move || selector)
         .absolute()
         .inset_0()
         .size_full()

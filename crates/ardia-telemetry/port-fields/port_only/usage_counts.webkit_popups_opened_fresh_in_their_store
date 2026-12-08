@@ -1,1 +1,0 @@
-WebKit popups opened fresh in their tab's own store because the held popup belonged to another profile's store

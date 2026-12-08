@@ -1,6 +1,6 @@
 # Releasing and Post-Release Checks
 
-Never cut or publish a nightly or stable release unless explicitly requested. Scheduled and background jobs open a PR using the `full-stop` skill and stop for review.
+Never cut or publish a nightly or stable release unless explicitly requested. Scheduled and background jobs open a PR and stop there for review.
 
 ## Two Channels: Nightly and Stable
 

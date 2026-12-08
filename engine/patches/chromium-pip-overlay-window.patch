@@ -1,3 +1,6 @@
+Chrome makes Ardia's Picture in Picture window (//chrome/browser/ardia/pip/, ArdiaVideoOverlayWindow) in place of its
+own, and makes the methods that window overrides virtual. Windows doesn't build pip/ yet and keeps Chrome's window.
+
 --- a/chrome/browser/ui/views/overlay/playback_image_button.h
 +++ b/chrome/browser/ui/views/overlay/playback_image_button.h
 @@ -27,6 +27,9 @@
@@ -25,14 +28,17 @@
  
  // static
  std::unique_ptr<VideoOverlayWindowViews> VideoOverlayWindowViews::Create(
-@@ -324,8 +330,8 @@
+@@ -324,8 +330,13 @@
    // Can't use make_unique(), which doesn't have access to the private
    // constructor. It's important that the constructor be private, because it
    // doesn't initialize the object fully.
--  auto overlay_window =
--      base::WrapUnique(new VideoOverlayWindowViews(controller));
++#if BUILDFLAG(IS_WIN)
+   auto overlay_window =
+       base::WrapUnique(new VideoOverlayWindowViews(controller));
++#else
 +  std::unique_ptr<VideoOverlayWindowViews> overlay_window =
 +      NewArdiaVideoOverlayWindow(controller);
++#endif
  
    overlay_window->SetColorModeOverride(ui::ColorProviderKey::ColorMode::kDark);
  

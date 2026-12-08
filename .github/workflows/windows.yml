@@ -25,6 +25,8 @@ on:
       - "packages/core-rs/crates/ardia-update-core/**"
       - "packages/core-rs/crates/ardia-update-verify/**"
       - "scripts/windows/**"
+      - "scripts/verify-packaged-features.mjs"
+      - "scripts/lib/instance.mjs"
       - ".github/workflows/windows.yml"
       - ".github/actions/rust-env/**"
       - ".github/actions/rust-cache-save/**"
@@ -131,7 +133,7 @@ jobs:
               full = (pr.labels || []).some((label) => label.name === "full-ci");
               if (!full && process.env.BASE) {
                 try {
-                  const changed = execFileSync("git", ["diff", "--name-only", process.env.BASE, "HEAD", "--", "scripts/windows", ".github/workflows/windows.yml"], { encoding: "utf8" }).trim();
+                  const changed = execFileSync("git", ["diff", "--name-only", process.env.BASE, "HEAD", "--", "scripts/windows", "scripts/verify-packaged-features.mjs", ".github/workflows/windows.yml"], { encoding: "utf8" }).trim();
                   full = changed.length > 0;
                 } catch (error) {
                   core.warning(`the packaging diff failed, so this runs the full checks: ${error.message}`);
@@ -195,6 +197,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
       - name: Check GPUI layout and installer refusals
         if: env.SLUG == 'x64'
         shell: pwsh
@@ -220,6 +225,11 @@ jobs:
         with:
           cache_prefix: gpui-win-app-v3-${{ env.SLUG }}
           lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          cache_path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
           target: ${{ env.TARGET }}
           use_lld: "true"
       - id: verify-cache
@@ -293,6 +303,19 @@ jobs:
             if (Test-Path "${{ runner.temp }}/smoke-gpui/smoke-gpui.md") { Get-Content "${{ runner.temp }}/smoke-gpui/smoke-gpui.md" >> $env:GITHUB_STEP_SUMMARY }
           }
           exit $code
+      - name: Peek opens from real Shift and Alt clicks on Windows
+        if: ${{ !cancelled() && steps.assemble.outcome == 'success' && env.SMOKE == 'true' }}
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $code = 1
+          try {
+            scripts/windows/peek-clicks-gpui.ps1 -App "${{ runner.temp }}/ArdiaGPUI" -Out "${{ runner.temp }}/peek-clicks"
+            $code = $LASTEXITCODE
+          } finally {
+            if (Test-Path "${{ runner.temp }}/peek-clicks/peek-clicks.md") { Get-Content "${{ runner.temp }}/peek-clicks/peek-clicks.md" >> $env:GITHUB_STEP_SUMMARY }
+          }
+          exit $code
       - name: Make the GPUI installer
         id: installer
         if: ${{ !cancelled() && steps.assemble.outcome == 'success' && env.FULL == 'true' }}
@@ -316,8 +339,14 @@ jobs:
       - uses: ./.github/actions/rust-cache-save
         with:
           key_prefix: ${{ steps.env.outputs.key_prefix }}
-          cache_hit: ${{ steps.env.outputs.cache_hit }}
-          matched_key: ${{ steps.env.outputs.matched_key }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
+          cache_path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
       - if: ${{ success() && steps.verify-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -345,10 +374,22 @@ jobs:
           name: smoke-gpui-windows-${{ env.SLUG }}
           path: |
             ${{ runner.temp }}/smoke-gpui/smoke-gpui.md
+            ${{ runner.temp }}/smoke-gpui/features
             ${{ runner.temp }}/smoke-gpui/stdout.log
             ${{ runner.temp }}/smoke-gpui/stderr.log
             ${{ runner.temp }}/smoke-gpui/scratch-data/logs
             ${{ runner.temp }}/smoke-gpui/scratch-data/session.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - if: ${{ always() && env.SMOKE == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: peek-clicks-windows-${{ env.SLUG }}
+          path: |
+            ${{ runner.temp }}/peek-clicks/peek-clicks.md
+            ${{ runner.temp }}/peek-clicks/stdout.log
+            ${{ runner.temp }}/peek-clicks/stderr.log
+            ${{ runner.temp }}/peek-clicks/launch.log
           if-no-files-found: ignore
           retention-days: 14
 

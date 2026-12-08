@@ -131,19 +131,42 @@ fn previews() -> &'static Mutex<HashMap<&'static str, Arc<gpui::Image>>> {
     PREVIEWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn shrink_premultiplied(image: &image::RgbaImage, pixels: u32) -> image::RgbaImage {
+    if image.width() == pixels && image.height() == pixels {
+        return image.clone();
+    }
+    let mut premultiplied = image.clone();
+    for pixel in premultiplied.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    let mut shrunk = image::imageops::resize(
+        &premultiplied,
+        pixels,
+        pixels,
+        image::imageops::FilterType::Triangle,
+    );
+    for pixel in shrunk.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            pixel.0 = [0; 4];
+            continue;
+        }
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+        }
+    }
+    shrunk
+}
+
 fn downscale_png(bytes: &[u8], pixels: u32) -> Option<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    use image::imageops::FilterType as ResizeFilter;
     use image::{ColorType, ImageEncoder};
 
     let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
-    let resized = if decoded.width() == pixels && decoded.height() == pixels {
-        decoded.to_rgba8()
-    } else {
-        decoded
-            .resize_exact(pixels, pixels, ResizeFilter::Triangle)
-            .to_rgba8()
-    };
+    let resized = shrink_premultiplied(&decoded.to_rgba8(), pixels);
     let mut out = Vec::new();
     PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
         .write_image(resized.as_raw(), pixels, pixels, ColorType::Rgba8.into())
@@ -264,6 +287,9 @@ fn load_current_index() -> usize {
 }
 
 pub fn current() -> &'static str {
+    if !cfg!(target_os = "macos") {
+        return checked(platform::saved().as_deref());
+    }
     let (_, slot) = unpack_current(CURRENT_STATE.load(Ordering::Acquire));
     let idx = if (slot as usize) < VARIANTS.len() {
         slot as usize
@@ -292,7 +318,7 @@ pub fn set(id: &str, apply: bool) {
     invalidate_current_cache();
     let _ = load_current_index();
     if apply {
-        platform::apply(shown(), true);
+        platform::apply(shown(), Some(canonical));
     }
     platform::announce(canonical);
 }
@@ -317,23 +343,56 @@ pub fn restore() {
     platform::watch_icon_style();
     invalidate_current_cache();
     let _ = load_current_index();
-    platform::apply(shown(), false);
+    platform::apply(shown(), None);
     warm_previews();
 }
 
 pub fn restyle() {
     ardia_telemetry::counts::count("app_icon_restyles");
-    platform::apply(shown(), false);
+    platform::apply(shown(), None);
+}
+
+pub fn reappear() {
+    platform::show(shown());
 }
 
 pub fn on_bundle() -> Option<&'static str> {
     platform::on_bundle(shown())
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn load(data_dir: Option<std::path::PathBuf>, loaded: impl FnOnce(bool) + Send + 'static) {
+    platform::load(data_dir, loaded);
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+pub fn loaded_by(deadline: std::time::Instant) -> bool {
+    platform::loaded_by(deadline)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn apply_to_windows(cx: &mut gpui::App, again: impl FnOnce() + Send + 'static) {
+    platform::apply_to_windows(cx, again);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn saved_by(deadline: std::time::Instant) -> ardia_state::settled::Settled {
+    platform::saved_by(deadline)
+}
+
+#[cfg(target_os = "macos")]
+pub fn saved_by(_deadline: std::time::Instant) -> ardia_state::settled::Settled {
+    ardia_state::settled::Settled::DONE
+}
+
+pub fn note() -> Option<&'static str> {
+    platform::note()
+}
+
 pub fn reclaim_dock_tile() {
     if platform::clear_engine_dock_tile_view() {
         ardia_telemetry::counts::count("dock_tile_reclaims");
-        platform::show(shown(), false);
+        platform::show(shown());
     }
 }
 
@@ -353,7 +412,8 @@ mod platform {
 
     use super::{DEFAULTS_KEY, PREVIEW_PIXELS, VARIANTS};
     use crate::bundle_icon::{
-        BundleIconWriter, BundleIdentity, IconDisk, IconProbe, Registration, WRITTEN_KEY,
+        BundleIconWriter, BundleIdentity, IconDisk, IconIdentity, IconProbe, Pick, Planned,
+        Registration, WRITTEN_KEY,
     };
 
     fn defaults() -> Option<Retained<AnyObject>> {
@@ -552,70 +612,105 @@ mod platform {
 
     static WORKSPACE_ICON_LOCK: Mutex<()> = Mutex::new(());
 
+    pub fn probe(bundle: &std::path::Path) -> IconProbe {
+        crate::bundle_icon::probe_icon(bundle, icns_decodes)
+    }
+
+    pub(super) fn icns_decodes(icns: &[u8]) -> bool {
+        autoreleasepool(|_| {
+            !objc2_app_kit::NSBitmapImageRep::imageRepsWithData(&NSData::with_bytes(icns))
+                .is_empty()
+        })
+    }
+
+    fn stored_pairs(key: &str) -> Vec<(String, String)> {
+        autoreleasepool(|_| {
+            let Some(defaults) = defaults() else {
+                return Vec::new();
+            };
+            let key = NSString::from_str(key);
+            let list: Option<Retained<NSArray<AnyObject>>> =
+                unsafe { msg_send![&*defaults, arrayForKey: &*key] };
+            let Some(list) = list else {
+                return Vec::new();
+            };
+            list.iter()
+                .filter_map(|pair| {
+                    let is_array: Bool =
+                        unsafe { msg_send![&*pair, isKindOfClass: class!(NSArray)] };
+                    if !is_array.as_bool() {
+                        return None;
+                    }
+                    let pair = unsafe { &*(Retained::as_ptr(&pair) as *const NSArray<AnyObject>) };
+                    let text = |at: usize| {
+                        let item = pair.iter().nth(at)?;
+                        let is_string: Bool =
+                            unsafe { msg_send![&*item, isKindOfClass: class!(NSString)] };
+                        is_string.as_bool().then(|| {
+                            unsafe { &*(Retained::as_ptr(&item) as *const NSString) }.to_string()
+                        })
+                    };
+                    (pair.len() == 2)
+                        .then(|| Some((text(0)?, text(1)?)))
+                        .flatten()
+                })
+                .collect()
+        })
+    }
+
+    fn store_pairs(key: &str, pairs: &[(String, String)]) {
+        autoreleasepool(|_| {
+            let Some(defaults) = defaults() else {
+                return;
+            };
+            let key = NSString::from_str(key);
+            if pairs.is_empty() {
+                let _: () = unsafe { msg_send![&*defaults, removeObjectForKey: &*key] };
+                return;
+            }
+            let pairs: Vec<Retained<NSArray<NSString>>> = pairs
+                .iter()
+                .map(|(first, second)| {
+                    NSArray::from_retained_slice(&[
+                        NSString::from_str(first),
+                        NSString::from_str(second),
+                    ])
+                })
+                .collect();
+            let list = NSArray::from_retained_slice(&pairs);
+            let _: () = unsafe { msg_send![&*defaults, setObject: &*list, forKey: &*key] };
+        });
+    }
+
     impl IconDisk for BundleDisk {
         fn written(&self) -> Vec<(String, String)> {
-            autoreleasepool(|_| {
-                let Some(defaults) = defaults() else {
-                    return Vec::new();
-                };
-                let key = NSString::from_str(&self.written_key);
-                let list: Option<Retained<NSArray<AnyObject>>> =
-                    unsafe { msg_send![&*defaults, arrayForKey: &*key] };
-                let Some(list) = list else {
-                    return Vec::new();
-                };
-                list.iter()
-                    .filter_map(|pair| {
-                        let is_array: Bool =
-                            unsafe { msg_send![&*pair, isKindOfClass: class!(NSArray)] };
-                        if !is_array.as_bool() {
-                            return None;
-                        }
-                        let pair =
-                            unsafe { &*(Retained::as_ptr(&pair) as *const NSArray<AnyObject>) };
-                        let text = |at: usize| {
-                            let item = pair.iter().nth(at)?;
-                            let is_string: Bool =
-                                unsafe { msg_send![&*item, isKindOfClass: class!(NSString)] };
-                            is_string.as_bool().then(|| {
-                                unsafe { &*(Retained::as_ptr(&item) as *const NSString) }
-                                    .to_string()
-                            })
-                        };
-                        (pair.len() == 2)
-                            .then(|| Some((text(0)?, text(1)?)))
-                            .flatten()
-                    })
-                    .collect()
-            })
+            stored_pairs(&self.written_key)
         }
 
         fn remember(&self, written: Vec<(String, String)>) {
-            autoreleasepool(|_| {
-                let Some(defaults) = defaults() else {
-                    return;
-                };
-                let pairs: Vec<Retained<NSArray<NSString>>> = written
-                    .iter()
-                    .map(|(fp, id)| {
-                        NSArray::from_retained_slice(&[
-                            NSString::from_str(fp),
-                            NSString::from_str(id),
-                        ])
-                    })
-                    .collect();
-                let list = NSArray::from_retained_slice(&pairs);
-                let key = NSString::from_str(&self.written_key);
-                let _: () = unsafe { msg_send![&*defaults, setObject: &*list, forKey: &*key] };
-            });
+            store_pairs(&self.written_key, &written);
         }
 
-        fn fingerprint(&self) -> Option<String> {
-            crate::bundle_icon::fingerprint(&self.path)
+        fn pick(&self) -> Option<Pick> {
+            let (id, replaces) = stored_pairs(&crate::bundle_icon::pick_key(&self.path))
+                .into_iter()
+                .next()?;
+            Some(Pick {
+                id,
+                replaces: (!replaces.is_empty()).then_some(replaces),
+            })
+        }
+
+        fn set_pick(&self, pick: Option<&Pick>) {
+            let stored: Vec<(String, String)> = pick
+                .map(|pick| (pick.id.clone(), pick.replaces.clone().unwrap_or_default()))
+                .into_iter()
+                .collect();
+            store_pairs(&crate::bundle_icon::pick_key(&self.path), &stored);
         }
 
         fn probe(&self) -> IconProbe {
-            crate::bundle_icon::probe_icon(&self.path)
+            probe(&self.path)
         }
 
         fn writable(&self) -> bool {
@@ -624,7 +719,11 @@ mod platform {
                 .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
         }
 
-        fn set_icon(&self, id: Option<&str>) -> bool {
+        fn identity(&self) -> IconIdentity {
+            crate::bundle_icon::icon_identity(&self.path)
+        }
+
+        fn set_icon(&self, id: Option<&str>, planned: &Planned) -> bool {
             let _serial = WORKSPACE_ICON_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -633,6 +732,14 @@ mod platform {
                     && !crate::bundle_icon::has_regular_custom_icon(&self.path)
                 {
                     return false;
+                }
+                if probe(&self.path) != planned.probe
+                    || crate::bundle_icon::icon_identity(&self.path) != planned.identity
+                {
+                    return false;
+                }
+                if id.is_none() && planned.probe == IconProbe::BareFlag {
+                    return crate::bundle_icon::clear_bare_custom_icon_flag(&self.path);
                 }
                 let image = match id {
                     Some(id) => match image_of(id) {
@@ -744,11 +851,12 @@ mod platform {
     }
 
     static LAUNCHED_WITH_CUSTOM_ICON: AtomicBool = AtomicBool::new(false);
-    static APPLIED_CUSTOM_ICON: AtomicBool = AtomicBool::new(false);
 
     pub const ICON_THEME_KEY: &str = "AppleIconAppearanceTheme";
 
     pub static ICON_STYLE_CHANGES: AtomicU64 = AtomicU64::new(0);
+    pub static APPEARANCE_CHANGES: AtomicU64 = AtomicU64::new(0);
+    pub const INTERFACE_THEME_CHANGED: &str = "AppleInterfaceThemeChangedNotification";
 
     define_class!(
         #[unsafe(super(NSObject))]
@@ -788,6 +896,28 @@ mod platform {
             fn defaults_changed(&self, _note: Option<&AnyObject>) {
                 super::invalidate_current_cache();
             }
+
+            #[unsafe(method(ardiaAppearanceChanged:))]
+            fn appearance_changed(&self, _note: Option<&AnyObject>) {
+                APPEARANCE_CHANGES.fetch_add(1, Ordering::Relaxed);
+                if objc2::MainThreadMarker::new().is_some() {
+                    super::reappear();
+                    return;
+                }
+                unsafe {
+                    let _: () = msg_send![
+                        self,
+                        performSelectorOnMainThread: sel!(ardiaReappear),
+                        withObject: None::<&AnyObject>,
+                        waitUntilDone: false
+                    ];
+                }
+            }
+
+            #[unsafe(method(ardiaReappear))]
+            fn reappear(&self) {
+                super::reappear();
+            }
         }
     );
 
@@ -800,6 +930,19 @@ mod platform {
             msg_send![defaults, addObserver: &*watcher, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<c_void>()]
         };
         Some(watcher)
+    }
+
+    pub fn observe_appearance(center: &AnyObject, watcher: &IconStyleWatcher) {
+        let name = NSString::from_str(INTERFACE_THEME_CHANGED);
+        let _: () = unsafe {
+            msg_send![
+                center,
+                addObserver: watcher,
+                selector: sel!(ardiaAppearanceChanged:),
+                name: &*name,
+                object: std::ptr::null::<AnyObject>()
+            ]
+        };
     }
 
     pub fn watch_icon_style() {
@@ -829,6 +972,11 @@ mod platform {
                     ]
                 };
             }
+            let distributed: Option<Retained<AnyObject>> =
+                unsafe { msg_send![class!(NSDistributedNotificationCenter), defaultCenter] };
+            if let Some(distributed) = distributed {
+                observe_appearance(&distributed, &watcher);
+            }
             std::mem::forget(watcher);
         }
     }
@@ -836,46 +984,34 @@ mod platform {
     pub fn note_launch() {
         if let Some(path) = bundle_path() {
             LAUNCHED_WITH_CUSTOM_ICON.store(
-                crate::bundle_icon::has_custom_icon(&path),
+                crate::bundle_icon::launched_with_custom_icon(&path),
                 Ordering::Relaxed,
             );
         }
     }
 
-    pub(super) fn should_restore_default_icon(
-        chosen: bool,
-        launched_custom: bool,
-        applied_custom: bool,
-    ) -> bool {
-        chosen || launched_custom || applied_custom
-    }
-
-    pub fn show(id: &str, chosen: bool) {
+    pub fn show(id: &str) {
         if id == "default" {
-            let launched_custom = LAUNCHED_WITH_CUSTOM_ICON.load(Ordering::Relaxed);
-            let applied_custom = APPLIED_CUSTOM_ICON.load(Ordering::Relaxed);
-            if should_restore_default_icon(chosen, launched_custom, applied_custom) {
-                let restored = launched_custom.then(resource_icon).flatten();
-                set_app_icon(restored.as_deref());
-                APPLIED_CUSTOM_ICON.store(false, Ordering::Relaxed);
-            }
+            let restored = LAUNCHED_WITH_CUSTOM_ICON
+                .load(Ordering::Relaxed)
+                .then(resource_icon)
+                .flatten();
+            set_app_icon(restored.as_deref());
         } else {
-            let image = image_of(id);
-            set_app_icon(image.as_deref());
-            APPLIED_CUSTOM_ICON.store(image.is_some(), Ordering::Relaxed);
+            set_app_icon(image_of(id).as_deref());
         }
     }
 
-    pub fn apply(id: &str, chosen: bool) {
-        show(id, chosen);
+    pub fn apply(id: &str, picked: Option<&str>) {
+        show(id);
         if !super::changes_the_bundle() {
             return;
         }
         if let Some(writer) = writer() {
-            writer.sync(id, chosen);
+            writer.sync(id, picked);
         }
         for helper in helper_writers() {
-            helper.sync(id, chosen);
+            helper.sync(id, picked);
         }
     }
 
@@ -903,11 +1039,20 @@ mod platform {
         writer().map(|writer| writer.state_now(shown))
     }
 
+    pub fn note() -> Option<&'static str> {
+        None
+    }
+
     pub fn bundle_icon_png() -> Option<Vec<u8>> {
         autoreleasepool(|_| {
             let icon = resource_icon()?;
             rasterize(&icon, PREVIEW_PIXELS)
         })
+    }
+
+    #[cfg(test)]
+    pub fn test_disk(path: PathBuf, written_key: String) -> Arc<dyn IconDisk> {
+        Arc::new(BundleDisk::new(path, written_key, BundleKind::Unregistered))
     }
 
     #[cfg(test)]
@@ -960,15 +1105,308 @@ mod platform {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+    use ardia_state::persistence::DataDir;
+    use ardia_state::settled::Settled;
+
+    use super::VARIANTS;
+    use crate::control_scope::{ControlScope, PerScope};
+
+    pub const CHOICE_FILE: &str = "app-icon.json";
+    const MAX_CHOICE_BYTES: usize = 1024;
+    const WINDOW_ICON_PIXELS: u32 = 128;
+    const REFUSED_NOTE: &str = "Ardia can't change its window icon on this desktop yet.";
+
+    #[derive(Default)]
+    struct Store {
+        dir: Option<DataDir>,
+        loaded: bool,
+        id: Option<String>,
+        writes: Arc<Writes>,
+        applied: Option<&'static str>,
+        refused: bool,
+        loads: Arc<Loads>,
+    }
+
+    #[derive(Default)]
+    struct Loads {
+        finished: Mutex<bool>,
+        done: Condvar,
+    }
+
+    impl Loads {
+        fn finish(&self) {
+            *held(&self.finished) = true;
+            self.done.notify_all();
+        }
+    }
+
+    #[derive(Default)]
+    struct Writes {
+        state: Mutex<WriteState>,
+        settled: Condvar,
+    }
+
+    #[derive(Default)]
+    struct WriteState {
+        wanted: u64,
+        written: u64,
+        writing: bool,
+        failed: bool,
+    }
+
+    static STORE: PerScope<Store> = PerScope::new();
+    type Prepared = HashMap<&'static str, Option<Arc<image::RgbaImage>>>;
+
+    static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
+
+    fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+        lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn read(dir: &DataDir) -> Option<String> {
+        let bytes = dir.read(CHOICE_FILE, MAX_CHOICE_BYTES).ok()??;
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        saved.get("icon")?.as_str().map(str::to_owned)
+    }
+
+    pub fn load(dir: Option<PathBuf>, loaded: impl FnOnce(bool) + Send + 'static) {
+        let dir = dir.map(DataDir::new);
+        let loads = STORE.with(|store| {
+            store.dir.clone_from(&dir);
+            store.loads = Arc::default();
+            Arc::clone(&store.loads)
+        });
+        let finishes = Arc::clone(&loads);
+        let scope = ControlScope::current();
+        let started = crate::counted::thread_under(
+            "ardia-app-icon-load",
+            crate::counted::token(),
+            move || {
+                scope.run(|| {
+                    let id = dir.as_ref().and_then(read);
+                    let changed = STORE.with(|store| {
+                        if store.loaded {
+                            return false;
+                        }
+                        store.loaded = true;
+                        let before = super::checked(store.id.as_deref());
+                        store.id = id;
+                        super::checked(store.id.as_deref()) != before
+                    });
+                    loaded(changed);
+                });
+                finishes.finish();
+            },
+        );
+        if let Err(problem) = started {
+            log::warn!("[app-icon] couldn't read the saved app icon: {problem}");
+            loads.finish();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn loaded_by(deadline: std::time::Instant) -> bool {
+        let loads = STORE.with(|store| Arc::clone(&store.loads));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let (finished, _) = loads
+            .done
+            .wait_timeout_while(held(&loads.finished), left, |finished| !*finished)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *finished
+    }
+
     pub fn saved() -> Option<String> {
-        None
+        STORE.with(|store| store.id.clone())
     }
 
-    pub fn save(_id: &str) -> bool {
-        false
+    pub fn save(id: &str) -> bool {
+        let (dir, writes) = STORE.with(|store| {
+            store.loaded = true;
+            store.id = Some(id.to_owned());
+            (store.dir.clone(), Arc::clone(&store.writes))
+        });
+        let Some(dir) = dir else {
+            return true;
+        };
+        let starts_writer = {
+            let mut state = held(&writes.state);
+            state.wanted += 1;
+            !std::mem::replace(&mut state.writing, true)
+        };
+        if starts_writer {
+            start_writer(dir, writes);
+        }
+        true
     }
 
-    pub fn apply(_id: &str, _chosen: bool) {}
+    fn start_writer(dir: DataDir, writes: Arc<Writes>) {
+        let scope = ControlScope::current();
+        let carried = crate::counted::carried();
+        let writer = Arc::clone(&writes);
+        let started = std::thread::Builder::new()
+            .name("ardia-app-icon-save".into())
+            .spawn(move || {
+                let _counting = carried.enter();
+                scope.run(|| write_until_settled(&dir, &writer));
+            });
+        if let Err(problem) = started {
+            log::warn!("[app-icon] couldn't save the app icon: {problem}");
+            ardia_telemetry::counts::count("app_icon_save_failures");
+            let mut state = held(&writes.state);
+            state.written = state.wanted;
+            state.writing = false;
+            state.failed = true;
+            writes.settled.notify_all();
+        }
+    }
+
+    fn write_until_settled(dir: &DataDir, writes: &Writes) {
+        loop {
+            let target = {
+                let mut state = held(&writes.state);
+                if state.written == state.wanted {
+                    state.writing = false;
+                    writes.settled.notify_all();
+                    return;
+                }
+                state.wanted
+            };
+            let written = saved().is_none_or(|id| {
+                let bytes = serde_json::json!({ "icon": id }).to_string();
+                dir.write_atomic(CHOICE_FILE, bytes.as_bytes())
+                    .inspect_err(|problem| {
+                        log::warn!("[app-icon] couldn't save the app icon: {problem}");
+                        ardia_telemetry::counts::count("app_icon_save_failures");
+                    })
+                    .is_ok()
+            });
+            let mut state = held(&writes.state);
+            state.written = target;
+            state.failed = !written;
+            writes.settled.notify_all();
+        }
+    }
+
+    pub fn saved_by(deadline: std::time::Instant) -> Settled {
+        let writes = STORE.with(|store| Arc::clone(&store.writes));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let (state, _) = writes
+            .settled
+            .wait_timeout_while(held(&writes.state), left, |state| {
+                state.written != state.wanted
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Settled::of(state.written == state.wanted, !state.failed)
+    }
+
+    #[cfg(test)]
+    pub fn forget() {
+        STORE.with(|store| {
+            store.loaded = false;
+            store.id = None;
+        });
+    }
+
+    pub fn window_icon(id: &str) -> Option<Arc<image::RgbaImage>> {
+        let artwork = VARIANTS.iter().find(|variant| variant.id == id)?.artwork?;
+        let decoded = image::load_from_memory_with_format(artwork, image::ImageFormat::Png).ok()?;
+        Some(Arc::new(super::shrink_premultiplied(
+            &decoded.to_rgba8(),
+            WINDOW_ICON_PIXELS,
+        )))
+    }
+
+    #[derive(Debug)]
+    pub enum Step {
+        Nothing,
+        Prepare(&'static str),
+        Apply(Option<Arc<image::RgbaImage>>),
+    }
+
+    pub fn next_step(shown: &'static str) -> Step {
+        let wanted = (shown != "default").then_some(shown);
+        let (applied, refused) = STORE.with(|store| (store.applied, store.refused));
+        if refused || applied == wanted {
+            return Step::Nothing;
+        }
+        let Some(id) = wanted else {
+            return Step::Apply(None);
+        };
+        let mut prepared = held(&PREPARED);
+        match prepared.get_or_insert_with(HashMap::new).get(id) {
+            Some(Some(icon)) => Step::Apply(Some(Arc::clone(icon))),
+            Some(None) => Step::Nothing,
+            None => Step::Prepare(id),
+        }
+    }
+
+    pub fn prepare(id: &'static str, ready: impl FnOnce() + Send + 'static) {
+        {
+            let mut prepared = held(&PREPARED);
+            let prepared = prepared.get_or_insert_with(HashMap::new);
+            if prepared.contains_key(id) {
+                return;
+            }
+            prepared.insert(id, None);
+        }
+        let scope = ControlScope::current();
+        let started = crate::counted::thread_under(
+            "ardia-app-icon-prepare",
+            crate::counted::token(),
+            move || {
+                let icon = window_icon(id);
+                {
+                    let mut prepared = held(&PREPARED);
+                    let prepared = prepared.get_or_insert_with(HashMap::new);
+                    match &icon {
+                        Some(icon) => prepared.insert(id, Some(Arc::clone(icon))),
+                        None => prepared.remove(id),
+                    };
+                }
+                match icon {
+                    Some(_) => scope.run(ready),
+                    None => log::warn!("[app-icon] couldn't prepare the {id} window icon"),
+                }
+            },
+        );
+        if let Err(problem) = started {
+            log::warn!("[app-icon] couldn't prepare the {id} window icon: {problem}");
+            held(&PREPARED).get_or_insert_with(HashMap::new).remove(id);
+        }
+    }
+
+    pub fn record(shown: &'static str, taken: Option<bool>) -> bool {
+        STORE.with(|store| {
+            store.applied = (shown != "default").then_some(shown);
+            let refused_now = taken == Some(false) && !store.refused;
+            store.refused |= refused_now;
+            refused_now
+        })
+    }
+
+    pub fn apply_to_windows(cx: &mut gpui::App, again: impl FnOnce() + Send + 'static) {
+        let shown = super::shown();
+        match next_step(shown) {
+            Step::Nothing => {}
+            Step::Prepare(id) => prepare(id, again),
+            Step::Apply(icon) => {
+                if record(shown, cx.set_window_icon(icon)) {
+                    ardia_telemetry::counts::count("app_icon_window_icon_refusals");
+                    cx.refresh_windows();
+                }
+            }
+        }
+    }
+
+    pub fn note() -> Option<&'static str> {
+        STORE.with(|store| store.refused).then_some(REFUSED_NOTE)
+    }
+
+    pub fn apply(_id: &str, _picked: Option<&str>) {}
 
     pub fn note_launch() {}
 
@@ -996,7 +1434,7 @@ mod platform {
         false
     }
 
-    pub fn show(_id: &str, _chosen: bool) {}
+    pub fn show(_id: &str) {}
 
     pub fn bundle_icon_png() -> Option<Vec<u8>> {
         None
@@ -1006,6 +1444,18 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_decoder_keeps_a_real_icns_and_rejects_a_bare_header() {
+        let real = std::fs::read(
+            "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns",
+        )
+        .unwrap();
+        assert!(platform::icns_decodes(&real));
+        assert!(!platform::icns_decodes(b"icns\0\0\0\x08"));
+        assert!(!platform::icns_decodes(b"icnsGOOD but not an icon"));
+    }
 
     #[test]
     fn variants_match_the_old_list_and_unknown_ids_fall_back() {
@@ -1059,6 +1509,186 @@ mod tests {
         assert_eq!(shown_for("plum", None, Some(DEV_BUNDLE_ICON)), "default");
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn launch_in(dir: &std::path::Path) {
+        let (loaded, wait) = std::sync::mpsc::channel();
+        load(Some(dir.to_owned()), move |_| loaded.send(()).unwrap());
+        wait.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn saved_in(dir: &std::path::Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.join(platform::CHOICE_FILE)).unwrap()).unwrap()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_pick_is_checked_at_once_saved_and_read_back_on_the_next_launch() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let data = tempfile::tempdir().unwrap();
+        launch_in(data.path());
+        assert_eq!(current(), "default");
+
+        set("midnight", true);
+        set("plum-flat", true);
+        assert_eq!(current(), "plum-flat");
+        let settle_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert_eq!(saved_by(settle_by), ardia_state::settled::Settled::DONE);
+        assert_eq!(
+            saved_in(data.path()),
+            serde_json::json!({ "icon": "plum-flat" })
+        );
+
+        platform::forget();
+        assert_eq!(current(), "default");
+        launch_in(data.path());
+        assert_eq!(current(), "plum-flat");
+
+        set("not-an-icon", true);
+        assert_eq!(current(), "plum-flat");
+        assert!(platform::window_icon("default").is_none());
+        let icon = platform::window_icon("plum-flat").unwrap();
+        assert_eq!((icon.width(), icon.height()), (128, 128));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_save_held_at_its_rename_keeps_saved_by_waiting_until_it_lands() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let data = tempfile::tempdir().unwrap();
+        launch_in(data.path());
+        let (reached, resume) = ardia_state::persistence::pause_next_rename_in(data.path());
+        set("ocean", true);
+        reached
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the icon save reached its rename");
+        let staged = std::fs::read_dir(data.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".app-icon.json.")
+            });
+        assert!(staged, "the held write is the icon's");
+        let held = saved_by(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        assert!(!held.finished);
+        assert!(!data.path().join(platform::CHOICE_FILE).exists());
+
+        resume.send(()).unwrap();
+        let settle_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert_eq!(saved_by(settle_by), ardia_state::settled::Settled::DONE);
+        assert_eq!(
+            saved_in(data.path()),
+            serde_json::json!({ "icon": "ocean" })
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_window_icon_is_prepared_off_the_ui_thread_and_skipped_once_the_desktop_refuses_it() {
+        use platform::Step;
+        let _scope = crate::control_scope::ControlScope::isolated();
+        launch_in(tempfile::tempdir().unwrap().path());
+        assert!(matches!(platform::next_step(shown()), Step::Nothing));
+        assert_eq!(note(), None);
+
+        set("noir-flat", true);
+        assert!(matches!(
+            platform::next_step(shown()),
+            Step::Prepare("noir-flat")
+        ));
+        let (ready, wait) = std::sync::mpsc::channel();
+        platform::prepare("noir-flat", move || ready.send(()).unwrap());
+        assert!(matches!(
+            platform::next_step(shown()),
+            Step::Nothing | Step::Apply(_)
+        ));
+        wait.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        match platform::next_step(shown()) {
+            Step::Apply(Some(icon)) => assert_eq!((icon.width(), icon.height()), (128, 128)),
+            other => panic!("the prepared icon applies, not {other:?}"),
+        }
+        assert!(!platform::record(shown(), Some(true)));
+        assert!(matches!(platform::next_step(shown()), Step::Nothing));
+        assert_eq!(note(), None);
+
+        set("default", true);
+        assert!(matches!(platform::next_step(shown()), Step::Apply(None)));
+        assert!(platform::record(shown(), Some(false)));
+        assert_eq!(
+            note(),
+            Some("Ardia can't change its window icon on this desktop yet.")
+        );
+        set("mono-flat", true);
+        assert!(matches!(platform::next_step(shown()), Step::Nothing));
+    }
+
+    #[test]
+    fn shrinking_keeps_the_colour_of_edges_that_fade_into_transparency() {
+        let half_red = image::RgbaImage::from_fn(8, 8, |x, _| {
+            if x < 4 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let small = shrink_premultiplied(&half_red, 3);
+        assert!(small.pixels().any(|pixel| pixel[3] > 0 && pixel[3] < 255));
+        for pixel in small.pixels() {
+            match pixel[3] {
+                0 => assert_eq!(pixel.0, [0, 0, 0, 0]),
+                _ => assert_eq!((pixel[0] >= 250, pixel[1], pixel[2]), (true, 0, 0)),
+            }
+        }
+        assert_eq!(shrink_premultiplied(&half_red, 8), half_red);
+    }
+
+    #[test]
+    fn the_plum_icon_keeps_bright_edges_when_shrunk_for_windows_and_settings() {
+        let plum = VARIANTS
+            .iter()
+            .find(|variant| variant.id == "plum")
+            .and_then(|variant| variant.artwork)
+            .unwrap();
+        let source = image::load_from_memory_with_format(plum, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        let straight =
+            image::imageops::resize(&source, 128, 128, image::imageops::FilterType::Triangle);
+        let shrunk = shrink_premultiplied(&source, 128);
+        let edge_brightness = |image: &image::RgbaImage| {
+            let edges: Vec<u32> = image
+                .pixels()
+                .filter(|pixel| (32..224).contains(&pixel[3]))
+                .map(|pixel| u32::from(pixel[0].max(pixel[1]).max(pixel[2])))
+                .collect();
+            assert!(!edges.is_empty(), "plum has translucent edges at 128 px");
+            edges.iter().sum::<u32>() / edges.len() as u32
+        };
+        let opaque_brightness = {
+            let opaque: Vec<u32> = shrunk
+                .pixels()
+                .filter(|pixel| pixel[3] == 255)
+                .map(|pixel| u32::from(pixel[0].max(pixel[1]).max(pixel[2])))
+                .collect();
+            opaque.iter().sum::<u32>() / opaque.len() as u32
+        };
+        let darkened = edge_brightness(&straight);
+        let kept = edge_brightness(&shrunk);
+        assert!(
+            kept > darkened + 20,
+            "premultiplied edges {kept}, straight edges {darkened}"
+        );
+        assert!(
+            kept * 10 >= opaque_brightness * 7,
+            "edges {kept} stay near the opaque body {opaque_brightness}"
+        );
+    }
+
     #[test]
     fn stale_publication_after_invalidation_is_rejected() {
         let state = AtomicU64::new(pack_current(0, UNSET_SLOT));
@@ -1099,11 +1729,179 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn restyle_reverts_custom_icon_applied_earlier_in_session() {
-        assert!(!platform::should_restore_default_icon(false, false, false));
-        assert!(platform::should_restore_default_icon(true, false, false));
-        assert!(platform::should_restore_default_icon(false, true, false));
-        assert!(platform::should_restore_default_icon(false, false, true));
+    fn a_light_or_dark_switch_reaches_the_watcher() {
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2::{AnyThread, class, msg_send};
+        use objc2_foundation::NSString;
+        use std::sync::atomic::Ordering;
+        let center: Retained<AnyObject> = unsafe { msg_send![class!(NSNotificationCenter), new] };
+        let watcher: Retained<platform::IconStyleWatcher> =
+            unsafe { msg_send![platform::IconStyleWatcher::alloc(), init] };
+        platform::observe_appearance(&center, &watcher);
+        let before = platform::APPEARANCE_CHANGES.load(Ordering::Relaxed);
+        let name = NSString::from_str(platform::INTERFACE_THEME_CHANGED);
+        let _: () = unsafe {
+            msg_send![&*center, postNotificationName: &*name, object: std::ptr::null::<AnyObject>()]
+        };
+        let after = platform::APPEARANCE_CHANGES.load(Ordering::Relaxed);
+        let _: () = unsafe { msg_send![&*center, removeObserver: &*watcher] };
+        assert!(
+            after > before,
+            "a light or dark switch redraws the Dock icon"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forget_defaults(keys: &[String]) {
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        use objc2_foundation::NSString;
+        let defaults: Option<Retained<AnyObject>> =
+            unsafe { msg_send![class!(NSUserDefaults), standardUserDefaults] };
+        if let Some(defaults) = defaults {
+            for key in keys {
+                let key = NSString::from_str(key);
+                let _: () = unsafe { msg_send![&*defaults, removeObjectForKey: &*key] };
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_pick_made_under_tinted_replaces_a_finder_icon_after_a_relaunch() {
+        use crate::bundle_icon::{IconProbe, pick_key};
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Picked.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let pid = std::process::id();
+        let users_key = format!("ACAppIconWritten.TestUsersIcon.{pid}");
+        let ours_key = format!("ACAppIconWritten.TestPickedUnderTinted.{pid}");
+        let keys = [users_key.clone(), ours_key.clone(), pick_key(&bundle)];
+        forget_defaults(&keys);
+
+        let users = platform::test_writer(bundle.clone(), users_key);
+        users
+            .sync("noir", Some("noir"))
+            .expect("sync starts")
+            .join()
+            .unwrap();
+        let IconProbe::Valid(users_icon) = platform::probe(&bundle) else {
+            panic!("the stand-in for the user's Finder icon was written");
+        };
+
+        let picked = platform::test_writer(bundle.clone(), ours_key.clone());
+        let worker = picked.sync("default", Some("plum")).expect("sync starts");
+        assert_eq!(
+            platform::test_writer(bundle.clone(), ours_key.clone())
+                .waiting_pick()
+                .map(|pick| pick.id),
+            Some("plum".into()),
+            "the pick is stored before its sync runs, so a quit right after keeps it"
+        );
+        worker.join().unwrap();
+        assert_eq!(
+            picked.waiting_pick().map(|pick| pick.id),
+            Some("plum".into())
+        );
+        assert_eq!(picked.state_now("default"), "other");
+        assert_eq!(
+            platform::probe(&bundle),
+            IconProbe::Valid(users_icon.clone())
+        );
+        drop(picked);
+
+        let relaunched = platform::test_writer(bundle.clone(), ours_key.clone());
+        assert_eq!(
+            relaunched.waiting_pick().map(|pick| pick.id),
+            Some("plum".into())
+        );
+        relaunched
+            .sync("plum", None)
+            .expect("sync starts")
+            .join()
+            .unwrap();
+        let state = relaunched.state_now("plum");
+        let left = platform::test_writer(bundle.clone(), ours_key).waiting_pick();
+        forget_defaults(&keys);
+        assert_eq!(state, "picked");
+        assert_ne!(platform::probe(&bundle), IconProbe::Valid(users_icon));
+        assert_eq!(left, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_repair_never_clears_a_finder_icon_set_after_the_probe() {
+        use crate::bundle_icon::{IconProbe, Planned, set_custom_icon_flag};
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Raced.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        set_custom_icon_flag(&bundle);
+        let planned = Planned {
+            probe: platform::probe(&bundle),
+            identity: crate::bundle_icon::icon_identity(&bundle),
+        };
+        assert_eq!(planned.probe, IconProbe::BareFlag);
+        let pid = std::process::id();
+        let users_key = format!("ACAppIconWritten.TestRacedUsers.{pid}");
+        let ours_key = format!("ACAppIconWritten.TestRacedOurs.{pid}");
+        let users = platform::test_writer(bundle.clone(), users_key.clone());
+        users
+            .sync("noir", Some("noir"))
+            .expect("sync starts")
+            .join()
+            .unwrap();
+        let users_icon = platform::probe(&bundle);
+        let refused =
+            platform::test_disk(bundle.clone(), ours_key.clone()).set_icon(None, &planned);
+        forget_defaults(&[users_key, ours_key, crate::bundle_icon::pick_key(&bundle)]);
+        assert!(matches!(users_icon, IconProbe::Valid(_)));
+        assert!(!refused);
+        assert_eq!(platform::probe(&bundle), users_icon);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bare_flag_repair_refuses_once_finder_starts_an_icon_file() {
+        use crate::bundle_icon::{IconProbe, Planned, custom_icon_path, set_custom_icon_flag};
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Installing.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        set_custom_icon_flag(&bundle);
+        let planned = Planned {
+            probe: platform::probe(&bundle),
+            identity: crate::bundle_icon::icon_identity(&bundle),
+        };
+        assert_eq!(planned.probe, IconProbe::BareFlag);
+        std::fs::write(custom_icon_path(&bundle), []).unwrap();
+        let key = format!("ACAppIconWritten.TestInstalling.{}", std::process::id());
+        let cleared = platform::test_disk(bundle.clone(), key).set_icon(None, &planned);
+        assert!(!cleared);
+        assert!(custom_icon_path(&bundle).exists());
+        assert!(crate::bundle_icon::has_custom_icon_flag(&bundle));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_custom_icon_flag_left_without_its_icon_is_cleared_at_launch() {
+        use crate::bundle_icon::{IconProbe, has_custom_icon_flag, set_custom_icon_flag};
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Flagged.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        set_custom_icon_flag(&bundle);
+        assert_eq!(platform::probe(&bundle), IconProbe::BareFlag);
+        let key = format!("ACAppIconWritten.TestFlagOnly.{}", std::process::id());
+        let writer = platform::test_writer(bundle.clone(), key.clone());
+        writer
+            .sync("default", None)
+            .expect("sync starts")
+            .join()
+            .unwrap();
+        forget_defaults(&[key]);
+        assert_eq!(writer.state_now("default"), "default");
+        assert!(!has_custom_icon_flag(&bundle));
+        assert_eq!(platform::probe(&bundle), IconProbe::None);
     }
 
     #[cfg(target_os = "macos")]
@@ -1133,71 +1931,79 @@ mod tests {
             .collect();
 
         let sequence = ["midnight", "daylight", "plum", "default", "ocean", "noir"];
-        std::thread::scope(|scope| {
-            for writer in &writers {
-                scope.spawn(move || {
-                    for id in sequence {
-                        let ticket_writer = Arc::clone(writer);
-                        ticket_writer.sync(id, true);
-                    }
-                });
+        let workers: Vec<std::thread::JoinHandle<()>> = std::thread::scope(|scope| {
+            let issuers: Vec<_> = writers
+                .iter()
+                .map(|writer| {
+                    scope.spawn(move || {
+                        sequence
+                            .iter()
+                            .map(|id| Arc::clone(writer).sync(id, Some(id)).expect("sync starts"))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut workers = Vec::new();
+            for issuer in issuers {
+                workers.extend(issuer.join().unwrap());
             }
+            workers
         });
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
-            if writers.iter().all(|w| w.state_now("noir") == "picked") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        for worker in workers {
+            worker.join().unwrap();
         }
 
         for (writer, path) in writers.iter().zip(paths.iter()) {
             assert_eq!(writer.state_now("noir"), "picked");
             assert!(matches!(
-                crate::bundle_icon::probe_icon(path),
+                platform::probe(path),
                 crate::bundle_icon::IconProbe::Valid(_)
             ));
         }
 
-        let damaged = dir.path().join("Damaged.app");
-        std::fs::create_dir_all(&damaged).unwrap();
-        let icon_file = crate::bundle_icon::custom_icon_path(&damaged);
-        std::fs::write(&icon_file, b"").unwrap();
-        let mut rsrc = icon_file.into_os_string();
-        rsrc.push("/..namedfork/rsrc");
-        let mut empty_fork = vec![0u8; 286];
-        empty_fork[0..4].copy_from_slice(&256u32.to_be_bytes());
-        empty_fork[4..8].copy_from_slice(&256u32.to_be_bytes());
-        empty_fork[12..16].copy_from_slice(&30u32.to_be_bytes());
-        empty_fork[256 + 24..256 + 26].copy_from_slice(&28u16.to_be_bytes());
-        empty_fork[256 + 26..256 + 28].copy_from_slice(&30u16.to_be_bytes());
-        empty_fork[256 + 28..256 + 30].copy_from_slice(&(-1i16).to_be_bytes());
-        std::fs::write(&rsrc, &empty_fork).unwrap();
-        assert_eq!(
-            crate::bundle_icon::probe_icon(&damaged),
-            crate::bundle_icon::IconProbe::Damaged
-        );
+        let mut damaged_keys = Vec::new();
+        for (shown, chosen) in [("default", false), ("noir", true)] {
+            let damaged = dir.path().join(format!("Damaged-{shown}.app"));
+            std::fs::create_dir_all(&damaged).unwrap();
+            let icon_file = crate::bundle_icon::custom_icon_path(&damaged);
+            std::fs::write(&icon_file, b"").unwrap();
+            let mut rsrc = icon_file.into_os_string();
+            rsrc.push("/..namedfork/rsrc");
+            let mut empty_fork = vec![0u8; 286];
+            empty_fork[0..4].copy_from_slice(&256u32.to_be_bytes());
+            empty_fork[4..8].copy_from_slice(&256u32.to_be_bytes());
+            empty_fork[12..16].copy_from_slice(&30u32.to_be_bytes());
+            empty_fork[256 + 24..256 + 26].copy_from_slice(&28u16.to_be_bytes());
+            empty_fork[256 + 26..256 + 28].copy_from_slice(&30u16.to_be_bytes());
+            empty_fork[256 + 28..256 + 30].copy_from_slice(&(-1i16).to_be_bytes());
+            std::fs::write(&rsrc, &empty_fork).unwrap();
+            assert_eq!(
+                platform::probe(&damaged),
+                crate::bundle_icon::IconProbe::Damaged
+            );
 
-        let damaged_key = format!("ACAppIconWritten.TestDamaged.{pid}");
-        let damaged_writer = platform::test_writer(damaged.clone(), damaged_key.clone());
-        damaged_writer.sync("default", false);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            if crate::bundle_icon::probe_icon(&damaged) == crate::bundle_icon::IconProbe::None {
-                break;
+            let damaged_key = format!("ACAppIconWritten.TestDamaged.{pid}.{shown}");
+            let damaged_writer = platform::test_writer(damaged.clone(), damaged_key.clone());
+            damaged_keys.push(damaged_key);
+            damaged_writer
+                .sync(shown, chosen.then_some(shown))
+                .expect("sync starts")
+                .join()
+                .unwrap();
+            let settled = if chosen { "picked" } else { "default" };
+            assert_eq!(damaged_writer.state_now(shown), settled);
+            let probed = platform::probe(&damaged);
+            if chosen {
+                assert!(matches!(probed, crate::bundle_icon::IconProbe::Valid(_)));
+            } else {
+                assert_eq!(probed, crate::bundle_icon::IconProbe::None);
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(
-            crate::bundle_icon::probe_icon(&damaged),
-            crate::bundle_icon::IconProbe::None
-        );
 
         let defaults: Option<Retained<AnyObject>> =
             unsafe { msg_send![class!(NSUserDefaults), standardUserDefaults] };
         if let Some(defaults) = defaults {
-            for key in keys.iter().chain(std::iter::once(&damaged_key)) {
+            for key in keys.iter().chain(damaged_keys.iter()) {
                 let k = NSString::from_str(key);
                 let _: () = unsafe { msg_send![&*defaults, removeObjectForKey: &*k] };
             }

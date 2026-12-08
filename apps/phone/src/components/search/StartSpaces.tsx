@@ -16,6 +16,7 @@ import { useSelectedProfile, useSyncStatus, useSyncView } from "../../state/sync
 import type { SyncedProfile } from "../../state/sync/store";
 import { countUsage } from "../../state/telemetry/telemetry";
 import { AppIcon, browseLayout, CustomLookBackdrop, DEFAULT_PROFILE_COLOR, font, isSymbolName, PROFILE_PRESETS, spring, startInk, startLayout, Symbol, SystemGlyph, tabsCurve, useProfileLook, useReduceMotion, useSurfaceInk, type SymbolName } from "../ui";
+import { IncognitoMark } from "../ui/IncognitoMark";
 import { startGradient, startLogo } from "./startLook";
 
 export type StartGeometry = { width: number; height: number; safeSide: number; barCenterY: number };
@@ -125,7 +126,8 @@ function StartGradient({ look, width, height, dark, incognito }: { look: Profile
 
 const DRAG_REACH = 180;
 
-export function StartMark({ incognito }: { incognito: boolean }) {
+export function StartMark({ incognito, markColor }: { incognito: boolean; markColor?: string }) {
+  const { roles } = useSurfaceInk();
   const reduceMotion = useReduceMotion();
   const x = useSharedValue(0);
   const y = useSharedValue(0);
@@ -182,7 +184,11 @@ export function StartMark({ incognito }: { incognito: boolean }) {
           onPress={search}
           style={styles.logoButton}
         >
-          <AppIcon side={startLogo.iconSide} shadow scalesWithText={false} />
+          {Platform.OS === "android" && incognito ? (
+            <IncognitoMark size={startLogo.iconSide} color={markColor ?? roles.label} />
+          ) : (
+            <AppIcon side={startLogo.iconSide} shadow scalesWithText={false} />
+          )}
         </Pressable>
       </Animated.View>
     </GestureDetector>

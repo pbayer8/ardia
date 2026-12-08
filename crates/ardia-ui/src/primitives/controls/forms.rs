@@ -478,6 +478,7 @@ pub struct Segmented {
     options: SmallVec<[(SharedString, Option<Icon>); 4]>,
     selected: usize,
     fill: bool,
+    disabled: bool,
     p: Palette,
     on_select: Option<ValueHandler<usize>>,
 }
@@ -489,18 +490,25 @@ impl Segmented {
             options: SmallVec::new(),
             selected,
             fill: false,
+            disabled: false,
             p: *p,
             on_select: None,
         }
     }
 
     pub fn option(mut self, label: impl Into<SharedString>, glyph: Option<Icon>) -> Self {
-        self.options.push((label.into(), glyph));
+        self.options
+            .push((crate::i18n::shared(label.into()), glyph));
         self
     }
 
     pub fn fill(mut self, fill: bool) -> Self {
         self.fill = fill;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -536,7 +544,9 @@ impl RenderOnce for Segmented {
         if thumb.is_some() {
             window.request_animation_frame();
         }
-        let handler = self.on_select;
+        let disabled = self.disabled;
+        let handler = self.on_select.filter(|_| !disabled);
+        let press = (!disabled).then_some(press_scale::CONTROL);
         let fill = self.fill;
         let thumb_radius = seg::segment_radius();
         let row_origin = Rc::clone(&row_left);
@@ -545,7 +555,7 @@ impl RenderOnce for Segmented {
                 pressing(
                     div().id(("segment", index)),
                     press_key(&self.id, format!("segment-{index}")),
-                    Some(press_scale::CONTROL),
+                    press,
                     window,
                     cx,
                 )
@@ -560,6 +570,12 @@ impl RenderOnce for Segmented {
             .border(px(seg::INSET))
             .border_color(p.control_border)
             .p(px(seg::INSET))
+            .when(disabled, |this| {
+                this.opacity(DISABLED_OPACITY)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            })
             .child(
                 div()
                     .relative()
@@ -601,6 +617,7 @@ impl RenderOnce for Segmented {
                                 segment
                                     .a11y_button(label.clone())
                                     .aria_selected(on)
+                                    .aria_disabled(disabled)
                                     .relative()
                                     .h(px(seg::HEIGHT))
                                     .flex()
@@ -693,6 +710,7 @@ pub struct Checkbox {
     look: CheckLook,
     size: CheckSize,
     label: SharedString,
+    verbatim: bool,
     p: Palette,
     on_toggle: Option<ValueHandler<bool>>,
 }
@@ -711,7 +729,28 @@ impl Checkbox {
             disabled: false,
             look: CheckLook::Form,
             size: CheckSize::M,
+            label: crate::i18n::shared(label.into()),
+            verbatim: false,
+            p: *p,
+            on_toggle: None,
+        }
+    }
+
+    pub fn raw(
+        id: impl Into<ElementId>,
+        checked: bool,
+        label: impl Into<SharedString>,
+        p: &Palette,
+    ) -> Self {
+        Checkbox {
+            id: id.into(),
+            checked,
+            mixed: false,
+            disabled: false,
+            look: CheckLook::Form,
+            size: CheckSize::M,
             label: label.into(),
+            verbatim: true,
             p: *p,
             on_toggle: None,
         }
@@ -842,8 +881,12 @@ impl RenderOnce for Checkbox {
             pressed.scale,
         );
         row.when(!label.is_empty(), |row| {
-            row.a11y(Role::CheckBox, label.clone())
-                .aria_disabled(self.disabled)
+            let row = if self.verbatim {
+                row.a11y_raw(Role::CheckBox, label.clone())
+            } else {
+                row.a11y(Role::CheckBox, label.clone())
+            };
+            row.aria_disabled(self.disabled)
         })
         .aria_toggled(match (self.mixed, checked) {
             (true, _) => crate::primitives::a11y::Toggled::Mixed,
@@ -1206,6 +1249,10 @@ pub struct PopUp {
 
 impl PopUp {
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>, p: &Palette) -> Self {
+        Self::raw(id, crate::i18n::shared(title.into()), p)
+    }
+
+    pub fn raw(id: impl Into<ElementId>, title: impl Into<SharedString>, p: &Palette) -> Self {
         PopUp {
             id: id.into(),
             title: title.into(),

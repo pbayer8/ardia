@@ -78,7 +78,7 @@ fn reader_text_row(c: &Chrome) -> AnyElement {
                 .justify_center()
                 .child(icon(Icon::TextFormat, panel::ICON_SIZE, p.icon)),
         )
-        .child(div().flex_1().child("Reader Text"))
+        .child(div().flex_1().child(crate::i18n::t("Reader Text")))
         .child(
             IconButton::new("site-reader-smaller", Icon::Minus, p)
                 .square(24., 6.)

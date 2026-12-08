@@ -149,6 +149,16 @@ try {
   $count = @(Get-ChildItem -LiteralPath $folder -Recurse -File).Count
   Write-Host "installer-check: installed Ardia $($installed.DisplayVersion), $count files in $folder"
 
+  $verifier = Join-Path (Split-Path -Parent $PSScriptRoot) "verify-packaged-features.mjs"
+  $featuresOut = Join-Path ([System.IO.Path]::GetTempPath()) "ardia-installed-features"
+  & node $verifier --app $folder --platform windows --only updates.configured --expect-updates configured --out $featuresOut | ForEach-Object { Write-Host $_ }
+  if ($LASTEXITCODE -ne 0) { throw "the installed copy's Settings › Updates isn't set up (packaged feature check updates.configured, $featuresOut)" }
+  $quitDeadline = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $quitDeadline -and @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($folder, [StringComparison]::OrdinalIgnoreCase) }).Count) { Start-Sleep -Milliseconds 500 }
+  $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($folder, [StringComparison]::OrdinalIgnoreCase) })
+  if ($running.Count) { throw "Ardia processes from $folder still run after the feature check: $(($running | ForEach-Object { "$($_.Name) $($_.Id)" }) -join ', ')" }
+  Write-Host "installer-check: the installed copy's Settings › Updates is set up"
+
   $legacyAsset = "ardia-ui\locked-asset.js"
   $legacyPath = Join-Path $folder $legacyAsset
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $legacyPath) | Out-Null

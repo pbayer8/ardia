@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
-@@ -118,6 +118,11 @@
+@@ -119,6 +119,11 @@
  using content::WebContents;
  using WebExposedIsolationLevel = content::WebExposedIsolationLevel;
  
@@ -12,7 +12,7 @@
  namespace {
  
  struct AdditionalParams {
-@@ -876,6 +881,17 @@
+@@ -879,6 +884,17 @@
          params->browser->GetTabStripModel()->GetActiveWebContents();
    }
  

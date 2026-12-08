@@ -1,4 +1,4 @@
-use crate::actions::parked_tab_snapshot;
+use crate::actions::{HistoryPageLookup, parked_tab_snapshot_with};
 use crate::closed::{ParkedGroup, ParkedPins, ParkedTab, SplitShape};
 use crate::groups::{self, TabGroup};
 use crate::ids::{ProfileId, TabId};
@@ -145,7 +145,7 @@ pub fn pins_of(state: &BrowserState, profile_ids: &[ProfileId]) -> IndexMap<Stri
         let mut groups_out: Vec<ParkedGroup> = Vec::new();
         let mut group_ids: HashSet<String> = HashSet::new();
         let mut splits: Vec<SplitShape> = Vec::new();
-        let history = state.history_of(profile).map(Arc::as_ref);
+        let mut history = state.history_of(profile).map(|h| HistoryPageLookup::new(h));
 
         for w in state.windows.values() {
             if w.kind != WindowKind::Main {
@@ -177,9 +177,9 @@ pub fn pins_of(state: &BrowserState, profile_ids: &[ProfileId]) -> IndexMap<Stri
                     } else {
                         innermost(tab).map(|g| g.pin_key().to_owned())
                     };
-                    tabs.push(parked_tab_snapshot(
+                    tabs.push(parked_tab_snapshot_with(
                         &state.settings,
-                        history,
+                        history.as_mut(),
                         tab,
                         group_id,
                         false,

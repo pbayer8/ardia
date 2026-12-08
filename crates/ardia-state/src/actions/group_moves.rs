@@ -28,20 +28,7 @@ pub fn can_move_group(
             return false;
         }
     }
-    let staying: HashSet<GroupId> = parent
-        .map(|p| {
-            let mut chain = groups::ancestors(groups, p.as_str());
-            chain.push(p.clone());
-            chain.into_iter().collect()
-        })
-        .unwrap_or_default();
-    let moving: HashSet<&TabId> = g.tab_ids.iter().collect();
-    groups::ancestors(groups, group.as_str()).iter().all(|a| {
-        staying.contains(a)
-            || groups
-                .get(a)
-                .is_some_and(|ag| ag.tab_ids.iter().any(|t| !moving.contains(t)))
-    })
+    true
 }
 
 impl Tx<'_> {
@@ -90,13 +77,22 @@ impl Tx<'_> {
             })
             .unwrap_or_default();
         let mut next = (*was).clone();
-        for a in groups::ancestors(&was, group.as_str()) {
-            if staying.contains(&a) {
+        let ancestors = groups::ancestors(&was, group.as_str());
+        for a in &ancestors {
+            if staying.contains(a) {
                 continue;
             }
-            if let Some(ag) = next.get_mut(&a) {
+            if let Some(ag) = next.get_mut(a) {
                 Arc::make_mut(ag).tab_ids.retain(|t| !moving.contains(t));
             }
+        }
+        let emptied: Vec<GroupId> = ancestors
+            .into_iter()
+            .filter(|a| !staying.contains(a))
+            .filter(|a| next.get(a).is_some_and(|group| group.tab_ids.is_empty()))
+            .collect();
+        for ancestor in emptied {
+            next.shift_remove(&ancestor);
         }
         let moved_ids: Vec<GroupId> = std::iter::once(group.clone())
             .chain(groups::descendants(&was, group.as_str()))

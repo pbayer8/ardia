@@ -17,6 +17,50 @@ struct GlassChangeTests {
     #expect(GlassFlowRules.documentWanted(hasImage: true, still: true, age: 1, needed: needed, placed: placed.offsetBy(dx: 0, dy: 3000), document: document, velocity: 0, refresh: 16), "a picture that no longer covers the glass is asked for at once")
   }
 
+  @Test func `a slow document render spaces out idle refreshes so heavy pages stay smooth`() {
+    #expect(GlassFlowRules.documentRefresh(unchanged: 0, lastDuration: 0.02) == 2)
+    #expect(GlassFlowRules.documentRefresh(unchanged: 0, lastDuration: 0.3) == 6)
+    #expect(GlassFlowRules.documentRefresh(unchanged: 0, lastDuration: 1.5) == 16)
+    #expect(GlassFlowRules.documentRefresh(unchanged: 1, lastDuration: 0.3) == 8)
+
+    var pacing = GlassDocumentPacing()
+    let areaA = CGRect(x: 0, y: 0, width: 466, height: 6000)
+    let areaB = CGRect(x: 0, y: 3000, width: 466, height: 6000)
+    #expect(pacing.allows(now: 10, needsCoverage: true, area: areaA))
+    pacing.record(duration: 0.3, unchanged: 0, area: areaA, now: 10)
+    #expect(!pacing.allows(now: 12, needsCoverage: false, area: areaA))
+    #expect(!pacing.allows(now: 12, needsCoverage: true, area: areaA))
+    #expect(pacing.allows(now: 12, needsCoverage: true, area: areaB))
+    #expect(pacing.allows(now: 16, needsCoverage: false, area: areaA))
+    pacing.nudge(now: 11, unchanged: 0)
+    #expect(!pacing.allows(now: 11.4, needsCoverage: false, area: areaA))
+    #expect(pacing.allows(now: 16, needsCoverage: false, area: areaA))
+    pacing.refreshSoon(now: 11)
+    #expect(!pacing.allows(now: 11.4, needsCoverage: false, area: areaA))
+    #expect(pacing.allows(now: 11.6, needsCoverage: false, area: areaA))
+    pacing.reset()
+    #expect(pacing.allows(now: 11.4, needsCoverage: false, area: areaA))
+
+    pacing.record(duration: 0.05, unchanged: 3, area: areaA, now: 100)
+    #expect(!pacing.allows(now: 103.3, needsCoverage: false, area: areaA))
+    pacing.contentChanged(takenAt: 100)
+    #expect(pacing.allows(now: 103.3, needsCoverage: false, area: areaA))
+
+    pacing.reset()
+    pacing.record(duration: 0.5, unchanged: 3, area: areaA, now: 100)
+    pacing.contentChanged(takenAt: 100)
+    #expect(!pacing.allows(now: 103.3, needsCoverage: false, area: areaA))
+    #expect(pacing.allows(now: 110, needsCoverage: false, area: areaA))
+
+    pacing.reset()
+    pacing.record(duration: 0.05, unchanged: 0, area: areaA, now: 98)
+    pacing.nudge(now: 100.1, unchanged: 0)
+    pacing.recordInvalidated(duration: 0.3, area: areaA, now: 100.3)
+    #expect(pacing.lastDuration == 0.3)
+    #expect(!pacing.allows(now: 100.5, needsCoverage: false, area: areaA))
+    #expect(pacing.allows(now: 100.7, needsCoverage: false, area: areaA))
+  }
+
   @Test func `the glass dozes after half a second of frames with nothing to draw and wakes on the first change`() {
     var doze = GlassDoze()
     var now = 0.0

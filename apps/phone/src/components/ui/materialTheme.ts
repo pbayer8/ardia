@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import type { MaterialScheme } from "../../lib/material/schemes";
 import { schemeFor, schemePairFor } from "../../lib/material/schemePick";
 import { useDynamicScheme } from "../../state/app/dynamicScheme";
-import { currentDarkScheme, useAppearanceDesign, useDarkScheme } from "../../state/settings/appearance";
+import { currentDarkScheme, useAppearanceDesign, useDarkScheme, useMaterialDarkScheme } from "../../state/settings/appearance";
 import { currentPreferences, usePreferences } from "../../state/settings/store";
 import { tabsInk } from "./tokens";
 
@@ -23,6 +23,12 @@ export function useMaterialTheme(incognito = false): MaterialTheme {
     const scheme = schemeFor(pair, dark);
     return { scheme: incognito ? { ...scheme, surface: tabsInk.incognitoSheet, surfaceContainer: tabsInk.incognitoCard, surfaceContainerHigh: tabsInk.incognitoCardRaised } : scheme, dark };
   }, [pair, dark, incognito]);
+}
+
+export function useMaterialPreviewTheme(): MaterialTheme {
+  const dark = useMaterialDarkScheme();
+  const pair = useMaterialSchemePair();
+  return useMemo(() => ({ scheme: schemeFor(pair, dark), dark }), [pair, dark]);
 }
 
 export function currentMaterialTheme(): MaterialTheme {

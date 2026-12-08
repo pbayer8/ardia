@@ -1,1 +1,0 @@
-Counted when React Native kept a WebKit page's view mounted off screen because its tab was a warm neighbour (TabWebView.tsx:163, useWarmTabIds in state/windows/card.ts). GPUI keeps every awake WebKit page alive whether it is shown or not (crates/ardia-app/src/webkit/tabs.rs reconcile_webkit closes only sleeping or frozen ones), so there is no warm set to count.

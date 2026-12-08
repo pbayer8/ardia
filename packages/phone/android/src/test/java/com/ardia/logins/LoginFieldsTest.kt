@@ -16,9 +16,20 @@ class LoginFieldsTest {
 
     @Test
     fun aFieldReportIsOnlyItsTokenAndKind() {
-        assertEquals(LoginFieldReport(token, field, true), LoginFields.parse("loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":true}"))
-        assertEquals(LoginFieldReport(token, field, false), LoginFields.parse("loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":false}"))
-        for (bad in listOf("loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":true,\"origin\":\"https://shop.example\"}", "loginField:{\"t\":\"${token.uppercase()}\",\"f\":\"$field\",\"p\":true}", "loginField:{\"t\":\"$token\",\"p\":true}", "loginField:{\"f\":\"$field\",\"t\":\"$token\",\"p\":true}", "loginField:hide", "loginField:", null)) {
+        assertEquals(LoginFieldReport(token, field, true, false), LoginFields.parse("loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":true}"))
+        assertEquals(LoginFieldReport(token, field, false, false), LoginFields.parse("loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":false}"))
+        assertEquals(LoginFieldReport(token, field, false, true), LoginFields.parse("loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":false,\"u\":true}"))
+        for (bad in listOf(
+            "loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":true,\"u\":true}",
+            "loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":false,\"u\":false}",
+            "loginField:{\"t\":\"$token\",\"f\":\"$field\",\"p\":true,\"origin\":\"https://shop.example\"}",
+            "loginField:{\"t\":\"${token.uppercase()}\",\"f\":\"$field\",\"p\":true}",
+            "loginField:{\"t\":\"$token\",\"p\":true}",
+            "loginField:{\"f\":\"$field\",\"t\":\"$token\",\"p\":true}",
+            "loginField:hide",
+            "loginField:",
+            null,
+        )) {
             assertNull(bad, LoginFields.parse(bad))
         }
     }
@@ -78,6 +89,19 @@ class LoginFieldsTest {
         assertTrue(message.all { it.code in 0x20..0x7e || it.code > 0x9f && !Character.isSurrogate(it) && it.code !in 0x2028..0x2029 })
         assertEquals(String(password), parsed.getString("p"))
         assertTrue(message.none { it == '\n' || it == ' ' || it == '\u0000' })
+    }
+
+    @Test
+    fun theUsernameOnlyFillMessageCarriesOnlyTheUsernameSafely() {
+        val message = LoginFields.fillUsername(token, field, "ada\"\\</script>\n\u2028\u0000")
+        assertTrue(message.startsWith(LoginFields.FILL_USERNAME))
+        val parsed = JSONObject(message.removePrefix(LoginFields.FILL_USERNAME))
+        assertEquals(token, parsed.getString("t"))
+        assertEquals(field, parsed.getString("f"))
+        assertEquals("ada\"\\</script>\n\u2028\u0000", parsed.getString("u"))
+        assertEquals(3, parsed.length())
+        assertTrue(message.all { it.code in 0x20..0x7e || it.code > 0x9f && !Character.isSurrogate(it) && it.code !in 0x2028..0x2029 })
+        assertTrue(message.none { it == '\n' || it == '\u2028' || it == '\u0000' })
     }
 
     @Test

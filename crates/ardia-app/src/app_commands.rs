@@ -141,12 +141,6 @@ pub fn configured_release_notes_url(
         .or_else(|| release_notes_url(crate::menu_bridge::RELEASE_NOTES_URL, version))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingReleaseNotesRollback {
-    pub written: ardia_state::ntp_extras::ReleaseNotesDoc,
-    pub previous: Option<ardia_state::ntp_extras::ReleaseNotesDoc>,
-}
-
 pub fn should_open_release_notes_after_update(
     updated: bool,
     first_run: bool,
@@ -625,97 +619,23 @@ impl AppCoordinator {
     fn save_release_notes_in_background(
         &self,
         plan: ardia_state::ntp_extras::InspectedReleaseNotes,
-        restore_on_abort: bool,
-        on_saved: impl FnOnce(&AppCoordinator) + Send + 'static,
     ) {
-        if !plan.needs_save {
-            on_saved(self);
-            return;
-        }
-        let (Some(dir), Some(io_dir)) = (
-            self.config().data_dir.clone(),
-            self.documents_dir().map(std::path::Path::to_path_buf),
-        ) else {
-            on_saved(self);
+        let (true, Some(dir)) = (plan.needs_save, self.config().data_dir.clone()) else {
             return;
         };
-        let weak = self.weak();
         let carried = crate::counted::carried();
-        let doc = plan.doc;
-        let previous = plan.previous;
-        self.begin_release_notes_io();
-        if std::thread::Builder::new()
+        let saving = std::thread::Builder::new()
             .name("ardia-release-notes-save".into())
             .spawn(move || {
                 let _counting = carried.enter();
-                let committed = crate::ntp_extras::commit_release_notes_for_launch(
-                    &dir,
-                    &io_dir,
-                    &doc,
-                    || !restore_on_abort || weak.upgrade().is_some_and(|c| !c.is_shutting_down()),
-                    |saved_doc| {
-                        if restore_on_abort && let Some(coordinator) = weak.upgrade() {
-                            coordinator.arm_release_notes_rollback(PendingReleaseNotesRollback {
-                                written: saved_doc.clone(),
-                                previous: previous.clone(),
-                            });
-                        }
-                    },
-                );
-                let Some(saved_doc) = committed else {
-                    if let Some(coordinator) = weak.upgrade() {
-                        coordinator.post(|me| me.end_release_notes_io());
-                    }
-                    return;
-                };
-                match weak.upgrade() {
-                    Some(coordinator) => {
-                        if restore_on_abort && coordinator.is_shutting_down() {
-                            let _ = coordinator.rollback_pending_release_notes();
-                            coordinator.post(|me| me.end_release_notes_io());
-                            return;
-                        }
-                        coordinator.post(move |me| {
-                            on_saved(me);
-                            me.end_release_notes_io();
-                        });
-                    }
-                    None => {
-                        if restore_on_abort {
-                            let _ = ardia_state::ntp_extras::restore_release_notes_if_unchanged(
-                                &ardia_state::DataDir::new(&dir),
-                                &saved_doc,
-                                previous.as_ref(),
-                            );
-                        }
-                    }
-                }
-            })
-            .is_err()
-        {
-            self.end_release_notes_io();
-        }
-    }
-
-    fn restore_release_notes_in_background(&self, fallback: Option<PendingReleaseNotesRollback>) {
-        if let Some(entry) = fallback {
-            self.arm_release_notes_rollback_if_empty(entry);
-        }
-        let weak = self.weak();
-        let carried = crate::counted::carried();
-        self.begin_release_notes_io();
-        if std::thread::Builder::new()
-            .name("ardia-release-notes-restore".into())
-            .spawn(move || {
-                let _counting = carried.enter();
-                if let Some(coordinator) = weak.upgrade() {
-                    let _ = coordinator.rollback_pending_release_notes();
-                    coordinator.post(|me| me.end_release_notes_io());
-                }
-            })
-            .is_err()
-        {
-            self.end_release_notes_io();
+                crate::ntp_extras::save_release_notes_for_launch(&dir, &plan.doc);
+            });
+        match saving {
+            Err(problem) => log::warn!("couldn't save the release-notes marker: {problem}"),
+            Ok(saving) if cfg!(test) => {
+                let _ = saving.join();
+            }
+            Ok(_) => {}
         }
     }
 
@@ -753,13 +673,12 @@ impl AppCoordinator {
             return;
         }
         if !plan.updated {
-            self.save_release_notes_in_background(plan, false, |_| {});
+            self.save_release_notes_in_background(plan);
             return;
         }
         if config.onboarding {
-            self.save_release_notes_in_background(plan, false, |_| {
-                ardia_telemetry::counts::count("release_notes_held_for_first_run");
-            });
+            ardia_telemetry::counts::count("release_notes_held_for_first_run");
+            self.save_release_notes_in_background(plan);
             return;
         }
         self.after_first_windows(move |coordinator| {
@@ -800,24 +719,7 @@ impl AppCoordinator {
                 Some(crate::control_decide::Opening::Url(target)) => target,
                 None => url,
             };
-            if coordinator.is_shutting_down()
-                || !window_matches_profile(&coordinator.store().snapshot(), &window, &profile)
-            {
-                return;
-            }
-            let written_doc = plan.doc.clone();
-            let previous_doc = plan.previous.clone();
-            let should_restore = plan.needs_save;
-            coordinator.save_release_notes_in_background(plan, true, move |me| {
-                me.finish_open_release_notes_after_update(
-                    window,
-                    profile,
-                    final_url,
-                    written_doc,
-                    previous_doc,
-                    should_restore,
-                );
-            });
+            coordinator.finish_open_release_notes_after_update(window, profile, final_url, plan);
         });
     }
 
@@ -826,9 +728,7 @@ impl AppCoordinator {
         window: WindowId,
         profile: ardia_state::ProfileId,
         url: String,
-        written_doc: ardia_state::ntp_extras::ReleaseNotesDoc,
-        previous_doc: Option<ardia_state::ntp_extras::ReleaseNotesDoc>,
-        should_restore: bool,
+        plan: ardia_state::ntp_extras::InspectedReleaseNotes,
     ) {
         let opened = !self.is_shutting_down()
             && window_matches_profile(&self.store().snapshot(), &window, &profile)
@@ -844,17 +744,8 @@ impl AppCoordinator {
             })
             .is_ok_and(|out| out.tab.is_some());
         if opened {
-            self.clear_release_notes_rollback();
             ardia_telemetry::counts::count("release_notes_opens_after_update");
-        } else if should_restore {
-            let fallback = (!self.is_shutting_down() && self.config().data_dir.is_some())
-                .then_some(PendingReleaseNotesRollback {
-                    written: written_doc,
-                    previous: previous_doc,
-                });
-            if self.has_release_notes_rollback() || fallback.is_some() {
-                self.restore_release_notes_in_background(fallback);
-            }
+            self.save_release_notes_in_background(plan);
         }
     }
 
@@ -1197,11 +1088,8 @@ mod tests {
 
         use ardia_engine::{BrowserEngine, MockBrowserEngine};
 
-        let launch = crate::ntp_extras::inspect_release_notes_for_launch(
-            config.documents_dir.as_deref().unwrap_or(dir),
-            version,
-            has_saved_session,
-        );
+        let launch =
+            crate::ntp_extras::inspect_release_notes_for_launch(dir, version, has_saved_session);
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             ardia_state::BrowserState::from_session(
                 ardia_state::persistence::session::SessionData::fresh(Default::default()),
@@ -1229,14 +1117,31 @@ mod tests {
         (app, rx)
     }
 
+    fn marker(data: &ardia_state::DataDir) -> Option<String> {
+        ardia_state::ntp_extras::load_release_notes(data).map(|doc| doc.last_version)
+    }
+
+    fn wait_for_marker(data: &ardia_state::DataDir, version: &str) {
+        let tracked = || {
+            ardia_state::ntp_extras::load_release_notes(data)
+                .filter(|doc| doc.version_tracked)
+                .map(|doc| doc.last_version)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tracked().as_deref() != Some(version) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(tracked().as_deref(), Some(version));
+    }
+
     fn settle_release_notes(app: &AppCoordinator, wakes: &std::sync::mpsc::Receiver<()>) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         app.pump();
-        while app.release_notes_io_pending() > 0 {
+        while app.queued_jobs() > 0 {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(
                 !left.is_zero(),
-                "background release-notes I/O did not finish in time"
+                "queued release-notes work did not finish in time"
             );
             let _ = wakes.recv_timeout(left.min(std::time::Duration::from_millis(25)));
             app.pump();
@@ -1255,69 +1160,6 @@ mod tests {
         app.start();
         settle_release_notes(&app, &wakes);
         app
-    }
-
-    #[test]
-    fn release_notes_and_onboarding_are_kept_in_the_documents_folder_not_the_profile_path() {
-        use ardia_ui::UiHost;
-        let _control = crate::control_scope::ControlScope::isolated();
-        let _started = crate::telemetry::test_client::start_isolated(true);
-        let identity = tempfile::tempdir().expect("identity");
-        let pinned = tempfile::tempdir().expect("pinned");
-        let documents = ardia_state::DataDir::new(pinned.path());
-        assert!(ardia_state::ntp_extras::save_release_notes(
-            &documents,
-            &ardia_state::ntp_extras::ReleaseNotesDoc {
-                last_version: "0.2.50-nightly.2".into(),
-                pending: None,
-                version_tracked: true,
-            },
-        ));
-        crate::onboarding_doc::mark_completed_for_existing_session(pinned.path());
-        let (app, wakes) = build_release_notes_coordinator(
-            identity.path(),
-            "0.2.50-nightly.3",
-            true,
-            "https://restored.example/",
-            crate::CoordinatorConfig {
-                dev_build: false,
-                documents_dir: Some(pinned.path().to_path_buf()),
-                ..crate::CoordinatorConfig::default()
-            },
-        );
-        app.show_windows_before_tabs();
-        app.start();
-        app.pump();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !app.has_release_notes_rollback() || app.queued_jobs() == 0 {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(
-                !left.is_zero(),
-                "save worker did not queue completion before deadline"
-            );
-            let _ = wakes.recv_timeout(left.min(std::time::Duration::from_millis(25)));
-        }
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&documents).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.3".into())
-        );
-        assert!(
-            app.onboarding_record()
-                .is_some_and(|record| record.completed)
-        );
-        assert!(app.rollback_pending_release_notes());
-        assert!(!app.has_release_notes_rollback());
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&documents).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.2".into())
-        );
-        assert!(
-            ardia_state::ntp_extras::load_release_notes(&ardia_state::DataDir::new(
-                identity.path()
-            ))
-            .is_none()
-        );
-        assert!(crate::onboarding_doc::read(identity.path()).is_none());
     }
 
     #[test]
@@ -1369,10 +1211,7 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.3".into())
-        );
+        wait_for_marker(&data, "0.2.50-nightly.3");
 
         let relaunch = coordinator_for_release_notes(
             dir.path(),
@@ -1507,6 +1346,7 @@ mod tests {
                     .map(|t| t.url.clone()),
                 Some(format!("https://ardia.dev/release-notes#{next_version}"))
             );
+            wait_for_marker(&data, next_version);
             assert_eq!(
                 ardia_state::ntp_extras::load_release_notes(&data)
                     .map(|doc| (doc.last_version, doc.version_tracked)),
@@ -1566,37 +1406,11 @@ mod tests {
             .map(|tab| tab.url.clone())
             .collect();
         assert_eq!(urls, vec!["https://restored.example/".to_owned()]);
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.2".into())
-        );
+        wait_for_marker(&data, "0.2.50-nightly.2");
     }
 
     #[test]
-    fn unwritable_or_newer_marker_never_opens_release_notes() {
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::create_dir(dir.path().join(ardia_state::ntp_extras::RELEASE_NOTES_DOC))
-            .expect("blocking dir");
-        let app = coordinator_for_release_notes(
-            dir.path(),
-            "0.2.50-nightly.3",
-            true,
-            "https://restored.example/",
-            crate::CoordinatorConfig {
-                dev_build: false,
-                ..crate::CoordinatorConfig::default()
-            },
-        );
-        let window = app.focused_window().expect("window");
-        let urls: Vec<String> = app
-            .store()
-            .snapshot()
-            .view_tabs(window.as_str(), None)
-            .into_iter()
-            .map(|tab| tab.url.clone())
-            .collect();
-        assert_eq!(urls, vec!["https://restored.example/".to_owned()]);
-
+    fn a_newer_marker_never_opens_release_notes() {
         let newer_dir = tempfile::tempdir().expect("dir");
         std::fs::write(
             newer_dir
@@ -1905,6 +1719,7 @@ mod tests {
                 .as_deref(),
             Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
         );
+        wait_for_marker(&ardia_state::DataDir::new(dir.path()), "0.2.50-nightly.3");
         let second = coordinator_for_release_notes(
             dir.path(),
             "0.2.50-nightly.3",
@@ -2047,10 +1862,7 @@ mod tests {
                 .as_deref(),
             Some("https://mirror.ardia.dev/notes")
         );
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.3".into())
-        );
+        wait_for_marker(&data, "0.2.50-nightly.3");
         let rewritten_counts =
             ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
         assert_eq!(
@@ -2129,6 +1941,7 @@ mod tests {
                 .as_deref(),
             Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
         );
+        wait_for_marker(&data, "0.2.50-nightly.3");
 
         let dev_downgrade = coordinator_for_release_notes(
             dir.path(),
@@ -2221,10 +2034,7 @@ mod tests {
                 .as_deref(),
             Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
         );
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.3".into())
-        );
+        wait_for_marker(&data, "0.2.50-nightly.3");
     }
 
     #[test]
@@ -2279,24 +2089,27 @@ mod tests {
     }
 
     #[test]
-    fn closing_or_switching_pinned_window_profile_restores_release_notes_marker() {
+    fn closing_or_switching_the_pinned_window_profile_keeps_the_marker_for_next_launch() {
         let _started = crate::telemetry::test_client::start_isolated(true);
         let dir = tempfile::tempdir().expect("dir");
         let data = ardia_state::DataDir::new(dir.path());
-        let previous = ardia_state::ntp_extras::ReleaseNotesDoc {
-            last_version: "0.2.50-nightly.2".into(),
-            pending: None,
-            version_tracked: true,
-        };
-        let written = ardia_state::ntp_extras::ReleaseNotesDoc {
-            last_version: "0.2.50-nightly.3".into(),
-            pending: None,
-            version_tracked: true,
-        };
-        assert!(ardia_state::ntp_extras::save_release_notes(&data, &written));
-        let (app, wakes) = build_release_notes_coordinator(
+        assert!(ardia_state::ntp_extras::save_release_notes(
+            &data,
+            &ardia_state::ntp_extras::ReleaseNotesDoc {
+                last_version: "0.2.50-nightly.2".into(),
+                pending: None,
+                version_tracked: true,
+            },
+        ));
+        let plan = crate::ntp_extras::inspect_release_notes_for_launch(
             dir.path(),
             "0.2.50-nightly.3",
+            true,
+        );
+        assert!(plan.updated && plan.needs_save);
+        let (app, wakes) = build_release_notes_coordinator(
+            dir.path(),
+            "0.2.50-nightly.2",
             true,
             "https://restored.example/",
             crate::CoordinatorConfig {
@@ -2340,24 +2153,15 @@ mod tests {
         })
         .expect("closed pinned window");
         app.pump();
-        assert!(
-            app.store()
-                .snapshot()
-                .window(pinned_window.as_str())
-                .is_none()
-        );
 
         let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
         app.finish_open_release_notes_after_update(
             pinned_window,
             pinned_profile,
             "https://ardia.dev/release-notes#0.2.50-nightly.3".into(),
-            written.clone(),
-            Some(previous.clone()),
-            true,
+            plan.clone(),
         );
         settle_release_notes(&app, &wakes);
-
         let work_urls: Vec<String> = app
             .store()
             .snapshot()
@@ -2366,20 +2170,7 @@ mod tests {
             .map(|tab| tab.url.clone())
             .collect();
         assert_eq!(work_urls, vec!["https://work.example/".to_owned()]);
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data),
-            Some(previous)
-        );
-        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
-        assert_eq!(
-            counts
-                .get("release_notes_opens_after_update")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            0
-        );
 
-        assert!(ardia_state::ntp_extras::save_release_notes(&data, &written));
         app.dispatch_action(ardia_state::Action::SwitchProfile {
             window: other_window.clone(),
             profile: ardia_state::ProfileId::new("default"),
@@ -2389,12 +2180,12 @@ mod tests {
             other_window,
             other_profile,
             "https://ardia.dev/release-notes#0.2.50-nightly.3".into(),
-            written,
-            None,
-            true,
+            plan,
         );
         settle_release_notes(&app, &wakes);
-        assert_eq!(ardia_state::ntp_extras::load_release_notes(&data), None);
+        assert_eq!(marker(&data).as_deref(), Some("0.2.50-nightly.2"));
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert_eq!(counts.get("release_notes_opens_after_update"), None);
     }
 
     #[test]
@@ -2444,258 +2235,6 @@ mod tests {
                 .unwrap_or(0),
             0
         );
-    }
-
-    #[test]
-    fn quitting_before_queued_release_notes_completion_runs_rolls_back_marker_on_shutdown() {
-        let dir = tempfile::tempdir().expect("dir");
-        let data = ardia_state::DataDir::new(dir.path());
-        assert!(ardia_state::ntp_extras::save_release_notes(
-            &data,
-            &ardia_state::ntp_extras::ReleaseNotesDoc {
-                last_version: "0.2.50-nightly.2".into(),
-                pending: None,
-                version_tracked: true,
-            },
-        ));
-        let (app, wakes) = build_release_notes_coordinator(
-            dir.path(),
-            "0.2.50-nightly.3",
-            true,
-            "https://restored.example/",
-            crate::CoordinatorConfig {
-                dev_build: false,
-                ..crate::CoordinatorConfig::default()
-            },
-        );
-        app.show_windows_before_tabs();
-        app.start();
-        app.pump();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !app.has_release_notes_rollback() || app.queued_jobs() == 0 {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(
-                !left.is_zero(),
-                "save worker did not queue completion before deadline"
-            );
-            let _ = wakes.recv_timeout(left.min(std::time::Duration::from_millis(25)));
-        }
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.3".into())
-        );
-        let window = app.focused_window().expect("window");
-        let before_quit_urls: Vec<String> = app
-            .store()
-            .snapshot()
-            .view_tabs(window.as_str(), None)
-            .into_iter()
-            .map(|tab| tab.url.clone())
-            .collect();
-        assert_eq!(
-            before_quit_urls,
-            vec!["https://restored.example/".to_owned()]
-        );
-
-        app.begin_shutdown();
-        assert!(app.has_release_notes_rollback());
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.3".into())
-        );
-
-        let rollback = crate::boot::start_release_notes_rollback(&app);
-        let settled = crate::boot::settle_release_notes_rollback(
-            rollback.as_ref(),
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-        );
-        assert_eq!(settled, ardia_state::settled::Settled::of(true, true));
-        assert!(!app.has_release_notes_rollback());
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.2".into())
-        );
-
-        let next = coordinator_for_release_notes(
-            dir.path(),
-            "0.2.50-nightly.3",
-            true,
-            "https://restored.example/",
-            crate::CoordinatorConfig {
-                dev_build: false,
-                ..crate::CoordinatorConfig::default()
-            },
-        );
-        let nw = next.focused_window().expect("window");
-        assert_eq!(
-            next.store()
-                .snapshot()
-                .active_tab(nw.as_str())
-                .map(|t| t.url.clone())
-                .as_deref(),
-            Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
-        );
-    }
-
-    #[test]
-    fn begin_shutdown_does_not_block_when_release_notes_io_lock_is_stalled() {
-        let dir = tempfile::tempdir().expect("dir");
-        let data = ardia_state::DataDir::new(dir.path());
-        let previous = ardia_state::ntp_extras::ReleaseNotesDoc {
-            last_version: "0.2.50-nightly.2".into(),
-            pending: None,
-            version_tracked: true,
-        };
-        let written = ardia_state::ntp_extras::ReleaseNotesDoc {
-            last_version: "0.2.50-nightly.3".into(),
-            pending: None,
-            version_tracked: true,
-        };
-        assert!(ardia_state::ntp_extras::save_release_notes(&data, &written));
-        let (app, _wakes) = build_release_notes_coordinator(
-            dir.path(),
-            "0.2.50-nightly.3",
-            true,
-            "https://restored.example/",
-            crate::CoordinatorConfig {
-                dev_build: false,
-                ..crate::CoordinatorConfig::default()
-            },
-        );
-        app.arm_release_notes_rollback(PendingReleaseNotesRollback {
-            written: written.clone(),
-            previous: Some(previous.clone()),
-        });
-
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let holder_dir = data.clone();
-        let holder_doc = written;
-        let holder = std::thread::spawn(move || {
-            let _ = ardia_state::ntp_extras::commit_release_notes_if(
-                &holder_dir,
-                &holder_doc,
-                || {
-                    locked_tx.send(()).expect("locked");
-                    let _ = release_rx.recv();
-                    false
-                },
-                || false,
-                |_| {},
-            );
-        });
-        locked_rx.recv().expect("lock held");
-
-        let started = std::time::Instant::now();
-        app.begin_shutdown();
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "begin_shutdown must not block on a stalled release-notes lock"
-        );
-        assert!(app.has_release_notes_rollback());
-
-        let drain_started = std::time::Instant::now();
-        let crate::boot::StandaloneReleaseNotesRollback::Running {
-            receiver: rollback, ..
-        } = crate::boot::start_standalone_release_notes_rollback(&app)
-        else {
-            panic!("first standalone rollback claim must start a worker");
-        };
-        let second_started = std::time::Instant::now();
-        let second = crate::boot::start_standalone_release_notes_rollback(&app);
-        assert!(matches!(
-            second,
-            crate::boot::StandaloneReleaseNotesRollback::Skipped
-        ));
-        crate::boot::finish_standalone_release_notes_rollback(second);
-        assert!(
-            second_started.elapsed() < std::time::Duration::from_millis(100),
-            "second standalone rollback call must not wait again"
-        );
-        let timed_out = crate::boot::settle_release_notes_rollback(
-            rollback.as_ref(),
-            drain_started + std::time::Duration::from_millis(50),
-        );
-        assert_eq!(timed_out, ardia_state::settled::Settled::RUNNING);
-        assert!(
-            drain_started.elapsed() < std::time::Duration::from_secs(2),
-            "bounded release-notes drain must stop waiting at its deadline"
-        );
-        assert!(app.has_release_notes_rollback());
-
-        release_tx.send(()).expect("release");
-        holder.join().expect("holder");
-
-        let settled = crate::boot::settle_release_notes_rollback(
-            rollback.as_ref(),
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-        );
-        assert_eq!(settled, ardia_state::settled::Settled::of(true, true));
-        assert!(!app.has_release_notes_rollback());
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data),
-            Some(previous)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn standalone_release_notes_rollback_retries_after_completed_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().expect("dir");
-        let data = ardia_state::DataDir::new(dir.path());
-        let previous = ardia_state::ntp_extras::ReleaseNotesDoc {
-            last_version: "0.2.50-nightly.2".into(),
-            pending: None,
-            version_tracked: true,
-        };
-        let written = ardia_state::ntp_extras::ReleaseNotesDoc {
-            last_version: "0.2.50-nightly.3".into(),
-            pending: None,
-            version_tracked: true,
-        };
-        assert!(ardia_state::ntp_extras::save_release_notes(&data, &written));
-        let (app, _wakes) = build_release_notes_coordinator(
-            dir.path(),
-            "0.2.50-nightly.3",
-            true,
-            "https://restored.example/",
-            crate::CoordinatorConfig {
-                dev_build: false,
-                ..crate::CoordinatorConfig::default()
-            },
-        );
-        app.arm_release_notes_rollback(PendingReleaseNotesRollback {
-            written,
-            previous: Some(previous.clone()),
-        });
-
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).expect("ro");
-        let first = crate::boot::start_standalone_release_notes_rollback(&app);
-        assert!(matches!(
-            first,
-            crate::boot::StandaloneReleaseNotesRollback::Running { .. }
-        ));
-        crate::boot::finish_standalone_release_notes_rollback(first);
-        assert!(app.has_release_notes_rollback());
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("rw");
-
-        let retry = crate::boot::start_standalone_release_notes_rollback(&app);
-        assert!(matches!(
-            retry,
-            crate::boot::StandaloneReleaseNotesRollback::Running { .. }
-        ));
-        crate::boot::finish_standalone_release_notes_rollback(retry);
-        assert!(!app.has_release_notes_rollback());
-        assert_eq!(
-            ardia_state::ntp_extras::load_release_notes(&data),
-            Some(previous)
-        );
-        assert!(matches!(
-            crate::boot::start_standalone_release_notes_rollback(&app),
-            crate::boot::StandaloneReleaseNotesRollback::Skipped
-        ));
     }
 
     #[test]

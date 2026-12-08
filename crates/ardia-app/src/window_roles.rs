@@ -25,6 +25,7 @@ pub fn utility_role(kind: UtilityWindowKind) -> WindowRole {
         | UtilityWindowKind::Import
         | UtilityWindowKind::Onboarding
         | UtilityWindowKind::Intro => WindowRole::Dialog,
+        UtilityWindowKind::PluginInspector => WindowRole::Floating,
     }
 }
 

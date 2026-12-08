@@ -382,11 +382,18 @@ impl Preloaded {
 }
 
 #[derive(Default)]
+enum PreloadState {
+    #[default]
+    Unloaded,
+    Loaded(Option<Preloaded>),
+}
+
+#[derive(Default)]
 struct Book {
     chromium_dir: Option<PathBuf>,
     resources: Option<PathBuf>,
     policies: HashMap<String, Policy>,
-    preloaded: Option<Option<Preloaded>>,
+    preloaded: PreloadState,
 }
 
 static BOOK: PerScope<Book> = PerScope::new();
@@ -442,7 +449,7 @@ fn with_policy<R>(store: &str, private: bool, run: impl FnOnce(&mut Policy) -> R
 
 fn preloaded_requires(host: &str) -> bool {
     with_book(|book| {
-        if book.preloaded.is_none() {
+        if matches!(book.preloaded, PreloadState::Unloaded) {
             let loaded = book
                 .resources
                 .as_ref()
@@ -452,12 +459,12 @@ fn preloaded_requires(host: &str) -> bool {
                     "[webkit] the HSTS preload list isn't in the app bundle, so only hosts seen this session require HTTPS"
                 );
             }
-            book.preloaded = Some(loaded);
+            book.preloaded = PreloadState::Loaded(loaded);
         }
-        book.preloaded
-            .as_ref()
-            .and_then(Option::as_ref)
-            .is_some_and(|lists| lists.requires_https(host))
+        matches!(
+            &book.preloaded,
+            PreloadState::Loaded(Some(lists)) if lists.requires_https(host)
+        )
     })
 }
 

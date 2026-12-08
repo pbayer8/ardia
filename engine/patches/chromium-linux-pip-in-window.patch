@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
 +++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
-@@ -436,8 +436,14 @@
+@@ -441,8 +441,14 @@
  }
  
  // static
@@ -26,7 +26,7 @@
  
  using OcclusionState =
      AutoPictureInPictureWindowOcclusionHelperBase::OcclusionState;
-@@ -627,6 +629,10 @@
+@@ -639,6 +641,10 @@
      MaybeReportAutoPictureInPictureInfoChanged();
      return;
    }
@@ -37,7 +37,7 @@
    auto_picture_in_picture_activation_time_ =
        clock_->NowTicks() + blink::kActivationLifespan;
    auto_pip_trigger_reason_ = GetAutoPipReason();
-@@ -689,5 +695,9 @@
+@@ -701,5 +707,9 @@
    }
    is_in_auto_picture_in_picture_ = false;
  

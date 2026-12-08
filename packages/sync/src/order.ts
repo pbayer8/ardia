@@ -4,24 +4,34 @@ const BASE62 = /^[0-9A-Za-z]+$/;
 const digit = (c: string | undefined) => (c === undefined ? 0 : DIGITS.indexOf(c));
 
 function positionBetween(a: string, b: string | null): string {
-  if (b !== null && a >= b) throw new Error(`positionBetween: ${a} >= ${b}`);
-  if (b !== null) {
-    let n = 0;
-    while ((a[n] ?? "0") === b[n]) n++;
-    if (n > 0) return b.slice(0, n) + positionBetween(a.slice(n), b.slice(n));
+  let head = "";
+  for (;;) {
+    if (b !== null && a >= b) throw new Error(`positionBetween: ${a} >= ${b}`);
+    if (b !== null) {
+      let n = 0;
+      while ((a[n] ?? "0") === b[n]) n++;
+      if (n > 0) {
+        head += b.slice(0, n);
+        a = a.slice(n);
+        b = b.slice(n);
+        continue;
+      }
+    }
+    const da = digit(a[0]);
+    const db = b !== null ? digit(b[0]) : BASE;
+    if (db - da > 1) return head + DIGITS[Math.round((da + db) / 2)]!;
+    if (b !== null && b.length > 1) return head + b.slice(0, 1);
+    head += DIGITS[da]!;
+    a = a.slice(1);
+    b = null;
   }
-  const da = digit(a[0]);
-  const db = b !== null ? digit(b[0]) : BASE;
-  if (db - da > 1) return DIGITS[Math.round((da + db) / 2)]!;
-  if (b !== null && b.length > 1) return b.slice(0, 1);
-  return DIGITS[da]! + positionBetween(a.slice(1), null);
 }
 
 export function assignPositions(existing: (string | undefined)[]): string[] {
   const tails: number[] = [];
   const previous = new Array<number>(existing.length).fill(-1);
   existing.forEach((p, i) => {
-    if (p === undefined || !BASE62.test(p) || p.endsWith("0")) return;
+    if (typeof p !== "string" || !BASE62.test(p) || p.endsWith("0")) return;
     let lo = 0;
     let hi = tails.length;
     while (lo < hi) {

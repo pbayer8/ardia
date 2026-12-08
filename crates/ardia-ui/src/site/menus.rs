@@ -16,6 +16,7 @@ pub enum SiteMenu {
     Languages(TabId),
     Translate(TabId),
     Engine(TabId),
+    AutoPip(TabId),
 }
 
 pub fn permission_menu(c: &Chrome, tab: &Tab, kind: &'static str) -> Vec<MenuEntry> {
@@ -54,6 +55,59 @@ pub fn permission_menu(c: &Chrome, tab: &Tab, kind: &'static str) -> Vec<MenuEnt
                 },
             )))
             .entry()
+        })
+        .collect()
+}
+
+pub fn auto_pip_menu(c: &Chrome, tab: &Tab) -> Vec<MenuEntry> {
+    let data = c.host.site_panel(&tab.id);
+    let state = model::SiteAutoPip::of(
+        c.state.settings.auto_picture_in_picture,
+        data.settings.as_ref(),
+    );
+    let current = state.current();
+    model::AUTO_PIP_CHOICES
+        .iter()
+        .map(|&choice| {
+            let mut item = MenuItem::new(
+                format!("site-auto-pip:{}", choice.id()),
+                choice.menu_title(),
+            )
+            .checked(choice == current);
+            if let Some(everywhere) = state.everywhere_for(choice) {
+                item = item.msg(Msg::Store(ardia_state::Action::UpdateSettings {
+                    patch: ardia_state::settings::SettingsPatch::new()
+                        .set("autoPictureInPicture", everywhere),
+                    from_sync: false,
+                }));
+            }
+            if choice == model::AutoPip::OffEverywhere {
+                item = item.msg(Msg::Site(SiteMsg::Answer(
+                    tab.id.clone(),
+                    SiteAnswer::AutoPipOffEverywhere,
+                )));
+            }
+            if state.blocks_here_before_turning_on(choice) {
+                item = item.msg(Msg::Site(SiteMsg::Answer(
+                    tab.id.clone(),
+                    SiteAnswer::AutoPipOffOnlyHere,
+                )));
+            }
+            if let Some(value) = state.site_value_for(choice) {
+                item = item.msg(Msg::Site(SiteMsg::Answer(
+                    tab.id.clone(),
+                    SiteAnswer::SetPermission {
+                        kind: model::AUTO_PIP.to_owned(),
+                        value,
+                    },
+                )));
+            }
+            item = item.msg(if choice == current {
+                Msg::Noop
+            } else {
+                Msg::Count(choice.count())
+            });
+            item.entry()
         })
         .collect()
 }
@@ -113,6 +167,10 @@ pub fn site_menu(c: &Chrome, menu: &SiteMenu) -> Option<Vec<MenuEntry>> {
         SiteMenu::Translate(tab) => {
             let tab = c.state.tab(tab.as_str())?;
             Some(translate_menu(c, tab))
+        }
+        SiteMenu::AutoPip(tab) => {
+            let tab = c.state.tab(tab.as_str())?;
+            Some(auto_pip_menu(c, tab))
         }
     }
 }

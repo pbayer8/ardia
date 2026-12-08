@@ -1,4 +1,4 @@
-import { deckGeometry, deckLeading, deckVisibleWidth, type DeckGeometry } from "../../lib/deckGeometry";
+import { DECK_LIFT_FADE, deckGeometry, deckLeading, deckSlot, deckVisibleWidth, type DeckGeometry, type DeckSlots } from "../../lib/deckGeometry";
 import type { MaterialScheme } from "../../lib/material/schemes";
 import { useMaterialTheme } from "../ui/materialTheme";
 import { materialBottomBar, materialSize } from "../ui/materialTokens";
@@ -45,23 +45,41 @@ export function materialOnScreen(g: DeckGeometry, left: number, visible: number)
   return Math.max(0, Math.min(visible, g.width - g.safeSide - MATERIAL_DECK.edge - left));
 }
 
-export function materialCloseCenter(g: DeckGeometry, relative: number, isLast: boolean): { x: number; y: number; visible: number } {
+export function materialCloseCenter(g: DeckGeometry, relative: number, isLast: boolean, lift = 0): { x: number; y: number; visible: number } {
   "worklet";
   const visible = materialOnScreen(g, deckLeading(g, relative), deckVisibleWidth(g, relative, isLast));
-  const cardTop = g.cardCenterY - g.cardHeight / 2;
+  const cardTop = g.cardCenterY + lift - g.cardHeight / 2;
   return { x: deckLeading(g, relative) + visible - materialSize.touchTarget / 2, y: cardTop - tabsLayout.headerGap - tabsLayout.headerHeight / 2, visible };
 }
 
-export function materialCloseHit(g: DeckGeometry, relative: number, isLast: boolean, x: number, y: number): boolean {
+export function materialCloseHit(g: DeckGeometry, relative: number, isLast: boolean, x: number, y: number, lift = 0): boolean {
   "worklet";
-  const close = materialCloseCenter(g, relative, isLast);
+  if (1 + lift / DECK_LIFT_FADE <= 0) return false;
+  const close = materialCloseCenter(g, relative, isLast, lift);
   const half = materialSize.touchTarget / 2;
   return close.visible >= MATERIAL_DECK.closeShownFrom && Math.abs(x - close.x) <= half && Math.abs(y - close.y) <= half;
 }
 
-export function materialCloseAt(g: DeckGeometry, count: number, scroll: number, x: number, y: number): number {
+export function materialCloseAt(
+  g: DeckGeometry,
+  count: number,
+  scroll: number,
+  x: number,
+  y: number,
+  liftedIndex = -1,
+  liftOffset = 0,
+  ids?: readonly string[],
+  from?: DeckSlots,
+  shift = 0,
+  gap = 1,
+): number {
   "worklet";
-  for (let index = count - 1; index >= 0; index--) if (materialCloseHit(g, index - scroll, index === count - 1, x, y)) return index;
+  for (let index = count - 1; index >= 0; index--) {
+    const id = ids?.[index];
+    const slot = id !== undefined && from ? deckSlot(id, index, from, shift, gap) : index;
+    const lift = index === liftedIndex ? liftOffset : 0;
+    if (materialCloseHit(g, slot - scroll, index === count - 1, x, y, lift)) return index;
+  }
   return -1;
 }
 

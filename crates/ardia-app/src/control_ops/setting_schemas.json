@@ -71,6 +71,9 @@
      },
      "url": {
       "type": "string"
+     },
+     "brandColor": {
+      "type": "string"
      }
     },
     "required": [
@@ -84,6 +87,42 @@
   "default": [],
   "writable": false,
   "why": "customSearchEngines is set with search.add, search.update and search.remove",
+  "synced": true
+ },
+ {
+  "key": "customSiteSearches",
+  "schema": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "keyword": {
+      "type": "string"
+     },
+     "url": {
+      "type": "string"
+     },
+     "brandColor": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "keyword",
+     "url"
+    ]
+   }
+  },
+  "default": [],
+  "writable": false,
+  "why": "customSiteSearches is set with search.addSite, search.updateSite and search.removeSite",
   "synced": true
  },
  {
@@ -672,6 +711,28 @@
   "synced": true
  },
  {
+  "key": "defaultPageZoom",
+  "schema": {
+   "type": "number",
+   "enum": [
+    0.5,
+    0.67,
+    0.75,
+    0.8,
+    0.9,
+    1,
+    1.1,
+    1.25,
+    1.5,
+    1.75,
+    2
+   ]
+  },
+  "default": 1,
+  "writable": true,
+  "synced": false
+ },
+ {
   "key": "blockAutoplayEverywhere",
   "schema": {
    "type": "boolean"
@@ -781,6 +842,20 @@
    ]
   },
   "default": 1,
+  "writable": true,
+  "synced": false
+ },
+ {
+  "key": "language",
+  "schema": {
+   "type": "string",
+   "enum": [
+    "system",
+    "en",
+    "zh-Hans"
+   ]
+  },
+  "default": "system",
   "writable": true,
   "synced": false
  },

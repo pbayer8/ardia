@@ -31,6 +31,16 @@ pub const fn grain_texture(texture: ThemeGrain) -> GrainTexture {
     }
 }
 
+pub const fn theme_grain(texture: GrainTexture) -> ThemeGrain {
+    match texture {
+        GrainTexture::Grain => ThemeGrain::Grain,
+        GrainTexture::Sand => ThemeGrain::Sand,
+        GrainTexture::Denim => ThemeGrain::Denim,
+        GrainTexture::Tweed => ThemeGrain::Tweed,
+        GrainTexture::Film => ThemeGrain::Film,
+    }
+}
+
 pub const fn backdrop_appearance(dark: bool) -> BackdropAppearance {
     if dark {
         BackdropAppearance::Dark
@@ -544,6 +554,10 @@ mod tests {
                     ThemeGrain::Tweed => 4,
                 }
             });
+            assert_eq!(theme_grain(grain_texture(texture)), texture);
+        }
+        for texture in GrainTexture::ALL {
+            assert_eq!(grain_texture(theme_grain(texture)), texture);
         }
     }
 

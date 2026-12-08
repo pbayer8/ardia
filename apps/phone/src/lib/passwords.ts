@@ -36,7 +36,7 @@ export type PasswordsCopy = { title: string; autofill: string; on: string; off: 
 export function passwordsCopy(platform: "android" | "ios"): PasswordsCopy {
   const common = { title: "Passwords", autofill: "AutoFill Passwords", on: "On", off: "Off", offerToSave: "Offer to Save Passwords", clearNeverSaved: "Clear Never-Saved Sites" };
   return platform === "ios"
-    ? { ...common, offerToSaveFooter: "After you sign in to a site in Ardia, it offers to save or update the password, and it syncs to your Mac. Never in private tabs.", autofill: "Fill Passwords from Your Mac", footerOff: "Fills passwords saved on your Mac into Ardia’s tabs after Face ID or your passcode. Choose Fill Password in the page menu to use a saved login.", footerOn: "Passwords from every profile you sync fill only in Ardia’s tabs, private ones too, after Face ID or your passcode. Choose Fill Password in the page menu." }
+    ? { ...common, offerToSaveFooter: "After you sign in to a site in Ardia, it offers to save or update the password, and it syncs to your Mac. Never in private tabs.", autofill: "Fill Passwords from Your Mac", footerOff: "Fills passwords saved on your Mac into Ardia’s tabs after Face ID or your passcode. Tap the password suggestion above the keyboard or choose Fill Password in the page menu.", footerOn: "Passwords from every profile you sync fill only in Ardia’s tabs, private ones too, after Face ID or your passcode. Tap the password suggestion above the keyboard or choose Fill Password in the page menu." }
     : {
         ...common,
         autofill: "Fill Passwords from Your Desktop",

@@ -2,6 +2,27 @@ use std::sync::Weak;
 
 use crate::coordinator::AppCoordinator;
 
+const HIT_TEST: &str = include_str!("../assets/page-header-drag.js");
+
+pub(crate) fn hit_test_code(x: f64, y: f64) -> String {
+    HIT_TEST
+        .replace("__X__", &format!("{x:.8}"))
+        .replace("__Y__", &format!("{y:.8}"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn press_now() -> Option<f64> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    let info: *mut AnyObject = unsafe { msg_send![class!(NSProcessInfo), processInfo] };
+    (!info.is_null()).then(|| unsafe { msg_send![info, systemUptime] })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn press_now() -> Option<f64> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::{Cell, RefCell};
@@ -13,7 +34,6 @@ mod mac {
 
     use ardia_engine::EngineTabId;
     use ardia_state::TabId;
-    use ardia_state::model::EffectiveLayout;
     use block2::RcBlock;
     use objc2::rc::{Retained, Weak as ObjcWeak};
     use objc2::runtime::{AnyObject, Bool};
@@ -30,7 +50,6 @@ mod mac {
     const FULL_SCREEN: usize = 1 << 14;
     const PROBE_DEADLINE: Duration = Duration::from_millis(50);
     const MAX_BUFFERED_DRAGS: usize = 64;
-    const HIT_TEST: &str = include_str!("../assets/page-header-drag.js");
 
     #[derive(Default)]
     enum Press {
@@ -201,7 +220,6 @@ mod mac {
         (active
             && web
             && !crate::webkit::page::has(&tab)
-            && state.effective_layout(window) == EffectiveLayout::ArcSidebar
             && state.page_frame_inset_in(window, false) == 0.0)
             .then(|| PageHit {
                 tab,
@@ -409,9 +427,7 @@ mod mac {
             let consent = press.consent.clone();
             let point = press.hit.point;
             self.press.replace(Press::Checking(press, probe));
-            let code = HIT_TEST
-                .replace("__X__", &format!("{:.8}", point.x))
-                .replace("__Y__", &format!("{:.8}", point.y));
+            let code = super::hit_test_code(point.x, point.y);
             let input = self.clone();
             let app = app.clone();
             let engine = coordinator.engine();

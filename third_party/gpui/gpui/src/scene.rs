@@ -19,7 +19,7 @@ mod paint_effects;
 mod underlay;
 mod visual_effect;
 
-pub use group::{CompositedGroup, PaintGroup, SceneBatch};
+pub use group::{CompositedGroup, LiftedGlassBacking, PaintGroup, SceneBatch};
 pub use paint_effects::{FadeEdge, FadeMask};
 pub(crate) use paint_effects::{FadeRamp, PaintTransform};
 
@@ -59,10 +59,53 @@ struct Layer {
     has_native_view: bool,
 }
 
+struct LayerMark {
+    primitives: usize,
+    last_end: Option<usize>,
+    bounds: Bounds<ScaledPixels>,
+    max_kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+    has_native_view: bool,
+}
+
+pub(crate) struct SceneMark {
+    operations: usize,
+    shadows: usize,
+    quads: usize,
+    paths: usize,
+    underlines: usize,
+    monochrome_sprites: usize,
+    subpixel_sprites: usize,
+    polychrome_sprites: usize,
+    surfaces: usize,
+    native_views: usize,
+    liquid_glass_regions: usize,
+    visual_effect_regions: usize,
+    groups: usize,
+    adopted_native_views: usize,
+    native_holes: usize,
+    lifted_glass_backings: usize,
+    lifted_glass: usize,
+    attached_in_order: usize,
+    animations: usize,
+    fallbacks: usize,
+    group_frosts: usize,
+    liquid_glass_paints: usize,
+    capture: Option<usize>,
+    paint_transform: Option<PaintTransform>,
+    fade_ramps: usize,
+    layers: usize,
+    scene_layers: usize,
+    layer_stack: usize,
+    open_layer: Option<LayerMark>,
+    open_groups: usize,
+    group: Option<Box<SceneMark>>,
+}
+
 #[allow(missing_docs)]
 pub struct SceneSnapshot {
     paint_operations: Vec<PaintOperation>,
-    animations: Vec<SpriteAnimation>,
+    pub(crate) animations: Vec<SpriteAnimation>,
     fallbacks: Vec<(usize, Vec<Primitive>)>,
     group_frosts: Vec<(usize, Vec<Primitive>)>,
 }
@@ -75,11 +118,11 @@ fn recorded_at(recorded: &[(usize, Vec<Primitive>)], index: usize) -> Option<Vec
 }
 
 impl SceneSnapshot {
-    fn fallback_at(&self, index: usize) -> Option<Vec<Primitive>> {
+    pub(crate) fn fallback_at(&self, index: usize) -> Option<Vec<Primitive>> {
         recorded_at(&self.fallbacks, index)
     }
 
-    fn group_frost_at(&self, index: usize) -> Option<Vec<Primitive>> {
+    pub(crate) fn group_frost_at(&self, index: usize) -> Option<Vec<Primitive>> {
         recorded_at(&self.group_frosts, index)
     }
 }
@@ -88,9 +131,9 @@ impl SceneSnapshot {
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
-    primitive_bounds: BoundsTree<ScaledPixels>,
+    pub(crate) primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<usize>,
-    layers: VecDeque<Layer>,
+    pending_layers: VecDeque<Layer>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
@@ -106,23 +149,33 @@ pub struct Scene {
     open_groups: Vec<group::OpenGroup>,
     adopted_native_views: Vec<PaintNativeView>,
     pub native_holes: Vec<(DrawOrder, Bounds<ScaledPixels>)>,
+    pub lifted_glass_backings: Vec<LiftedGlassBacking>,
+    lifted_glass: Vec<u64>,
     attached_in_order: Vec<PaintNativeView>,
-    animations: Vec<SpriteAnimation>,
+    pub(crate) animations: Vec<SpriteAnimation>,
+    pub(crate) source_animations: Option<Vec<SpriteAnimation>>,
+    pub(crate) last_animation_elapsed: Option<Duration>,
     paint_transform: Option<PaintTransform>,
     fade_ramps: SmallVec<[FadeRamp; 2]>,
     fallbacks: Vec<(usize, Vec<Primitive>)>,
     group_frosts: Vec<(usize, Vec<Primitive>)>,
     liquid_glass_paints: usize,
     capture: Option<Vec<Primitive>>,
+    pub(crate) sort_scratch: crate::fast::scene::SortScratch,
+    pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
+    pub(crate) fast_quad_pieces: Option<smallvec::SmallVec<[Quad; 5]>>,
+    pub layers: crate::fast::layers::scene::SceneLayers,
+    pub(crate) fast_popups: crate::fast::beyond_window::bands::ScenePopups,
 }
 
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        crate::fast::rounded_clip::clear(self);
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
-        self.layers.clear();
+        self.pending_layers.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -131,6 +184,8 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        crate::fast::layers::scene::SceneLayers::clear(&mut self.layers);
+        crate::fast::beyond_window::bands::ScenePopups::clear(&mut self.fast_popups);
         self.native_views.clear();
         self.liquid_glass_regions.clear();
         self.visual_effect_regions.clear();
@@ -138,14 +193,131 @@ impl Scene {
         self.open_groups.clear();
         self.adopted_native_views.clear();
         self.native_holes.clear();
+        self.lifted_glass_backings.clear();
+        self.lifted_glass.clear();
         self.attached_in_order.clear();
         self.animations.clear();
+        self.source_animations = None;
+        self.last_animation_elapsed = None;
         self.paint_transform = None;
         self.fade_ramps.clear();
         self.fallbacks.clear();
         self.group_frosts.clear();
         self.liquid_glass_paints = 0;
         self.capture = None;
+    }
+
+    pub(crate) fn mark(&self) -> SceneMark {
+        SceneMark {
+            operations: self.paint_operations.len(),
+            shadows: self.shadows.len(),
+            quads: self.quads.len(),
+            paths: self.paths.len(),
+            underlines: self.underlines.len(),
+            monochrome_sprites: self.monochrome_sprites.len(),
+            subpixel_sprites: self.subpixel_sprites.len(),
+            polychrome_sprites: self.polychrome_sprites.len(),
+            surfaces: self.surfaces.len(),
+            native_views: self.native_views.len(),
+            liquid_glass_regions: self.liquid_glass_regions.len(),
+            visual_effect_regions: self.visual_effect_regions.len(),
+            groups: self.groups.len(),
+            adopted_native_views: self.adopted_native_views.len(),
+            native_holes: self.native_holes.len(),
+            lifted_glass_backings: self.lifted_glass_backings.len(),
+            lifted_glass: self.lifted_glass.len(),
+            attached_in_order: self.attached_in_order.len(),
+            animations: self.animations.len(),
+            fallbacks: self.fallbacks.len(),
+            group_frosts: self.group_frosts.len(),
+            liquid_glass_paints: self.liquid_glass_paints,
+            capture: self.capture.as_ref().map(Vec::len),
+            paint_transform: self.paint_transform,
+            fade_ramps: self.fade_ramps.len(),
+            layers: self.pending_layers.len(),
+            scene_layers: self.layers.frames.len(),
+            layer_stack: self.layer_stack.len(),
+            open_layer: self
+                .layer_stack
+                .last()
+                .and_then(|index| self.pending_layers.get(*index))
+                .map(|layer| LayerMark {
+                    primitives: layer.primitives.len(),
+                    last_end: layer.primitives.last().map(|range| range.end),
+                    bounds: layer.bounds,
+                    max_kind: layer.max_kind,
+                    max_shared_kind: layer.max_shared_kind,
+                    has_native_view: layer.has_native_view,
+                }),
+            open_groups: self.open_groups.len(),
+            group: self
+                .open_groups
+                .last()
+                .map(|open| Box::new(open.scene.mark())),
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, mark: &SceneMark) {
+        self.open_groups.truncate(mark.open_groups);
+        if let Some(group) = mark.group.as_deref()
+            && let Some(open) = self.open_groups.last_mut()
+        {
+            open.scene.rollback(group);
+        }
+        self.paint_operations.truncate(mark.operations);
+        self.shadows.truncate(mark.shadows);
+        self.quads.truncate(mark.quads);
+        self.paths.truncate(mark.paths);
+        self.underlines.truncate(mark.underlines);
+        self.monochrome_sprites.truncate(mark.monochrome_sprites);
+        self.subpixel_sprites.truncate(mark.subpixel_sprites);
+        self.polychrome_sprites.truncate(mark.polychrome_sprites);
+        self.surfaces.truncate(mark.surfaces);
+        self.native_views.truncate(mark.native_views);
+        self.liquid_glass_regions
+            .truncate(mark.liquid_glass_regions);
+        self.visual_effect_regions
+            .truncate(mark.visual_effect_regions);
+        self.groups.truncate(mark.groups);
+        self.adopted_native_views
+            .truncate(mark.adopted_native_views);
+        self.native_holes.truncate(mark.native_holes);
+        self.lifted_glass_backings
+            .truncate(mark.lifted_glass_backings);
+        self.lifted_glass.truncate(mark.lifted_glass);
+        self.attached_in_order.truncate(mark.attached_in_order);
+        self.animations.truncate(mark.animations);
+        self.fallbacks.truncate(mark.fallbacks);
+        self.group_frosts.truncate(mark.group_frosts);
+        self.liquid_glass_paints = mark.liquid_glass_paints;
+        match mark.capture {
+            Some(captured) => {
+                if let Some(capture) = self.capture.as_mut() {
+                    capture.truncate(captured);
+                }
+            }
+            None => self.capture = None,
+        }
+        self.paint_transform = mark.paint_transform;
+        self.fade_ramps.truncate(mark.fade_ramps);
+        self.pending_layers.truncate(mark.layers);
+        self.layers.frames.truncate(mark.scene_layers);
+        self.layer_stack.truncate(mark.layer_stack);
+        if let Some(open_layer) = mark.open_layer.as_ref()
+            && let Some(index) = self.layer_stack.last().copied()
+            && let Some(layer) = self.pending_layers.get_mut(index)
+        {
+            layer.primitives.truncate(open_layer.primitives);
+            if let Some(end) = open_layer.last_end
+                && let Some(range) = layer.primitives.last_mut()
+            {
+                range.end = end;
+            }
+            layer.bounds = open_layer.bounds;
+            layer.max_kind = open_layer.max_kind;
+            layer.max_shared_kind = open_layer.max_shared_kind;
+            layer.has_native_view = open_layer.has_native_view;
+        }
     }
 
     /// The scale applied to what is inserted now.
@@ -225,7 +397,7 @@ impl Scene {
         }
     }
 
-    fn insert_animated_sprite_unaffected(
+    pub(crate) fn insert_animated_sprite_unaffected(
         &mut self,
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
@@ -257,7 +429,16 @@ impl Scene {
     /// How long the window may wait between presents of this scene while only
     /// its animations need a frame: `None` when nothing in it animates, and
     /// zero when an animation wants every frame.
+    pub(crate) fn animation_for(&self, id: SpriteAnimationId) -> Option<SpriteAnimation> {
+        self.source_animations
+            .as_deref()
+            .unwrap_or(&self.animations)
+            .get(id.0 as usize)
+            .copied()
+    }
+
     pub(crate) fn animation_frame_interval(&self) -> Option<Duration> {
+        const GEOMETRY_KEY: crate::LayerKey = crate::LayerKey(u32::MAX);
         self.animations
             .iter()
             .map(|animation| {
@@ -266,12 +447,26 @@ impl Scene {
                     .min_frame_interval()
                     .unwrap_or_default()
             })
+            .chain(
+                self.groups
+                    .iter()
+                    .filter_map(|group| group.content.borrow().animation_frame_interval()),
+            )
+            .chain(
+                self.layers
+                    .frames
+                    .iter()
+                    .filter(|frame| frame.tile_size == 0 && frame.key != GEOMETRY_KEY)
+                    .filter_map(|frame| frame.content.scene()?.animation_frame_interval()),
+            )
             .min()
     }
 
     /// Moves every animated sprite to its pose at `elapsed` time on the app's
     /// synced animation clock, without the scene being rebuilt.
     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
+        const GEOMETRY_KEY: crate::LayerKey = crate::LayerKey(u32::MAX);
+        self.last_animation_elapsed = Some(elapsed);
         for animation in &self.animations {
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
@@ -287,27 +482,37 @@ impl Scene {
         for group in &self.groups {
             group.content.borrow_mut().advance_animations(elapsed);
         }
+        for frame in &mut self.layers.frames {
+            if frame.tile_size == 0
+                && frame.key != GEOMETRY_KEY
+                && let Some(child) = frame.content.scene_mut()
+            {
+                child.advance_animations(elapsed);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
         self.paint_operations.len()
     }
 
-    pub fn push_layer(&mut self) {
+    pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
         if let Some(open) = self.open_groups.last_mut() {
-            open.scene.push_layer();
-            self.paint_operations.push(PaintOperation::StartLayer);
+            open.scene.push_layer(bounds);
+            self.paint_operations
+                .push(PaintOperation::StartLayer(bounds));
             return;
         }
-        self.layer_stack.push(self.layers.len());
-        self.layers.push_back(Layer {
+        self.layer_stack.push(self.pending_layers.len());
+        self.pending_layers.push_back(Layer {
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
             has_native_view: false,
         });
-        self.paint_operations.push(PaintOperation::StartLayer);
+        self.paint_operations
+            .push(PaintOperation::StartLayer(bounds));
     }
 
     pub fn pop_layer(&mut self) {
@@ -318,7 +523,7 @@ impl Scene {
         }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
-            while let Some(layer) = self.layers.pop_front() {
+            while let Some(layer) = self.pending_layers.pop_front() {
                 self.insert_layer(layer);
             }
         }
@@ -334,10 +539,11 @@ impl Scene {
             return;
         }
         let order =
-            self.primitive_bounds
-                .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
+            crate::fast::beyond_window::bands::order(self, layer.bounds, layer.primitives[0].start);
         for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
+            // fast: the painted primitive keeps its draw order too (fast::layers reads it).
+            if let PaintOperation::Primitive(primitive) = &mut self.paint_operations[index] {
+                crate::fast::scene::set_draw_order(primitive, order);
                 let primitive = primitive.clone();
                 self.push_primitive(primitive, order);
             }
@@ -357,19 +563,19 @@ impl Scene {
                 PaintOperation::Primitive(primitive)
                     if primitive.kind() == PrimitiveKind::NativeView =>
                 {
-                    let primitive = primitive.clone();
+                    let primitive = (index, primitive.clone());
                     self.insert_layer_part(std::mem::take(&mut part));
                     self.insert_layer_part(vec![primitive]);
                 }
                 PaintOperation::Primitive(primitive)
                     if let Some(natives) = Self::group_natives_of(primitive) =>
                 {
-                    let primitive = primitive.clone();
+                    let primitive = (index, primitive.clone());
                     self.insert_layer_part(std::mem::take(&mut part));
                     self.place_group_natives(&natives);
                     self.insert_layer_part(vec![primitive]);
                 }
-                PaintOperation::Primitive(primitive) => part.push(primitive.clone()),
+                PaintOperation::Primitive(primitive) => part.push((index, primitive.clone())),
                 PaintOperation::LiquidGlass(region) => {
                     let region = *region;
                     let fallback = self.fallback_at(index);
@@ -382,38 +588,43 @@ impl Scene {
                     self.insert_layer_part(std::mem::take(&mut part));
                     self.place_visual_effect(region, fallback);
                 }
-                PaintOperation::StartLayer
+                PaintOperation::StartLayer(_)
                 | PaintOperation::EndLayer
                 | PaintOperation::StartGroup(_)
-                | PaintOperation::EndGroup => {}
+                | PaintOperation::EndGroup
+                | PaintOperation::FastRoundedClip(_) => {}
             }
         }
         self.insert_layer_part(part);
     }
 
-    fn insert_layer_part(&mut self, primitives: Vec<Primitive>) {
-        let Some(first) = primitives.first() else {
+    fn insert_layer_part(&mut self, primitives: Vec<(usize, Primitive)>) {
+        let Some((_, first)) = primitives.first() else {
             return;
         };
         let mut bounds = first.clipped_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in &primitives {
+        for (_, primitive) in &primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.clipped_bounds());
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
-        let order = self
-            .primitive_bounds
-            .insert(bounds, max_kind, max_shared_kind);
-        for primitive in primitives {
+        let order = crate::fast::beyond_window::bands::order(self, bounds, primitives[0].0);
+        for (index, primitive) in primitives {
+            // fast: the painted primitive keeps its draw order too (fast::layers reads it).
+            if let PaintOperation::Primitive(painted) = &mut self.paint_operations[index] {
+                crate::fast::scene::set_draw_order(painted, order);
+            }
             self.push_primitive(primitive, order);
         }
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        let primitive = primitive.into();
+        let Some(primitive) = crate::fast::scene::quad_piece(self, primitive.into()) else {
+            return;
+        };
         if self.capture.is_some() {
             let mut pieces = SmallVec::<[Primitive; 1]>::new();
             self.apply_paint_effects(primitive, |piece| pieces.push(piece));
@@ -466,7 +677,7 @@ impl Scene {
         self.insert_liquid_glass_or(region, None, Some(frost));
     }
 
-    fn insert_liquid_glass_or(
+    pub(crate) fn insert_liquid_glass_or(
         &mut self,
         region: LiquidGlassRegion,
         fallback: Option<Vec<Primitive>>,
@@ -485,14 +696,19 @@ impl Scene {
         if !self.open_groups.is_empty() {
             let visible = region.visible_bounds();
             let frost = group_frost.as_ref().or(fallback.as_ref());
-            let beneath = self
-                .frost_over_group_paint(&underlay::GlassShape::of(&region), frost)
-                .or_else(|| self.fallback_beneath_group(region.alpha, visible, fallback.as_ref()));
+            let beneath = if self.backs_glass_in_open_group(&region) {
+                None
+            } else {
+                self.frost_over_group_paint(&underlay::GlassShape::of(&region), frost)
+                    .or_else(|| {
+                        self.fallback_beneath_group(region.alpha, visible, fallback.as_ref())
+                    })
+            };
             self.insert_native_into_group(beneath, |scene| {
                 scene.insert_liquid_glass_or(region, None, None)
             });
         } else if let Some(&layer) = self.layer_stack.last()
-            && let Some(layer) = self.layers.get_mut(layer)
+            && let Some(layer) = self.pending_layers.get_mut(layer)
         {
             layer.bounds = layer.bounds.join(&region.visible_bounds());
             layer.has_native_view = true;
@@ -507,6 +723,46 @@ impl Scene {
         self.paint_operations
             .push(PaintOperation::LiquidGlass(region));
         self.liquid_glass_paints += 1;
+    }
+
+    #[allow(missing_docs)]
+    pub fn painted_surfaces_since(
+        &self,
+        start: usize,
+    ) -> Vec<(Bounds<ScaledPixels>, ScaledPixels)> {
+        self.paint_operations
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|operation| match operation {
+                PaintOperation::Primitive(Primitive::Shadow(_) | Primitive::NativeView(_)) => None,
+                PaintOperation::Primitive(primitive) => {
+                    let radius = match primitive {
+                        Primitive::Quad(quad) => {
+                            let corners = quad.corner_radii;
+                            [
+                                corners.top_left,
+                                corners.top_right,
+                                corners.bottom_right,
+                                corners.bottom_left,
+                            ]
+                            .into_iter()
+                            .fold(ScaledPixels(0.0), |most, corner| {
+                                if corner.0 > most.0 { corner } else { most }
+                            })
+                        }
+                        _ => ScaledPixels(0.0),
+                    };
+                    Some((primitive.clipped_bounds(), radius))
+                }
+                PaintOperation::LiquidGlass(region) => Some((
+                    region.bounds.intersect(&region.content_mask),
+                    region.corner_radius,
+                )),
+                _ => None,
+            })
+            .filter(|(bounds, _)| bounds.size.width.0 > 0.0 && bounds.size.height.0 > 0.0)
+            .collect()
     }
 
     pub(crate) fn liquid_glass_paints(&self) -> usize {
@@ -525,11 +781,11 @@ impl Scene {
         self.capture.take().unwrap_or_default()
     }
 
-    fn fallback_at(&self, index: usize) -> Option<Vec<Primitive>> {
+    pub(crate) fn fallback_at(&self, index: usize) -> Option<Vec<Primitive>> {
         recorded_at(&self.fallbacks, index)
     }
 
-    fn group_frost_at(&self, index: usize) -> Option<Vec<Primitive>> {
+    pub(crate) fn group_frost_at(&self, index: usize) -> Option<Vec<Primitive>> {
         recorded_at(&self.group_frosts, index)
     }
 
@@ -550,10 +806,8 @@ impl Scene {
             if bounds.is_empty() {
                 continue;
             }
-            let kind = primitive.kind();
-            let order = self
-                .primitive_bounds
-                .insert(bounds, kind, kind.max_shared_kind());
+            let order =
+                crate::fast::beyond_window::bands::order(self, bounds, self.paint_operations.len());
             self.push_primitive(primitive, order);
         }
         true
@@ -567,10 +821,10 @@ impl Scene {
         if self.places_fallback(region.alpha, region.visible_bounds(), fallback) {
             return;
         }
-        region.order = self.primitive_bounds.insert(
+        region.order = crate::fast::beyond_window::bands::order(
+            self,
             region.visible_bounds(),
-            PrimitiveKind::NativeView,
-            PrimitiveKind::Surface,
+            self.paint_operations.len(),
         );
         let content_mask = ContentMask {
             bounds: region.content_mask,
@@ -604,7 +858,7 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -619,7 +873,7 @@ impl Scene {
         let kind = primitive.kind();
         let natives = Self::group_natives_of(&primitive);
         if let Some(&layer) = self.layer_stack.last()
-            && let Some(layer) = self.layers.get_mut(layer)
+            && let Some(layer) = self.pending_layers.get_mut(layer)
         {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
@@ -634,14 +888,66 @@ impl Scene {
             if let Some(natives) = natives {
                 self.place_group_natives(&natives);
             }
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let order = crate::fast::beyond_window::bands::order(
+                self,
+                clipped_bounds,
+                self.paint_operations.len(),
+            );
+            crate::fast::scene::set_draw_order(&mut primitive, order);
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
         true
+    }
+
+    // fast: fast::scene::insert_quad_pieces gives a split quad one place in the drawing order.
+    pub(crate) fn composites_without_effects(&self) -> bool {
+        self.liquid_glass_regions.is_empty()
+            && self.visual_effect_regions.is_empty()
+            && self.groups.is_empty()
+            && self.native_holes.is_empty()
+            && self.lifted_glass_backings.is_empty()
+            && self.adopted_native_views.is_empty()
+            && self.attached_in_order.is_empty()
+            && self.open_groups.is_empty()
+    }
+
+    pub(crate) fn effects_active(&self) -> bool {
+        !self.open_groups.is_empty()
+            || self.paint_transform.is_some()
+            || !self.fade_ramps.is_empty()
+            || self.capture.is_some()
+    }
+
+    pub(crate) fn fast_top_level(&self) -> bool {
+        self.layer_stack.is_empty()
+            && self.open_groups.is_empty()
+            && self.paint_transform.is_none()
+            && self.fade_ramps.is_empty()
+            && self.capture.is_none()
+    }
+
+    /// Pushes a primitive painted at `order` to its batch and the paint operations.
+    pub(crate) fn fast_push_painted(&mut self, primitive: &Primitive, order: DrawOrder) {
+        let mut primitive = primitive.clone();
+        crate::fast::scene::set_draw_order(&mut primitive, order);
+        match &primitive {
+            Primitive::Quad(quad) => self.quads.push(*quad),
+            Primitive::MonochromeSprite(sprite) => self.monochrome_sprites.push(*sprite),
+            Primitive::SubpixelSprite(sprite) => self.subpixel_sprites.push(*sprite),
+            Primitive::PolychromeSprite(sprite) => self.polychrome_sprites.push(*sprite),
+            _ => self.push_primitive(primitive.clone(), order),
+        }
+        self.paint_operations
+            .push(PaintOperation::Primitive(primitive));
+    }
+
+    pub(crate) fn fast_push_quad(&mut self, quad: Quad, order: DrawOrder) {
+        let quad = Quad { order, ..quad };
+        self.quads.push(quad);
+        self.paint_operations
+            .push(PaintOperation::Primitive(Primitive::Quad(quad)));
     }
 
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
@@ -686,21 +992,44 @@ impl Scene {
         prev_scene: &Scene,
         drift: &mut Vec<(usize, isize)>,
     ) {
+        crate::fast::layers::paint::replay_layers(self, range.clone(), prev_scene);
         let start = range.start;
         let end = range.end;
         let landing_start = self.paint_operations.len() as isize;
         let mut last_drift = 0;
-        let mut note_landing = |scene: &Scene, index: usize| {
+        let mut note_landing = |scene: &Scene, pending: usize, index: usize| {
             let expected = landing_start + (index - start) as isize;
-            let landed = scene.paint_operations.len() as isize - expected;
+            let landed = (scene.paint_operations.len() + pending) as isize - expected;
             if landed != last_drift {
                 drift.push((index, landed));
                 last_drift = landed;
             }
         };
-        for (offset, operation) in prev_scene.paint_operations[range].iter().enumerate() {
-            let index = start + offset;
-            note_landing(self, index);
+        let mut quads = crate::fast::scene::QuadRun::default();
+        let operations = &prev_scene.paint_operations[range];
+        let mut next = 0;
+        while let Some(operation) = operations.get(next) {
+            let index = start + next;
+            note_landing(self, quads.len(), index);
+            next += 1;
+            let plain = self.fast_top_level();
+            if let PaintOperation::StartLayer(_) = operation
+                && plain
+                && prev_scene.animations.is_empty()
+            {
+                quads.flush(self);
+                if let Some(len) =
+                    crate::fast::scene::replay_flat_layer(self, &operations[next - 1..])
+                {
+                    next += len - 1;
+                    continue;
+                }
+            }
+            if plain && let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
+                quads.push(self, *quad);
+                continue;
+            }
+            quads.flush(self);
             match operation {
                 PaintOperation::Primitive(Primitive::Group(_)) => {}
                 PaintOperation::StartGroup(alpha) => self.push_group(*alpha),
@@ -708,16 +1037,18 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
                     if let Primitive::MonochromeSprite(sprite) = primitive
-                        && let Some(animation) =
-                            prev_scene.animations.get(sprite.animation.0 as usize)
+                        && let Some(animation) = prev_scene.animation_for(sprite.animation)
                     {
-                        self.insert_animated_sprite_unaffected(*sprite, *animation);
+                        self.insert_animated_sprite_unaffected(*sprite, animation);
                     } else {
                         self.try_insert_primitive(primitive.clone());
                     }
                 }
-                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::FastRoundedClip(fast_clip) => {
+                    crate::fast::rounded_clip::record(self, *fast_clip)
+                }
                 PaintOperation::LiquidGlass(region) => self.insert_liquid_glass_or(
                     *region,
                     prev_scene.fallback_at(index),
@@ -728,13 +1059,14 @@ impl Scene {
                 }
             }
         }
-        note_landing(self, end);
+        quads.flush(self);
+        note_landing(self, 0, end);
     }
 
     pub(crate) fn into_snapshot(self) -> SceneSnapshot {
         SceneSnapshot {
             paint_operations: self.paint_operations,
-            animations: self.animations,
+            animations: self.source_animations.unwrap_or(self.animations),
             fallbacks: self.fallbacks,
             group_frosts: self.group_frosts,
         }
@@ -800,7 +1132,7 @@ impl Scene {
                         self.insert_primitive(map_snapshot_primitive(primitive.clone()));
                     }
                 }
-                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
                 PaintOperation::LiquidGlass(region) => {
                     let mut region = *region;
@@ -827,6 +1159,9 @@ impl Scene {
                     let fallback = transform_fallback(self, snapshot.fallback_at(index));
                     self.insert_visual_effect_or(region, fallback);
                 }
+                PaintOperation::FastRoundedClip(fast_clip) => {
+                    crate::fast::rounded_clip::record(self, *fast_clip)
+                }
             }
         }
         self.set_paint_transform(previous);
@@ -835,21 +1170,7 @@ impl Scene {
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         debug_assert!(self.open_groups.is_empty(), "unbalanced scene groups");
-        let keys = &mut Vec::new();
-        sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
-        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
-        self.paths.sort_by_key(|path| path.order);
-        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
-        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        self.surfaces.sort_by_key(|surface| surface.order);
+        crate::fast::scene::sort_in_drawing_order(self);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -877,7 +1198,7 @@ impl Scene {
     /// That is the occurrence whose hitbox takes the view's mouse input. It
     /// isn't always the first in the drawing order, which depends on what each
     /// occurrence overlaps.
-    fn keep_first_painted_native_views(&mut self) {
+    pub(crate) fn keep_first_painted_native_views(&mut self) {
         let attached = self
             .attached_native_views()
             .map(|native_view| native_view.id)
@@ -918,6 +1239,8 @@ impl Scene {
     }
 
     fn batch_iterator(&self) -> BatchIterator<'_> {
+        let (native_views, fast_native_indices) =
+            crate::fast::rounded_clip_scene::native_batches(self);
         BatchIterator {
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
@@ -936,49 +1259,10 @@ impl Scene {
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
-            native_views_iter: self.native_views.iter().peekable(),
+            native_views_iter: native_views.iter().peekable(),
+            fast_native_indices,
             groups_start: 0,
             groups_iter: None,
-        }
-    }
-}
-
-/// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each
-/// primitive into place once. Primitives are large, so a comparison sort that shuffles them
-/// directly spends most of its time copying. Ties keep insertion order, as `sort_by_key`
-/// does, because the index is part of what is sorted.
-fn sort_in_place<T: Copy>(
-    primitives: &mut [T],
-    keys: &mut Vec<(u64, u32)>,
-    key: impl Fn(&T) -> (u32, u32),
-) {
-    if primitives.is_sorted_by_key(&key) {
-        return;
-    }
-    keys.clear();
-    keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
-        let (major, minor) = key(primitive);
-        ((major as u64) << 32 | minor as u64, index as u32)
-    }));
-    keys.sort_unstable();
-
-    // `keys[target].1` is the source index for `target`. Follow each cycle of that
-    // permutation, marking visited slots by pointing them at themselves.
-    for start in 0..primitives.len() {
-        if keys[start].1 as usize == start {
-            continue;
-        }
-        let displaced = primitives[start];
-        let mut target = start;
-        loop {
-            let source = keys[target].1 as usize;
-            keys[target].1 = target as u32;
-            if source == start {
-                primitives[target] = displaced;
-                break;
-            }
-            primitives[target] = primitives[source];
-            target = source;
         }
     }
 }
@@ -1037,10 +1321,11 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     LiquidGlass(LiquidGlassRegion),
     VisualEffect(VisualEffectRegion),
-    StartLayer,
+    StartLayer(Bounds<ScaledPixels>),
     EndLayer,
     StartGroup(f32),
     EndGroup,
+    FastRoundedClip(crate::fast::rounded_clip::ClipOperation),
 }
 
 #[derive(Clone)]
@@ -1098,7 +1383,8 @@ impl Primitive {
         }
     }
 
-    fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+    #[inline] // fast: also read by fast::scene
+    pub(crate) fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
         self.transformation()
             .transform_bounds(*self.bounds())
             .intersect(&self.content_mask().bounds)
@@ -1148,6 +1434,7 @@ struct BatchIterator<'a> {
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
     groups_start: usize,
     groups_iter: Option<Peekable<slice::Iter<'a, PaintGroup>>>,
+    fast_native_indices: Option<&'a [usize]>,
 }
 
 impl<'a> BatchIterator<'a> {
@@ -1357,6 +1644,13 @@ impl<'a> BatchIterator<'a> {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
                 self.native_views_iter.next();
+                if let Some(indices) = self.fast_native_indices {
+                    self.native_views_start = native_views_end;
+                    let index = indices[native_views_start];
+                    return Some(SceneBatch::Primitives(PrimitiveBatch::NativeViews(
+                        index..index + 1,
+                    )));
+                }
                 while self
                     .native_views_iter
                     .next_if(|native_view| (native_view.order, batch_kind) < max_order_and_kind)
@@ -1723,7 +2017,7 @@ pub struct MonochromeSprite {
 /// instance layout unchanged on every backend; renderers ignore it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct SpriteAnimationId(u32);
+pub struct SpriteAnimationId(pub(crate) u32);
 
 impl SpriteAnimationId {
     /// No animation.
@@ -1741,9 +2035,9 @@ impl Default for SpriteAnimationId {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct SpriteAnimation {
     transformation: TimedTransformation,
-    center: Point<Pixels>,
-    scale_factor: f32,
-    paint_matrix: Option<TransformationMatrix>,
+    pub(crate) center: Point<Pixels>,
+    pub(crate) scale_factor: f32,
+    pub(crate) paint_matrix: Option<TransformationMatrix>,
     base_color: Hsla,
     sprite_index: usize,
 }
@@ -2054,11 +2348,11 @@ pub struct PathTile {
 #[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub struct PaintedPath {
-    order: DrawOrder,
-    bounds: Bounds<ScaledPixels>,
-    tiles: Rc<PathTiles>,
-    outline: Option<std::sync::Arc<[PathCurve]>>,
-    paint: PathPaint,
+    pub(crate) order: DrawOrder,
+    pub(crate) bounds: Bounds<ScaledPixels>,
+    pub(crate) tiles: Rc<PathTiles>,
+    pub(crate) outline: Option<std::sync::Arc<[PathCurve]>>,
+    pub(crate) paint: PathPaint,
 }
 
 #[expect(missing_docs)]
@@ -2089,8 +2383,9 @@ impl PaintedPath {
         content_mask: ContentMask<ScaledPixels>,
         color: Background,
     ) -> Self {
-        let mut tiles = path.bin(scale_factor);
-        tiles.retain_visible(content_mask.bounds);
+        let content_mask = crate::fast::layers::paint::snap_mask(content_mask);
+        let tiles = crate::fast::path_cache::bin(&path, scale_factor);
+        let tiles = crate::fast::path_cache::visible(tiles, content_mask.bounds);
         let paint = PathPaint {
             bounds: tiles.bounds(),
             content_mask,
@@ -2101,10 +2396,46 @@ impl PaintedPath {
         Self {
             order: 0,
             bounds: tiles.painted_bounds(),
-            tiles: Rc::new(tiles),
+            tiles,
             outline: Some(crate::device_outline(path.curves(), scale_factor)),
             paint,
         }
+    }
+
+    pub(crate) fn order(&self) -> DrawOrder {
+        self.order
+    }
+
+    /// The bounds of the pixels the path paints, in device pixels
+    /// (gpui-fast composition occluders).
+    pub fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds
+    }
+
+    /// The mask the path is drawn within (gpui-fast composition occluders).
+    pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
+        &self.paint.content_mask
+    }
+
+    /// Narrows the mask the path is drawn within (gpui-fast layers).
+    pub(crate) fn clip_content_mask(&mut self, mask: &Bounds<ScaledPixels>) {
+        self.paint.content_mask.bounds = self.paint.content_mask.bounds.intersect(mask);
+    }
+
+    /// Moves the path by `delta` device pixels (gpui-fast layers).
+    pub(crate) fn translate(&mut self, delta: Point<ScaledPixels>) {
+        let move_bounds = |bounds: Bounds<ScaledPixels>| Bounds {
+            origin: bounds.origin + delta,
+            size: bounds.size,
+        };
+        self.bounds = move_bounds(self.bounds);
+        self.paint.bounds = move_bounds(self.paint.bounds);
+        self.paint.content_mask.bounds = move_bounds(self.paint.content_mask.bounds);
+        self.tiles = Rc::new(self.tiles.translated(point(delta.x.0, delta.y.0)));
+        self.outline = self
+            .outline
+            .as_deref()
+            .and_then(|curves| crate::moved_outline(curves, point(1., 1.), delta));
     }
 
     pub fn tile_count(&self) -> usize {
@@ -2195,7 +2526,7 @@ mod tests {
     #[test]
     fn a_native_view_in_a_layer_is_covered_by_what_the_layer_paints_after_it() {
         let mut scene = Scene::default();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(quad(0.));
         scene.insert_primitive(PaintNativeView::new(
             NativeViewId::for_test(1),
@@ -2250,7 +2581,7 @@ mod tests {
         // A quad painted after a layer goes above it.
         let mut scene = Scene::default();
         scene.insert_primitive(quad(0.));
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(underline(0.));
         scene.insert_primitive(underline(5.));
         scene.pop_layer();
@@ -2262,10 +2593,10 @@ mod tests {
 
         // A layer goes above the layer painted before it.
         let mut scene = Scene::default();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(underline(0.));
         scene.pop_layer();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
@@ -2398,7 +2729,7 @@ mod tests {
     #[test]
     fn liquid_glass_in_a_layer_keeps_its_place_in_paint_order() {
         let mut scene = Scene::default();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(quad(0.));
         scene.insert_liquid_glass(glass(1, 0.));
         scene.insert_primitive(quad(0.));
@@ -2469,9 +2800,9 @@ mod tests {
         // A layer has one draw order, so what it paints after a nested layer
         // still goes below that layer.
         let mut scene = Scene::default();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(underline(0.));
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         scene.insert_primitive(underline(5.));
@@ -2480,9 +2811,9 @@ mod tests {
 
         // The same holds when the nested layer shares its parent's order.
         let mut scene = Scene::default();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(quad(0.));
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         scene.insert_primitive(quad(8.));
@@ -2499,12 +2830,12 @@ mod tests {
 
         // A layer goes above the layers nested in the layer before it.
         let mut scene = Scene::default();
-        scene.push_layer();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(underline(0.));
         scene.pop_layer();
         scene.pop_layer();
-        scene.push_layer();
+        scene.push_layer(Bounds::default());
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);

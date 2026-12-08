@@ -22,18 +22,7 @@ const STATUS_LEADER_EXITED: i64 = i64::MIN;
 
 const SCAN_DEPTH: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrewarmRecord {
-    pub status: i64,
-    pub at_ms: i64,
-    pub ms: i64,
-}
-
-impl PrewarmRecord {
-    pub fn label(self) -> &'static str {
-        if self.status == 0 { "done" } else { "failed" }
-    }
-}
+pub use crate::telemetry_events::PrewarmRecord;
 
 pub fn cache_name(bundle_id: &str) -> String {
     if bundle_id.ends_with(".app") || bundle_id.ends_with(".APP") {
@@ -142,7 +131,6 @@ fn read_staged_app(bundle: &Path, bundle_id: &str, version: &str) -> Option<Stag
     bundle_layout_is_plain(&staged).then_some(staged)
 }
 
-#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path).is_ok_and(|meta| {
@@ -150,11 +138,6 @@ fn is_executable_file(path: &Path) -> bool {
             && !meta.file_type().is_symlink()
             && meta.permissions().mode() & 0o111 != 0
     })
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 pub fn sanitized_env<I>(vars: I) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
@@ -224,18 +207,15 @@ pub fn unregister_bundle(bundle: &Path, tool: &Path, deadline: Duration) -> bool
 }
 
 fn terminate_child(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        unsafe {
-            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let grace = Instant::now();
+    while grace.elapsed() < UNREGISTER_TERM_GRACE {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
         }
-        let grace = Instant::now();
-        while grace.elapsed() < UNREGISTER_TERM_GRACE {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        std::thread::sleep(Duration::from_millis(25));
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -370,7 +350,7 @@ impl StagedCopy {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(not(test))]
 fn schedule_later(
     token: crate::counted::Token,
     delay: Duration,
@@ -379,7 +359,7 @@ fn schedule_later(
     crate::counted::main_queue::later_under(token, delay, job);
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(test)]
 fn schedule_later(
     token: crate::counted::Token,
     delay: Duration,
@@ -422,7 +402,6 @@ enum Spawned {
     Refused,
 }
 
-#[cfg(unix)]
 mod group {
     use std::ffi::{CString, OsString};
     use std::os::unix::ffi::OsStrExt;
@@ -456,18 +435,12 @@ mod group {
         }
     }
 
-    #[cfg(target_os = "macos")]
     const SPAWN_FLAGS: libc::c_short = (libc::POSIX_SPAWN_SETPGROUP
         | libc::POSIX_SPAWN_SETSIGMASK
         | libc::POSIX_SPAWN_SETSIGDEF
         | libc::POSIX_SPAWN_START_SUSPENDED
         | libc::POSIX_SPAWN_CLOEXEC_DEFAULT)
         as libc::c_short;
-
-    #[cfg(not(target_os = "macos"))]
-    const SPAWN_FLAGS: libc::c_short = (libc::POSIX_SPAWN_SETPGROUP
-        | libc::POSIX_SPAWN_SETSIGMASK
-        | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short;
 
     pub fn spawn_held(executable: &Path, env: &[(OsString, OsString)]) -> std::io::Result<i32> {
         let program = c_string(executable.as_os_str().as_bytes())?;
@@ -539,44 +512,6 @@ mod group {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    pub fn others_alive(group: i32) -> bool {
-        unsafe { libc::killpg(group, 0) == 0 }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn others_alive(group: i32) -> bool {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return unsafe { libc::killpg(group, 0) == 0 };
-        };
-        entries.flatten().any(|entry| {
-            let numeric = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()));
-            numeric
-                && std::fs::read(entry.path().join("stat"))
-                    .is_ok_and(|stat| live_member_of(&stat, group))
-        })
-    }
-
-    #[cfg(any(target_os = "linux", test))]
-    pub fn live_member_of(stat: &[u8], group: i32) -> bool {
-        let Some(name_end) = stat.iter().rposition(|byte| *byte == b')') else {
-            return false;
-        };
-        let Ok(fields) = std::str::from_utf8(&stat[name_end + 1..]) else {
-            return false;
-        };
-        let mut fields = fields.split_ascii_whitespace();
-        let (Some(state), Some(_), Some(member_of)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return false;
-        };
-        member_of.parse::<i32>() == Ok(group) && !state.starts_with('Z')
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn others_alive(group: i32) -> bool {
         unsafe { libc::killpg(group, 0) == 0 }
     }
@@ -645,36 +580,6 @@ mod group {
         while unsafe { libc::waitpid(pid, &mut raw, 0) } < 0
             && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
         {}
-    }
-}
-
-#[cfg(not(unix))]
-mod group {
-    use std::ffi::OsString;
-    use std::path::Path;
-
-    pub fn spawn_held(_executable: &Path, _env: &[(OsString, OsString)]) -> std::io::Result<i32> {
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
-
-    pub fn resume(_pid: i32) -> bool {
-        false
-    }
-
-    pub fn kill(_group: i32) {}
-
-    pub fn others_alive(_group: i32) -> bool {
-        false
-    }
-
-    pub fn exited(_pid: i32) -> std::io::Result<bool> {
-        Ok(true)
-    }
-
-    pub fn reap(_pid: i32) {}
-
-    pub fn reap_within(_pid: i32, _deadline: std::time::Instant) -> Option<i64> {
-        Some(super::STATUS_SPAWN_FAILED)
     }
 }
 
@@ -1584,7 +1489,6 @@ pub struct BundleInfo {
     pub executable: String,
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::c_void;
     use std::os::unix::ffi::OsStrExt;
@@ -1949,47 +1853,6 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use std::path::Path;
-
-    use super::{BundleInfo, PrewarmRecord, StagedApp};
-
-    pub fn signed_like_this_app(_bundle: &Path) -> Option<Vec<u8>> {
-        None
-    }
-
-    pub fn runs_verified_code(_pid: i32, _executable: &Path, _verified: &[u8]) -> bool {
-        false
-    }
-
-    pub fn read_bundle_info(bundle: &Path) -> Option<BundleInfo> {
-        let text = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
-        let extract = |key: &str| -> Option<String> {
-            let needle = format!("<key>{key}</key>");
-            let after_key = text.split_once(&needle)?.1;
-            let after_start = after_key.split_once("<string>")?.1;
-            let value = after_start.split_once("</string>")?.0;
-            (!value.is_empty()).then(|| value.to_owned())
-        };
-        Some(BundleInfo {
-            bundle_id: extract("CFBundleIdentifier")?,
-            version: extract("CFBundleVersion")?,
-            executable: extract("CFBundleExecutable")?,
-        })
-    }
-
-    pub fn staged_app(_version: &str, _caches: &Path) -> Option<StagedApp> {
-        None
-    }
-
-    pub fn save_last_run(_version: &str, _status: i64, _ms: i64) {}
-
-    pub fn last_run_for_current_build() -> Option<PrewarmRecord> {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2017,7 +1880,6 @@ mod tests {
         exe
     }
 
-    #[cfg(unix)]
     fn write_script(path: &Path, body: &str) {
         let status = Command::new("/bin/sh")
             .arg("-c")
@@ -2028,11 +1890,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-    }
-
-    #[cfg(not(unix))]
-    fn write_script(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
     }
 
     #[test]
@@ -2056,7 +1913,6 @@ mod tests {
         assert_eq!(staged_app_in("147", "dev.ardia.browser", caches), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn installation_root_rejects_symlinks_in_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2121,7 +1977,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn unregister_bundle_enforces_deadline() {
         let dir = tempfile::tempdir().unwrap();
@@ -2133,7 +1988,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(8));
     }
 
-    #[cfg(unix)]
     #[test]
     fn unregister_bundle_returns_false_on_nonzero_exit() {
         let dir = tempfile::tempdir().unwrap();
@@ -2171,7 +2025,6 @@ mod tests {
         prewarmer
     }
 
-    #[cfg(unix)]
     fn trusting() -> Verifier {
         Verifier {
             bundle: |_| Some(vec![1]),
@@ -2179,12 +2032,10 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn test_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         sanitized_env(std::env::vars_os())
     }
 
-    #[cfg(unix)]
     fn wait_until(cond: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + EVENTUALLY;
         while Instant::now() < deadline {
@@ -2198,13 +2049,10 @@ mod tests {
 
     const EVENTUALLY: Duration = Duration::from_secs(30);
 
-    #[cfg(target_os = "macos")]
     const KINFO_PROC_SIZE: usize = 648;
 
-    #[cfg(target_os = "macos")]
     const KINFO_PROC_STAT_OFFSET: usize = 36;
 
-    #[cfg(target_os = "macos")]
     fn process_state(pid: libc::pid_t) -> Option<((i64, i64), bool)> {
         let mut buffer = [0u8; KINFO_PROC_SIZE];
         let mut length = buffer.len();
@@ -2235,34 +2083,12 @@ mod tests {
         Some(((seconds, i64::from(micros)), zombie))
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn process_state(pid: libc::pid_t) -> Option<((i64, i64), bool)> {
-        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(problem)
-                if problem.kind() == std::io::ErrorKind::NotFound
-                    || problem.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                return None;
-            }
-            Err(problem) => panic!("couldn't read /proc/{pid}/stat: {problem}"),
-        };
-        let name_end = stat.iter().rposition(|byte| *byte == b')')?;
-        let fields = std::str::from_utf8(&stat[name_end + 1..]).ok()?;
-        let fields: Vec<&str> = fields.split_ascii_whitespace().collect();
-        let zombie = fields.first()?.starts_with('Z');
-        let started: i64 = fields.get(19)?.parse().ok()?;
-        Some(((started, 0), zombie))
-    }
-
-    #[cfg(unix)]
     #[derive(Clone, Copy, Debug)]
     struct ProcessSeen {
         pid: libc::pid_t,
         started: (i64, i64),
     }
 
-    #[cfg(unix)]
     impl ProcessSeen {
         fn of(pid: libc::pid_t) -> Option<Self> {
             let (started, zombie) = process_state(pid)?;
@@ -2281,19 +2107,16 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn read_pid(path: &Path) -> Option<libc::pid_t> {
         std::fs::read_to_string(path).ok()?.trim().parse().ok()
     }
 
-    #[cfg(unix)]
     fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         (dir, root)
     }
 
-    #[cfg(unix)]
     fn staged_with_script(root: &Path, name: &str, body: &str) -> (StagedApp, StagedCopy) {
         let bundle = root.join(name);
         let exe = make_bundle(&bundle, "dev.ardia.browser", "146", "ardia");
@@ -2310,7 +2133,6 @@ mod tests {
         (staged, copy)
     }
 
-    #[cfg(unix)]
     fn pid_recording_sleeper(pid_file: &Path) -> String {
         format!(
             "#!/bin/sh\necho $$ > '{}'\nexec sleep 10\n",
@@ -2408,7 +2230,6 @@ mod tests {
         assert!(!is_holding(&pending));
     }
 
-    #[cfg(unix)]
     #[test]
     fn completed_prewarm_reuses_same_staged_copy_and_retries_after_failure_or_replacement() {
         let prewarmer = fresh_prewarmer();
@@ -2446,7 +2267,6 @@ mod tests {
         prewarmer.stop();
     }
 
-    #[cfg(unix)]
     #[test]
     fn reject_delivers_rejected_outcome_and_blocks_hold_timer() {
         let prewarmer = fresh_prewarmer();
@@ -2463,7 +2283,6 @@ mod tests {
         prewarmer.stop();
     }
 
-    #[cfg(unix)]
     #[test]
     fn cancel_handle_prevents_proceed_reject_and_timeout() {
         let prewarmer = fresh_prewarmer();
@@ -2549,7 +2368,6 @@ mod tests {
         assert!(parked_at.elapsed() >= Duration::from_secs(3));
     }
 
-    #[cfg(unix)]
     #[test]
     fn launch_services_unregistration_finishes_before_the_install_proceeds() {
         let prewarmer = fresh_prewarmer();
@@ -2990,7 +2808,6 @@ sleep 0.2
         prewarmer.stop();
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_run_stopped_before_it_spawned_skips_launch_services_unregistration() {
         let prewarmer = fresh_prewarmer();
@@ -3024,7 +2841,6 @@ sleep 0.2
         );
     }
 
-    #[cfg(unix)]
     fn family_sleeper(leader_file: &Path, kid_file: &Path, leader_lingers: &str) -> String {
         format!(
             "#!/bin/sh\nsleep 10 &\necho $! > '{}'\necho $$ > '{}'\n{}\n",
@@ -3034,7 +2850,6 @@ sleep 0.2
         )
     }
 
-    #[cfg(unix)]
     #[test]
     fn install_hold_timeout_proceeds_only_after_the_whole_group_is_gone() {
         let prewarmer = fresh_prewarmer();
@@ -3074,7 +2889,6 @@ sleep 0.2
         assert!(state.completed.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_leader_that_exits_first_still_takes_its_descendants_down_before_proceed() {
         let prewarmer = fresh_prewarmer();
@@ -3102,7 +2916,6 @@ sleep 0.2
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn stop_kills_the_running_prewarm_group_before_returning() {
         let prewarmer = fresh_prewarmer();
@@ -3133,7 +2946,6 @@ sleep 0.2
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn request_stop_and_teardown_take_down_the_whole_group() {
         let (_dir, root) = canonical_tempdir();
@@ -3166,7 +2978,6 @@ sleep 0.2
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_exited_leader_stays_pinned_until_teardown_has_signalled_the_group() {
         let (_dir, root) = canonical_tempdir();
@@ -3199,20 +3010,6 @@ sleep 0.2
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_group_member_with_a_non_utf8_name_is_still_seen() {
-        let mut live = b"4242 (pre\xffwarm) worker".to_vec();
-        live.extend_from_slice(b") S 1 777 777 0 -1");
-        assert!(group::live_member_of(&live, 777));
-        assert!(!group::live_member_of(&live, 778));
-        let mut zombie = b"4243 (\xfe\xfd)".to_vec();
-        zombie.extend_from_slice(b" Z 1 777 777 0 -1");
-        assert!(!group::live_member_of(&zombie, 777));
-        assert!(!group::live_member_of(b"4244 truncated", 777));
-    }
-
-    #[cfg(unix)]
     #[test]
     fn prewarm_timeout_kills_the_child() {
         let (_dir, root) = canonical_tempdir();
@@ -3234,7 +3031,6 @@ sleep 0.2
         assert!(!pid.alive());
     }
 
-    #[cfg(unix)]
     #[test]
     fn spawning_after_stop_starts_nothing() {
         let attempt = Attempt::new("146".into());
@@ -3249,10 +3045,8 @@ sleep 0.2
         assert!(attempt.wait_ended(Duration::ZERO));
     }
 
-    #[cfg(unix)]
     static REFUSED: Mutex<Option<ProcessSeen>> = parking_lot::const_mutex(None);
 
-    #[cfg(unix)]
     #[test]
     fn a_started_copy_that_fails_its_live_check_is_killed_before_it_runs() {
         let prewarmer = fresh_prewarmer();
@@ -3275,14 +3069,12 @@ sleep 0.2
         let refused = REFUSED.lock().expect("the refused copy was seen");
         assert!(!refused.alive(), "a refused copy was left running");
         assert!(prewarmer.state.lock().completed.is_none());
-        #[cfg(target_os = "macos")]
         assert!(
             !marker.exists(),
             "a refused copy ran code before its live signature was checked"
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn bundles_with_symlinked_insides_are_not_launched() {
         let (_dir, root) = canonical_tempdir();

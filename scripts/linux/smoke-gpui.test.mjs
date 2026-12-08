@@ -1,91 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { backtraceCommand, displayLaunch, captureBacktrace, checkLayout, crashedBeforeSocket, PAINT_MIN_PIXELS, paintVerdict, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, RPM_REPOSITORY_FILES, runSmoke, sampleScreenWithX11, statusReady, tabLoaded, waitForPaint, watchProcessFamily, xDisplayOf, COMPOSITED_START, launchCommand } from "./smoke-gpui.mjs";
 import { test } from "node:test";
-import { backtraceCommand, captureBacktrace, checkLayout, COMPOSITED_START, launchCommand, crashedBeforeSocket, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, runSmoke, statusReady, tabLoaded, watchProcessFamily } from "./smoke-gpui.mjs";
-
-function makeTempDir(t, beforeRemoving = () => {}) {
-  const dir = mkdtempSync(join(tmpdir(), "smoke-gpui-test-"));
-  t.after(() => {
-    try {
-      beforeRemoving(dir);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-  return dir;
-}
-
-function killRecorded(pidFile) {
-  let pid;
-  try {
-    pid = Number(readFileSync(pidFile, "utf8").trim());
-  } catch {
-    return;
-  }
-  if (!Number.isInteger(pid) || pid <= 0) return;
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {}
-}
-
-function fakeApp(quitExit = 0, { replyToQuit = true, quitting = "true" } = {}) {
-  return `#!/usr/bin/env node
-import { appendFileSync, readFileSync } from "node:fs";
-import http from "node:http";
-import net from "node:net";
-import { join } from "node:path";
-
-const dataDir = process.env.ARDIA_DATA_DIR;
-const session = JSON.parse(readFileSync(join(dataDir, "session.json"), "utf8"));
-if (!session.settings.cliControl) process.exit(2);
-const tabs = [];
-const server = net.createServer((socket) => {
-  let buf = "";
-  socket.setEncoding("utf8");
-  socket.on("data", (chunk) => {
-    buf += chunk;
-    let nl = buf.indexOf("\\n");
-    while (nl >= 0) {
-      const req = JSON.parse(buf.slice(0, nl));
-      buf = buf.slice(nl + 1);
-      appendFileSync(process.argv[1] + ".trace", req.method + "\\n");
-      if (req.method === "hello") {
-        socket.write(JSON.stringify({ id: req.id, result: { app: "Ardia", version: "0.2.50-nightly.9", protocol: 4 } }) + "\\n");
-      } else if (req.method === "status") {
-        socket.write(JSON.stringify({ id: req.id, result: { started: true, windows: 1, engine: "chromium" } }) + "\\n");
-      } else if (req.method === "new_tab") {
-        const tab = { id: "tab-1", url: req.params.url, title: "", loading: true };
-        tabs.push(tab);
-        http.get(req.params.url, (res) => {
-          let html = "";
-          res.setEncoding("utf8");
-          res.on("data", (c) => { html += c; });
-          res.on("end", () => {
-            const match = html.match(/<title>([^<]+)<\\/title>/);
-            tab.title = match ? match[1] : "";
-            tab.loading = false;
-          });
-        });
-        socket.write(JSON.stringify({ id: req.id, result: { tab: tab.id } }) + "\\n");
-      } else if (req.method === "list_tabs") {
-        socket.write(JSON.stringify({ id: req.id, result: tabs }) + "\\n");
-      } else if (req.method === "quit") {
-        if (!${replyToQuit}) process.exit(${quitExit});
-        socket.end(JSON.stringify({ id: req.id, result: { quitting: ${quitting} } }) + "\\n");
-        server.close(() => process.exit(${quitExit}));
-      }
-      nl = buf.indexOf("\\n");
-    }
-  });
-});
-server.listen(join(dataDir, "ArdiaControl.sock"));
-`;
-}
+import { paintedScreen, blankScreen, makeTempDir, killRecorded, fakeApp, alive } from "./smoke-gpui-fixtures.mjs";
 
 test("parseArgs validates required flags and options", () => {
   const parsed = parseArgs(["--app", "/tmp/app", "--out", "/tmp/out", "--expected-version", "0.2.50", "--timeout-seconds", "30", "--no-xvfb", "--require-ubo", "--layout-only"]);
@@ -96,6 +17,8 @@ test("parseArgs validates required flags and options", () => {
   assert.equal(parsed.layoutOnly, true);
   assert.equal(parsed.compositor, false);
   assert.equal(parseArgs(["--app", "/tmp/app", "--out", "/tmp/out", "--compositor"]).compositor, true);
+  assert.equal(parsed.allowUnpainted, false);
+  assert.equal(parseArgs(["--app", "/tmp/app", "--out", "/tmp/out", "--allow-unpainted"]).allowUnpainted, true);
   assert.throws(() => parseArgs(["--out", "/tmp/out"]), /exactly one of --app and --package/);
   assert.throws(() => parseArgs(["--app", "/tmp/a", "--package", "/tmp/b.tar.xz", "--out", "/tmp/out"]), /exactly one/);
   assert.throws(() => parseArgs(["--app", "/tmp/a"]), /--out is required/);
@@ -112,7 +35,6 @@ test("checkLayout requires chrome and libardia_app.so and refuses retired ardia-
   const layout = resolveAppLayout(dir);
   const info = checkLayout(layout);
   assert.equal(info.hasUbo, false);
-  assert.equal(info.hasPluginHost, false);
   assert.throws(() => checkLayout(layout, { requireUbo: true }), /Resources\/Extensions\/ublock\/manifest\.json/);
 
   mkdirSync(join(runtime, "Resources/Extensions/ublock"), { recursive: true });
@@ -149,13 +71,133 @@ test("runSmoke exercises hello, status, new_tab, list_tabs and quit over ArdiaCo
     layoutOnly: false,
     xvfb: false,
     noSandbox: false,
+    sampleScreen: paintedScreen,
   });
   assert.equal(res.ok, true);
   assert.ok(existsSync(join(out, "smoke-gpui.md")));
   const summary = readFileSync(join(out, "smoke-gpui.md"), "utf8");
   assert.match(summary, /hello -> Ardia 0\.2\.50-nightly\.9 \(protocol 4\)/);
   assert.match(summary, /title='Ardia GPUI Smoke'/);
+  assert.match(summary, /page painted -> 40001 px of rgb\(255,0,255\) on the 1280x1024 screen/);
   assert.match(summary, /quit -> exited cleanly with code 0/);
+  assert.doesNotMatch(summary, /second launch/);
+});
+
+function handingOffApp(dir, secondExit, name = "ardia", headlessExit = 21, headlessLine = undefined) {
+  const runtime = join(dir, "app/lib/ardia");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "libardia_app.so"), "so");
+  writeFileSync(join(runtime, name), fakeApp(0, { handOff: secondExit, headlessExit, headlessLine }), "utf8");
+  chmodSync(join(runtime, name), 0o755);
+  return join(dir, "app");
+}
+
+test("an engine with the hand-off gets a second launch, with the singleton socket gone, that must hand its link to the running Ardia", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  const res = await runSmoke(crashOptions(handingOffApp(dir, 0), out, join(dir, "no-gdb")));
+  assert.equal(res.ok, true);
+  assert.ok(res.results.some((line) => /PASS {2}second launch with the singleton socket gone -> handed http:\/\/127\.0\.0\.1:\d+\/\S*\?second-launch to the running Ardia \(tab-2\), exit 0/.test(line)), res.results.join("\n"));
+  assert.ok(res.results.some((line) => /PASS {2}third launch after the hand-off released the singleton -> handed http:\/\/127\.0\.0\.1:\d+\/\S*\?third-launch to the running Ardia \(tab-3\), exit 0/.test(line)), res.results.join("\n"));
+  assert.ok(res.results.some((line) => /PASS {2}launch without a link after the hand-off released the singleton -> reported the running Ardia, exit 0/.test(line)), res.results.join("\n"));
+  assert.ok(res.results.some((line) => /PASS {2}headless launch on the running Ardia's profile -> refused with exit 21/.test(line)), res.results.join("\n"));
+});
+
+test("a headless launch that opens the running Ardia's profile instead of refusing it fails the smoke", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  await assert.rejects(runSmoke(crashOptions(handingOffApp(dir, 0, "ardia", 0), out, join(dir, "no-gdb"))), /a headless launch on the running Ardia's profile exited 0 instead of refusing it/);
+});
+
+test("a headless launch that exits 21 for any reason but the running Ardia's profile fails the smoke", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  const failedHandOff = handingOffApp(dir, 0, "ardia", 21, "Ardia didn't start because its control socket couldn't be reached, ");
+  await assert.rejects(runSmoke(crashOptions(failedHandOff, out, join(dir, "no-gdb"))), /a headless launch on the running Ardia's profile exited 21 instead of refusing it/);
+});
+
+test("a raw build still named chrome gets no second launch, since Chromium would kill a chrome that left its singleton", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  const res = await runSmoke(crashOptions(handingOffApp(dir, 0, "chrome"), out, join(dir, "no-gdb")));
+  assert.equal(res.ok, true);
+  assert.ok(!res.results.some((line) => /PASS.*second launch/.test(line)), res.results.join("\n"));
+  assert.ok(res.results.some((line) => /^SKIP {2}hand-off launches .* -> the browser is named chrome, and Chromium kills a running chrome/.test(line)), res.results.join("\n"));
+});
+
+test("a second launch that fails to hand off fails the smoke", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  await assert.rejects(runSmoke(crashOptions(handingOffApp(dir, 21), out, join(dir, "no-gdb"))), /second launch with the singleton socket gone exited 21/);
+});
+
+function smokeApp(dir) {
+  const runtime = join(dir, "app/lib/ardia");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "libardia_app.so"), "so");
+  writeFileSync(join(runtime, "chrome"), fakeApp(), "utf8");
+  chmodSync(join(runtime, "chrome"), 0o755);
+  return join(dir, "app");
+}
+
+test("a page that loads but never reaches the screen fails the smoke", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  await assert.rejects(
+    runSmoke({ ...crashOptions(smokeApp(dir), out, join(dir, "no-gdb")), sampleScreen: blankScreen, paintSeconds: 1 }),
+    /the loaded page never reached the screen: 0 px of rgb\(255,0,255\) on the 1280x1024 screen, need 40000/,
+  );
+  const report = JSON.parse(readFileSync(join(out, "results.json"), "utf8"));
+  assert.equal(report.ok, false);
+});
+
+test("--allow-unpainted reports an unpainted page as a warning and the smoke still passes", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  const res = await runSmoke({ ...crashOptions(smokeApp(dir), out, join(dir, "no-gdb")), sampleScreen: blankScreen, paintSeconds: 1, allowUnpainted: true });
+  assert.equal(res.ok, true);
+  assert.ok(res.results.some((line) => /^WARN  the loaded page never reached the screen: .*\(allowed by --allow-unpainted\)$/.test(line)));
+  assert.ok(res.results.includes("PASS  quit -> exited cleanly with code 0"));
+});
+
+test("the paint check keeps sampling until the page shows, and a screen it can't read fails even with --allow-unpainted", async () => {
+  let calls = 0;
+  const later = await waitForPaint({ DISPLAY: ":9" }, () => {
+    calls += 1;
+    return calls < 3 ? { width: 10, height: 10, matched: 0 } : { width: 10, height: 10, matched: PAINT_MIN_PIXELS };
+  }, Date.now() + 5_000);
+  assert.equal(later.painted, true);
+  assert.equal(calls, 3);
+  const broken = await waitForPaint({ DISPLAY: ":9" }, () => {
+    throw new Error("XGetImage failed on :9");
+  }, Date.now());
+  assert.equal(broken.painted, false);
+  for (const allowUnpainted of [false, true]) {
+    assert.throws(() => paintVerdict(broken, allowUnpainted), /could not read the X screen to check the page painted: XGetImage failed on :9/);
+  }
+  let flaky = 0;
+  const readOnce = await waitForPaint({ DISPLAY: ":9" }, () => {
+    flaky += 1;
+    if (flaky > 1) throw new Error("XGetImage failed on :9");
+    return { width: 10, height: 10, matched: 0 };
+  }, Date.now() + 700);
+  assert.equal(readOnce.error, null);
+  assert.match(paintVerdict(readOnce, true), /^WARN  the loaded page never reached the screen: 0 px/);
+});
+
+test("the X display is read from the processes xvfb-run started, not the one the smoke inherited", () => {
+  const xvfbRun = "PATH=/usr/bin\0DISPLAY=:0\0ARDIA_SMOKE_RUN_ID=x\0";
+  const chrome = "DISPLAY=:99\0XAUTHORITY=/tmp/xvfb-run.abc/Xauthority\0ARDIA_SMOKE_RUN_ID=x\0";
+  assert.deepEqual(xDisplayOf([xvfbRun, chrome], { DISPLAY: ":0" }), { DISPLAY: ":99", XAUTHORITY: "/tmp/xvfb-run.abc/Xauthority" });
+  assert.deepEqual(xDisplayOf(["DISPLAY=:99\0"], {}), { DISPLAY: ":99", XAUTHORITY: "" });
+  assert.equal(xDisplayOf([xvfbRun], { DISPLAY: ":0" }), null);
+  const staleInherited = { DISPLAY: ":99" };
+  assert.deepEqual(xDisplayOf(["DISPLAY=:99\0ARDIA_SMOKE_RUN_ID=x\0", chrome], staleInherited), { DISPLAY: ":99", XAUTHORITY: "/tmp/xvfb-run.abc/Xauthority" });
+  const xvfbServer = "DISPLAY=:0\0XAUTHORITY=/tmp/xvfb-run.abc/Xauthority\0ARDIA_SMOKE_RUN_ID=x\0";
+  for (const environs of [[xvfbRun, xvfbServer, chrome], [chrome, xvfbServer, xvfbRun]]) {
+    assert.deepEqual(xDisplayOf(environs, { DISPLAY: ":0" }), { DISPLAY: ":99", XAUTHORITY: "/tmp/xvfb-run.abc/Xauthority" });
+  }
+  assert.throws(() => sampleScreenWithX11(null), /no X display found for Ardia/);
 });
 
 function crashingApp(dir) {
@@ -168,7 +210,7 @@ function crashingApp(dir) {
 }
 
 function crashOptions(app, out, debuggerPath) {
-  return { app, pkg: null, out, expectedVersion: null, timeoutSeconds: 15, requireUbo: false, layoutOnly: false, xvfb: false, noSandbox: false, debugger: debuggerPath };
+  return { app, pkg: null, out, expectedVersion: null, timeoutSeconds: 15, requireUbo: false, layoutOnly: false, xvfb: false, noSandbox: false, debugger: debuggerPath, sampleScreen: paintedScreen };
 }
 
 test("an early crash runs Ardia once more under the debugger and keeps its backtrace", async (t) => {
@@ -270,12 +312,6 @@ setTimeout(() => process.exit(0), 10000);
   assert.match(readFileSync(join(out, "smoke-gpui.md"), "utf8"), /FAIL  control socket sent a reply that is not an object/);
 });
 
-function alive(pid) {
-  const listed = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
-  const state = listed.status === 0 ? listed.stdout.trim() : "";
-  return state !== "" && !state.startsWith("Z");
-}
-
 test("a launcher that dies leaves no child of its process group running", async (t) => {
   const dir = makeTempDir(t, (folder) => killRecorded(join(folder, "child.pid")));
   const runtime = join(dir, "app/lib/ardia");
@@ -289,6 +325,31 @@ test("a launcher that dies leaves no child of its process group running", async 
   const child = Number(readFileSync(pidFile, "utf8"));
   assert.ok(child > 0);
   assert.equal(alive(child), false, `the launcher's child ${child} outlived the smoke`);
+});
+
+test("SIGTERM stops the launched Ardia's process family and still writes the report and logs", async (t) => {
+  const dir = makeTempDir(t, (folder) => killRecorded(join(folder, "child.pid")));
+  const runtime = join(dir, "app/lib/ardia");
+  const out = join(dir, "out");
+  const pidFile = join(dir, "child.pid");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "libardia_app.so"), "so");
+  writeFileSync(join(runtime, "chrome"), `#!/bin/sh\necho "launched before the signal"\n"${process.execPath}" -e "setTimeout(() => {}, 60000)" &\necho $! > "${pidFile}"\nwait\n`, "utf8");
+  chmodSync(join(runtime, "chrome"), 0o755);
+  const smoke = spawn(process.execPath, [new URL("./smoke-gpui.mjs", import.meta.url).pathname, "--app", join(dir, "app"), "--out", out, "--no-xvfb", "--timeout-seconds", "60"], { stdio: ["ignore", "pipe", "pipe"] });
+  const exited = once(smoke, "exit");
+  const until = Date.now() + 15_000;
+  while (!existsSync(pidFile) && Date.now() < until) await new Promise((settle) => setTimeout(settle, 50));
+  assert.ok(existsSync(pidFile), "the launcher never started its child");
+  const child = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(child > 0 && alive(child));
+  smoke.kill("SIGTERM");
+  const [code, signal] = await exited;
+  assert.deepEqual([code, signal], [143, null]);
+  assert.equal(alive(child), false, `the launcher's child ${child} outlived the interrupted smoke`);
+  assert.match(readFileSync(join(out, "smoke-gpui.md"), "utf8"), /FAIL  interrupted by SIGTERM/);
+  assert.equal(JSON.parse(readFileSync(join(out, "results.json"), "utf8")).ok, false);
+  assert.match(readFileSync(join(out, "stdout.log"), "utf8"), /launched before the signal/);
 });
 
 test("a debugger run past its deadline is stopped with every process it started, even one in its own process group", async (t) => {
@@ -456,7 +517,26 @@ test("a tab is only loaded once list_tabs says loading is false", () => {
   assert.equal(tabLoaded({ url, title: "Ardia GPUI Smoke", loading: false }, url, 1), true);
 });
 
-test("a package without its launcher fails the layout check while a raw app directory keeps the chrome fallback", (t) => {
+test("an .rpm without its dnf or zypper repository file fails the layout check", (t) => {
+  const root = makeTempDir(t);
+  const runtime = join(root, "usr/lib/ardia");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "ardia"), "bin Ardia hand-off: bin");
+  writeFileSync(join(runtime, "chrome"), '#!/bin/sh\nexec "$(dirname -- "$(readlink -f -- "$0")")/ardia" "$@"\n');
+  chmodSync(join(runtime, "chrome"), 0o755);
+  writeFileSync(join(runtime, "libardia_app.so"), "so");
+  writeFileSync(join(runtime, "ardia-launch"), "#!/bin/sh\n");
+  chmodSync(join(runtime, "ardia-launch"), 0o755);
+  const packaged = { format: "rpm", root, runtime, launcher: join(runtime, "ardia-launch") };
+  for (const repository of RPM_REPOSITORY_FILES) {
+    assert.throws(() => checkLayout(packaged), new RegExp(`no /${repository.replaceAll(".", "\\.")}`));
+    mkdirSync(join(root, repository, ".."), { recursive: true });
+    writeFileSync(join(root, repository), "[ardia]\n");
+  }
+  assert.equal(checkLayout(packaged).hasUbo, false);
+});
+
+test("a package without the ardia binary or its launcher fails the layout check while a raw app directory keeps the chrome fallback", (t) => {
   const dir = makeTempDir(t);
   const root = join(dir, "ardia");
   const runtime = join(root, "lib/ardia");
@@ -465,14 +545,28 @@ test("a package without its launcher fails the layout check while a raw app dire
   writeFileSync(join(runtime, "libardia_app.so"), "so");
   writeFileSync(join(root, "install.sh"), "#!/bin/sh\n");
   const packaged = { format: "tar.xz", root, runtime, launcher: join(root, "bin/ardia") };
+  assert.throws(() => checkLayout(packaged), /lib\/ardia' has no ardia$/);
+  writeFileSync(join(runtime, "ardia"), "bin");
   assert.throws(() => checkLayout(packaged), /tar\.xz package has no launcher at .*bin\/ardia/);
   mkdirSync(join(root, "bin"));
   writeFileSync(join(root, "bin/ardia"), "#!/bin/sh\n");
   chmodSync(join(root, "bin/ardia"), 0o644);
   assert.throws(() => checkLayout(packaged), /launcher .*bin\/ardia is not executable/);
   chmodSync(join(root, "bin/ardia"), 0o755);
+  assert.throws(() => checkLayout(packaged), /lib\/ardia\/chrome is not executable/);
+  chmodSync(join(runtime, "chrome"), 0o755);
+  assert.throws(() => checkLayout(packaged), /lib\/ardia\/chrome is not the script that runs ardia/);
+  writeFileSync(join(runtime, "chrome"), '#!/bin/sh\nexec "$(dirname -- "$(readlink -f -- "$0")")/ardia" "$@"\n');
+  assert.throws(() => checkLayout(packaged), /engine has no second-launch hand-off/);
+  writeFileSync(join(runtime, "ardia"), "bin Ardia hand-off: bin");
   assert.equal(checkLayout(packaged).hasUbo, false);
+  assert.equal(checkLayout(packaged).handsOff, true);
+  rmSync(join(runtime, "chrome"));
+  assert.throws(() => checkLayout(packaged), /has no .*lib\/ardia\/chrome, the path a browser from before the rename relaunches through/);
+  writeFileSync(join(runtime, "chrome"), "bin");
   rmSync(join(root, "bin"), { recursive: true });
+  assert.equal(resolveAppLayout(root).launcher, join(runtime, "ardia"));
+  rmSync(join(runtime, "ardia"));
   assert.equal(resolveAppLayout(root).launcher, join(runtime, "chrome"));
   assert.equal(checkLayout(resolveAppLayout(root)).hasUbo, false);
 });
@@ -827,4 +921,13 @@ test("on a real X server a compositor already running is reused, and one that re
   );
   assert.equal(restarted.status, 71, restarted.output);
   assert.match(restarted.output, /went away while the command ran \(it exited 0\)/);
+});
+
+test("displayLaunch passes the debugging port to the first launch only, never to hand-offs", () => {
+  const launch = displayLaunch({ xvfb: false, remoteDebuggingPort: 9333 }, "/opt/ardia/bin/ardia", { DISPLAY: ":5" });
+  assert.ok(launch.args.includes("--remote-debugging-port=9333"));
+  assert.ok(!launch.ardiaArgs.some((arg) => arg.startsWith("--remote-debugging-port")));
+  const wayland = displayLaunch({ wayland: { name: "wayland-1", runtimeDir: "/run/w" }, remoteDebuggingPort: 9444 }, "/opt/ardia/bin/ardia", {});
+  assert.deepEqual(wayland.args.at(-1), "--remote-debugging-port=9444");
+  assert.ok(!displayLaunch({ xvfb: false }, "/opt/ardia/bin/ardia", {}).args.some((arg) => arg.startsWith("--remote-debugging-port")));
 });

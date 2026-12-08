@@ -96,4 +96,17 @@ class PageViewLoginChipTest {
         shown.page.floatingBottomRoom = 0.0
         assertEquals(alone, chip.bottom)
     }
+
+    @Test
+    fun theChipLabelSwitchesBetweenFillUsernameAndFillPassword() {
+        val shown = shown()
+        val usernameLabel = activity.getString(com.ardia.browser.R.string.ardia_logins_fill_username)
+        val passwordLabel = activity.getString(com.ardia.browser.R.string.ardia_logins_fill)
+        shown.page.offerLoginChip(usernameLabel) {}
+        val chip = (0 until shown.page.childCount).map { shown.page.getChildAt(it) }.filterIsInstance<TextView>().single { it.text.toString() == usernameLabel }
+        assertEquals(usernameLabel, chip.contentDescription.toString())
+        shown.page.offerLoginChip(passwordLabel) {}
+        assertEquals(passwordLabel, chip.text.toString())
+        assertEquals(passwordLabel, chip.contentDescription.toString())
+    }
 }

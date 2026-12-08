@@ -45,9 +45,9 @@ class PageKeysTests(unittest.TestCase):
         core = (DESKTOP / 'ac_desktop_page_keys.h').read_text()
         self.assertIn('kCommandEvent[] = "command"', core)
         self.assertIn('kEscapeCommand[] = "escape"', core)
-        self.assertIn('onCommand: "command"', (REPO / 'packages/ardiacore/src/pageEvents.ts').read_text())
-        self.assertIn('else if (command === "escape") escapePressed(tabId, "page");',
-                      (REPO / 'apps/browser/src/components/window/TabWebView.tsx').read_text())
+        bindings = (REPO / 'crates/ardia-ui/src/keybindings.rs').read_text()
+        self.assertIn('KeyBinding::new("escape", Dismiss, Some(BROWSER_CONTEXT))', bindings)
+        self.assertIn('fn on_dismiss(&mut self, _: &Dismiss,', (REPO / 'crates/ardia-ui/src/window/browser_window.rs').read_text())
 
     def test_the_host_reports_it_to_the_tabs_own_page_and_leaves_the_key_to_chromium(self):
         host = (LINUX / 'ac_linux_host.cc').read_text()
@@ -72,11 +72,11 @@ class PageKeysTests(unittest.TestCase):
         self.assertIn('kPageKeyCapabilities[] = {"tab.unhandledEscape"}', (DESKTOP / 'ac_desktop_page_keys.h').read_text())
         self.assertIn('"ac_desktop_page_keys.h"', (DESKTOP / 'BUILD.gn').read_text())
 
-    def test_the_hook_patch_is_linux_only_and_after_the_scroll_bar_patch(self):
+    def test_the_hook_patch_is_for_linux_and_windows_and_after_the_scroll_bar_patch(self):
         steps = [line.split() for line in (PATCHES / 'series').read_text().splitlines() if line.startswith('chromium ')]
         names = [step[1] for step in steps]
         at = names.index('chromium-linux-unhandled-key.patch')
-        self.assertEqual(steps[at], ['chromium', 'chromium-linux-unhandled-key.patch', 'linux'])
+        self.assertEqual(steps[at], ['chromium', 'chromium-linux-unhandled-key.patch', 'linux,win'])
         self.assertGreater(at, names.index('chromium-linux-thin-scroll-bars.patch'))
         self.assertEqual(names.count('chromium-linux-unhandled-key.patch'), 1)
 

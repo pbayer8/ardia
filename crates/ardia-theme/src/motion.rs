@@ -72,6 +72,7 @@ impl CubicBezier {
     pub const EASE_IN: Self = Self::new(0.42, 0.0, 1.0, 1.0);
     pub const EASE_IN_OUT: Self = Self::new(0.42, 0.0, 0.58, 1.0);
     pub const EASE_OUT_CUBIC: Self = Self::new(0.215, 0.61, 0.355, 1.0);
+    pub const EMIL_EASE_OUT: Self = Self::new(0.23, 1.0, 0.32, 1.0);
     pub const HOVER_CARD: Self = Self::new(0.25, 0.46, 0.45, 0.94);
 
     pub const fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
@@ -87,6 +88,20 @@ impl CubicBezier {
         }
         let t = self.solve_x(progress);
         sample(self.y1, self.y2, t)
+    }
+
+    pub fn invert(&self, target: f64) -> f64 {
+        let goal = target.clamp(0.0, 1.0);
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            if self.ease(mid) < goal {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
     }
 
     fn solve_x(&self, x: f64) -> f64 {
@@ -142,7 +157,7 @@ pub struct Spring {
 
 impl Spring {
     pub const SIDEBAR_SHOW: Self = Self::new(0.215, 0.79);
-    pub const GROUP_EXPAND: Self = Self::new(0.30, 0.82);
+    pub const GROUP_EXPAND: Self = Self::new(0.30, 1.0);
     pub const REORDER: Self = Self::new(TAU / 90.0, 1.0);
     pub const PROFILE_SETTLE: Self = Self::new(0.25, 1.0);
     pub const SPLIT_SIZE: Self = Self::new(0.2, 0.9);
@@ -197,16 +212,63 @@ impl Spring {
     }
 
     pub fn settling_time(&self, epsilon: f64) -> f64 {
-        let step = 1.0 / 240.0;
-        let mut last_outside = 0.0;
-        let mut t = 0.0;
-        while t < 10.0 {
-            if (self.value(t, 0.0) - 1.0).abs() > epsilon {
-                last_outside = t;
+        const STEP: f64 = 1.0 / 240.0;
+        const MAX_STEPS: usize = 2401;
+        static SAMPLE_TIMES: [f64; MAX_STEPS] = {
+            let mut times = [0.0; MAX_STEPS];
+            let mut t = 0.0;
+            let mut i = 0;
+            while i < MAX_STEPS {
+                times[i] = t;
+                t += STEP;
+                i += 1;
             }
-            t += step;
+            times
+        };
+        if epsilon.is_nan() || (epsilon.is_infinite() && epsilon.is_sign_positive()) {
+            return STEP;
         }
-        last_outside + step
+        if !epsilon.is_finite() || epsilon < 0.0 {
+            return SAMPLE_TIMES[MAX_STEPS - 1] + STEP;
+        }
+        const FAST_EPSILON_FLOOR: f64 = 1e-12;
+        let z = self.damping_ratio.max(0.0);
+        let w = self.angular_frequency();
+        let upper_step = if epsilon >= FAST_EPSILON_FLOOR && z > 0.0 && z < 1.0 {
+            let amp = 1.0 / (1.0 - z * z).sqrt();
+            let bound = (amp / epsilon).ln().max(0.0) / (z * w);
+            ((bound / STEP).ceil() as usize)
+                .saturating_add(1)
+                .min(MAX_STEPS - 1)
+        } else if epsilon >= FAST_EPSILON_FLOOR && z >= 1.0 {
+            let mut lo = 0usize;
+            let mut hi = MAX_STEPS - 1;
+            if (self.value(SAMPLE_TIMES[hi], 0.0) - 1.0).abs() > epsilon {
+                return SAMPLE_TIMES[hi] + STEP;
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if (self.value(SAMPLE_TIMES[mid], 0.0) - 1.0).abs() > epsilon {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return if lo == 0 {
+                STEP
+            } else {
+                SAMPLE_TIMES[lo - 1] + STEP
+            };
+        } else {
+            MAX_STEPS - 1
+        };
+        for idx in (0..=upper_step).rev() {
+            let t = SAMPLE_TIMES[idx];
+            if (self.value(t, 0.0) - 1.0).abs() > epsilon {
+                return t + STEP;
+            }
+        }
+        STEP
     }
 }
 
@@ -292,5 +354,86 @@ mod tests {
         assert!((s.stiffness() - (TAU / 0.25).powi(2)).abs() < 1e-9);
         assert!((s.damping() - 4.0 * std::f64::consts::PI * 0.75 / 0.25).abs() < 1e-9);
         assert_eq!(millis(TAB_SLIDE_MS), Duration::from_millis(140));
+    }
+
+    #[test]
+    fn analytical_settling_time_matches_grid_scan() {
+        let step = 1.0 / 240.0;
+        for spring in [
+            Spring::SIDEBAR_SHOW,
+            Spring::GROUP_EXPAND,
+            Spring::REORDER,
+            Spring::PROFILE_SETTLE,
+            Spring::SPLIT_SIZE,
+            Spring::PIP_THROW,
+            Spring::HOVER_CARD_SHOW,
+            Spring::HOVER_CARD_DISMISS,
+            Spring::ARC_PEEK,
+            Spring::NEW_TAB_ENTRANCE,
+            Spring::SNAPPY,
+            Spring::new(0.3, 1.4),
+            Spring::new(0.3, 0.0),
+            Spring::new(0.3, 1.0 - 1e-10),
+        ] {
+            for eps in [0.0, 0.01, 0.001, 1.5] {
+                let mut t = 0.0;
+                let mut last_outside = 0.0;
+                while t < 10.0 {
+                    if (spring.value(t, 0.0) - 1.0).abs() > eps {
+                        last_outside = t;
+                    }
+                    t += step;
+                }
+                let expected = last_outside + step;
+                assert!(
+                    (spring.settling_time(eps) - expected).abs() <= 1e-9,
+                    "{spring:?} eps={eps} got={} expected={expected}",
+                    spring.settling_time(eps)
+                );
+            }
+        }
+        let slow_critical = Spring::new(20.0, 1.0);
+        let exact_10s_eps = (slow_critical.value(10.0, 0.0) - 1.0).abs();
+        let mut t = 0.0;
+        let mut last_outside = 0.0;
+        while t < 10.0 {
+            if (slow_critical.value(t, 0.0) - 1.0).abs() > exact_10s_eps {
+                last_outside = t;
+            }
+            t += step;
+        }
+        assert_eq!(
+            slow_critical.settling_time(exact_10s_eps),
+            last_outside + step
+        );
+        let max_boundary = 2401.0 * step;
+        assert!((Spring::SNAPPY.settling_time(-0.1) - max_boundary).abs() <= 1e-9);
+        assert!((Spring::SNAPPY.settling_time(f64::NEG_INFINITY) - max_boundary).abs() <= 1e-9);
+        assert_eq!(Spring::SNAPPY.settling_time(f64::NAN), step);
+        assert_eq!(Spring::SNAPPY.settling_time(f64::INFINITY), step);
+        for (spring, eps) in [
+            (Spring::SIDEBAR_SHOW, 1e-320),
+            (Spring::SIDEBAR_SHOW, f64::EPSILON),
+            (Spring::SIDEBAR_SHOW, 2.2e-16),
+            (Spring::new(0.18, 1.000000001), 1e-16),
+            (Spring::new(1.0, 1.00000001), 1e-15),
+            (Spring::new(0.2, 0.3), 1.49 * f64::EPSILON),
+            (Spring::new(0.18, 1.000000001), 1e-12),
+            (Spring::new(0.3, 1e-20), 0.01),
+            (Spring::new(0.3, 0.97), f64::MIN_POSITIVE),
+        ] {
+            let mut t = 0.0;
+            let mut last_outside = 0.0;
+            while t < 10.0 {
+                if (spring.value(t, 0.0) - 1.0).abs() > eps {
+                    last_outside = t;
+                }
+                t += step;
+            }
+            assert!(
+                (spring.settling_time(eps) - (last_outside + step)).abs() <= 1e-9,
+                "{spring:?} eps={eps}"
+            );
+        }
     }
 }

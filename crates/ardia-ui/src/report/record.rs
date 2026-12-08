@@ -63,7 +63,7 @@ pub fn record_section(
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::body()))
                     .text_color(p.text_secondary)
-                    .child("Saving the recording…"),
+                    .child(crate::i18n::t("Saving the recording…")),
             )
             .into_any_element(),
         state => {
@@ -258,7 +258,7 @@ fn trace_row(host: &Arc<dyn UiHost>, view: &ReportView, locked: bool, p: &Palett
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .text_color(p.text)
-                        .child("Record a performance trace"),
+                        .child(crate::i18n::t("Record a performance trace")),
                 )
                 .child(small(
                     view.trace.status_text(),
@@ -329,7 +329,7 @@ fn pages_choice(
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .text_color(if locked { p.text_secondary } else { p.text })
-                        .child("Include web pages"),
+                        .child(crate::i18n::t("Include web pages")),
                 )
                 .child(note),
         )

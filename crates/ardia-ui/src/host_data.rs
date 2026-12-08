@@ -1002,7 +1002,17 @@ pub fn ago(now: Millis, then: Millis) -> String {
 }
 
 pub fn folder_label(path: &str, home: Option<&str>) -> String {
-    if let Some((_, rest)) = path.split_once("com~apple~CloudDocs") {
+    folder_label_on(crate::platform_copy::PLATFORM, path, home)
+}
+
+pub fn folder_label_on(
+    platform: crate::platform_copy::Platform,
+    path: &str,
+    home: Option<&str>,
+) -> String {
+    if platform.is_mac()
+        && let Some((_, rest)) = path.split_once("com~apple~CloudDocs")
+    {
         let parts: Vec<&str> = std::iter::once("iCloud Drive")
             .chain(rest.split('/').filter(|part| !part.is_empty()))
             .collect();
@@ -1146,13 +1156,29 @@ mod tests {
         assert_eq!(ago(now, now - 3 * 86_400_000), "3 days ago");
         assert_eq!(ago(now, now - 14 * 86_400_000), "2 weeks ago");
         assert_eq!(ago(now, now - 3_600_000), "1 hour ago");
+        let mac = crate::platform_copy::Platform::Mac;
         assert_eq!(
-            folder_label(
+            folder_label_on(
+                mac,
                 "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Ardia Sync",
                 Some("/Users/me")
             ),
             "iCloud Drive › Ardia Sync"
         );
+        for platform in [
+            crate::platform_copy::Platform::Windows,
+            crate::platform_copy::Platform::Linux,
+        ] {
+            let label = folder_label_on(
+                platform,
+                "Library/Mobile Documents/com~apple~CloudDocs\\Ardia Sync",
+                Some("/home/me"),
+            );
+            assert!(
+                !label.contains("iCloud") && !label.starts_with('\\'),
+                "{label}"
+            );
+        }
         assert_eq!(
             folder_label("/Users/me/Dropbox/Sync", Some("/Users/me")),
             "~/Dropbox/Sync"

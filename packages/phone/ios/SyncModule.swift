@@ -122,12 +122,20 @@ public final class SyncModule: Module {
       PageViewModule.main(promise) { SyncPayloads.list(await PhoneSyncHost.shared.ready().devicesThatReceiveTabs(in: profileSyncId).map(SyncPayloads.device)) }
     }
 
-    AsyncFunction("send") { (url: String, title: String, deviceId: String, profileSyncId: String?, fromPrivateTab: Bool, promise: Promise) in
+    AsyncFunction("send") { (url: String, title: String, deviceId: String, profileSyncId: String?, fromPrivateTab: Bool, key: String?, promise: Promise) in
       PageViewModule.main(promise) { () -> Bool in
         guard !fromPrivateTab, PhoneBrowsingSource.isSyncable(url), let page = URL(string: url) else { return false }
         let sync = await PhoneSyncHost.shared.ready()
         guard let target = sync.snapshot.devices.first(where: { $0.id == deviceId }) else { return false }
-        return await sync.send(url: page, title: title, to: target, profileSyncId: profileSyncId)
+        let sendKey = key.flatMap(UUID.init(uuidString:)) ?? UUID()
+        return await sync.send(url: page, title: title, to: target, profileSyncId: profileSyncId, key: sendKey)
+      }
+    }
+
+    AsyncFunction("sendState") { (key: String, promise: Promise) in
+      PageViewModule.main(promise) { () -> String? in
+        guard let sendKey = UUID(uuidString: key) else { return nil }
+        return await PhoneSyncHost.shared.ready().sendState(key: sendKey)
       }
     }
 

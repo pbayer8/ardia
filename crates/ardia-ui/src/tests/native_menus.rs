@@ -479,62 +479,6 @@ fn a_pinned_calendar_gets_the_old_calendar_menu() {
     );
 }
 
-#[test]
-fn plugin_rows_honour_both_whens_and_fold_past_two() {
-    use crate::plugins::model::PluginMenuEntry;
-    use crate::plugins::when::WhenContext;
-    use crate::popovers::tab_menu_extras::plugin_entries;
-    let entry = |plugin: &str, command: &str, when: Option<&str>| PluginMenuEntry {
-        plugin: plugin.into(),
-        plugin_title: format!("{plugin} title"),
-        plugin_icon: None,
-        command: command.into(),
-        title: format!("Run {command}"),
-        icon: Some("puzzlepiece".into()),
-        when: None,
-        command_when: when.map(str::to_owned),
-    };
-    let https = WhenContext {
-        url_scheme: "https".into(),
-        ..WhenContext::default()
-    };
-    let entries = vec![
-        entry("reader", "summarize", Some("urlScheme == 'https'")),
-        entry("many", "a", None),
-        entry("many", "b", None),
-        entry("many", "c", None),
-    ];
-    let rows = plugin_entries("tab", &entries, &https, &serde_json::Map::new());
-    assert_eq!(
-        deep(&rows),
-        [
-            "Run summarize [puzzlepiece]",
-            "many title [puzzlepiece] ›",
-            "  Run a [puzzlepiece]",
-            "  Run b [puzzlepiece]",
-            "  Run c [puzzlepiece]",
-        ]
-    );
-    match &rows[0] {
-        MenuEntry::Item(item) => match &item.msgs[0] {
-            Msg::PluginMenu { context, .. } => {
-                assert_eq!(context["from"], "menu");
-                assert_eq!(context["slot"], "tab");
-            }
-            other => panic!("{other:?}"),
-        },
-        other => panic!("{other:?}"),
-    }
-    let http = WhenContext {
-        url_scheme: "http".into(),
-        ..WhenContext::default()
-    };
-    assert_eq!(
-        plugin_entries("tab", &entries[..1], &http, &serde_json::Map::new()).len(),
-        0
-    );
-}
-
 #[gpui::test]
 fn clear_recently_closed_is_offered_and_empties_the_list(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -627,6 +571,7 @@ fn a_top_apps_tile_matches_the_old_reference_dump(cx: &mut TestAppContext) {
         expected.push("  ---".into());
         expected.push("  Open in WebKit [globe]".into());
     }
+    expected.push("Unload [moon.zzz]".into());
     assert_eq!(lines, expected);
 }
 

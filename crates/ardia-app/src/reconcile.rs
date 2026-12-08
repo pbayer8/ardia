@@ -19,6 +19,38 @@ const PROFILE_ATTEMPTS: u32 = 3;
 const WINDOW_ATTEMPTS: u32 = 2;
 const DEFERRED_ACTIVATE_DEADLINE: std::time::Duration =
     ardia_ui::window::switch_hold::SWITCH_ACTIVATE_AFTER;
+const BLOCKED_RESTORE_CHROME_HOSTS: &[&str] = &[
+    "badcastcrash",
+    "checkcrash",
+    "crash",
+    "crashdump",
+    "gpuclean",
+    "gpucrash",
+    "gpuhang",
+    "hang",
+    "inducebrowsercrashforrealz",
+    "inducebrowserdcheckforrealz",
+    "kill",
+    "memory-exhaust",
+    "memory-pressure-critical",
+    "memory-pressure-moderate",
+    "quit",
+    "restart",
+    "shorthang",
+    "webuijserror",
+];
+
+fn engine_restore_url(url: &str) -> String {
+    let target = ardia_state::omnibox::url::to_engine_url(url);
+    let lower = target.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("chrome://") {
+        let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        if BLOCKED_RESTORE_CHROME_HOSTS.contains(&host) {
+            return String::new();
+        }
+    }
+    target
+}
 
 #[cfg(test)]
 thread_local! {
@@ -77,7 +109,9 @@ fn spend_tab_switch(
 }
 
 const PAGE_SLOT_ATTEMPTS: u32 = 3;
+const PAGE_SLOT_ATTACH_WAITS: u32 = 100;
 const PAGE_SLOT_RETRY_DELAY: Duration = Duration::from_millis(50);
+const PAGE_SLOT_SLOW_ATTACH_DELAY: Duration = Duration::from_secs(1);
 
 fn is_still_opening(problem: &EngineError) -> bool {
     matches!(problem, EngineError::Failed(message) if message.contains("still opening"))
@@ -98,6 +132,10 @@ impl From<Rect> for SlotTarget {
     }
 }
 
+fn is_waiting_for_attach(problem: &EngineError) -> bool {
+    matches!(problem, EngineError::Failed(message) if message.contains("waiting for the app to attach"))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum SlotPlacement {
     #[default]
@@ -106,6 +144,7 @@ pub(crate) enum SlotPlacement {
     Pending {
         target: Option<SlotTarget>,
         attempts: u32,
+        waits: u32,
         retry_at: Instant,
     },
 }
@@ -134,29 +173,42 @@ impl SlotPlacement {
         now: Instant,
         apply: impl FnOnce(Option<Rect>) -> Result<(), EngineError>,
     ) -> Option<Result<(), EngineError>> {
-        let attempts = match self {
+        let (attempts, waits) = match self {
             Self::Hidden if target.is_none() => return None,
             Self::Placed(placed) if target.as_ref() == Some(placed) => return None,
             Self::Pending {
                 target: pending,
                 attempts,
+                waits,
                 retry_at,
             } if *pending == target => {
                 if *attempts >= PAGE_SLOT_ATTEMPTS || now < *retry_at {
                     return None;
                 }
-                *attempts
+                (*attempts, *waits)
             }
-            _ => 0,
+            _ => (0, 0),
         };
         let outcome = apply(target.as_ref().map(|target| target.frame));
         *self = match (&outcome, target) {
             (Ok(()), Some(placed)) => Self::Placed(placed),
             (Ok(()), None) => Self::Hidden,
             (Err(problem), _) if problem.is_gone() || is_still_opening(problem) => Self::Hidden,
+            (Err(problem), target) if is_waiting_for_attach(problem) => Self::Pending {
+                target,
+                attempts,
+                waits: waits.saturating_add(1),
+                retry_at: now
+                    + if waits < PAGE_SLOT_ATTACH_WAITS {
+                        PAGE_SLOT_RETRY_DELAY
+                    } else {
+                        PAGE_SLOT_SLOW_ATTACH_DELAY
+                    },
+            },
             (Err(_), target) => Self::Pending {
                 target,
                 attempts: attempts.saturating_add(1),
+                waits,
                 retry_at: now + PAGE_SLOT_RETRY_DELAY,
             },
         };
@@ -320,6 +372,7 @@ impl AppCoordinator {
         self.reconcile_runs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let state = self.store().snapshot();
+        self.apply_link_keys(&state, &engine);
         let requested = self.bridge.lock().gpui_requested.len();
         let shows_before_tabs = show_windows_first
             && self
@@ -363,7 +416,9 @@ impl AppCoordinator {
                 }
             );
         }
-        self.reconcile_webkit(&self.store().snapshot());
+        let state = self.store().snapshot();
+        self.apply_default_page_zoom(state.settings.page_zoom());
+        self.reconcile_webkit(&state);
         let state = self.store().snapshot();
         let mut primary_tabs = None;
         self.bridge.lock().lifecycle.begin_pass();
@@ -808,7 +863,14 @@ impl AppCoordinator {
         let confirmed = {
             let mut bridge = self.bridge.lock();
             bridge.closing_tabs.insert(engine_tab);
-            bridge.leave_confirmed.remove(&engine_tab)
+            if bridge.leave_states.get(&engine_tab)
+                == Some(&crate::coordinator::LeaveState::Confirmed)
+            {
+                bridge.leave_states.remove(&engine_tab);
+                true
+            } else {
+                false
+            }
         };
         let closed = if confirmed {
             engine.close_now(engine_tab)
@@ -1147,6 +1209,8 @@ impl AppCoordinator {
                 bridge.shown.remove(&window);
                 bridge.page_slots.remove(&window);
                 bridge.page_holes.remove(&window);
+                bridge.mounted_viewports.remove(&window);
+                bridge.chrome_recoverable.remove(&window);
                 bridge.placed_slots.remove(&window);
                 bridge.page_slot_retries.remove(&window);
                 bridge.window_profiles.remove(&window);
@@ -1236,7 +1300,19 @@ impl AppCoordinator {
                 }
             }
         }
-        let wanted = shown_tabs(state, window);
+        let mut wanted = shown_tabs(state, window);
+        let mounted = self
+            .bridge
+            .lock()
+            .mounted_viewports
+            .get(&window.id)
+            .cloned()
+            .unwrap_or_default();
+        for tab in crate::tab_lifecycle::mounted_in(state, &window.id, &mounted) {
+            if !wanted.contains(tab) {
+                wanted.push(tab.clone());
+            }
+        }
         let mut live: Vec<(TabId, EngineTabId)> = Vec::new();
         for tab in &wanted {
             if !self.new_tab_page_ready(state, window, tab) {
@@ -1391,7 +1467,7 @@ impl AppCoordinator {
         active_tab: Option<&TabId>,
         current: Option<EngineTabId>,
         now: std::time::Instant,
-    ) {
+    ) -> bool {
         self.bridge
             .lock()
             .strip_follow
@@ -1418,10 +1494,12 @@ impl AppCoordinator {
                 if let Some(tab) = active_tab {
                     self.note_front_tab(window_id, tab);
                 }
+                true
             }
             Err(problem) => {
                 ardia_telemetry::counts::count("tab_strip_commands_refused");
-                log::debug!("{window_id} couldn't show its tab: {problem}")
+                log::debug!("{window_id} couldn't show its tab: {problem}");
+                false
             }
         }
     }
@@ -1559,7 +1637,7 @@ impl AppCoordinator {
         let Some(engine) = self.engine() else {
             return;
         };
-        self.activate_engine_tab(
+        let shown = self.activate_engine_tab(
             window_id,
             &engine,
             pending.0,
@@ -1568,6 +1646,9 @@ impl AppCoordinator {
             pending.3,
             std::time::Instant::now(),
         );
+        if shown {
+            self.ask_to_refocus_page(&pending.2);
+        }
     }
 
     pub(crate) fn forget_engine_profile(&self, engine_profile: EngineProfileId) -> Vec<ProfileId> {
@@ -1729,7 +1810,6 @@ impl AppCoordinator {
         if listed.page.is_asleep()
             || matches!(listed.page.kind, PageKind::Frozen { .. })
             || ardia_ui::InternalPage::of(url).is_some()
-            || self.plugin_page_title(url).is_some()
             || self.is_webkit_page(tab)
             || (self.offers_webkit()
                 && ardia_state::engines::tab_engine(&state, tab.as_str())
@@ -1985,7 +2065,7 @@ impl AppCoordinator {
                 self.sync_user_scripts();
                 #[cfg(target_os = "macos")]
                 self.fetch_extensions(profile);
-                self.push_memory_saver_afresh();
+                self.push_memory_saver();
                 return Some(id);
             }
             self.note_profile_reopening(&wanted);
@@ -2207,7 +2287,7 @@ impl AppCoordinator {
                     self.fetch_extensions(profile);
                 }
                 if !profile.is_incognito() {
-                    self.push_memory_saver_afresh();
+                    self.push_memory_saver();
                 }
                 self.mark_dirty();
                 self.note_profile_loaded(profile);
@@ -2276,18 +2356,6 @@ impl AppCoordinator {
             }
         }
         let listed = state.tab(tab.as_str())?;
-        let candidate_url = listed
-            .live
-            .navigation
-            .as_deref()
-            .filter(|url| !url.is_empty())
-            .unwrap_or(&listed.url);
-        if self.plugins_discovering()
-            && ardia_ui::InternalPage::of(candidate_url).is_none()
-            && ardia_ui::plugins::overlays::plugin_page_name(candidate_url).is_some()
-        {
-            return None;
-        }
         let profile = self.resolve_profile(&listed.profile_id)?;
         let restore = listed
             .page
@@ -2311,14 +2379,10 @@ impl AppCoordinator {
             .clone()
             .unwrap_or_else(|| listed.url.clone());
         let internal = ardia_ui::InternalPage::of(&url);
-        let plugin_page = self
-            .plugin_page_title(&url)
-            .filter(|_| internal.is_none())
-            .map(|title| (url.clone(), title));
-        let url = if internal.is_some() || plugin_page.is_some() {
+        let url = if internal.is_some() {
             String::new()
         } else {
-            ardia_state::omnibox::url::to_engine_url(&url)
+            engine_restore_url(&url)
         };
         match engine.open_tab(
             engine_window,
@@ -2334,9 +2398,6 @@ impl AppCoordinator {
                 self.tag_for_restore(tab, engine_tab, &listed.profile_id, engine);
                 if let Some(page) = internal {
                     self.show_internal_page(tab, &page);
-                }
-                if let Some((url, title)) = plugin_page {
-                    self.show_plugin_page(tab, &url, title);
                 }
                 Some(engine_tab)
             }
@@ -2456,12 +2517,8 @@ impl AppCoordinator {
         }
         let navigation = listed.live.navigation.clone().filter(|url| !url.is_empty());
         let internal = ardia_ui::InternalPage::of(navigation.as_deref().unwrap_or(&listed.url));
-        let plugin_page = internal
-            .is_none()
-            .then(|| navigation.clone().unwrap_or_else(|| listed.url.clone()))
-            .and_then(|url| self.plugin_page_title(&url).map(|title| (url, title)));
-        let navigation = navigation.filter(|_| internal.is_none() && plugin_page.is_none());
-        if !reopening && saved.is_some() && internal.is_none() && plugin_page.is_none() {
+        let navigation = navigation.filter(|_| internal.is_none());
+        if !reopening && saved.is_some() && internal.is_none() {
             ardia_telemetry::counts::count(if restored.is_some() {
                 crate::saved_history::LAUNCH_HISTORY_RESTORED
             } else {
@@ -2471,8 +2528,10 @@ impl AppCoordinator {
         let engine_tab = match restored {
             Some(engine_tab) => {
                 if let Some(url) = navigation.as_deref() {
-                    let target = ardia_state::omnibox::url::to_engine_url(url);
-                    if let Err(problem) = engine.load_url(engine_tab, &target, true) {
+                    let target = engine_restore_url(url);
+                    if !target.is_empty()
+                        && let Err(problem) = engine.load_url(engine_tab, &target, true)
+                    {
                         log::warn!("{tab} couldn't load {url} after it was restored: {problem}");
                     }
                 }
@@ -2481,11 +2540,11 @@ impl AppCoordinator {
             None => match engine.open_tab(
                 engine_window,
                 OpenTab {
-                    url: match (&internal, &plugin_page) {
-                        (None, None) => ardia_state::omnibox::url::to_engine_url(
-                            &navigation.unwrap_or_else(|| listed.url.clone()),
-                        ),
-                        _ => String::new(),
+                    url: match &internal {
+                        None => {
+                            engine_restore_url(&navigation.unwrap_or_else(|| listed.url.clone()))
+                        }
+                        Some(_) => String::new(),
                     },
                     profile,
                     foreground: false,
@@ -2518,7 +2577,7 @@ impl AppCoordinator {
                 );
             }
             self.tag_for_restore(tab, engine_tab, &listed.profile_id, &engine);
-            if reopening && internal.is_none() && plugin_page.is_none() {
+            if reopening && internal.is_none() {
                 self.bridge
                     .lock()
                     .lifecycle
@@ -2527,9 +2586,6 @@ impl AppCoordinator {
             }
             if let Some(page) = internal.as_ref() {
                 self.show_internal_page(tab, page);
-            }
-            if let Some((url, title)) = plugin_page {
-                self.show_plugin_page(tab, &url, title);
             }
         }
         self.mark_dirty();
@@ -2657,6 +2713,9 @@ impl AppCoordinator {
                     .as_ref()
                     .is_some_and(|info| !info.closed && !info.discarded);
             let applied = bridge.applied.entry(tab.clone()).or_default();
+            if fresh {
+                applied.zoom = state.settings.page_zoom();
+            }
             if woke {
                 applied.asleep = false;
             }
@@ -2792,6 +2851,7 @@ impl AppCoordinator {
                 shown.retain(|known| known != tab);
             }
             if let Some(engine_tab) = engine_tab {
+                bridge.resize_acks.forget(engine_tab);
                 bridge
                     .engine_active
                     .retain(|_, active| *active != engine_tab);
@@ -2969,6 +3029,7 @@ impl AppCoordinator {
         bridge.toolbar_snapshots.remove(window);
         bridge.snapshots_pending.remove(window);
         bridge.pin_dialogs.remove(window);
+        bridge.pages_to_refocus.remove(window);
     }
 }
 
@@ -2995,6 +3056,7 @@ impl crate::coordinator::Bridge {
         self.site.keep_tabs(&open);
         self.typed_redirects.keep_tabs(&open);
         self.tab_pictures.retain_open(&open);
+        self.new_tab_pages.keep_tabs(&open);
     }
 }
 
@@ -3034,7 +3096,7 @@ pub(crate) fn canonical_profile_folder(state: &BrowserState, profile: &ProfileId
 fn changed_profile(
     state: &BrowserState,
     profiles: &crate::maps::ProfileMap,
-    profile_keys: &std::collections::HashMap<ProfileId, String>,
+    profile_keys: &HashMap<ProfileId, String>,
     tab: &TabId,
     bound: Option<EngineProfileId>,
 ) -> bool {
@@ -3059,13 +3121,15 @@ pub use ardia_state::profiles::chromium_profile_folder;
 #[cfg(test)]
 mod little_frame_tests {
     use super::*;
+    use ardia_engine::mock::MockCall;
+    use ardia_state::settings::SettingsPatch;
 
-    #[test]
-    fn little_ardia_engine_windows_open_at_the_saved_size() {
-        let frame = little_ardia_frame([900.0, 640.0]);
-        assert_eq!((frame.width, frame.height), (900.0, 640.0));
-        let broken = little_ardia_frame([f64::NAN, -4.0]);
-        assert_eq!((broken.width, broken.height), (900.0, 640.0));
+    fn pump_settled(app: &AppCoordinator) {
+        for _ in 0..12 {
+            if app.pump().rounds == 0 {
+                break;
+            }
+        }
     }
 
     fn coordinator_with_mock() -> (Arc<AppCoordinator>, Arc<ardia_engine::MockBrowserEngine>) {
@@ -3093,18 +3157,73 @@ mod little_frame_tests {
         );
         app.set_waker(|| {});
         app.start();
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        pump_settled(&app);
         (app, engine)
     }
 
+    fn create_profile(app: &AppCoordinator, name: &str) -> ProfileId {
+        app.dispatch_action(Action::CreateProfile {
+            name: name.into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap()
+        .profile
+        .unwrap()
+    }
+
+    fn switch_profile(app: &AppCoordinator, window: &WindowId, profile: &ProfileId) {
+        app.dispatch_action(Action::SwitchProfile {
+            window: window.clone(),
+            profile: profile.clone(),
+        })
+        .unwrap();
+        pump_settled(app);
+    }
+
+    fn share_profile(app: &AppCoordinator, profile: &ProfileId, with: &ProfileId) {
+        app.dispatch_action(Action::ShareProfileData {
+            profile: profile.clone(),
+            with: with.clone(),
+        })
+        .unwrap();
+    }
+
+    fn new_tab(
+        app: &AppCoordinator,
+        window: &WindowId,
+        url: &str,
+        profile: Option<ProfileId>,
+    ) -> TabId {
+        app.dispatch_action(Action::NewTab {
+            window: window.clone(),
+            tab: ardia_state::actions::NewTab {
+                url: Some(url.into()),
+                profile,
+                ..Default::default()
+            },
+        })
+        .unwrap()
+        .tab
+        .unwrap()
+    }
+
+    fn has_service_since(
+        engine: &ardia_engine::MockBrowserEngine,
+        since: usize,
+        expected: &str,
+    ) -> bool {
+        engine.calls()[since..]
+            .iter()
+            .any(|call| matches!(call, MockCall::Service { name, .. } if name == expected))
+    }
+
     #[test]
-    fn an_existing_chromium_tab_refreshes_its_loading_color_after_appearance_changes() {
-        use ardia_engine::mock::MockCall;
-        use ardia_state::settings::SettingsPatch;
+    fn little_ardia_frame_and_chromium_loading_color_updates() {
+        let frame = little_ardia_frame([900.0, 640.0]);
+        assert_eq!((frame.width, frame.height), (900.0, 640.0));
+        let broken = little_ardia_frame([f64::NAN, -4.0]);
+        assert_eq!((broken.width, broken.height), (900.0, 640.0));
 
         let (app, engine) = coordinator_with_backend(EngineBackend::Mac);
         let window = app.store().snapshot().window_order[0].clone();
@@ -3117,21 +3236,9 @@ mod little_frame_tests {
             app.pump();
         };
         set_appearance("light");
-        let tab = app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://page.example/".into()),
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
+        let tab = new_tab(&app, &window, "https://page.example/", None);
         app.pump();
-        let bound = app
-            .engine_tab(&tab)
-            .expect("tab is bound before the switch");
+        let bound = app.engine_tab(&tab).expect("tab bound");
         let colors = || {
             engine
                 .calls()
@@ -3175,20 +3282,10 @@ mod little_frame_tests {
                 .window(window.as_str())
                 .and_then(|browser| browser.active_tab())
                 .cloned()
-                .expect("the window starts with a tab");
+                .expect("starting tab");
             let mut opened = vec![first];
             for url in ["https://second.example/", "https://third.example/"] {
-                let tab = app
-                    .dispatch_action(Action::NewTab {
-                        window: window.clone(),
-                        tab: ardia_state::actions::NewTab {
-                            url: Some(url.into()),
-                            ..Default::default()
-                        },
-                    })
-                    .unwrap()
-                    .tab
-                    .unwrap();
+                let tab = new_tab(&app, &window, url, None);
                 app.pump();
                 opened.push(tab);
             }
@@ -3237,7 +3334,7 @@ mod little_frame_tests {
                 .filter(|call| {
                     matches!(
                         call,
-                        ardia_engine::mock::MockCall::Window(id, ardia_engine::WindowCommand::ActivateTab { tab })
+                        MockCall::Window(id, ardia_engine::WindowCommand::ActivateTab { tab })
                             if *id == self.engine_window && *tab == shown
                     )
                 })
@@ -3245,65 +3342,162 @@ mod little_frame_tests {
         }
 
         fn shown(&self) -> Option<EngineTabId> {
-            let bridge = self.app.bridge.lock();
-            bridge.engine_active.get(&self.window).copied()
+            self.app
+                .bridge
+                .lock()
+                .engine_active
+                .get(&self.window)
+                .copied()
         }
 
         fn deferred(&self) -> Option<(TabId, u64)> {
-            let bridge = self.app.bridge.lock();
-            bridge
+            self.app
+                .bridge
+                .lock()
                 .deferred_activate
                 .get(&self.window)
                 .map(|(_, _, tab, generation)| (tab.clone(), *generation))
         }
 
         fn open_ticket(&self) -> Option<crate::coordinator::TabSwitchTicket> {
-            let bridge = self.app.bridge.lock();
-            bridge.tab_switches.get(&self.window).cloned()
+            self.app
+                .bridge
+                .lock()
+                .tab_switches
+                .get(&self.window)
+                .cloned()
         }
 
         fn echoes(&self) -> usize {
-            let bridge = self.app.bridge.lock();
-            bridge.strip_follow.pending_echoes(&self.window)
+            self.app
+                .bridge
+                .lock()
+                .strip_follow
+                .pending_echoes(&self.window)
         }
     }
 
     #[test]
-    fn a_newer_switch_released_before_reconcile_is_not_lost_to_an_older_deferral() {
+    fn a_shown_page_is_refocused_after_its_document_commits_or_its_deferred_switch_lands() {
+        let world = SwitchWorld::new();
+        let take = |world: &SwitchWorld| {
+            ardia_ui::UiHost::take_pages_to_refocus(world.app.as_ref(), &world.window)
+        };
+        world.select(1);
+        let ticket = world.defer(1).expect("deferred");
+        world.app.reconcile();
+        take(&world);
+        world.release(1, ticket);
+        assert_eq!(world.shown(), Some(world.tabs[1].1));
+        assert_eq!(take(&world), vec![world.tabs[1].0.clone()]);
+        assert!(take(&world).is_empty(), "a request is handed over once");
+
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[1].1,
+        });
+        world.app.pump();
+        assert_eq!(take(&world), vec![world.tabs[1].0.clone()]);
+
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[0].1,
+        });
+        world.app.pump();
+        assert!(
+            take(&world).is_empty(),
+            "a tab the window doesn't show never asks for focus"
+        );
+    }
+
+    #[test]
+    fn refocus_requests_go_with_an_engine_closed_window_and_never_queue_for_little_ardia() {
+        let world = SwitchWorld::new();
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[2].1,
+        });
+        world.app.pump();
+        assert!(
+            world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&world.window),
+            "the shown page's commit is queued"
+        );
+        world.engine.emit(EngineEvent::WindowClosed {
+            window: world.engine_window,
+        });
+        world.app.pump();
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&world.window),
+            "a window the engine closed leaves nothing queued"
+        );
+
+        let world = SwitchWorld::new();
+        let little = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::LittleArdia,
+                profile: None,
+                url: Some("https://little.test/".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("Little Ardia");
+        world.app.pump();
+        let page = world
+            .app
+            .store()
+            .snapshot()
+            .window(little.as_str())
+            .and_then(|window| window.active_tab())
+            .cloned()
+            .expect("Little Ardia's page");
+        world
+            .app
+            .bridge
+            .lock()
+            .shown
+            .insert(little.clone(), vec![page.clone()]);
+        world.app.ask_to_refocus_page(&page);
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&little),
+            "Little Ardia never takes the queue, so nothing is left in it"
+        );
+    }
+
+    #[test]
+    fn deferred_tab_switch_tickets_releases_and_echoes() {
         let world = SwitchWorld::new();
         assert_eq!(world.shown(), Some(world.tabs[2].1));
         world.select(1);
-        let older = world
-            .defer(1)
-            .expect("the switch to the second tab is deferred");
+        let older = world.defer(1).expect("deferred");
         world.select(0);
         let newer = world.ticket(0);
-        assert_ne!(newer, 0);
-        assert_ne!(newer, older);
+        assert!(newer != 0 && newer != older);
         let before = world.activations(1);
         world.release(0, newer);
-        assert_eq!(
-            world.activations(1),
-            before,
-            "the older deferral isn't flushed"
-        );
+        assert_eq!(world.activations(1), before);
         assert_eq!(
             world.open_ticket().map(|open| (open.tab, open.released)),
             Some((world.tabs[0].0.clone(), true))
         );
-        assert_eq!(
-            world.defer(0),
-            None,
-            "a switch released before reconcile reaches it is never deferred"
-        );
+        assert_eq!(world.defer(0), None);
         world.app.reconcile();
         assert_eq!(world.shown(), Some(world.tabs[0].1));
-        assert_eq!(world.deferred(), None);
-        assert_eq!(world.open_ticket(), None);
-    }
+        assert_eq!((world.deferred(), world.open_ticket()), (None, None));
 
-    #[test]
-    fn a_stale_release_from_an_earlier_switch_to_the_same_tab_leaves_the_newer_one_deferred() {
         let world = SwitchWorld::new();
         world.select(1);
         let first_visit = world.ticket(1);
@@ -3314,28 +3508,16 @@ mod little_frame_tests {
         assert!(first_visit != second_visit && between != second_visit);
         let before = world.activations(1);
         world.release(1, first_visit);
-        assert_eq!(
-            world.activations(1),
-            before,
-            "a stale release flushes nothing"
-        );
+        assert_eq!(world.activations(1), before);
         assert_eq!(
             world.deferred(),
             Some((world.tabs[1].0.clone(), second_visit))
         );
         world.release(1, second_visit);
         assert_eq!(world.activations(1), before + 1);
-        assert_eq!(world.deferred(), None);
-        assert_eq!(
-            world.open_ticket(),
-            None,
-            "the shown switch spends its ticket"
-        );
+        assert_eq!((world.deferred(), world.open_ticket()), (None, None));
         assert_eq!(world.shown(), Some(world.tabs[1].1));
-    }
 
-    #[test]
-    fn a_release_after_its_window_closed_is_ignored() {
         let world = SwitchWorld::new();
         world.select(1);
         let ticket = world.defer(1).expect("deferred");
@@ -3343,30 +3525,34 @@ mod little_frame_tests {
             window: world.engine_window,
         });
         world.app.pump();
-        assert_eq!(world.open_ticket(), None);
-        assert_eq!(world.deferred(), None);
+        assert_eq!((world.open_ticket(), world.deferred()), (None, None));
         let before = world.activations(1);
         world.release(1, ticket);
         assert_eq!(world.activations(1), before);
-        assert_eq!(
-            world.open_ticket(),
-            None,
-            "a late release recreates nothing"
-        );
-        assert_eq!(world.ticket(1), 0, "a closed window hands out no tickets");
+        assert_eq!((world.open_ticket(), world.ticket(1)), (None, 0));
+
+        let world = SwitchWorld::new();
+        let quiet = world.echoes();
+        world.select(1);
+        let ticket = world.defer(1).expect("deferred");
+        assert_eq!(world.echoes(), quiet);
+        world.select(2);
+        world.app.reconcile();
+        assert_eq!((world.deferred(), world.echoes()), (None, quiet));
+        world.select(1);
+        let ticket = world.defer(1).filter(|n| *n != ticket).expect("deferred");
+        world.release(1, ticket);
+        assert_eq!(world.echoes(), quiet + 1);
     }
 
     #[test]
-    fn a_later_visit_to_a_tab_is_not_left_to_the_timer_of_an_abandoned_deferral() {
+    fn deferred_tab_switch_timers_do_not_fire_after_abandonment_or_replacement() {
         let world = SwitchWorld::new();
         WAKES_SWITCHES_WITHOUT_A_WINDOW.with(|wakes| wakes.set(true));
         assert_eq!(world.shown(), Some(world.tabs[2].1));
-
         world.select(1);
         world.app.reconcile();
-        let (deferred_tab, first_visit) = world
-            .deferred()
-            .expect("reconcile defers the switch to the second tab");
+        let (deferred_tab, first_visit) = world.deferred().expect("deferred");
         assert_eq!(deferred_tab, world.tabs[1].0);
 
         let restoring = world
@@ -3397,16 +3583,7 @@ mod little_frame_tests {
             .unwrap();
         world.app.reconcile();
         assert_eq!(world.app.engine_tab(&restoring), None);
-        assert_eq!(
-            world.deferred(),
-            None,
-            "switching to a tab with no live page drops the abandoned deferral"
-        );
-        assert_eq!(
-            world.open_ticket(),
-            None,
-            "the abandoned switch's ticket is retired with its deferral"
-        );
+        assert_eq!((world.deferred(), world.open_ticket()), (None, None));
 
         world.select(1);
         let second_visit = world.ticket(1);
@@ -3414,32 +3591,22 @@ mod little_frame_tests {
         world.app.reconcile();
         assert_eq!(
             world.deferred(),
-            Some((world.tabs[1].0.clone(), second_visit)),
-            "the second visit is deferred under its own ticket"
+            Some((world.tabs[1].0.clone(), second_visit))
         );
-
         let before = world.activations(1);
         world
             .app
             .flush_deferred_activate(&world.window, Some(first_visit));
-        assert_eq!(
-            world.activations(1),
-            before,
-            "the first visit's timer can't show the second visit"
-        );
+        assert_eq!(world.activations(1), before);
         world.release(1, second_visit);
         assert_eq!(world.activations(1), before + 1);
         assert_eq!(world.shown(), Some(world.tabs[1].1));
-    }
 
-    #[test]
-    fn a_new_ticket_for_the_deferred_tab_replaces_its_deferral_and_silences_the_old_timer() {
         let world = SwitchWorld::new();
         WAKES_SWITCHES_WITHOUT_A_WINDOW.with(|wakes| wakes.set(true));
         world.select(1);
         world.app.reconcile();
         let (_, first_visit) = world.deferred().expect("deferred");
-
         world.select(0);
         assert_ne!(world.ticket(0), 0);
         world.select(1);
@@ -3448,55 +3615,17 @@ mod little_frame_tests {
         world.app.reconcile();
         assert_eq!(
             world.deferred(),
-            Some((world.tabs[1].0.clone(), second_visit)),
-            "reconcile replaces a deferral whose ticket is no longer open"
+            Some((world.tabs[1].0.clone(), second_visit))
         );
-
         let before = world.activations(1);
         world
             .app
             .flush_deferred_activate(&world.window, Some(first_visit));
-        assert_eq!(world.activations(1), before, "the old timer is silent");
+        assert_eq!(world.activations(1), before);
         world
             .app
             .flush_deferred_activate(&world.window, Some(second_visit));
-        assert_eq!(
-            world.activations(1),
-            before + 1,
-            "the current switch's own timer is still its backstop"
-        );
-    }
-
-    #[test]
-    fn a_deferred_switch_expects_its_chromium_echo_only_once_it_is_sent() {
-        let world = SwitchWorld::new();
-        let quiet = world.echoes();
-        world.select(1);
-        let ticket = world.defer(1).expect("deferred");
-        assert_eq!(
-            world.echoes(),
-            quiet,
-            "deferring sends nothing, so it expects no echo"
-        );
-        world.select(2);
-        world.app.reconcile();
-        assert_eq!(world.deferred(), None);
-        assert_eq!(
-            world.echoes(),
-            quiet,
-            "a cancelled deferral leaves no expected echo"
-        );
-        world.select(1);
-        let ticket = world
-            .defer(1)
-            .filter(|next| *next != ticket)
-            .expect("deferred again");
-        world.release(1, ticket);
-        assert_eq!(
-            world.echoes(),
-            quiet + 1,
-            "the release sends one activation and expects one echo"
-        );
+        assert_eq!(world.activations(1), before + 1);
     }
 
     #[cfg(target_os = "macos")]
@@ -3505,123 +3634,96 @@ mod little_frame_tests {
         let (app, engine) = coordinator_with_mock();
         let default = app.store().snapshot().profile_order[0].clone();
         let engine_profile = app.engine_profile(&default).expect("loaded default");
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .unwrap();
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work.clone(),
-            with: default,
-        })
-        .unwrap();
+        let work = create_profile(&app, "Work");
+        share_profile(&app, &work, &default);
         assert_eq!(app.engine_profile(&work), None);
         let calls_before = engine.calls().len();
         assert_eq!(app.resolve_profile(&work), Some(engine_profile));
-        assert!(engine.calls()[calls_before..].iter().any(|call| matches!(
-            call,
-            ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_extensions_list"
-        )));
+        assert!(has_service_since(
+            &engine,
+            calls_before,
+            "ac_extensions_list"
+        ));
     }
 
     #[test]
-    fn shared_profile_shortcut_resumes_waiting_download_settings() {
+    fn shared_profile_shortcuts_private_replies_download_settings_and_tab_binding() {
+        use crate::plugins::v3::env::{CoordinatorV3Env, V3Env};
+
+        let (shared, mock) = coordinator_with_mock();
+        let loaded = shared.store().snapshot().profile_order[0].clone();
+        let alias = create_profile(&shared, "Unloaded alias");
+        share_profile(&shared, &alias, &loaded);
+        let mut state = (*shared.store().snapshot()).clone();
+        state.profile_order = vec![alias.clone(), loaded.clone()].into();
+        let folder = canonical_profile_folder(&state, &loaded);
+        shared.store().replace_settled(state);
+        assert!(shared.engine_profile(&alias).is_none());
+        let directory = shared.service_profile_dir(&loaded).unwrap();
+        mock.set_service_handler("ac_extensions_list", |directory, _| {
+            Ok(serde_json::json!({"directory": directory}))
+        });
+        let env = CoordinatorV3Env::new(Arc::downgrade(&shared));
+        for expected in [
+            Ok(serde_json::json!({"directory": directory})),
+            Err("the extension's profile is no longer loaded".into()),
+        ] {
+            let (send, receive) = std::sync::mpsc::channel();
+            env.engine_call(
+                &folder,
+                "ac_extensions_list",
+                serde_json::json!({}),
+                Box::new(move |reply| send.send(reply).unwrap()),
+            );
+            shared.pump();
+            assert_eq!(
+                receive
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                expected
+            );
+            shared.forget_profile_binding(&loaded);
+            shared.forget_profile_binding(&alias);
+        }
+
         let (app, engine) = coordinator_with_mock();
         let default = app.store().snapshot().profile_order[0].clone();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .unwrap();
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work.clone(),
-            with: default,
-        })
-        .unwrap();
+        let work = create_profile(&app, "Work");
+        share_profile(&app, &work, &default);
         assert_eq!(app.engine_profile(&work), None);
         let calls_before = engine.calls().len();
         let _ = app.cached_download_settings(&work);
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        pump_settled(&app);
         assert!(app.engine_profile(&work).is_some());
-        assert!(
-            engine.calls()[calls_before..].iter().any(|call| matches!(
-                call,
-                ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_downloads_settings"
-            )),
-            "shared-profile shortcut must resume waiting download settings via note_profile_loaded"
-        );
-    }
+        assert!(has_service_since(
+            &engine,
+            calls_before,
+            "ac_downloads_settings"
+        ));
 
-    #[test]
-    fn stale_private_profile_reply_is_discarded_after_original_shares_data() {
         let (app, _) = coordinator_with_mock();
         let window = app.store().snapshot().window_order[0].clone();
         let default = app.store().snapshot().profile_order[0].clone();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .unwrap();
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: work.clone(),
-        })
-        .unwrap();
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        let work = create_profile(&app, "Work");
+        switch_profile(&app, &window, &work);
         let old_work_engine = app.engine_profile(&work).expect("work loaded");
         let old_folder = app.store().snapshot().engine_profile(&work);
         let private_work = ProfileId::incognito(&window, &work);
-        let stale_wait_id = {
+        let alloc_wait = |watch: bool| {
             let mut bridge = app.bridge.lock();
             bridge.next_profile_wait += 1;
             let id = bridge.next_profile_wait;
-            bridge.extension_watched.insert(private_work.clone());
-            bridge.profile_waits.insert(private_work.clone(), id);
-            id
-        };
-
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work.clone(),
-            with: default,
-        })
-        .unwrap();
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
+            if watch {
+                bridge.extension_watched.insert(private_work.clone());
             }
-        }
-
-        assert!(!app.bridge.lock().extension_watched.contains(&private_work));
-
-        let newer_wait_id = {
-            let mut bridge = app.bridge.lock();
-            bridge.next_profile_wait += 1;
-            let id = bridge.next_profile_wait;
             bridge.profile_waits.insert(private_work.clone(), id);
             id
         };
-
-        let stale_private_engine = EngineProfileId::from_raw(999).unwrap();
+        let stale_wait_id = alloc_wait(true);
+        share_profile(&app, &work, &default);
+        pump_settled(&app);
+        assert!(!app.bridge.lock().extension_watched.contains(&private_work));
+        let newer_wait_id = alloc_wait(false);
         app.profile_ready(
             &private_work,
             stale_wait_id,
@@ -3630,22 +3732,14 @@ mod little_frame_tests {
                 original_engine: old_work_engine,
                 expected_folder: old_folder,
             },
-            Ok(stale_private_engine),
+            Ok(EngineProfileId::from_raw(999).unwrap()),
         );
-        assert_eq!(
-            app.engine_profile(&private_work),
-            None,
-            "late private completion from pre-share storage must be discarded"
-        );
+        assert_eq!(app.engine_profile(&private_work), None);
         assert_eq!(
             app.bridge.lock().profile_waits.get(&private_work),
-            Some(&newer_wait_id),
-            "a superseded private reply must not clear a newer pending private load"
+            Some(&newer_wait_id)
         );
-    }
 
-    #[test]
-    fn sharing_a_profile_clears_stale_cached_download_settings() {
         let (app, engine) = coordinator_with_mock();
         engine.set_service_handler("ac_downloads_settings", |profile_dir, _| {
             let folder = if profile_dir.ends_with("Default") {
@@ -3653,128 +3747,41 @@ mod little_frame_tests {
             } else {
                 "/tmp/work-downloads"
             };
-            Ok(json!({
-                "folder": folder,
-                "askWhereToSave": false,
-                "managed": false
-            }))
+            Ok(json!({ "folder": folder, "askWhereToSave": false, "managed": false }))
         });
         let window = app.store().snapshot().window_order[0].clone();
         let default = app.store().snapshot().profile_order[0].clone();
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .unwrap();
-        app.dispatch_action(Action::SwitchProfile {
-            window,
-            profile: work.clone(),
-        })
-        .unwrap();
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        let work = create_profile(&app, "Work");
+        switch_profile(&app, &window, &work);
         let _ = app.cached_download_settings(&work);
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        pump_settled(&app);
         assert_eq!(
-            app.cached_download_settings(&work)
-                .map(|settings| settings.folder),
+            app.cached_download_settings(&work).map(|s| s.folder),
             Some("/tmp/work-downloads".to_owned())
         );
-
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work.clone(),
-            with: default,
-        })
-        .unwrap();
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        share_profile(&app, &work, &default);
+        pump_settled(&app);
+        assert_eq!(app.cached_download_settings(&work), None);
+        pump_settled(&app);
         assert_eq!(
-            app.cached_download_settings(&work),
-            None,
-            "sharing a profile clears stale cached download settings and triggers a fresh read"
+            app.cached_download_settings(&work).map(|s| s.folder),
+            Some("/tmp/personal-downloads".to_owned())
         );
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
-        assert_eq!(
-            app.cached_download_settings(&work)
-                .map(|settings| settings.folder),
-            Some("/tmp/personal-downloads".to_owned()),
-            "after sharing, download settings reflect the shared profile's folder"
-        );
-    }
 
-    #[test]
-    fn binding_a_pre_share_engine_tab_records_the_engines_actual_profile_and_retires_it() {
         let (app, engine) = coordinator_with_mock();
         let window = app.store().snapshot().window_order[0].clone();
         let engine_window = app.engine_window(&window).expect("engine window");
         let default = app.store().snapshot().profile_order[0].clone();
         let default_engine = app.engine_profile(&default).expect("default loaded");
-        let work = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .unwrap();
-        let work_sibling = app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work Sibling".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .unwrap();
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work_sibling,
-            with: work.clone(),
-        })
-        .unwrap();
-        app.dispatch_action(Action::SwitchProfile {
-            window: window.clone(),
-            profile: work.clone(),
-        })
-        .unwrap();
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        let work = create_profile(&app, "Work");
+        let work_sibling = create_profile(&app, "Work Sibling");
+        share_profile(&app, &work_sibling, &work);
+        switch_profile(&app, &window, &work);
         let old_work_engine = app.engine_profile(&work).expect("work loaded");
         assert_ne!(old_work_engine, default_engine);
-
-        app.dispatch_action(Action::ShareProfileData {
-            profile: work.clone(),
-            with: default,
-        })
-        .unwrap();
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
+        share_profile(&app, &work, &default);
+        pump_settled(&app);
         assert_eq!(app.engine_profile(&work), Some(default_engine));
-
         let pre_share_engine_tab = engine
             .open_tab(
                 engine_window,
@@ -3784,42 +3791,20 @@ mod little_frame_tests {
                     foreground: false,
                 },
             )
-            .expect("pre-share engine tab");
+            .expect("pre-share tab");
         assert_eq!(
             engine.tab_info(pre_share_engine_tab).unwrap().profile,
             Some(old_work_engine)
         );
-
-        let link_tab = app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://pending-link.example/".into()),
-                    profile: Some(work),
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("link tab");
+        let link_tab = new_tab(&app, &window, "https://pending-link.example/", Some(work));
         app.bind_tab(&link_tab, pre_share_engine_tab, &window);
         assert_eq!(
             app.bridge.lock().tab_profiles.get(&link_tab).copied(),
-            Some(old_work_engine),
-            "bind_tab must record the engine tab's actual profile rather than the refreshed cache"
+            Some(old_work_engine)
         );
-        for _ in 0..12 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
-        let replacement = app
-            .engine_tab(&link_tab)
-            .expect("link tab reopened in shared profile");
-        assert_ne!(
-            replacement, pre_share_engine_tab,
-            "changed_profile retires a pre-share link tab once bind_tab records its real engine profile"
-        );
+        pump_settled(&app);
+        let replacement = app.engine_tab(&link_tab).expect("reopened");
+        assert_ne!(replacement, pre_share_engine_tab);
         assert_eq!(
             engine.tab_info(replacement).unwrap().profile,
             Some(default_engine)
@@ -3831,44 +3816,46 @@ mod little_frame_tests {
 mod tests {
     use super::*;
     use crate::tab_lifecycle::tests::World;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use ardia_engine::desktop::{DesktopEngine, DesktopTransport, Done, Sink};
+    use ardia_engine::mock::MockCall;
+    use ardia_engine::services::{SecretValue, ServiceArgs, ServiceName};
+    use ardia_engine::{NativeWindowHandle, PageHole};
+    use ardia_ui::UiHost;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
-    fn page_slot_restores_the_same_frame_after_an_unacknowledged_hide() {
+    fn page_slot_placement_retry_hide_and_opening_budget() {
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
         let mut placement = SlotPlacement::default();
         let now = Instant::now();
-        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
         assert_eq!(
             placement.try_update(Some(frame.into()), now, |_| Ok(())),
             Some(Ok(()))
         );
-
-        let error = EngineError::failed("hide applied without acknowledgment");
+        let err = EngineError::failed("hide applied without acknowledgment");
         assert_eq!(
-            placement.try_update(None, now, |_| Err(error.clone())),
-            Some(Err(error))
+            placement.try_update(None, now, |_| Err(err.clone())),
+            Some(Err(err))
         );
         assert!(!placement.is_visible());
         assert_eq!(
-            placement.try_update(Some(frame.into()), now, |requested| {
-                assert_eq!(requested, Some(frame));
+            placement.try_update(Some(frame.into()), now, |req| {
+                assert_eq!(req, Some(frame));
                 Ok(())
             }),
             Some(Ok(()))
         );
         assert!(placement.is_visible());
-    }
 
-    #[test]
-    fn page_slot_retries_without_a_new_frame_and_stops_after_the_budget() {
         let mut placement = SlotPlacement::default();
         let mut now = Instant::now();
-        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
-        let error = EngineError::failed("show applied without acknowledgment");
+        let err = EngineError::failed("show applied without acknowledgment");
         for _ in 0..PAGE_SLOT_ATTEMPTS {
             assert_eq!(
-                placement.try_update(Some(frame.into()), now, |_| Err(error.clone())),
-                Some(Err(error.clone()))
+                placement.try_update(Some(frame.into()), now, |_| Err(err.clone())),
+                Some(Err(err.clone()))
             );
             assert_eq!(
                 placement.try_update(Some(frame.into()), now, |_| unreachable!()),
@@ -3882,24 +3869,20 @@ mod tests {
             None
         );
         assert_eq!(
-            placement.try_update(None, now, |requested| {
-                assert_eq!(requested, None);
+            placement.try_update(None, now, |req| {
+                assert_eq!(req, None);
                 Ok(())
             }),
             Some(Ok(()))
         );
         assert_eq!(placement, SlotPlacement::Hidden);
-    }
 
-    #[test]
-    fn page_slot_retries_an_unacknowledged_hide_without_a_layout_change() {
-        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
         let mut placement = SlotPlacement::Placed(frame.into());
         let now = Instant::now();
-        let error = EngineError::failed("temporary hide failure");
+        let err = EngineError::failed("temporary hide failure");
         assert_eq!(
-            placement.try_update(None, now, |_| Err(error.clone())),
-            Some(Err(error))
+            placement.try_update(None, now, |_| Err(err.clone())),
+            Some(Err(err))
         );
         assert!(placement.needs_retry());
         assert_eq!(
@@ -3907,13 +3890,9 @@ mod tests {
             Some(Ok(()))
         );
         assert_eq!(placement, SlotPlacement::Hidden);
-    }
 
-    #[test]
-    fn page_slot_does_not_spend_retry_budget_while_tab_is_still_opening() {
         let mut placement = SlotPlacement::default();
         let mut now = Instant::now();
-        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
         let opening = EngineError::failed("that tab is still opening");
         for _ in 0..(PAGE_SLOT_ATTEMPTS + 2) {
             assert_eq!(
@@ -3923,20 +3902,93 @@ mod tests {
             assert!(!placement.needs_retry());
             assert_eq!(placement, SlotPlacement::Hidden);
         }
-        let error = EngineError::failed("temporary placement failure");
+        let err = EngineError::failed("temporary placement failure");
         for _ in 0..(PAGE_SLOT_ATTEMPTS - 1) {
             assert_eq!(
-                placement.try_update(Some(frame.into()), now, |_| Err(error.clone())),
-                Some(Err(error.clone()))
+                placement.try_update(Some(frame.into()), now, |_| Err(err.clone())),
+                Some(Err(err.clone()))
             );
             assert!(placement.needs_retry());
             now += PAGE_SLOT_RETRY_DELAY;
         }
         assert_eq!(
-            placement.try_update(Some(frame.into()), now, |requested| {
-                assert_eq!(requested, Some(frame));
+            placement.try_update(Some(frame.into()), now, |req| {
+                assert_eq!(req, Some(frame));
                 Ok(())
             }),
+            Some(Ok(()))
+        );
+        assert_eq!(placement, SlotPlacement::Placed(frame.into()));
+
+        let menu = PageHole::new(Rect::new(300.0, 200.0, 240.0, 320.0), 12.0);
+        let square = PageHole::new(Rect::new(300.0, 200.0, 240.0, 320.0), 0.0);
+        let small = Rect::new(1.0, 2.0, 3.0, 4.0);
+        let with_menu = SlotTarget {
+            frame: small,
+            holes: vec![menu],
+        };
+        let with_square = SlotTarget {
+            frame: small,
+            holes: vec![square],
+        };
+        assert_ne!(SlotTarget::from(small), with_menu);
+        assert_ne!(with_menu, with_square);
+        assert_eq!(
+            SlotTarget::from(small),
+            SlotTarget {
+                frame: small,
+                holes: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn page_slot_waits_for_the_app_to_attach_the_page_without_spending_its_budget() {
+        let mut placement = SlotPlacement::default();
+        let mut now = Instant::now();
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        let waiting = EngineError::failed("the page is waiting for the app to attach it");
+        for _ in 0..(PAGE_SLOT_ATTEMPTS + 5) {
+            assert_eq!(
+                placement.try_update(Some(frame.into()), now, |_| Err(waiting.clone())),
+                Some(Err(waiting.clone()))
+            );
+            assert!(placement.needs_retry());
+            assert_eq!(
+                placement.try_update(Some(frame.into()), now, |_| unreachable!()),
+                None
+            );
+            now += PAGE_SLOT_RETRY_DELAY;
+        }
+        assert_eq!(
+            placement.try_update(Some(frame.into()), now, |_| Ok(())),
+            Some(Ok(()))
+        );
+        assert_eq!(placement, SlotPlacement::Placed(frame.into()));
+    }
+
+    #[test]
+    fn page_slot_keeps_waiting_slowly_for_an_attach_that_comes_late() {
+        let mut placement = SlotPlacement::default();
+        let mut now = Instant::now();
+        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
+        let waiting = EngineError::failed("the page is waiting for the app to attach it");
+        for _ in 0..=PAGE_SLOT_ATTACH_WAITS {
+            assert!(
+                placement
+                    .try_update(Some(frame.into()), now, |_| Err(waiting.clone()))
+                    .is_some()
+            );
+            now += PAGE_SLOT_RETRY_DELAY;
+        }
+        assert!(placement.needs_retry());
+        assert_eq!(
+            placement.try_update(Some(frame.into()), now, |_| unreachable!()),
+            None
+        );
+        now += PAGE_SLOT_SLOW_ATTACH_DELAY;
+        assert_eq!(
+            placement.try_update(Some(frame.into()), now, |_| Ok(())),
             Some(Ok(()))
         );
         assert_eq!(placement, SlotPlacement::Placed(frame.into()));
@@ -3944,31 +3996,34 @@ mod tests {
 
     struct SlotTransport {
         backend: EngineBackend,
-        calls: parking_lot::Mutex<Vec<(String, Value)>>,
-        fail_shows: parking_lot::Mutex<std::collections::VecDeque<String>>,
-        next_tab: std::sync::atomic::AtomicUsize,
+        calls: Mutex<Vec<(String, Value)>>,
+        fail_shows: Mutex<VecDeque<String>>,
+        hold_creates: bool,
+        held_creates: Mutex<Vec<Done>>,
+        next_tab: AtomicUsize,
+        sink: Mutex<Option<Sink>>,
     }
 
-    impl ardia_engine::desktop::DesktopTransport for SlotTransport {
+    struct SharedTransport(Arc<SlotTransport>);
+
+    impl DesktopTransport for SharedTransport {
         fn backend(&self) -> EngineBackend {
-            self.backend
+            self.0.backend
         }
         fn has_host_calls(&self) -> bool {
             true
         }
-        fn host_call(
-            &self,
-            verb: &str,
-            args: &Value,
-            _window: u64,
-            done: ardia_engine::desktop::Done,
-        ) {
-            self.calls.lock().push((verb.to_owned(), args.clone()));
+        fn host_call(&self, verb: &str, args: &Value, _window: u64, done: Done) {
+            self.0.calls.lock().push((verb.to_owned(), args.clone()));
+            if verb == "tab.create" && self.0.hold_creates {
+                self.0.held_creates.lock().push(done);
+                return;
+            }
             let reply = match verb {
                 "tab.create" => json!({
-                    "tab": self.next_tab.fetch_add(1, Ordering::Relaxed) + 1
+                    "tab": self.0.next_tab.fetch_add(1, Ordering::Relaxed) + 1
                 }),
-                "tab.show" => match self.fail_shows.lock().pop_front() {
+                "tab.show" => match self.0.fail_shows.lock().pop_front() {
                     Some(error) => json!({ "error": error }),
                     None => json!({ "ok": true }),
                 },
@@ -3976,78 +4031,23 @@ mod tests {
             };
             done(Ok(reply));
         }
-        fn engine_call(
-            &self,
-            _name: &ardia_engine::services::ServiceName,
-            _profile: &str,
-            _args: ardia_engine::services::ServiceArgs,
-        ) -> Reply<Value> {
+        fn engine_call(&self, _: &ServiceName, _: &str, _: ServiceArgs) -> Reply<Value> {
             Reply::ready(Ok(json!({})))
         }
         fn engine_call_secret(
             &self,
-            _name: &ardia_engine::services::ServiceName,
-            _profile: &str,
-            _args: ardia_engine::services::ServiceArgs,
-        ) -> Reply<ardia_engine::services::SecretValue> {
-            Reply::ready(Ok(ardia_engine::services::SecretValue::new(json!({}))))
+            _: &ServiceName,
+            _: &str,
+            _: ServiceArgs,
+        ) -> Reply<SecretValue> {
+            Reply::ready(Ok(SecretValue::new(json!({}))))
         }
-        fn install_sink(
-            &self,
-            _sink: ardia_engine::desktop::Sink,
-        ) -> ardia_engine::EngineResult<()> {
+        fn install_sink(&self, sink: Sink) -> ardia_engine::EngineResult<()> {
+            *self.0.sink.lock() = Some(sink);
             Ok(())
         }
         fn abandon_host_calls(&self) {}
         fn cancel_service_calls(&self) {}
-    }
-
-    struct SharedTransport(Arc<SlotTransport>);
-
-    impl ardia_engine::desktop::DesktopTransport for SharedTransport {
-        fn backend(&self) -> EngineBackend {
-            self.0.backend()
-        }
-        fn has_host_calls(&self) -> bool {
-            self.0.has_host_calls()
-        }
-        fn host_call(
-            &self,
-            verb: &str,
-            args: &Value,
-            window: u64,
-            done: ardia_engine::desktop::Done,
-        ) {
-            self.0.host_call(verb, args, window, done);
-        }
-        fn engine_call(
-            &self,
-            name: &ardia_engine::services::ServiceName,
-            profile: &str,
-            args: ardia_engine::services::ServiceArgs,
-        ) -> Reply<Value> {
-            self.0.engine_call(name, profile, args)
-        }
-        fn engine_call_secret(
-            &self,
-            name: &ardia_engine::services::ServiceName,
-            profile: &str,
-            args: ardia_engine::services::ServiceArgs,
-        ) -> Reply<ardia_engine::services::SecretValue> {
-            self.0.engine_call_secret(name, profile, args)
-        }
-        fn install_sink(
-            &self,
-            sink: ardia_engine::desktop::Sink,
-        ) -> ardia_engine::EngineResult<()> {
-            self.0.install_sink(sink)
-        }
-        fn abandon_host_calls(&self) {
-            self.0.abandon_host_calls();
-        }
-        fn cancel_service_calls(&self) {
-            self.0.cancel_service_calls();
-        }
     }
 
     struct SlotApp {
@@ -4059,14 +4059,15 @@ mod tests {
     }
 
     impl SlotApp {
-        fn new(backend: EngineBackend) -> Self {
-            use ardia_engine::NativeWindowHandle;
-            use ardia_engine::desktop::DesktopEngine;
+        fn build(backend: EngineBackend, hold_creates: bool) -> Self {
             let transport = Arc::new(SlotTransport {
                 backend,
-                calls: parking_lot::Mutex::new(Vec::new()),
-                fail_shows: parking_lot::Mutex::new(std::collections::VecDeque::new()),
-                next_tab: std::sync::atomic::AtomicUsize::new(0),
+                calls: Mutex::new(Vec::new()),
+                fail_shows: Mutex::new(VecDeque::new()),
+                hold_creates,
+                held_creates: Mutex::new(Vec::new()),
+                next_tab: AtomicUsize::new(0),
+                sink: Mutex::new(None),
             });
             #[allow(clippy::arc_with_non_send_sync)]
             let engine: Arc<dyn BrowserEngine> =
@@ -4124,6 +4125,30 @@ mod tests {
             }
         }
 
+        fn engine_sends(&self, topic: &str, payload: Value) {
+            let sink = self
+                .transport
+                .sink
+                .lock()
+                .clone()
+                .expect("the engine took a sink");
+            sink(
+                topic,
+                ardia_engine::desktop::HostPayload::Json(&payload.to_string()),
+            );
+            self.pump_all();
+        }
+
+        fn calls_of(&self, wanted: &str) -> Vec<Value> {
+            self.transport
+                .calls
+                .lock()
+                .iter()
+                .filter(|(verb, _)| verb == wanted)
+                .map(|(_, args)| args.clone())
+                .collect()
+        }
+
         fn show_calls(&self) -> Vec<Value> {
             self.transport
                 .calls
@@ -4134,408 +4159,1111 @@ mod tests {
                 .collect()
         }
 
-        fn slots(&self, holes: Vec<ardia_engine::PageHole>) {
-            use ardia_ui::UiHost;
-            self.app.page_slots(
-                self.window.clone(),
-                vec![(self.tab.clone(), self.frame)],
-                holes
-                    .into_iter()
-                    .map(|hole| (self.tab.clone(), hole))
-                    .collect(),
-            );
+        fn slots_at(&self, frame: Option<Rect>, holes: Vec<PageHole>) {
+            let slots = frame.map_or_else(Vec::new, |r| vec![(self.tab.clone(), r)]);
+            let holes = holes.into_iter().map(|h| (self.tab.clone(), h)).collect();
+            self.app.page_slots(self.window.clone(), slots, holes);
             self.pump_all();
         }
 
-        fn retried(&self, shows: usize) {
+        fn slots(&self, holes: Vec<PageHole>) {
+            self.slots_at(Some(self.frame), holes);
+        }
+
+        fn has_retry(&self) -> bool {
+            self.app
+                .bridge
+                .lock()
+                .page_slot_retries
+                .contains_key(&self.window)
+        }
+
+        fn wait_until(&self, done: impl Fn(&SlotApp) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && self.show_calls().len() < shows {
+            while Instant::now() < deadline && !done(self) {
                 std::thread::sleep(Duration::from_millis(10));
                 self.pump_all();
             }
         }
+
+        fn fail_next_show(&self, msg: &str) {
+            self.transport.fail_shows.lock().push_back(msg.into());
+        }
     }
 
     #[test]
-    fn windows_page_slots_cut_holes_and_retry_a_failed_hole_update() {
-        let h = SlotApp::new(EngineBackend::Windows);
-        let menu = ardia_engine::PageHole::new(Rect::new(300.0, 200.0, 240.0, 320.0), 12.0);
-        let moved = ardia_engine::PageHole::new(Rect::new(320.0, 220.0, 240.0, 320.0), 12.0);
+    fn a_plugin_viewport_materializes_an_inactive_tab_and_keeps_its_page_slot() {
+        for backend in [EngineBackend::Linux, EngineBackend::Windows] {
+            let h = SlotApp::build(backend, false);
+            let side = h
+                .app
+                .dispatch_action(Action::NewTab {
+                    window: h.window.clone(),
+                    tab: ardia_state::actions::NewTab {
+                        url: Some("https://slot-reconcile.test/side".into()),
+                        background: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap()
+                .tab
+                .unwrap();
+            h.pump_all();
+            let side_frame = Rect::new(960.0, 45.0, 300.0, 560.0);
+            let both = || vec![(h.tab.clone(), h.frame), (side.clone(), side_frame)];
+            let side_shows = |h: &SlotApp| {
+                h.show_calls()
+                    .iter()
+                    .filter(|args| args["visible"] == json!(true) && args["width"] == json!(300.0))
+                    .count()
+            };
+            h.app.page_slots(h.window.clone(), both(), Vec::new());
+            h.pump_all();
+            assert_eq!(
+                side_shows(&h),
+                0,
+                "{backend:?}: a frame for a tab nothing mounted is ignored"
+            );
+
+            h.app
+                .set_mounted_viewports(h.window.clone(), vec![side.clone()]);
+            h.app.page_slots(h.window.clone(), both(), Vec::new());
+            h.pump_all();
+            let side_engine = h
+                .app
+                .engine_tab(&side)
+                .expect("the mounted tab is materialized");
+            assert_eq!(
+                side_shows(&h),
+                1,
+                "{backend:?}: the mounted tab takes its frame"
+            );
+            assert!(
+                h.app
+                    .bridge
+                    .lock()
+                    .placed_slots
+                    .get(&h.window)
+                    .and_then(|slots| slots.get(&side_engine))
+                    .is_some_and(SlotPlacement::is_visible),
+                "{backend:?}: the mounted tab's page slot is kept"
+            );
+            let state = h.app.store().snapshot();
+            assert_eq!(
+                state
+                    .active_tab(h.window.as_str())
+                    .map(|tab| tab.id.clone()),
+                Some(h.tab.clone()),
+                "{backend:?}: mounting a viewport never changes the active tab"
+            );
+            let active_engine = h.app.bridge.lock().engine_active.get(&h.window).copied();
+            assert_eq!(active_engine, h.app.engine_tab(&h.tab));
+            h.app.reconcile();
+            h.pump_all();
+            assert_eq!(
+                side_shows(&h),
+                1,
+                "{backend:?}: a later pass keeps the frame"
+            );
+
+            h.app.set_mounted_viewports(h.window.clone(), Vec::new());
+            h.app
+                .page_slots(h.window.clone(), vec![(h.tab.clone(), h.frame)], Vec::new());
+            h.pump_all();
+            assert!(
+                !h.app
+                    .bridge
+                    .lock()
+                    .placed_slots
+                    .get(&h.window)
+                    .and_then(|slots| slots.get(&side_engine))
+                    .is_some_and(SlotPlacement::is_visible),
+                "{backend:?}: an unmounted viewport gives up its slot"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reserved_shortcut_pressed_in_a_linux_page_runs_ardias_command_in_that_window() {
+        use ardia_engine::{KeyEvent, KeyEventKind, Modifiers};
+        let press = |key_code: u16, characters: &str, modifiers: Modifiers| KeyEvent {
+            kind: KeyEventKind::Down,
+            key_code,
+            characters: String::new(),
+            characters_ignoring_modifiers: characters.to_owned(),
+            modifiers,
+            is_repeat: false,
+        };
+        let ctrl = Modifiers::CONTROL;
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        let engine_window = h.app.engine_window(&h.window).expect("attached");
+        h.app.take_effects();
+        for (event, id) in [
+            (press(0x54, "t", ctrl), "newTab"),
+            (press(0x4C, "l", ctrl), "focusCommandBar"),
+            (press(0xBC, ",", ctrl), "openSettings"),
+            (press(0x57, "w", ctrl), "closeTab"),
+            (press(0x54, "T", ctrl | Modifiers::SHIFT), "reopenClosedTab"),
+            (press(0x09, "\t", ctrl), "tabSwitcher:forward"),
+        ] {
+            assert!(
+                h.app.take_linux_page_shortcut(engine_window, &event),
+                "{id} is taken from the page"
+            );
+            let effects = h.app.take_effects();
+            let [
+                ShellEffect::RunPageShortcut {
+                    window, command, ..
+                },
+            ] = effects.as_slice()
+            else {
+                panic!("{id} runs as a page shortcut: {effects:?}");
+            };
+            assert_eq!((window, command.as_str()), (&h.window, id));
+        }
+        let safe_mode_key = press(0x52, "R", ctrl | Modifiers::OPTION | Modifiers::SHIFT);
+        assert!(
+            !h.app.bridge.lock().chrome_recoverable.contains(&h.window),
+            "no plugin chrome is showing"
+        );
+        assert!(
+            h.app
+                .take_linux_page_shortcut(engine_window, &safe_mode_key),
+            "a focused page always hands the Safe Mode chord to Ardia"
+        );
+        let safe_effects = h.app.take_effects();
+        assert!(matches!(
+            safe_effects.as_slice(),
+            [ShellEffect::RunPageShortcut { window, command, .. }]
+                if window == &h.window && command == ardia_ui::keybindings::SAFE_MODE_COMMAND
+        ));
+        for event in [
+            press(0x31, "&", ctrl),
+            press(0x43, "c", ctrl),
+            press(0x56, "v", ctrl),
+            press(0x54, "t", Modifiers::NONE),
+        ] {
+            assert!(!h.app.take_linux_page_shortcut(engine_window, &event));
+        }
+        let policy = crate::policy::AppPolicy::new(Arc::downgrade(&h.app), Vec::new());
+        assert!(ardia_engine::HostPolicy::pre_handle_key(
+            &policy,
+            engine_window,
+            &press(0x4C, "l", ctrl)
+        ));
+        assert_eq!(h.app.take_effects().len(), 1);
+        let mut released = press(0x54, "t", ctrl);
+        released.kind = KeyEventKind::Up;
+        assert!(!h.app.take_linux_page_shortcut(engine_window, &released));
+        assert!(h.app.take_effects().is_empty());
+
+        let ctrl_tab = ardia_state::shortcuts::Modifiers {
+            command: true,
+            ..ardia_state::shortcuts::Modifiers::NONE
+        };
+        let hold_of = |effects: Vec<ShellEffect>| match effects.as_slice() {
+            [ShellEffect::RunPageShortcut { hold, .. }] => *hold,
+            other => panic!("one page shortcut: {other:?}"),
+        };
+        assert_eq!(h.app.linux_page_keys_held(ctrl_tab), None);
+        assert!(
+            h.app
+                .take_linux_page_shortcut(engine_window, &press(0x09, "\t", ctrl))
+        );
+        let hold = hold_of(h.app.take_effects());
+        assert_eq!(
+            h.app.linux_page_keys_held(ctrl_tab),
+            None,
+            "a queued shortcut changes nothing until its action runs"
+        );
+        let mut control_up = press(0x11, "", ctrl);
+        control_up.kind = KeyEventKind::Up;
+        assert!(
+            !h.app.take_linux_page_shortcut(engine_window, &control_up),
+            "a released modifier is never taken from the page"
+        );
+        h.app.step_linux_page_hold(
+            hold,
+            crate::linux_page_keys::HoldStep::Activate {
+                window_active: true,
+            },
+        );
+        assert_eq!(h.app.linux_page_keys_held(ctrl_tab), Some(false));
+        assert!(
+            !ardia_ui::UiHost::switcher_keys_held(&*h.app, ctrl_tab),
+            "Control let go before the queued Ctrl+Tab ran, so the switcher commits instead of staying open"
+        );
+        h.app
+            .step_linux_page_hold(hold, crate::linux_page_keys::HoldStep::Finish);
+        assert_eq!(
+            h.app.linux_page_keys_held(ctrl_tab),
+            None,
+            "once the command ran, the switcher follows GPUI's own key state again"
+        );
+
+        let windows = SlotApp::build(EngineBackend::Windows, false);
+        let engine_window = windows
+            .app
+            .engine_window(&windows.window)
+            .expect("attached");
+        assert!(
+            !windows
+                .app
+                .take_linux_page_shortcut(engine_window, &press(0x54, "t", ctrl)),
+            "only the Linux engine asks before a page sees its keys"
+        );
+    }
+
+    #[test]
+    fn the_safe_mode_chord_is_taken_from_a_focused_mac_page_before_it_can_swallow_it() {
+        use ardia_engine::{KeyEvent, KeyEventKind, Modifiers};
+        let key = |characters: &str, modifiers: Modifiers, kind: KeyEventKind| KeyEvent {
+            kind,
+            key_code: 15,
+            characters: String::new(),
+            characters_ignoring_modifiers: characters.to_owned(),
+            modifiers,
+            is_repeat: false,
+        };
+        let safe = Modifiers::COMMAND | Modifiers::OPTION | Modifiers::SHIFT;
+        let h = SlotApp::build(EngineBackend::Mac, false);
+        let engine_window = h.app.engine_window(&h.window).expect("attached");
+        h.app.take_effects();
+        let policy = crate::policy::AppPolicy::new(Arc::downgrade(&h.app), Vec::new());
+        assert!(ardia_engine::HostPolicy::pre_handle_key(
+            &policy,
+            engine_window,
+            &key("R", safe, KeyEventKind::Down)
+        ));
+        let effects = h.app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [ShellEffect::RunCommand { window, command, .. }]
+                    if window == &h.window && command == ardia_ui::keybindings::SAFE_MODE_COMMAND
+            ),
+            "{effects:?}"
+        );
+        for (characters, modifiers, kind) in [
+            ("R", safe, KeyEventKind::Up),
+            (
+                "R",
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                KeyEventKind::Down,
+            ),
+            ("S", safe, KeyEventKind::Down),
+        ] {
+            assert!(
+                !h.app
+                    .take_mac_safe_mode_key(engine_window, &key(characters, modifiers, kind))
+            );
+        }
+        assert!(h.app.take_effects().is_empty());
+        let linux = SlotApp::build(EngineBackend::Linux, false);
+        let linux_window = linux.app.engine_window(&linux.window).expect("attached");
+        assert!(
+            !linux
+                .app
+                .take_mac_safe_mode_key(linux_window, &key("R", safe, KeyEventKind::Down))
+        );
+    }
+
+    #[test]
+    fn undo_keys_reach_a_linux_page_first_and_tab_history_only_when_it_has_nothing_to_undo() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        use ardia_engine::{KeyEvent, KeyEventKind, Modifiers};
+        let press = |characters: &str, modifiers: Modifiers| KeyEvent {
+            kind: KeyEventKind::Down,
+            key_code: 0x5A,
+            characters: String::new(),
+            characters_ignoring_modifiers: characters.to_owned(),
+            modifiers,
+            is_repeat: false,
+        };
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        let engine_window = h.app.engine_window(&h.window).expect("attached");
+        let policy = crate::policy::AppPolicy::new(Arc::downgrade(&h.app), Vec::new());
+        h.app.take_effects();
+        for (event, id) in [
+            (press("z", Modifiers::CONTROL), "std:undo:"),
+            (
+                press("Z", Modifiers::CONTROL | Modifiers::SHIFT),
+                "std:redo:",
+            ),
+        ] {
+            assert!(
+                !ardia_engine::HostPolicy::pre_handle_key(&policy, engine_window, &event),
+                "{id}: the page gets the key first, so its own edits undo"
+            );
+            assert!(h.app.take_effects().is_empty());
+            assert!(
+                ardia_engine::HostPolicy::handle_key(&policy, engine_window, &event),
+                "{id}: a key the page had nothing to undo with comes back to Ardia"
+            );
+            let effects = h.app.take_effects();
+            let [
+                ShellEffect::RunPageShortcut {
+                    window, command, ..
+                },
+            ] = effects.as_slice()
+            else {
+                panic!("{id} runs as a page shortcut: {effects:?}");
+            };
+            assert_eq!((window, command.as_str()), (&h.window, id));
+        }
+    }
+
+    #[test]
+    fn a_shortcut_a_linux_page_leaves_alone_runs_ardias_command_not_chromiums() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        use ardia_engine::{KeyEvent, KeyEventKind, Modifiers};
+        let press = |key_code: u16, characters: &str, modifiers: Modifiers| KeyEvent {
+            kind: KeyEventKind::Down,
+            key_code,
+            characters: String::new(),
+            characters_ignoring_modifiers: characters.to_owned(),
+            modifiers,
+            is_repeat: false,
+        };
+        let ctrl = Modifiers::CONTROL;
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        let engine_window = h.app.engine_window(&h.window).expect("attached");
+        let policy = crate::policy::AppPolicy::new(Arc::downgrade(&h.app), Vec::new());
+        h.app.take_effects();
+        for (event, id) in [
+            (press(0x4A, "j", ctrl), "downloads"),
+            (press(0x75, "", Modifiers::NONE), "focusCommandBar"),
+            (press(0x53, "s", ctrl), "toggleSidebar"),
+            (press(0x54, "t", ctrl), "newTab"),
+        ] {
+            assert!(
+                ardia_engine::HostPolicy::handle_key(&policy, engine_window, &event),
+                "{id} never reaches Chromium's own accelerators"
+            );
+            let effects = h.app.take_effects();
+            let [
+                ShellEffect::RunPageShortcut {
+                    window, command, ..
+                },
+            ] = effects.as_slice()
+            else {
+                panic!("{id} runs as a page shortcut: {effects:?}");
+            };
+            assert_eq!((window, command.as_str()), (&h.window, id));
+        }
+        assert!(
+            !h.app
+                .take_linux_page_shortcut(engine_window, &press(0x4A, "j", ctrl)),
+            "the page sees an unreserved shortcut first"
+        );
+        let mut released = press(0x4A, "j", ctrl);
+        released.kind = KeyEventKind::Up;
+        for event in [
+            press(0x43, "c", ctrl),
+            press(0x41, "a", ctrl),
+            press(0x46, "f", ctrl),
+            press(0x50, "p", ctrl),
+            press(0x4A, "j", Modifiers::NONE),
+            released,
+        ] {
+            assert!(
+                !ardia_engine::HostPolicy::handle_key(&policy, engine_window, &event),
+                "{event:?} stays with Chromium"
+            );
+        }
+        assert!(h.app.take_effects().is_empty());
+
+        let windows = SlotApp::build(EngineBackend::Windows, false);
+        let engine_window = windows
+            .app
+            .engine_window(&windows.window)
+            .expect("attached");
+        assert!(
+            !windows
+                .app
+                .take_linux_unhandled_page_key(engine_window, &press(0x4A, "j", ctrl)),
+            "only the Linux engine hands Ardia the keys a page left alone"
+        );
+    }
+
+    #[test]
+    fn chrome_extensions_opened_from_chrome_settings_joins_ardias_tabs_on_windows() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let _telemetry = crate::telemetry::test_client::start_isolated(true);
+        let h = SlotApp::build(EngineBackend::Windows, false);
+        h.slots(Vec::new());
+        let settings = h.calls_of("tab.create")[0]["key"]
+            .as_str()
+            .expect("the first tab has a key")
+            .to_owned();
+        let tabs_in_window = |h: &SlotApp| {
+            h.app
+                .store()
+                .snapshot()
+                .window(h.window.as_str())
+                .map_or(0, |w| w.tab_ids.len())
+        };
+        let before = tabs_in_window(&h);
+        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        h.engine_sends(
+            "tab.opened",
+            json!({
+                "adopt": "ardiacore:71", "url": "chrome://extensions/", "foreground": true,
+                "window": false, "profile": "", "opener": settings, "parent": "0", "fromClick": false
+            }),
+        );
+        h.wait_until(|h| tabs_in_window(h) == before + 1);
+        assert_eq!(
+            tabs_in_window(&h),
+            before + 1,
+            "chrome://extensions, opened from chrome://settings, is listed in the window"
+        );
+        assert!(
+            h.calls_of("tab.create")
+                .iter()
+                .any(|args| args["adopt"] == "ardiacore:71"),
+            "the Windows engine moves Chromium's tab into Ardia's tab instead of closing it"
+        );
+        assert!(h.calls_of("tab.discard").is_empty());
+        let state = h.app.store().snapshot();
+        let settings_tab = state
+            .tab(h.tab.as_str())
+            .expect("the chrome://settings tab");
+        let adopted = state
+            .active_tab(h.window.as_str())
+            .expect("the window shows a tab");
+        assert_ne!(adopted.id, h.tab, "the adopted tab comes to the front");
+        assert_eq!(
+            crate::webui_pages::webui_page(&adopted.url).as_deref(),
+            Some("extensions"),
+            "the front tab is chrome://extensions, not {}",
+            adopted.url
+        );
+        assert_eq!(adopted.window_id, h.window);
+        assert_eq!(
+            adopted.profile_id, settings_tab.profile_id,
+            "it stays in the space chrome://settings was open in"
+        );
+        assert_eq!(adopted.opener_id.as_ref(), Some(&h.tab));
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert!(
+            counts.get("linux_engine_tabs_adopted").is_none(),
+            "a Windows adoption never counts as a Linux one: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn a_tab_chromium_opens_on_its_own_joins_ardias_tabs_on_linux() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        h.slots(Vec::new());
+        let opener = h.calls_of("tab.create")[0]["key"]
+            .as_str()
+            .expect("the first tab has a key")
+            .to_owned();
+        let tabs_in_window = |h: &SlotApp| {
+            h.app
+                .store()
+                .snapshot()
+                .window(h.window.as_str())
+                .map_or(0, |w| w.tab_ids.len())
+        };
+        let before = tabs_in_window(&h);
+        let listed_before = h
+            .app
+            .store()
+            .snapshot()
+            .window(h.window.as_str())
+            .map(|w| w.tab_ids.clone())
+            .unwrap_or_default();
+        h.app.take_effects();
+        h.engine_sends(
+            "tab.opened",
+            json!({
+                "adopt": "ardiacore:41", "url": "https://extension.test/welcome", "foreground": true,
+                "window": false, "profile": "", "opener": opener, "parent": "0", "fromClick": false
+            }),
+        );
+        h.wait_until(|h| tabs_in_window(h) == before + 1);
+        assert_eq!(
+            tabs_in_window(&h),
+            before + 1,
+            "the offered tab is listed in the window"
+        );
+        assert!(
+            h.calls_of("tab.create")
+                .iter()
+                .any(|args| args["adopt"] == "ardiacore:41"),
+            "the engine moves Chromium's tab into Ardia's tab"
+        );
+        let state = h.app.store().snapshot();
+        let shown = state.window(h.window.as_str()).expect("window");
+        let adopted = shown.active_tab().expect("an active tab").clone();
+        assert!(
+            !listed_before.contains(&adopted),
+            "the adopted tab comes to the front"
+        );
+        assert!(h.calls_of("tab.discard").is_empty());
+
+        let parent = (std::ptr::dangling_mut::<std::ffi::c_void>() as usize).to_string();
+        h.engine_sends(
+            "tab.opened",
+            json!({
+                "adopt": "ardiacore:40", "url": "chrome-extension://welcome/index.html", "foreground": true,
+                "window": false, "profile": "", "opener": "", "parent": parent, "fromClick": false
+            }),
+        );
+        h.wait_until(|h| tabs_in_window(h) == before + 2);
+        assert_eq!(
+            tabs_in_window(&h),
+            before + 2,
+            "an extension's tab with no opener joins the window whose page it landed in"
+        );
+        assert!(
+            h.calls_of("tab.create")
+                .iter()
+                .any(|args| args["adopt"] == "ardiacore:40")
+        );
+        let before = tabs_in_window(&h);
+        h.engine_sends(
+            "tab.opened",
+            json!({
+                "adopt": "ardiacore:42", "url": "chrome://newtab/", "foreground": true,
+                "window": false, "profile": "", "opener": opener, "parent": "0", "fromClick": false
+            }),
+        );
+        assert_eq!(
+            h.calls_of("tab.discard"),
+            vec![json!({ "adopt": "ardiacore:42" })],
+            "Chromium's own New Tab page never becomes a tab"
+        );
+        let effects = h.app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                ShellEffect::RunCommand { window, command, .. }
+                    if window == &h.window && command == "newTab"
+            )),
+            "Ardia's New Tab runs in its place: {effects:?}"
+        );
+        assert_eq!(tabs_in_window(&h), before);
+        assert!(
+            !h.calls_of("tab.create")
+                .iter()
+                .any(|args| args["adopt"] == "ardiacore:42")
+        );
+
+        h.engine_sends(
+            "tab.opened",
+            json!({
+                "adopt": "ardiacore:43", "url": "chrome://new-tab-page/", "foreground": true,
+                "window": false, "profile": "", "opener": opener, "parent": "0", "fromClick": false
+            }),
+        );
+        assert!(
+            h.calls_of("tab.discard")
+                .contains(&json!({ "adopt": "ardiacore:43" }))
+        );
+        assert!(
+            h.app.take_effects().iter().any(|effect| matches!(
+                effect,
+                ShellEffect::RunCommand { command, .. } if command == "newTab"
+            )),
+            "chrome://new-tab-page is Chromium's New Tab page too"
+        );
+
+        h.engine_sends(
+            "tab.opened",
+            json!({
+                "adopt": "ardiacore:44", "url": "chrome://newtab/", "foreground": false,
+                "window": false, "profile": "", "opener": opener, "parent": "0", "fromClick": false
+            }),
+        );
+        assert!(
+            h.calls_of("tab.discard")
+                .contains(&json!({ "adopt": "ardiacore:44" }))
+        );
+        let effects = h.app.take_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, ShellEffect::RunCommand { .. })),
+            "a New Tab page Chromium opened behind never takes the window: {effects:?}"
+        );
+        assert_eq!(tabs_in_window(&h), before);
+    }
+
+    #[test]
+    fn an_adopted_tab_counts_only_once_chromium_has_moved_it() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let _telemetry = crate::telemetry::test_client::start_isolated(true);
+        let h = SlotApp::build(EngineBackend::Linux, true);
+        let parent = (std::ptr::dangling_mut::<std::ffi::c_void>() as usize).to_string();
+        let adopted = || {
+            ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref())
+                .get("linux_engine_tabs_adopted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let offer = |id: &str| {
+            json!({
+                "adopt": id, "url": "https://adopted.test/", "foreground": true,
+                "window": false, "profile": "", "opener": "", "parent": parent, "fromClick": false
+            })
+        };
+        let _ = adopted();
+        h.engine_sends("tab.opened", offer("ardiacore:60"));
+        let held = h
+            .transport
+            .held_creates
+            .lock()
+            .pop()
+            .expect("the adoption waits on Chromium");
+        held(Ok(json!({ "error": "no such offered tab" })));
+        h.pump_all();
+        assert_eq!(adopted(), 0, "a tab Chromium couldn't move isn't counted");
+        assert!(h.app.bridge.lock().adopting_offers.is_empty());
+
+        h.engine_sends("tab.opened", offer("ardiacore:61"));
+        let held = h
+            .transport
+            .held_creates
+            .lock()
+            .pop()
+            .expect("the adoption waits on Chromium");
+        held(Ok(json!({ "tab": 77 })));
+        h.pump_all();
+        assert_eq!(adopted(), 1);
+        assert!(h.app.bridge.lock().adopting_offers.is_empty());
+    }
+
+    #[test]
+    fn an_offer_from_an_unusable_window_goes_to_a_window_of_its_own_profile() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        let state = h.app.store().snapshot();
+        let main_profile = state
+            .window(h.window.as_str())
+            .expect("main window")
+            .profile_id
+            .clone();
+        let main_engine = h.app.engine_window(&h.window).expect("attached");
+        let private = h
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("incognito window");
+        h.app.attach_app_window(
+            &private,
+            NativeWindowHandle(0x40 as *mut std::ffi::c_void),
+            h.frame,
+        );
+        let private_engine = h.app.engine_window(&private).expect("attached");
+        let private_profile = h
+            .app
+            .store()
+            .snapshot()
+            .window(private.as_str())
+            .expect("incognito window")
+            .profile_id
+            .clone();
+        let private_engine_profile = EngineProfileId::from_raw(900).unwrap();
+        h.app
+            .bridge
+            .lock()
+            .profiles
+            .insert(private_profile.clone(), private_engine_profile);
+        let gone = EngineWindowId::from_raw(9_999).unwrap();
+        let private_offer = ardia_engine::TabOffer {
+            id: "ardiacore:50".into(),
+            url: "https://private.test/".into(),
+            foreground: true,
+            profile_id: Some(private_engine_profile),
+            window: Some(gone),
+            ..Default::default()
+        };
+        assert_eq!(
+            h.app.window_for_offer(&private_offer),
+            Some((private_engine, private.clone())),
+            "a private page's tab never lands in a regular window"
+        );
+        assert_eq!(
+            h.app.window_for_new_tab_offer(&private_offer),
+            Some(private.clone())
+        );
+        let private_from_main = ardia_engine::TabOffer {
+            window: Some(main_engine),
+            ..private_offer.clone()
+        };
+        assert_eq!(
+            h.app.window_for_offer(&private_from_main),
+            Some((private_engine, private.clone())),
+            "a private page's tab goes to its Incognito window even when Chromium offered it from a regular one"
+        );
+        let regular_offer = ardia_engine::TabOffer {
+            profile_id: h.app.bridge.lock().profiles.engine_of(&main_profile),
+            window: None,
+            ..private_offer.clone()
+        };
+        assert_eq!(
+            h.app.window_for_offer(&regular_offer),
+            Some((main_engine, h.window.clone()))
+        );
+
+        let little = h
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::LittleArdia,
+                profile: None,
+                url: Some("https://little.test/".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("Little Ardia");
+        h.app.attach_app_window(
+            &little,
+            NativeWindowHandle(0x80 as *mut std::ffi::c_void),
+            h.frame,
+        );
+        let little_engine = h.app.engine_window(&little).expect("attached");
+        let from_little = ardia_engine::TabOffer {
+            window: Some(little_engine),
+            ..regular_offer.clone()
+        };
+        assert_eq!(
+            h.app.window_for_offer(&from_little),
+            Some((little_engine, little.clone())),
+            "a link a Little Ardia page opens stays with Little Ardia's own routing"
+        );
+        assert_eq!(
+            h.app.window_for_new_tab_offer(&from_little),
+            Some(h.window.clone()),
+            "Chromium's New Tab page from Little Ardia opens Ardia's New Tab in a browser window"
+        );
+        h.app
+            .dispatch_action(Action::CloseWindow { window: private })
+            .unwrap();
+        h.pump_all();
+        let private_gone = ardia_engine::TabOffer {
+            window: None,
+            ..private_offer
+        };
+        assert_eq!(
+            h.app.window_for_new_tab_offer(&private_gone),
+            None,
+            "a private New Tab page never becomes a regular window's New Tab"
+        );
+        h.app
+            .bridge
+            .lock()
+            .profiles
+            .insert(private_profile, private_engine_profile);
+        let private_in_main = ardia_engine::TabOffer {
+            window: Some(main_engine),
+            ..private_gone
+        };
+        assert_eq!(
+            h.app.window_for_new_tab_offer(&private_in_main),
+            None,
+            "a private page sheltered in a regular window still never opens a regular New Tab"
+        );
+        assert_eq!(
+            h.app.window_for_offer(&private_in_main),
+            None,
+            "with no Incognito window attached, a private page's tab is refused, never parked in a regular window"
+        );
+        h.app
+            .dispatch_action(Action::CloseWindow {
+                window: h.window.clone(),
+            })
+            .unwrap();
+        let other_private = h
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("incognito window");
+        h.app.attach_app_window(
+            &other_private,
+            NativeWindowHandle(0x100 as *mut std::ffi::c_void),
+            h.frame,
+        );
+        h.pump_all();
+        let only_little = ardia_engine::TabOffer {
+            window: None,
+            ..regular_offer
+        };
+        assert_eq!(
+            h.app.window_for_offer(&only_little),
+            Some((little_engine, little)),
+            "a regular page's tab joins Little Ardia, never an Incognito window"
+        );
+        assert_eq!(h.app.window_for_new_tab_offer(&only_little), None);
+    }
+
+    #[test]
+    fn desktop_page_slots_holes_retries_and_deferred_open() {
+        let h = SlotApp::build(EngineBackend::Windows, false);
+        let menu = PageHole::new(Rect::new(300.0, 200.0, 240.0, 320.0), 12.0);
+        let moved = PageHole::new(Rect::new(320.0, 220.0, 240.0, 320.0), 12.0);
         h.slots(Vec::new());
         assert_eq!(h.show_calls().len(), 1);
         h.slots(vec![menu]);
         let shows = h.show_calls();
-        assert_eq!(shows.len(), 2, "a menu over the page re-places it");
+        assert_eq!(shows.len(), 2);
         assert_eq!(
             shows[1]["holes"],
             json!([[300.0, 200.0, 240.0, 320.0, 12.0]])
         );
         assert_eq!(shows[1]["width"], json!(700.0));
         h.slots(vec![menu]);
-        assert_eq!(h.show_calls().len(), 2, "an unchanged hole sends nothing");
+        assert_eq!(h.show_calls().len(), 2);
 
-        h.transport
-            .fail_shows
-            .lock()
-            .push_back("hole update failed".into());
+        h.fail_next_show("hole update failed");
         h.slots(vec![moved]);
         assert_eq!(h.show_calls().len(), 3);
-        assert!(
-            h.app
-                .bridge
-                .lock()
-                .page_slot_retries
-                .contains_key(&h.window)
-        );
-        h.retried(4);
+        assert!(h.has_retry());
+        h.wait_until(|s| s.show_calls().len() >= 4);
         let shows = h.show_calls();
-        assert_eq!(shows.len(), 4, "a failed hole update is retried");
+        assert_eq!(shows.len(), 4);
         assert_eq!(
             shows[3]["holes"],
             json!([[320.0, 220.0, 240.0, 320.0, 12.0]])
         );
-        assert!(
-            !h.app
-                .bridge
-                .lock()
-                .page_slot_retries
-                .contains_key(&h.window)
-        );
+        assert!(!h.has_retry());
 
-        h.transport
-            .fail_shows
-            .lock()
-            .push_back("applied without acknowledgment".into());
+        h.fail_next_show("applied without acknowledgment");
         h.slots(vec![menu]);
         assert_eq!(h.show_calls().len(), 5);
         h.slots(Vec::new());
         let shows = h.show_calls();
-        assert_eq!(
-            shows.len(),
-            6,
-            "closing the menu restores the page even when its hole was never acknowledged"
-        );
-        assert!(shows[5].get("holes").is_none());
-        assert_eq!(shows[5]["visible"], json!(true));
-    }
+        assert_eq!(shows.len(), 6);
+        assert!(shows[5].get("holes").is_none() && shows[5]["visible"] == json!(true));
 
-    #[test]
-    fn linux_page_slots_ignore_holes_its_engine_cannot_cut() {
-        let h = SlotApp::new(EngineBackend::Linux);
+        let h = SlotApp::build(EngineBackend::Linux, false);
         h.slots(Vec::new());
         assert_eq!(h.show_calls().len(), 1);
-        h.slots(vec![ardia_engine::PageHole::new(
-            Rect::new(300.0, 200.0, 240.0, 320.0),
-            12.0,
-        )]);
+        h.slots(vec![menu]);
+        let shows = h.show_calls();
         assert_eq!(
-            h.show_calls().len(),
-            1,
-            "a hole-only change places nothing on Linux"
+            shows.len(),
+            2,
+            "a menu over a Linux page is cut out of the page's X window"
         );
+        assert_eq!(
+            shows[1]["holes"],
+            json!([[300.0, 200.0, 240.0, 320.0, 12.0]])
+        );
+        assert!(h.app.bridge.lock().page_holes.contains_key(&h.window));
+        h.slots(Vec::new());
+        let shows = h.show_calls();
+        assert_eq!(
+            shows.len(),
+            3,
+            "closing the menu gives the page back its shape"
+        );
+        assert!(shows[2].get("holes").is_none());
         assert!(!h.app.bridge.lock().page_holes.contains_key(&h.window));
-    }
 
-    #[test]
-    fn desktop_reconcile_retries_failed_placements_and_restores_after_failed_hide() {
-        use ardia_ui::UiHost;
-        let harness = SlotApp::new(EngineBackend::Linux);
-        let (app, transport, window, tab, frame) = (
-            &harness.app,
-            &harness.transport,
-            harness.window.clone(),
-            harness.tab.clone(),
-            harness.frame,
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        h.slots(Vec::new());
+        assert_eq!(
+            (
+                h.show_calls().len(),
+                h.show_calls()[0]["visible"].clone(),
+                h.show_calls()[0]["width"].clone()
+            ),
+            (1, json!(true), json!(700.0))
         );
-        let pump_all = || harness.pump_all();
-        let show_calls = || harness.show_calls();
+        h.fail_next_show("hide applied without ack");
+        h.slots_at(None, Vec::new());
+        assert_eq!(
+            (h.show_calls().len(), h.show_calls()[1]["visible"].clone()),
+            (2, json!(false))
+        );
+        assert!(!h.app.bridge.lock().engine_active.contains_key(&h.window));
+        h.slots(Vec::new());
+        assert_eq!(
+            (
+                h.show_calls().len(),
+                h.show_calls()[2]["visible"].clone(),
+                h.show_calls()[2]["width"].clone()
+            ),
+            (3, json!(true), json!(700.0))
+        );
+        assert!(h.app.bridge.lock().engine_active.contains_key(&h.window));
 
-        app.page_slots(window.clone(), vec![(tab.clone(), frame)], Vec::new());
-        pump_all();
-        assert_eq!(show_calls().len(), 1);
-        assert_eq!(show_calls()[0]["visible"], json!(true));
-        assert_eq!(show_calls()[0]["width"], json!(700.0));
+        h.fail_next_show("temporary resize failure");
+        h.slots_at(Some(Rect::new(240.0, 45.0, 820.0, 610.0)), Vec::new());
+        assert_eq!(
+            (h.show_calls().len(), h.show_calls()[3]["width"].clone()),
+            (4, json!(820.0))
+        );
+        assert!(h.has_retry());
+        h.wait_until(|s| s.show_calls().len() >= 5);
+        assert_eq!(
+            (h.show_calls().len(), h.show_calls()[4]["width"].clone()),
+            (5, json!(820.0))
+        );
+        assert!(!h.has_retry());
 
-        transport
-            .fail_shows
-            .lock()
-            .push_back("hide applied without ack".into());
-        app.page_slots(window.clone(), Vec::new(), Vec::new());
-        pump_all();
-        assert_eq!(show_calls().len(), 2);
-        assert_eq!(show_calls()[1]["visible"], json!(false));
-        assert!(!app.bridge.lock().engine_active.contains_key(&window));
-
-        app.page_slots(window.clone(), vec![(tab.clone(), frame)], Vec::new());
-        pump_all();
-        assert_eq!(show_calls().len(), 3);
-        assert_eq!(show_calls()[2]["visible"], json!(true));
-        assert_eq!(show_calls()[2]["width"], json!(700.0));
-        assert!(app.bridge.lock().engine_active.contains_key(&window));
-
-        let resized = Rect::new(240.0, 45.0, 820.0, 610.0);
-        transport
-            .fail_shows
-            .lock()
-            .push_back("temporary resize failure".into());
-        app.page_slots(window.clone(), vec![(tab.clone(), resized)], Vec::new());
-        pump_all();
-        assert_eq!(show_calls().len(), 4);
-        assert_eq!(show_calls()[3]["width"], json!(820.0));
-        assert!(app.bridge.lock().page_slot_retries.contains_key(&window));
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && show_calls().len() < 5 {
-            std::thread::sleep(Duration::from_millis(10));
-            pump_all();
-        }
-        assert_eq!(show_calls().len(), 5);
-        assert_eq!(show_calls()[4]["width"], json!(820.0));
-        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
-
-        let failed = Rect::new(240.0, 45.0, 900.0, 640.0);
         for _ in 0..(PAGE_SLOT_ATTEMPTS + 2) {
-            transport
-                .fail_shows
-                .lock()
-                .push_back("persistent failure".into());
+            h.fail_next_show("persistent failure");
         }
-        app.page_slots(window.clone(), vec![(tab.clone(), failed)], Vec::new());
-        pump_all();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && app.bridge.lock().page_slot_retries.contains_key(&window)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-            pump_all();
-        }
-        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
+        h.slots_at(Some(Rect::new(240.0, 45.0, 900.0, 640.0)), Vec::new());
+        h.wait_until(|s| !s.has_retry());
+        assert!(!h.has_retry());
         let shown_before_quit = 5 + usize::try_from(PAGE_SLOT_ATTEMPTS).unwrap();
-        assert_eq!(show_calls().len(), shown_before_quit);
+        assert_eq!(h.show_calls().len(), shown_before_quit);
 
-        let while_quitting = Rect::new(240.0, 45.0, 760.0, 600.0);
-        transport.fail_shows.lock().clear();
-        transport
-            .fail_shows
-            .lock()
-            .push_back("failure while quitting".into());
-        app.page_slots(
-            window.clone(),
-            vec![(tab.clone(), while_quitting)],
-            Vec::new(),
-        );
-        pump_all();
-        assert!(app.bridge.lock().page_slot_retries.contains_key(&window));
-        app.shutting_down.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && app.bridge.lock().page_slot_retries.contains_key(&window)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-            pump_all();
-        }
-        assert!(
-            !app.bridge.lock().page_slot_retries.contains_key(&window),
-            "a retry that fires while quitting gives its slot back"
-        );
-        app.shutting_down.store(false, Ordering::Release);
+        h.transport.fail_shows.lock().clear();
+        h.fail_next_show("failure while quitting");
+        h.slots_at(Some(Rect::new(240.0, 45.0, 760.0, 600.0)), Vec::new());
+        assert!(h.has_retry());
+        h.app.shutting_down.store(true, Ordering::Release);
+        h.wait_until(|s| !s.has_retry());
+        assert!(!h.has_retry());
+        h.app.shutting_down.store(false, Ordering::Release);
 
-        let after_cancel = Rect::new(240.0, 45.0, 780.0, 620.0);
-        transport
-            .fail_shows
-            .lock()
-            .push_back("failure after the quit was cancelled".into());
-        app.page_slots(window.clone(), vec![(tab, after_cancel)], Vec::new());
-        pump_all();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && show_calls().len() < shown_before_quit + 3 {
-            std::thread::sleep(Duration::from_millis(10));
-            pump_all();
-        }
-        let shows = show_calls();
+        h.fail_next_show("failure after quit cancelled");
+        h.slots_at(Some(Rect::new(240.0, 45.0, 780.0, 620.0)), Vec::new());
+        h.wait_until(|s| s.show_calls().len() >= shown_before_quit + 3);
+        let shows = h.show_calls();
         assert_eq!(shows.len(), shown_before_quit + 3);
         assert_eq!(shows[shown_before_quit + 2]["width"], json!(780.0));
-        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
+        assert!(!h.has_retry());
+
+        let h = SlotApp::build(EngineBackend::Linux, true);
+        h.slots(Vec::new());
+        assert_eq!(h.transport.held_creates.lock().len(), 1);
+        for _ in 0..(PAGE_SLOT_ATTEMPTS + 2) {
+            h.app.reconcile();
+        }
+        assert!(h.show_calls().is_empty() && !h.has_retry());
+        assert!(!h.app.bridge.lock().engine_active.contains_key(&h.window));
+        let finish = h.transport.held_creates.lock().pop().unwrap();
+        let id = h.transport.next_tab.fetch_add(1, Ordering::Relaxed) + 1;
+        finish(Ok(json!({ "tab": id })));
+        h.pump_all();
+        let shows = h.show_calls();
+        assert_eq!(shows.len(), 1);
+        assert_eq!(
+            (
+                &shows[0]["visible"],
+                &shows[0]["width"],
+                &shows[0]["height"]
+            ),
+            (&json!(true), &json!(700.0), &json!(560.0))
+        );
+        let live_tab = h.app.engine_tab(&h.tab);
+        assert!(live_tab.is_some());
+        assert_eq!(
+            h.app.bridge.lock().engine_active.get(&h.window).copied(),
+            live_tab
+        );
     }
 
-    #[test]
-    fn desktop_reconcile_places_unchanged_slot_when_opening_tab_becomes_live() {
-        use ardia_engine::NativeWindowHandle;
-        use ardia_engine::desktop::{DesktopEngine, DesktopTransport, Done, Sink};
-        use ardia_engine::services::{SecretValue, ServiceArgs, ServiceName};
-        use ardia_ui::UiHost;
-        use parking_lot::Mutex;
-        use std::sync::atomic::AtomicUsize;
+    fn create_profile(world: &World, name: &str) -> ProfileId {
+        world
+            .app
+            .dispatch_action(Action::CreateProfile {
+                name: name.into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap()
+    }
 
-        struct DeferredOpenTransport {
-            calls: Mutex<Vec<(String, Value)>>,
-            held_creates: Mutex<Vec<Done>>,
-            next_tab: AtomicUsize,
-        }
+    fn switch_profile(world: &World, window: &WindowId, profile: &ProfileId) {
+        world
+            .app
+            .dispatch_action(Action::SwitchProfile {
+                window: window.clone(),
+                profile: profile.clone(),
+            })
+            .unwrap();
+        world.pump();
+    }
 
-        impl DesktopTransport for DeferredOpenTransport {
-            fn backend(&self) -> EngineBackend {
-                EngineBackend::Linux
-            }
-            fn has_host_calls(&self) -> bool {
-                true
-            }
-            fn host_call(&self, verb: &str, args: &Value, _window: u64, done: Done) {
-                self.calls.lock().push((verb.to_owned(), args.clone()));
-                if verb == "tab.create" {
-                    self.held_creates.lock().push(done);
-                    return;
-                }
-                done(Ok(json!({ "ok": true })));
-            }
-            fn engine_call(
-                &self,
-                _name: &ServiceName,
-                _profile: &str,
-                _args: ServiceArgs,
-            ) -> Reply<Value> {
-                Reply::ready(Ok(json!({})))
-            }
-            fn engine_call_secret(
-                &self,
-                _name: &ServiceName,
-                _profile: &str,
-                _args: ServiceArgs,
-            ) -> Reply<SecretValue> {
-                Reply::ready(Ok(SecretValue::new(json!({}))))
-            }
-            fn install_sink(&self, _sink: Sink) -> ardia_engine::EngineResult<()> {
-                Ok(())
-            }
-            fn abandon_host_calls(&self) {}
-            fn cancel_service_calls(&self) {}
-        }
-
-        let transport = Arc::new(DeferredOpenTransport {
-            calls: Mutex::new(Vec::new()),
-            held_creates: Mutex::new(Vec::new()),
-            next_tab: AtomicUsize::new(0),
-        });
-        struct SharedTransport(Arc<DeferredOpenTransport>);
-        impl DesktopTransport for SharedTransport {
-            fn backend(&self) -> EngineBackend {
-                self.0.backend()
-            }
-            fn has_host_calls(&self) -> bool {
-                self.0.has_host_calls()
-            }
-            fn host_call(&self, verb: &str, args: &Value, window: u64, done: Done) {
-                self.0.host_call(verb, args, window, done);
-            }
-            fn engine_call(
-                &self,
-                name: &ServiceName,
-                profile: &str,
-                args: ServiceArgs,
-            ) -> Reply<Value> {
-                self.0.engine_call(name, profile, args)
-            }
-            fn engine_call_secret(
-                &self,
-                name: &ServiceName,
-                profile: &str,
-                args: ServiceArgs,
-            ) -> Reply<SecretValue> {
-                self.0.engine_call_secret(name, profile, args)
-            }
-            fn install_sink(&self, sink: Sink) -> ardia_engine::EngineResult<()> {
-                self.0.install_sink(sink)
-            }
-            fn abandon_host_calls(&self) {
-                self.0.abandon_host_calls();
-            }
-            fn cancel_service_calls(&self) {
-                self.0.cancel_service_calls();
-            }
-        }
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        let engine: Arc<dyn BrowserEngine> =
-            Arc::new(DesktopEngine::new(SharedTransport(transport.clone())).unwrap());
-        engine.run_with_args(&[]).unwrap();
-        let store = Arc::new(ardia_state::BrowserStore::in_memory(
-            BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(Default::default()),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("slot-opening"),
-        ));
-        let app = AppCoordinator::new(
-            store,
-            engine,
-            crate::coordinator::CoordinatorConfig {
-                scratch: true,
-                ..Default::default()
-            },
-        );
-        app.set_waker(|| {});
-        app.start();
-        let window = app.store().snapshot().window_order[0].clone();
-        let frame = Rect::new(240.0, 45.0, 700.0, 560.0);
-        app.attach_app_window(
-            &window,
-            NativeWindowHandle(std::ptr::dangling_mut::<std::ffi::c_void>()),
-            frame,
-        );
-        let tab = app
+    fn open_tab(world: &World, window: &WindowId, tab: ardia_state::actions::NewTab) -> TabId {
+        let id = world
+            .app
             .dispatch_action(Action::NewTab {
                 window: window.clone(),
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://slot-opening.test/".into()),
-                    ..Default::default()
-                },
+                tab,
             })
             .unwrap()
             .tab
             .unwrap();
-        let pump_all = || {
-            for _ in 0..8 {
-                if app.pump().rounds == 0 {
-                    break;
-                }
-            }
-        };
-        let show_calls = || {
-            transport
-                .calls
-                .lock()
-                .iter()
-                .filter(|(verb, _)| verb == "tab.show")
-                .map(|(_, args)| args.clone())
-                .collect::<Vec<_>>()
-        };
+        world.pump();
+        id
+    }
 
-        app.page_slots(window.clone(), vec![(tab.clone(), frame)], Vec::new());
-        pump_all();
-        assert_eq!(transport.held_creates.lock().len(), 1);
-        for _ in 0..(PAGE_SLOT_ATTEMPTS + 2) {
-            app.reconcile();
+    fn unbind_and_close(world: &World, tab: &TabId) {
+        if let Some(et) = world.app.engine_tab(tab) {
+            world.app.unbind_tab(tab);
+            let _ = world.engine.close_now(et);
         }
-        assert!(show_calls().is_empty());
-        assert!(!app.bridge.lock().page_slot_retries.contains_key(&window));
-        assert!(!app.bridge.lock().engine_active.contains_key(&window));
+    }
 
-        let finish_create = transport.held_creates.lock().pop().unwrap();
-        let id = transport.next_tab.fetch_add(1, Ordering::Relaxed) + 1;
-        finish_create(Ok(json!({ "tab": id })));
-        pump_all();
+    fn close_matching_tabs(world: &World, pred: impl Fn(&ardia_state::tabs::Tab) -> bool) {
+        let tabs: Vec<TabId> = world
+            .app
+            .store()
+            .snapshot()
+            .tabs
+            .values()
+            .filter(|t| pred(t))
+            .map(|t| t.id.clone())
+            .collect();
+        for tab in &tabs {
+            unbind_and_close(world, tab);
+        }
+    }
 
-        let shows = show_calls();
-        assert_eq!(shows.len(), 1);
-        assert_eq!(shows[0]["visible"], json!(true));
-        assert_eq!(shows[0]["width"], json!(700.0));
-        assert_eq!(shows[0]["height"], json!(560.0));
-        let live_tab = app.engine_tab(&tab);
-        assert!(live_tab.is_some());
-        let active = app.bridge.lock().engine_active.get(&window).copied();
-        assert_eq!(active, live_tab);
+    fn open_private_window(world: &World, work: &ProfileId, url: &str) -> (ProfileId, TabId) {
+        let private_window = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: Some(work.clone()),
+                url: Some(url.into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .unwrap();
+        world.pump();
+        let state = world.app.store().snapshot();
+        let listed = state.window(private_window.as_str()).unwrap();
+        (listed.profile_id.clone(), listed.tab_ids[0].clone())
+    }
+
+    fn hard_reload_count(world: &World, et: EngineTabId) -> usize {
+        world
+            .engine
+            .calls()
+            .into_iter()
+            .filter(|c| *c == MockCall::Tab(et, TabCommand::ReloadIgnoringCache))
+            .count()
     }
 
     #[test]
-    fn a_restore_from_before_close_cannot_load_a_pins_previous_url() {
+    fn restore_before_close_profile_probe_and_new_tab_mark_rules() {
         let world = World::new(1);
         let tab = &world.hidden[0];
         let old_url = "https://away.example/";
@@ -4560,19 +5288,18 @@ mod tests {
         world.app.unbind_tab(tab);
 
         let consumed = Arc::new(AtomicBool::new(false));
-        let consumed_by_take = consumed.clone();
+        let c1 = consumed.clone();
         world
             .engine
             .set_service_handler("ac_tab_restore_take", move |_, args| {
-                let keep = args["keep"].as_bool().unwrap_or(false);
-                consumed_by_take.store(!keep, Ordering::Relaxed);
+                c1.store(!args["keep"].as_bool().unwrap_or(false), Ordering::Relaxed);
                 Ok(json!({ "state": json!([old_url]).to_string(), "entry": 41 }))
             });
-        let consumed_by_forget = consumed.clone();
+        let c2 = consumed.clone();
         world
             .engine
             .set_service_handler("ac_tab_restore_forget", move |_, _| {
-                consumed_by_forget.store(true, Ordering::Relaxed);
+                c2.store(true, Ordering::Relaxed);
                 Ok(json!({}))
             });
         world.engine.gate().hold_services(&["ac_tab_restore_take"]);
@@ -4582,7 +5309,6 @@ mod tests {
             .restore_through_engine(tab, "old-history", &profile, &engine);
         let held = world.engine.gate().held();
         assert_eq!(held.len(), 1);
-
         world
             .app
             .dispatch_action(Action::CloseTabs {
@@ -4598,182 +5324,12 @@ mod tests {
         assert!(world.engine.gate().release(held[0].id));
         world.app.poll_parked();
         world.pump();
-
-        let info = world.engine.tab_info(world.engine_tab(tab)).unwrap();
-        assert_eq!(info.url, pinned);
+        assert_eq!(
+            world.engine.tab_info(world.engine_tab(tab)).unwrap().url,
+            pinned
+        );
         assert!(!consumed.load(Ordering::Relaxed));
-    }
 
-    #[test]
-    fn mismatched_profile_path_counts_as_a_load_failure() {
-        let world = World::new(1);
-        let work = world
-            .app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        let default_engine = world.engine.default_profile().unwrap();
-        let wait_id = 77;
-        world
-            .app
-            .bridge
-            .lock()
-            .profile_waits
-            .insert(work.clone(), wait_id);
-        world.app.profile_ready(
-            &work,
-            wait_id,
-            ExpectedProfile::Regular(work.as_str().to_owned()),
-            Ok(default_engine),
-        );
-        assert_eq!(
-            world.app.bridge.lock().profile_failures.get(&work).copied(),
-            Some(1),
-            "a mismatched profile path basename must count toward the retry limit"
-        );
-        assert_eq!(world.app.engine_profile(&work), None);
-    }
-
-    #[test]
-    fn reload_recovers_unmaterialized_tab_after_profile_failures_and_stale_profile() {
-        use ardia_ui::UiHost;
-        let started = crate::telemetry::test_client::start_isolated(true);
-        let consent = ardia_telemetry::consent_now();
-        let world = World::new(1);
-        let window = world.app.store().snapshot().window_order[0].clone();
-        let work = world
-            .app
-            .dispatch_action(Action::CreateProfile {
-                name: "Profile 2".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("secondary profile");
-        world
-            .app
-            .dispatch_action(Action::SwitchProfile {
-                window: window.clone(),
-                profile: work.clone(),
-            })
-            .unwrap();
-        let tab = world
-            .app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://x.com/?lang=en".into()),
-                    profile: Some(work.clone()),
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("pinned tab");
-        world
-            .app
-            .dispatch_action(Action::PinTabs {
-                tabs: vec![tab.clone()],
-                pin: Some(ardia_state::model::TabPin::Tile { folder: None }),
-            })
-            .unwrap();
-        world.pump();
-        let old_engine_profile = world.app.engine_profile(&work).expect("profile loaded");
-        let work_tabs: Vec<TabId> = world
-            .app
-            .store()
-            .snapshot()
-            .tabs
-            .values()
-            .filter(|listed| listed.profile_id == work)
-            .map(|listed| listed.id.clone())
-            .collect();
-        for work_tab in &work_tabs {
-            if let Some(engine_tab) = world.app.engine_tab(work_tab) {
-                world.app.unbind_tab(work_tab);
-                let _ = world.engine.close_now(engine_tab);
-            }
-        }
-        assert_eq!(
-            world.engine.unload_idle_profile(old_engine_profile),
-            Ok("released".into())
-        );
-        assert!(engine_profile_gone(
-            world.engine.as_ref(),
-            old_engine_profile
-        ));
-        {
-            let mut bridge = world.app.bridge.lock();
-            bridge
-                .profile_failures
-                .insert(work.clone(), PROFILE_ATTEMPTS);
-            bridge
-                .stale_profile_recoveries
-                .insert(work.clone(), PROFILE_ATTEMPTS);
-        }
-        assert_eq!(world.app.engine_tab(&tab), None);
-
-        let _ = ardia_telemetry::counts::take(consent.as_ref());
-        world.app.reload(tab.clone(), false);
-        world.pump();
-
-        let recovered_tab = world
-            .app
-            .engine_tab(&tab)
-            .expect("reload must clear transient failures and materialize the tab");
-        assert_eq!(
-            world.engine.tab_info(recovered_tab).unwrap().url,
-            "https://x.com/?lang=en"
-        );
-        assert!(!world.app.bridge.lock().profile_failures.contains_key(&work));
-        assert!(
-            !world
-                .app
-                .bridge
-                .lock()
-                .stale_profile_recoveries
-                .contains_key(&work)
-        );
-        let counts = ardia_telemetry::counts::take(consent.as_ref());
-        assert_eq!(
-            counts
-                .get("stale_engine_profiles_recovered")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        drop(started);
-    }
-
-    #[test]
-    fn reload_does_not_materialize_asleep_tab_without_engine_tab() {
-        use ardia_ui::UiHost;
-        let world = World::new(1);
-        let tab = world.hidden[0].clone();
-        let old_engine_tab = world.app.engine_tab(&tab).expect("hidden tab materialized");
-        world.app.dispatch_quietly(Action::SleepTabs {
-            tabs: vec![tab.clone()],
-        });
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old_engine_tab);
-        world.pump();
-        assert!(world.app.store().snapshot().tabs[&tab].page.is_asleep());
-        assert_eq!(world.app.engine_tab(&tab), None);
-
-        world.app.reload(tab.clone(), false);
-        world.pump();
-
-        assert!(world.app.store().snapshot().tabs[&tab].page.is_asleep());
-        assert_eq!(world.app.engine_tab(&tab), None);
-    }
-
-    #[test]
-    fn engine_profile_gone_only_flags_destroyed_or_unknown_profiles() {
         let engine = ardia_engine::MockBrowserEngine::started();
         let work = futures::executor::block_on(engine.load_profile("Profile work")).unwrap();
         let live_info = engine.profile_info(work).unwrap();
@@ -4793,65 +5349,366 @@ mod tests {
             profile_info_status(&Err(EngineError::UnknownProfile(work))),
             ProfileStatus::Gone
         );
-        assert_eq!(
-            profile_info_status(&Err(EngineError::NotStarted)),
-            ProfileStatus::Indeterminate
-        );
-        assert_eq!(
-            profile_info_status(&Err(EngineError::Cancelled)),
-            ProfileStatus::Indeterminate
-        );
-        assert_eq!(
-            profile_info_status(&Err(EngineError::Failed("transient".into()))),
-            ProfileStatus::Indeterminate
-        );
+        for err in [
+            EngineError::NotStarted,
+            EngineError::Cancelled,
+            EngineError::Failed("transient".into()),
+        ] {
+            assert_eq!(profile_info_status(&Err(err)), ProfileStatus::Indeterminate);
+        }
         assert_eq!(engine.unload_idle_profile(work), Ok("released".into()));
         assert!(engine_profile_gone(&engine, work));
-    }
 
-    #[test]
-    fn the_engine_new_tab_mark_ends_with_its_engine_tab() {
         let world = World::new(1);
         let tab = world.hidden[0].clone();
-        let engine_tab = world.engine_tab(&tab);
+        let et = world.engine_tab(&tab);
         let window = world.app.store().snapshot().tabs[&tab].window_id.clone();
         world.app.bridge.lock().engine_new_tabs.insert(tab.clone());
         world.app.unbind_tab(&tab);
-        assert!(!world.app.shows_engine_new_tab(&tab), "unbound");
+        assert!(!world.app.shows_engine_new_tab(&tab));
         world.app.bridge.lock().engine_new_tabs.insert(tab.clone());
-        world.app.bind_tab(&tab, engine_tab, &window);
-        assert!(!world.app.shows_engine_new_tab(&tab), "bound to a new page");
+        world.app.bind_tab(&tab, et, &window);
+        assert!(!world.app.shows_engine_new_tab(&tab));
         world.app.bridge.lock().engine_new_tabs.insert(tab.clone());
-        world.app.bind_tab(&tab, engine_tab, &window);
+        world.app.bind_tab(&tab, et, &window);
+        assert!(world.app.shows_engine_new_tab(&tab));
+
+        let world = World::new(1);
+        let tab = world.hidden[0].clone();
+        let profile = world.app.store().snapshot().tabs[&tab].profile_id.clone();
+        let ep = world.app.engine_profile(&profile).unwrap();
+        let et = world.app.engine_tab(&tab).unwrap();
+        world
+            .engine
+            .fail_profile_info(ep, Some(EngineError::BadReply("transient".into())));
+        world.engine.close_now(et).unwrap();
+        world.pump();
+        assert!(world.app.store().snapshot().tab(tab.as_str()).is_some());
+        assert_eq!(world.app.engine_profile(&profile), Some(ep));
+        world.engine.fail_profile_info(ep, None);
+    }
+
+    #[test]
+    fn profile_failure_recovery_generations_and_private_profile_reloads() {
+        let world = World::new(1);
+        let work = create_profile(&world, "Work");
+        let default_engine = world.engine.default_profile().unwrap();
+        world
+            .app
+            .bridge
+            .lock()
+            .profile_waits
+            .insert(work.clone(), 77);
+        world.app.profile_ready(
+            &work,
+            77,
+            ExpectedProfile::Regular(work.as_str().to_owned()),
+            Ok(default_engine),
+        );
+        assert_eq!(
+            world.app.bridge.lock().profile_failures.get(&work).copied(),
+            Some(1)
+        );
+        assert_eq!(world.app.engine_profile(&work), None);
+
+        let started = crate::telemetry::test_client::start_isolated(true);
+        let consent = ardia_telemetry::consent_now();
+        let world = World::new(1);
+        let window = world.app.store().snapshot().window_order[0].clone();
+        let work = create_profile(&world, "Profile 2");
+        switch_profile(&world, &window, &work);
+        let tab = open_tab(
+            &world,
+            &window,
+            ardia_state::actions::NewTab {
+                url: Some("https://x.com/?lang=en".into()),
+                profile: Some(work.clone()),
+                ..Default::default()
+            },
+        );
+        world
+            .app
+            .dispatch_action(Action::PinTabs {
+                tabs: vec![tab.clone()],
+                pin: Some(ardia_state::model::TabPin::Tile { folder: None }),
+            })
+            .unwrap();
+        world.pump();
+        let old_ep = world.app.engine_profile(&work).unwrap();
+        close_matching_tabs(&world, |t| t.profile_id == work);
+        assert_eq!(
+            world.engine.unload_idle_profile(old_ep),
+            Ok("released".into())
+        );
+        assert!(engine_profile_gone(world.engine.as_ref(), old_ep));
+        {
+            let mut bridge = world.app.bridge.lock();
+            bridge
+                .profile_failures
+                .insert(work.clone(), PROFILE_ATTEMPTS);
+            bridge
+                .stale_profile_recoveries
+                .insert(work.clone(), PROFILE_ATTEMPTS);
+        }
+        assert_eq!(world.app.engine_tab(&tab), None);
+        let _ = ardia_telemetry::counts::take(consent.as_ref());
+        world.app.reload(tab.clone(), false);
+        world.pump();
+        let recovered = world.app.engine_tab(&tab).expect("recovered");
+        assert_eq!(
+            world.engine.tab_info(recovered).unwrap().url,
+            "https://x.com/?lang=en"
+        );
+        assert!(!world.app.bridge.lock().profile_failures.contains_key(&work));
         assert!(
-            world.app.shows_engine_new_tab(&tab),
-            "the same page keeps it"
+            !world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .contains_key(&work)
+        );
+        assert_eq!(
+            ardia_telemetry::counts::take(consent.as_ref())
+                .get("stale_engine_profiles_recovered")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        drop(started);
+
+        let world = World::new(1);
+        let work = create_profile(&world, "Profile 2");
+        let _ = world.app.resolve_profile(&work);
+        world.pump();
+        let gen_b = world.app.engine_profile(&work).unwrap();
+        let old_gen_a = world.engine.default_profile().unwrap();
+        assert_ne!(old_gen_a, gen_b);
+        world.app.recover_stale_engine_profile(old_gen_a, &work);
+        assert_eq!(world.app.engine_profile(&work), Some(gen_b));
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .contains_key(&work)
+        );
+
+        let world = World::new(1);
+        let window = world.app.store().snapshot().window_order[0].clone();
+        let bg = world.hidden[0].clone();
+        let profile = world.app.store().snapshot().tabs[&bg].profile_id.clone();
+        let ep = world.app.engine_profile(&profile).unwrap();
+        let ew = world.app.engine_window(&window).unwrap();
+        world
+            .app
+            .bridge
+            .lock()
+            .stale_profile_recoveries
+            .insert(profile.clone(), 2);
+        let extra = world
+            .engine
+            .open_tab(
+                ew,
+                OpenTab {
+                    url: "https://example.com/bg-bind".into(),
+                    profile: ep,
+                    foreground: false,
+                },
+            )
+            .unwrap();
+        world.app.bind_tab_in(&bg, extra, &window, Some(ep));
+        assert_eq!(
+            world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .get(&profile)
+                .copied(),
+            Some(2)
+        );
+
+        let world = World::new(0);
+        let window = world.app.store().snapshot().window_order[0].clone();
+        let work = create_profile(&world, "Work");
+        switch_profile(&world, &window, &work);
+        let bg = open_tab(
+            &world,
+            &window,
+            ardia_state::actions::NewTab {
+                url: Some("https://example.com/saved-bg".into()),
+                background: true,
+                ..Default::default()
+            },
+        );
+        switch_profile(&world, &window, &ProfileId::default_profile());
+        let dead_profile = world.app.engine_profile(&work).unwrap();
+        close_matching_tabs(&world, |t| t.profile_id == work);
+        assert_eq!(
+            world.engine.unload_idle_profile(dead_profile),
+            Ok("released".into())
+        );
+        world
+            .app
+            .bridge
+            .lock()
+            .stale_profile_recoveries
+            .insert(work.clone(), PROFILE_ATTEMPTS - 1);
+        world.app.reconcile();
+        assert_eq!(
+            world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .get(&work)
+                .copied(),
+            Some(PROFILE_ATTEMPTS)
+        );
+        assert!(!world.app.bridge.lock().profile_failures.contains_key(&work));
+        world.pump();
+        assert!(world.app.engine_tab(&bg).is_some());
+        let second_dead = world.app.engine_profile(&work).unwrap();
+        world
+            .app
+            .bridge
+            .lock()
+            .stale_profile_recoveries
+            .insert(work.clone(), PROFILE_ATTEMPTS - 1);
+        world.app.recover_stale_engine_profile(second_dead, &work);
+        world.app.recover_stale_engine_profile(second_dead, &work);
+        assert_eq!(
+            world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .get(&work)
+                .copied(),
+            Some(PROFILE_ATTEMPTS)
+        );
+        assert!(!world.app.bridge.lock().profile_failures.contains_key(&work));
+
+        let world = World::new(0);
+        let window = world.app.store().snapshot().window_order[0].clone();
+        let work = create_profile(&world, "Work");
+        switch_profile(&world, &window, &work);
+        let (private_profile, private_tab) =
+            open_private_window(&world, &work, "https://private.example/stale");
+        assert!(private_profile.is_incognito() && world.app.engine_tab(&private_tab).is_some());
+        let stale_both = || {
+            let old_work = world.app.engine_profile(&work).unwrap();
+            let old_private = world.app.engine_profile(&private_profile).unwrap();
+            close_matching_tabs(&world, |t| {
+                t.profile_id == work || t.profile_id == private_profile
+            });
+            world.app.forget_engine_profile(old_private);
+            let _ = world.engine.release_profile(old_private);
+            assert_eq!(
+                world.engine.unload_idle_profile(old_work),
+                Ok("released".into())
+            );
+            assert_eq!(world.app.engine_profile(&private_profile), None);
+            assert_eq!(world.app.engine_profile(&work), Some(old_work));
+        };
+        for via_reload in [false, true] {
+            let before_gen = world.app.bridge.lock().profile_generation(&work);
+            stale_both();
+            if via_reload {
+                world
+                    .app
+                    .bridge
+                    .lock()
+                    .profile_failures
+                    .insert(private_profile.clone(), PROFILE_ATTEMPTS);
+                world.app.reload(private_tab.clone(), false);
+            } else {
+                let _ = world.app.resolve_profile(&private_profile);
+            }
+            world.pump();
+            let recovered_work = world.app.engine_profile(&work).unwrap();
+            assert!(!engine_profile_gone(world.engine.as_ref(), recovered_work));
+            assert!(world.app.bridge.lock().profile_generation(&work) > before_gen);
+            let recovered = world
+                .app
+                .engine_tab(&private_tab)
+                .expect("private recovered");
+            assert_eq!(
+                world.engine.tab_info(recovered).unwrap().url,
+                "https://private.example/stale"
+            );
+        }
+
+        let world = World::new(0);
+        let window = world.app.store().snapshot().window_order[0].clone();
+        let work = create_profile(&world, "Work");
+        switch_profile(&world, &window, &work);
+        let (private_profile, private_tab) =
+            open_private_window(&world, &work, "https://private.example/late");
+        let expected_folder = world.app.store().snapshot().engine_profile(&work);
+        let old_private = world.app.engine_profile(&private_profile).unwrap();
+        unbind_and_close(&world, &private_tab);
+        world.app.forget_engine_profile(old_private);
+        let _ = world.engine.release_profile(old_private);
+        let stale_gen_a = world.engine.default_profile().unwrap();
+        let live_gen_b = world.app.engine_profile(&work).unwrap();
+        assert_ne!(stale_gen_a, live_gen_b);
+        let wait_id = {
+            let mut bridge = world.app.bridge.lock();
+            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
+            let id = bridge.next_profile_wait;
+            bridge.profile_waits.insert(private_profile.clone(), id);
+            id
+        };
+        world.pump();
+        assert_eq!(world.app.engine_tab(&private_tab), None);
+        world.app.profile_ready(
+            &private_profile,
+            wait_id,
+            ExpectedProfile::Private {
+                original: work.clone(),
+                original_engine: stale_gen_a,
+                expected_folder,
+            },
+            Err(EngineError::UnknownProfile(stale_gen_a)),
+        );
+        world.pump();
+        assert_eq!(world.app.engine_profile(&work), Some(live_gen_b));
+        let recovered = world.app.engine_tab(&private_tab).expect("recovered");
+        assert_eq!(
+            world.engine.tab_info(recovered).unwrap().url,
+            "https://private.example/late"
         );
     }
 
     #[test]
-    fn reload_recovers_unbound_tab_with_internal_saved_url_and_pending_web_navigation() {
-        use ardia_ui::UiHost;
+    fn reload_and_hard_reload_edge_cases_across_sleep_closing_deferred_and_stale_profiles() {
+        let world = World::new(1);
+        let tab = world.hidden[0].clone();
+        world.app.dispatch_quietly(Action::SleepTabs {
+            tabs: vec![tab.clone()],
+        });
+        unbind_and_close(&world, &tab);
+        world.pump();
+        assert!(world.app.store().snapshot().tabs[&tab].page.is_asleep());
+        world.app.reload(tab.clone(), false);
+        world.pump();
+        assert!(world.app.store().snapshot().tabs[&tab].page.is_asleep());
+        assert_eq!(world.app.engine_tab(&tab), None);
+
         let world = World::new(1);
         let window = world.app.store().snapshot().window_order[0].clone();
-        let tab = world
-            .app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: ardia_state::actions::NewTab {
-                    url: Some("ardia://history".into()),
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("internal tab");
+        let tab = open_tab(
+            &world,
+            &window,
+            ardia_state::actions::NewTab {
+                url: Some("ardia://history".into()),
+                ..Default::default()
+            },
+        );
         assert!(ardia_ui::InternalPage::of(&world.app.store().snapshot().tabs[&tab].url).is_some());
-        world.pump();
-        if let Some(engine_tab) = world.app.engine_tab(&tab) {
-            world.app.unbind_tab(&tab);
-            let _ = world.engine.close_now(engine_tab);
-        }
+        unbind_and_close(&world, &tab);
         world
             .app
             .bridge
@@ -4870,162 +5727,53 @@ mod tests {
                 .as_deref(),
             Some("https://example.com/after-internal")
         );
-
         world.app.reload(tab.clone(), false);
         world.pump();
-
-        let recovered = world
-            .app
-            .engine_tab(&tab)
-            .expect("reload must materialize a pending web navigation over an internal saved URL");
+        let recovered = world.app.engine_tab(&tab).expect("materialized");
         assert_eq!(
             world.engine.tab_info(recovered).unwrap().url,
             "https://example.com/after-internal"
         );
-    }
 
-    #[test]
-    fn hard_reload_bypasses_cache_after_unmaterialized_tab_binds() {
-        use ardia_engine::mock::MockCall;
-        use ardia_ui::UiHost;
         let world = World::new(1);
         let window = world.app.store().snapshot().window_order[0].clone();
-        let tab = world
-            .app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://example.com/hard".into()),
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("tab");
-        world.pump();
-        let old = world.app.engine_tab(&tab).expect("materialized");
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old);
-        assert_eq!(world.app.engine_tab(&tab), None);
-
+        let tab = open_tab(
+            &world,
+            &window,
+            ardia_state::actions::NewTab {
+                url: Some("https://example.com/hard".into()),
+                ..Default::default()
+            },
+        );
+        unbind_and_close(&world, &tab);
         world.app.reload(tab.clone(), true);
         world.pump();
+        let recovered = world.app.engine_tab(&tab).unwrap();
+        assert_eq!(hard_reload_count(&world, recovered), 1);
 
-        let recovered = world.app.engine_tab(&tab).expect("re-materialized");
-        assert!(
-            world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(recovered, TabCommand::ReloadIgnoringCache)),
-            "hard reload on an unmaterialized tab must issue ReloadIgnoringCache once bound"
-        );
-    }
-
-    #[test]
-    fn late_stale_profile_recovery_for_old_generation_does_not_evict_replacement() {
-        let world = World::new(1);
-        let work = world
-            .app
-            .dispatch_action(Action::CreateProfile {
-                name: "Profile 2".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("secondary profile");
-        let _ = world.app.resolve_profile(&work);
-        world.pump();
-        let gen_b = world.app.engine_profile(&work).expect("profile loaded");
-        let old_gen_a = world.engine.default_profile().unwrap();
-        assert_ne!(old_gen_a, gen_b);
-
-        world.app.recover_stale_engine_profile(old_gen_a, &work);
-
-        assert_eq!(world.app.engine_profile(&work), Some(gen_b));
-        assert!(
-            !world
-                .app
-                .bridge
-                .lock()
-                .stale_profile_recoveries
-                .contains_key(&work)
-        );
-    }
-
-    #[test]
-    fn background_tab_bind_does_not_reset_stale_profile_recoveries() {
-        let world = World::new(1);
-        let window = world.app.store().snapshot().window_order[0].clone();
-        let bg = world.hidden[0].clone();
-        let profile = world.app.store().snapshot().tabs[&bg].profile_id.clone();
-        let engine_profile = world.app.engine_profile(&profile).expect("profile loaded");
-        let engine_window = world.app.engine_window(&window).expect("engine window");
-        world
-            .app
-            .bridge
-            .lock()
-            .stale_profile_recoveries
-            .insert(profile.clone(), 2);
-        let extra = world
-            .engine
-            .open_tab(
-                engine_window,
-                OpenTab {
-                    url: "https://example.com/bg-bind".into(),
-                    profile: engine_profile,
-                    foreground: false,
-                },
-            )
-            .unwrap();
-
-        world
-            .app
-            .bind_tab_in(&bg, extra, &window, Some(engine_profile));
-
-        assert_eq!(
-            world
-                .app
-                .bridge
-                .lock()
-                .stale_profile_recoveries
-                .get(&profile)
-                .copied(),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn reload_skips_unbound_tab_while_window_is_closing() {
-        use ardia_ui::UiHost;
         let world = World::new(1);
         let window = world.app.store().snapshot().window_order[0].clone();
         let tab = world.front.clone();
         let profile = world.app.store().snapshot().tabs[&tab].profile_id.clone();
-        let old = world.app.engine_tab(&tab).expect("front materialized");
-        let engine_window = world.app.engine_window(&window).expect("engine window");
-        let engine_profile = world.app.engine_profile(&profile).expect("profile");
-        world.app.forget_engine_profile(engine_profile);
+        let ew = world.app.engine_window(&window).unwrap();
+        let ep = world.app.engine_profile(&profile).unwrap();
+        world.app.forget_engine_profile(ep);
         world
             .app
             .bridge
             .lock()
             .profile_failures
             .insert(profile.clone(), PROFILE_ATTEMPTS);
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old);
+        unbind_and_close(&world, &tab);
         world.pump();
-        assert_eq!(world.app.engine_tab(&tab), None);
         world
             .app
             .bridge
             .lock()
             .closing_windows
-            .insert(engine_window, crate::counted::token());
-
+            .insert(ew, crate::counted::token());
         world.app.reload(tab.clone(), true);
         world.pump();
-
         assert_eq!(world.app.engine_tab(&tab), None);
         assert_eq!(
             world
@@ -5038,32 +5786,19 @@ mod tests {
             Some(PROFILE_ATTEMPTS)
         );
         assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-    }
 
-    #[test]
-    fn reload_materializes_background_idle_tab_with_url() {
-        use ardia_engine::mock::MockCall;
-        use ardia_ui::UiHost;
         let world = World::new(1);
         let window = world.app.store().snapshot().window_order[0].clone();
-        let bg = world
-            .app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://example.com/bg-idle".into()),
-                    background: true,
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("bg idle tab");
-        world.pump();
-        if let Some(old) = world.app.engine_tab(&bg) {
-            world.app.unbind_tab(&bg);
-            let _ = world.engine.close_now(old);
-        }
+        let bg = open_tab(
+            &world,
+            &window,
+            ardia_state::actions::NewTab {
+                url: Some("https://example.com/bg-idle".into()),
+                background: true,
+                ..Default::default()
+            },
+        );
+        unbind_and_close(&world, &bg);
         world.app.dispatch_quietly(Action::ForgetPages {
             tabs: vec![bg.clone()],
         });
@@ -5072,331 +5807,42 @@ mod tests {
             world.app.store().snapshot().tabs[&bg].page.kind,
             PageKind::Idle
         );
-        assert_eq!(world.app.engine_tab(&bg), None);
-
         world.app.reload(bg.clone(), true);
         world.pump();
-
-        let opened = world
-            .app
-            .engine_tab(&bg)
-            .expect("reload must materialize an unbound background Idle tab with a URL");
+        let opened = world.app.engine_tab(&bg).unwrap();
         assert_eq!(
             world.engine.tab_info(opened).unwrap().url,
             "https://example.com/bg-idle"
         );
-        assert!(
-            world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(opened, TabCommand::ReloadIgnoringCache))
-        );
-    }
+        assert_eq!(hard_reload_count(&world, opened), 1);
 
-    #[test]
-    fn transient_profile_probe_error_during_tab_close_keeps_open_tab_row() {
-        let world = World::new(1);
-        let tab = world.hidden[0].clone();
-        let profile = world.app.store().snapshot().tabs[&tab].profile_id.clone();
-        let engine_profile = world.app.engine_profile(&profile).expect("profile loaded");
-        let engine_tab = world.app.engine_tab(&tab).expect("hidden tab materialized");
-        world.engine.fail_profile_info(
-            engine_profile,
-            Some(EngineError::BadReply("transient probe failure".into())),
-        );
-
-        world.engine.close_now(engine_tab).unwrap();
-        world.pump();
-
-        assert!(
-            world.app.store().snapshot().tab(tab.as_str()).is_some(),
-            "transient profile_info error must not remove an open tab row"
-        );
-        assert_eq!(world.app.engine_profile(&profile), Some(engine_profile));
-        world.engine.fail_profile_info(engine_profile, None);
-    }
-
-    #[test]
-    fn hard_reload_survives_deferred_desktop_open_until_tab_inserted() {
-        use ardia_engine::mock::MockCall;
-        use ardia_ui::UiHost;
-        let world = World::new(1);
-        let tab = world.front.clone();
-        let old = world.app.engine_tab(&tab).expect("front materialized");
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old);
-        world.engine.defer_tab_opens(true);
-
-        world.app.reload(tab.clone(), true);
-        world.pump();
-
-        let opening = world.app.engine_tab(&tab).expect("bound while opening");
-        assert!(world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-        assert!(
-            !world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(opening, TabCommand::ReloadIgnoringCache))
-        );
-
-        world.engine.finish_tab_open(opening);
-        world.pump();
-
-        assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-        assert!(
-            world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(opening, TabCommand::ReloadIgnoringCache))
-        );
-    }
-
-    #[test]
-    fn single_stale_profile_id_does_not_consume_two_recovery_attempts() {
-        let world = World::new(0);
-        let window = world.app.store().snapshot().window_order[0].clone();
-        let work = world
-            .app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        world
-            .app
-            .dispatch_action(Action::SwitchProfile {
-                window: window.clone(),
-                profile: work.clone(),
-            })
-            .unwrap();
-        world.pump();
-        let bg = world
-            .app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://example.com/saved-bg".into()),
-                    background: true,
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("background tab");
-        world.pump();
-        world
-            .app
-            .dispatch_action(Action::SwitchProfile {
-                window,
-                profile: ProfileId::default_profile(),
-            })
-            .unwrap();
-        world.pump();
-        let dead_profile = world.app.engine_profile(&work).expect("work loaded");
-        let work_tabs: Vec<TabId> = world
-            .app
-            .store()
-            .snapshot()
-            .tabs
-            .values()
-            .filter(|listed| listed.profile_id == work)
-            .map(|listed| listed.id.clone())
-            .collect();
-        for work_tab in &work_tabs {
-            if let Some(engine_tab) = world.app.engine_tab(work_tab) {
-                world.app.unbind_tab(work_tab);
-                let _ = world.engine.close_now(engine_tab);
+        for regular_first in [false, true] {
+            let world = World::new(1);
+            let tab = world.front.clone();
+            unbind_and_close(&world, &tab);
+            world.engine.defer_tab_opens(true);
+            world.app.reload(tab.clone(), !regular_first);
+            world.pump();
+            let opening = world.app.engine_tab(&tab).unwrap();
+            if regular_first {
+                assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
+                world.app.reload(tab.clone(), true);
             }
+            assert!(world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
+            assert_eq!(hard_reload_count(&world, opening), 0);
+            world.engine.finish_tab_open(opening);
+            world.pump();
+            assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
+            assert_eq!(hard_reload_count(&world, opening), 1);
         }
-        assert_eq!(
-            world.engine.unload_idle_profile(dead_profile),
-            Ok("released".into())
-        );
-        world
-            .app
-            .bridge
-            .lock()
-            .stale_profile_recoveries
-            .insert(work.clone(), PROFILE_ATTEMPTS - 1);
 
-        world.app.reconcile();
-        assert_eq!(
-            world
-                .app
-                .bridge
-                .lock()
-                .stale_profile_recoveries
-                .get(&work)
-                .copied(),
-            Some(PROFILE_ATTEMPTS)
-        );
-        assert!(!world.app.bridge.lock().profile_failures.contains_key(&work));
-
-        world.pump();
-
-        assert!(
-            world.app.engine_tab(&bg).is_some(),
-            "one dead EngineProfileId must consume only one recovery attempt and still materialize"
-        );
-
-        let second_dead = world.app.engine_profile(&work).expect("work reloaded");
-        world
-            .app
-            .bridge
-            .lock()
-            .stale_profile_recoveries
-            .insert(work.clone(), PROFILE_ATTEMPTS - 1);
-        world.app.recover_stale_engine_profile(second_dead, &work);
-        world.app.recover_stale_engine_profile(second_dead, &work);
-        assert_eq!(
-            world
-                .app
-                .bridge
-                .lock()
-                .stale_profile_recoveries
-                .get(&work)
-                .copied(),
-            Some(PROFILE_ATTEMPTS)
-        );
-        assert!(!world.app.bridge.lock().profile_failures.contains_key(&work));
-    }
-
-    #[test]
-    fn reload_recovers_private_tab_when_original_profile_handle_is_stale() {
-        use ardia_ui::UiHost;
-        let world = World::new(0);
-        let window = world.app.store().snapshot().window_order[0].clone();
-        let work = world
-            .app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        world
-            .app
-            .dispatch_action(Action::SwitchProfile {
-                window,
-                profile: work.clone(),
-            })
-            .unwrap();
-        world.pump();
-        let private_window = world
-            .app
-            .dispatch_action(Action::OpenWindow {
-                kind: WindowKind::Incognito,
-                profile: Some(work.clone()),
-                url: Some("https://private.example/stale".into()),
-                frame: None,
-            })
-            .unwrap()
-            .window
-            .expect("private window");
-        world.pump();
-        let (private_profile, private_tab) = {
-            let state = world.app.store().snapshot();
-            let listed = state
-                .window(private_window.as_str())
-                .expect("private window");
-            (listed.profile_id.clone(), listed.tab_ids[0].clone())
-        };
-        assert!(private_profile.is_incognito());
-        assert!(world.app.engine_tab(&private_tab).is_some());
-
-        let stale_both = || {
-            let old_work = world.app.engine_profile(&work).expect("work loaded");
-            let old_private = world
-                .app
-                .engine_profile(&private_profile)
-                .expect("private loaded");
-            let tabs_to_unbind: Vec<TabId> = world
-                .app
-                .store()
-                .snapshot()
-                .tabs
-                .values()
-                .filter(|listed| listed.profile_id == work || listed.profile_id == private_profile)
-                .map(|listed| listed.id.clone())
-                .collect();
-            for tab in &tabs_to_unbind {
-                if let Some(engine_tab) = world.app.engine_tab(tab) {
-                    world.app.unbind_tab(tab);
-                    let _ = world.engine.close_now(engine_tab);
-                }
-            }
-            world.app.forget_engine_profile(old_private);
-            let _ = world.engine.release_profile(old_private);
-            assert_eq!(
-                world.engine.unload_idle_profile(old_work),
-                Ok("released".into())
-            );
-            assert_eq!(world.app.engine_profile(&private_profile), None);
-            assert_eq!(world.app.engine_profile(&work), Some(old_work));
-            old_work
-        };
-
-        let before_first_gen = world.app.bridge.lock().profile_generation(&work);
-        let _ = stale_both();
-        let _ = world.app.resolve_profile(&private_profile);
-        world.pump();
-        let first_recovered_work = world.app.engine_profile(&work).expect("work recovered");
-        assert!(!engine_profile_gone(
-            world.engine.as_ref(),
-            first_recovered_work
-        ));
-        assert!(world.app.bridge.lock().profile_generation(&work) > before_first_gen);
-        assert!(
-            world.app.engine_tab(&private_tab).is_some(),
-            "off_the_record_profile UnknownProfile must recover the stale original profile"
-        );
-
-        let before_second_gen = world.app.bridge.lock().profile_generation(&work);
-        let _ = stale_both();
-        world
-            .app
-            .bridge
-            .lock()
-            .profile_failures
-            .insert(private_profile.clone(), PROFILE_ATTEMPTS);
-        world.app.reload(private_tab.clone(), false);
-        world.pump();
-        let second_recovered_work = world.app.engine_profile(&work).expect("work recovered");
-        assert!(!engine_profile_gone(
-            world.engine.as_ref(),
-            second_recovered_work
-        ));
-        assert!(world.app.bridge.lock().profile_generation(&work) > before_second_gen);
-        let recovered = world
-            .app
-            .engine_tab(&private_tab)
-            .expect("reload must recover a private tab when its original profile handle is stale");
-        assert_eq!(
-            world.engine.tab_info(recovered).unwrap().url,
-            "https://private.example/stale"
-        );
-    }
-
-    #[test]
-    fn sleeping_tab_clears_queued_hard_reload() {
-        use ardia_engine::mock::MockCall;
-        use ardia_ui::UiHost;
         let world = World::new(1);
         let tab = world.hidden[0].clone();
-        let old = world.app.engine_tab(&tab).expect("hidden tab materialized");
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old);
+        unbind_and_close(&world, &tab);
         world.engine.defer_tab_opens(true);
-
         world.app.reload(tab.clone(), true);
         world.pump();
         assert!(world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-
         world
             .app
             .dispatch_action(Action::SleepTabs {
@@ -5404,31 +5850,19 @@ mod tests {
             })
             .unwrap();
         assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-
         world.engine.defer_tab_opens(false);
         world
             .app
             .dispatch_action(Action::ActivateTab { tab: tab.clone() })
             .unwrap();
         world.pump();
+        let woke = world.app.engine_tab(&tab).unwrap();
+        assert_eq!(hard_reload_count(&world, woke), 0);
 
-        let woke = world.app.engine_tab(&tab).expect("woken tab bound");
-        assert!(
-            !world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(woke, TabCommand::ReloadIgnoringCache))
-        );
-    }
-
-    #[test]
-    fn provisional_desktop_bind_does_not_clear_stale_profile_recoveries() {
         let world = World::new(1);
         let tab = world.front.clone();
         let profile = world.app.store().snapshot().tabs[&tab].profile_id.clone();
-        let old = world.app.engine_tab(&tab).expect("front materialized");
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old);
+        unbind_and_close(&world, &tab);
         world
             .app
             .bridge
@@ -5436,10 +5870,8 @@ mod tests {
             .stale_profile_recoveries
             .insert(profile.clone(), 2);
         world.engine.defer_tab_opens(true);
-
         world.app.reconcile();
-
-        let opening = world.app.engine_tab(&tab).expect("provisional tab bound");
+        let opening = world.app.engine_tab(&tab).unwrap();
         assert_eq!(world.engine.tab_info(opening).unwrap().tab_id, 0);
         assert_eq!(
             world
@@ -5451,10 +5883,8 @@ mod tests {
                 .copied(),
             Some(2)
         );
-
         world.engine.finish_tab_open(opening);
         world.pump();
-
         assert!(
             !world
                 .app
@@ -5463,245 +5893,71 @@ mod tests {
                 .stale_profile_recoveries
                 .contains_key(&profile)
         );
-    }
 
-    #[test]
-    fn late_incognito_unknown_profile_reply_after_replacement_schedules_reconcile() {
         let world = World::new(0);
         let window = world.app.store().snapshot().window_order[0].clone();
-        let work = world
-            .app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        world
-            .app
-            .dispatch_action(Action::SwitchProfile {
-                window,
-                profile: work.clone(),
-            })
-            .unwrap();
-        world.pump();
-        let private_window = world
-            .app
-            .dispatch_action(Action::OpenWindow {
-                kind: WindowKind::Incognito,
-                profile: Some(work.clone()),
-                url: Some("https://private.example/late".into()),
-                frame: None,
-            })
-            .unwrap()
-            .window
-            .expect("private window");
-        world.pump();
-        let (private_profile, private_tab, expected_folder) = {
-            let state = world.app.store().snapshot();
-            let listed = state
-                .window(private_window.as_str())
-                .expect("private window");
-            (
-                listed.profile_id.clone(),
-                listed.tab_ids[0].clone(),
-                state.engine_profile(&work),
-            )
-        };
-        let old_private = world
-            .app
-            .engine_profile(&private_profile)
-            .expect("private loaded");
-        if let Some(engine_tab) = world.app.engine_tab(&private_tab) {
-            world.app.unbind_tab(&private_tab);
-            let _ = world.engine.close_now(engine_tab);
-        }
-        world.app.forget_engine_profile(old_private);
-        let _ = world.engine.release_profile(old_private);
-        let stale_gen_a = world.engine.default_profile().unwrap();
-        let live_gen_b = world.app.engine_profile(&work).expect("work live");
-        assert_ne!(stale_gen_a, live_gen_b);
-        let wait_id = {
-            let mut bridge = world.app.bridge.lock();
-            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
-            let id = bridge.next_profile_wait;
-            bridge.profile_waits.insert(private_profile.clone(), id);
-            id
-        };
-        world.pump();
-        assert_eq!(world.app.engine_tab(&private_tab), None);
-
-        world.app.profile_ready(
-            &private_profile,
-            wait_id,
-            ExpectedProfile::Private {
-                original: work.clone(),
-                original_engine: stale_gen_a,
-                expected_folder,
+        let work = create_profile(&world, "Work");
+        switch_profile(&world, &window, &work);
+        let tab = open_tab(
+            &world,
+            &window,
+            ardia_state::actions::NewTab {
+                url: Some("https://example.com/stale-hard".into()),
+                ..Default::default()
             },
-            Err(EngineError::UnknownProfile(stale_gen_a)),
         );
-        world.pump();
-
-        assert_eq!(world.app.engine_profile(&work), Some(live_gen_b));
-        let recovered = world
-            .app
-            .engine_tab(&private_tab)
-            .expect("late UnknownProfile reply must mark dirty so private tab recovers");
-        assert_eq!(
-            world.engine.tab_info(recovered).unwrap().url,
-            "https://private.example/late"
-        );
-    }
-
-    #[test]
-    fn hard_reload_during_deferred_open_after_regular_reload_flushes_when_inserted() {
-        use ardia_engine::mock::MockCall;
-        use ardia_ui::UiHost;
-        let world = World::new(1);
-        let tab = world.front.clone();
-        let old = world.app.engine_tab(&tab).expect("front materialized");
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old);
-        world.engine.defer_tab_opens(true);
-
-        world.app.reload(tab.clone(), false);
-        world.pump();
-        let opening = world.app.engine_tab(&tab).expect("provisional tab bound");
-        assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-
-        world.app.reload(tab.clone(), true);
-        assert!(world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-        assert!(
-            !world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(opening, TabCommand::ReloadIgnoringCache))
-        );
-
-        world.engine.finish_tab_open(opening);
-        world.pump();
-
-        assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-        assert!(
-            world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(opening, TabCommand::ReloadIgnoringCache))
-        );
-    }
-
-    #[test]
-    fn hard_reload_survives_stale_profile_close_before_tab_will_close_is_pumped() {
-        use ardia_engine::mock::MockCall;
-        use ardia_ui::UiHost;
-        let world = World::new(0);
-        let window = world.app.store().snapshot().window_order[0].clone();
-        let work = world
-            .app
-            .dispatch_action(Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .expect("work profile");
-        world
-            .app
-            .dispatch_action(Action::SwitchProfile {
-                window: window.clone(),
-                profile: work.clone(),
-            })
-            .unwrap();
-        world.pump();
-        let tab = world
-            .app
-            .dispatch_action(Action::NewTab {
-                window,
-                tab: ardia_state::actions::NewTab {
-                    url: Some("https://example.com/stale-hard".into()),
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .expect("work tab");
-        world.pump();
-        let old_profile = world.app.engine_profile(&work).expect("work loaded");
-        let old_tab = world.app.engine_tab(&tab).expect("work tab materialized");
-        let other_work_tabs: Vec<TabId> = world
-            .app
-            .store()
-            .snapshot()
-            .tabs
-            .values()
-            .filter(|listed| listed.profile_id == work && listed.id != tab)
-            .map(|listed| listed.id.clone())
-            .collect();
-        for other in &other_work_tabs {
-            if let Some(engine_tab) = world.app.engine_tab(other) {
-                world.app.unbind_tab(other);
-                let _ = world.engine.close_now(engine_tab);
-            }
-        }
+        let old_profile = world.app.engine_profile(&work).unwrap();
+        let old_tab = world.app.engine_tab(&tab).unwrap();
+        close_matching_tabs(&world, |t| t.profile_id == work && t.id != tab);
         world.engine.close_now(old_tab).unwrap();
         assert_eq!(
             world.engine.unload_idle_profile(old_profile),
             Ok("released".into())
         );
         assert_eq!(world.app.engine_tab(&tab), Some(old_tab));
-
         world.app.reload(tab.clone(), true);
         world.pump();
-
-        let replacement = world
-            .app
-            .engine_tab(&tab)
-            .expect("replacement tab bound after stale profile recovery");
+        let replacement = world.app.engine_tab(&tab).unwrap();
         assert_ne!(replacement, old_tab);
-        assert!(
-            world
-                .engine
-                .calls()
-                .contains(&MockCall::Tab(replacement, TabCommand::ReloadIgnoringCache)),
-            "hard reload requested before TabWillClose must fire on the replacement tab"
-        );
-    }
+        assert_eq!(hard_reload_count(&world, replacement), 1);
 
-    #[test]
-    fn live_hard_reload_before_tab_inserted_does_not_fire_twice() {
-        use ardia_engine::mock::MockCall;
-        use ardia_ui::UiHost;
         let world = World::new(1);
         let tab = world.front.clone();
-        let old = world.app.engine_tab(&tab).expect("front materialized");
-        world.app.unbind_tab(&tab);
-        let _ = world.engine.close_now(old);
+        unbind_and_close(&world, &tab);
         world.engine.defer_tab_opens(true);
-
         world.app.reload(tab.clone(), true);
         world.pump();
-        let opening = world.app.engine_tab(&tab).expect("provisional tab bound");
+        let opening = world.app.engine_tab(&tab).unwrap();
         assert!(world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-
         world.engine.finish_tab_open(opening);
         world.app.reload(tab.clone(), true);
         assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
-
         world.pump();
+        assert_eq!(hard_reload_count(&world, opening), 1);
+    }
 
-        let hard_reloads = world
-            .engine
-            .calls()
-            .into_iter()
-            .filter(|call| *call == MockCall::Tab(opening, TabCommand::ReloadIgnoringCache))
-            .count();
+    #[test]
+    fn engine_restore_url_blocks_destructive_chrome_commands_but_keeps_pages() {
+        for blocked in [
+            "ardia://restart",
+            "ARDIA://Restart/now",
+            "chrome://restart",
+            "about:restart",
+            "ardia://quit",
+            "ardia://crash",
+            "chrome://kill",
+            "chrome://inducebrowsercrashforrealz",
+        ] {
+            assert_eq!(engine_restore_url(blocked), "", "{blocked}");
+        }
+        assert_eq!(engine_restore_url("ardia://flags"), "chrome://flags");
         assert_eq!(
-            hard_reloads, 1,
-            "TabInserted must not re-fire a hard reload after an immediate live hard reload succeeded"
+            engine_restore_url("chrome://extensions"),
+            "chrome://extensions"
+        );
+        assert_eq!(
+            engine_restore_url("https://example.com"),
+            "https://example.com"
         );
     }
 }

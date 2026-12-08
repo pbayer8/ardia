@@ -1,0 +1,34 @@
+{
+  "manifest": 3,
+  "id": "opencode-sidechat",
+  "name": "OpenCode Side Chat",
+  "version": "1.0.0",
+  "description": "Chat with OpenCode in a panel on the right that knows which tab you're on.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "process": ["opencode"],
+    "storage": true,
+    "theme": true,
+    "tabs": true,
+    "shortcuts": true,
+    "chrome": true
+  },
+  "contributes": {
+    "docks": [
+      {
+        "id": "opencode-sidechat.chat",
+        "title": "OpenCode",
+        "edge": "right",
+        "view": "src/panel.tsx"
+      }
+    ],
+    "commands": [
+      { "id": "opencode-sidechat.new", "title": "New OpenCode Chat" },
+      { "id": "opencode-sidechat.stop", "title": "Stop OpenCode" }
+    ],
+    "shortcuts": [
+      { "command": "opencode-sidechat.new", "keys": "mod-alt-n" },
+      { "command": "opencode-sidechat.stop", "keys": "mod-alt-k" }
+    ]
+  }
+}

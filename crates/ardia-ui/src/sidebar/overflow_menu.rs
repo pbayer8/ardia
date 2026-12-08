@@ -27,8 +27,8 @@ fn snapshot_title(tab: &ardia_state::tabs::TabSnapshot) -> String {
     ]
     .into_iter()
     .find(|t| !t.is_empty())
-    .unwrap_or("New Tab")
-    .to_owned()
+    .map(str::to_owned)
+    .unwrap_or_else(|| crate::i18n::t("New Tab").to_owned())
 }
 
 fn restore(window: &BrowserWindow, id: &ardia_state::EntryId) -> Msg {
@@ -61,6 +61,7 @@ fn closed_entries(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntry
             (
                 c.closed_at,
                 MenuItem::new(format!("restore:{}", c.id.as_str()), snapshot_title(&c.tab))
+                    .verbatim()
                     .symbol("clock.arrow.circlepath")
                     .msg(restore(window, &c.id))
                     .entry(),
@@ -138,6 +139,7 @@ fn history_entries(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntr
         .take(CLEANED_SHOWN)
         .map(|c| {
             MenuItem::new(format!("cleaned:{}", c.id.as_str()), snapshot_title(&c.tab))
+                .verbatim()
                 .msg(restore(window, &c.id))
                 .entry()
         })
@@ -166,6 +168,7 @@ fn history_entries(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntr
         .rev()
         .map(|g| {
             MenuItem::new(format!("restore:{}", g.id.as_str()), group_title(g))
+                .verbatim()
                 .symbol("trash")
                 .msg(restore(window, &g.id))
                 .entry()
@@ -234,6 +237,7 @@ pub fn synced_devices_entry(
                 t.title.clone()
             };
             MenuItem::new(format!("synced:{}:{i}", d.device_id), title)
+                .verbatim()
                 .msg(Msg::Command(gpui::SharedString::from(format!(
                     "{}{}:{}:{}",
                     crate::popovers::menu_items::OPEN_SYNCED_TAB,
@@ -268,6 +272,7 @@ pub fn synced_devices_entry(
                         Some(icon(d)),
                         tabs(d),
                     )
+                    .verbatim()
                 })
                 .collect(),
         )),
@@ -306,10 +311,14 @@ pub fn overflow_menu_with(
         .iter()
         .filter_map(|id| state.tab(id.as_str()))
         .map(|tab| {
-            MenuItem::new(format!("open:{}", tab.id.as_str()), tab.display_title())
-                .checked(active.as_ref() == Some(&tab.id))
-                .msg(Msg::SwitchToTab(tab.id.clone()))
-                .entry()
+            MenuItem::new(
+                format!("open:{}", tab.id.as_str()),
+                crate::window::chrome::display_title(tab),
+            )
+            .verbatim()
+            .checked(active.as_ref() == Some(&tab.id))
+            .msg(Msg::SwitchToTab(tab.id.clone()))
+            .entry()
         })
         .collect();
     let history = history_entries(state, window);
@@ -370,5 +379,86 @@ mod tests {
         assert_eq!(plural(3, "Tab"), "3 Tabs");
         assert_eq!(closed_duplicates_message(1), "Closed 1 Duplicate Tab");
         assert_eq!(closed_duplicates_message(2), "Closed 2 Duplicate Tabs");
+    }
+
+    #[test]
+    fn open_tabs_menu_translates_blank_tabs_and_keeps_page_titles_verbatim() {
+        let mut state = crate::mock::fresh_state();
+        let ids = ardia_state::IdGen::new(1);
+        state
+            .apply(
+                Action::OpenWindow {
+                    kind: ardia_state::windows::WindowKind::Main,
+                    profile: None,
+                    url: None,
+                    frame: None,
+                },
+                1,
+                &ids,
+            )
+            .expect("open window");
+        let win = state.focus_order[0].clone();
+        state
+            .apply(
+                Action::NewTab {
+                    window: win.clone(),
+                    tab: ardia_state::actions::NewTab::default(),
+                },
+                2,
+                &ids,
+            )
+            .expect("blank tab");
+        state
+            .apply(
+                Action::NewTab {
+                    window: win.clone(),
+                    tab: ardia_state::actions::NewTab {
+                        url: Some("https://example.com/help".into()),
+                        ..Default::default()
+                    },
+                },
+                3,
+                &ids,
+            )
+            .expect("help tab");
+        let help_id = state.active_tab(win.as_str()).expect("active").id.clone();
+        if let Some(tab) = std::sync::Arc::make_mut(&mut state.tabs).get_mut(&help_id) {
+            std::sync::Arc::make_mut(tab).title = "Help".into();
+        }
+        let window = state.window(win.as_str()).expect("window").clone();
+        let entries = crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            overflow_menu(&state, &window)
+        });
+        let open = entries
+            .into_iter()
+            .find_map(|entry| match entry {
+                MenuEntry::Submenu(sub) if sub.key == "open" => Some(sub.children),
+                _ => None,
+            })
+            .expect("open submenu");
+        let titles: Vec<(String, bool)> = open
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item(item) => Some((item.title.to_string(), item.verbatim)),
+                _ => None,
+            })
+            .collect();
+        assert!(titles.contains(&("新建标签页".into(), true)));
+        assert!(titles.contains(&("Help".into(), true)));
+    }
+
+    #[test]
+    fn snapshot_title_translates_only_blank_fallback() {
+        let blank: ardia_state::tabs::TabSnapshot =
+            serde_json::from_value(serde_json::json!({ "url": "", "profileId": "p1" }))
+                .expect("blank snapshot");
+        let named = ardia_state::tabs::TabSnapshot {
+            title: "General".into(),
+            ..blank.clone()
+        };
+        crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            assert_eq!(snapshot_title(&blank), "新建标签页");
+            assert_eq!(snapshot_title(&named), "General");
+        });
     }
 }

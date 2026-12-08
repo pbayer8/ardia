@@ -368,11 +368,56 @@ impl Tx<'_> {
                     inferring,
                 ));
             }
+            let (was_zoom, page_zoom) = (self.s.settings.page_zoom(), settings.page_zoom());
             self.s.settings = Arc::new(settings);
             self.s.settings_meta = Arc::new(meta);
             self.out.changes.note(Topics::SETTINGS, false);
+            if was_zoom.to_bits() != page_zoom.to_bits() {
+                self.follow_default_page_zoom(was_zoom, page_zoom);
+            }
         }
         self.drop_window_overrides(applied.auto_hide_changed, clear_tab_layouts);
+    }
+
+    fn follow_default_page_zoom(&mut self, was: f64, now: f64) {
+        let following: Vec<TabId> = self
+            .s
+            .tabs
+            .values()
+            .filter(|t| (t.zoom - was).abs() < 1e-3)
+            .map(|t| t.id.clone())
+            .collect();
+        for tab in following {
+            let _ = self.edit_tab(&tab, Topics::TABS, false, |t| t.zoom = now);
+        }
+        let follows = |zoom: f64| (zoom - was).abs() < 1e-3;
+        let parked_follow = self
+            .s
+            .persisted
+            .parked_pins
+            .values()
+            .flat_map(|park| &park.tabs)
+            .any(|parked| follows(parked.snapshot.zoom));
+        if parked_follow {
+            let persisted = Arc::make_mut(&mut self.s.persisted);
+            for parked in persisted
+                .parked_pins
+                .values_mut()
+                .flat_map(|park| &mut park.tabs)
+            {
+                if follows(parked.snapshot.zoom) {
+                    parked.snapshot.zoom = now;
+                }
+            }
+            self.out.changes.note(Topics::PINS, false);
+        }
+        if self.s.closed.snapshots().any(|t| follows(t.zoom)) {
+            for snapshot in self.closed_mut().snapshots_mut() {
+                if follows(snapshot.zoom) {
+                    snapshot.zoom = now;
+                }
+            }
+        }
     }
 
     fn drop_window_overrides(&mut self, auto_hide: bool, tab_layout: bool) {

@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/extensions/extension_dialog_utils.h
 +++ b/chrome/browser/ui/extensions/extension_dialog_utils.h
-@@ -41,6 +41,17 @@
+@@ -48,6 +48,17 @@
                  const std::vector<extensions::ExtensionId>& extension_ids,
                  std::unique_ptr<ui::DialogModel> dialog_model);
  
@@ -20,7 +20,7 @@
                       std::unique_ptr<ui::DialogModel> dialog_model);
 --- a/chrome/browser/ui/extensions/extension_dialog_utils_views.cc
 +++ b/chrome/browser/ui/extensions/extension_dialog_utils_views.cc
-@@ -60,6 +60,34 @@
+@@ -78,6 +78,34 @@
    }
  }
  
@@ -57,7 +57,7 @@
                  std::unique_ptr<ui::DialogModel> dialog_model) {
 --- a/chrome/browser/ui/extensions/extension_post_install_dialog.cc
 +++ b/chrome/browser/ui/extensions/extension_post_install_dialog.cc
-@@ -180,8 +180,13 @@
+@@ -161,8 +161,13 @@
  #endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
  
    std::unique_ptr<ui::DialogModel> dialog_model = dialog_model_builder.Build();

@@ -1,1 +1,0 @@
-Times the app took the engine's control status (on or off, DevTools connection count) by asking for it after the engine's event queue dropped events, because no newer status had arrived

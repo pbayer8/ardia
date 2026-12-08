@@ -30,3 +30,30 @@ jobs:
         run: node --test scripts/gpui-invariants.test.mjs scripts/gpui-ux-invariants.test.mjs
       - name: Desktop network byte accounting
         run: node --test scripts/benchmarks/desktop/byte-ledger.test.mjs
+      - name: Scripts run their main through symlinked paths
+        run: node --test scripts/lib/entry-guards.test.mjs
+      - name: OpenCode Side Chat stops a send that hasn't spawned yet
+        run: node --test extras/plugins/opencode-sidechat/test/session.test.ts
+      - name: Zen Tiling Shell tiles, focuses and closes panes
+        run: node --test extras/plugins/zen-tiling-shell/test/tiling.test.ts
+
+  cloud-vault:
+    name: Cloud Vault plugin and service
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - name: Plugin crypto, TOTP, matching, sync, autofill and controller
+        run: node --test extras/plugins/cloud-vault/test/*.test.ts
+      - name: Service dependencies
+        run: pnpm -C apps/vault install --frozen-lockfile --ignore-workspace
+      - name: Service routes, auth, schema and the plugin end to end on PGlite
+        run: pnpm -C apps/vault test
+      - name: Hexclave deploy config passes the service's config check
+        run: node --test infra/vault/test/*.test.mjs

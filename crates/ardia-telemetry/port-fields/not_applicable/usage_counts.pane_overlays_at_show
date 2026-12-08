@@ -1,1 +1,0 @@
-Counts overlays relative to the React PageOverlays mount (overlayGate.ts); GPUI draws pane overlays every frame and never mounts them.

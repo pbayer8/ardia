@@ -1,5 +1,5 @@
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -104,6 +104,7 @@ pub fn pin_entry(name: &str, archive: &[u8]) -> PinEntry {
         reserved_programs: vec!["kit".into()],
         example: None,
         legacy_install: None,
+        v3: false,
     }
 }
 
@@ -646,4 +647,86 @@ fn http_downloads_report_progress_refuse_plain_redirects_and_cancel() {
     assert_eq!(failure.cause_count(), None);
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(got.is_empty());
+}
+
+#[test]
+fn a_tree_only_check_never_vouches_for_a_replaced_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = good_archive("kit");
+    let entry = pin_entry("kit", &archive);
+    fetch_from(dir.path(), &entry, &archive).unwrap();
+    let store = Store::new(dir.path().join("OfficialPlugins"));
+    assert!(store.verified_copy("kit", &entry.sha256, true).is_ok());
+    let kept = store.archive_path("kit", &entry.sha256);
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut swapped = std::fs::read(&kept).unwrap();
+    swapped.extend_from_slice(b"not the pinned archive");
+    std::fs::write(&kept, swapped).unwrap();
+    assert!(store.launch_copy("kit", &entry.sha256).is_ok());
+    assert!(
+        store.verified_copy("kit", &entry.sha256, false).is_err(),
+        "the stamp a tree-only check saw can't stand in for checking the archive"
+    );
+}
+
+#[test]
+fn a_pipe_in_the_archive_place_is_refused_without_waiting_for_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("kit.tar.gz");
+    let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert_eq!(archive_stamp(&fifo), Err(CopyProblem::Gone));
+}
+
+#[test]
+fn an_archive_that_cant_be_read_stays_unreadable_and_a_missing_one_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.tar.gz");
+    assert_eq!(archive_stamp(&missing), Err(CopyProblem::Gone));
+    let locked = dir.path().join("locked.tar.gz");
+    std::fs::write(&locked, b"archive").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_anyway = std::fs::File::open(&locked).is_ok();
+    if !readable_anyway {
+        assert_eq!(archive_stamp(&locked), Err(CopyProblem::Unreadable));
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(archive_stamp(&locked).is_ok());
+    assert_eq!(archive_present(&locked), Ok(()));
+    assert_eq!(archive_present(&missing), Err(CopyProblem::Gone));
+    assert_eq!(archive_present(dir.path()), Err(CopyProblem::Gone));
+    let shut = dir.path().join("shut");
+    std::fs::create_dir(&shut).unwrap();
+    std::fs::write(shut.join("kit.tar.gz"), b"archive").unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let searchable_anyway = std::fs::symlink_metadata(shut.join("kit.tar.gz")).is_ok();
+    if !searchable_anyway {
+        assert_eq!(
+            archive_present(&shut.join("kit.tar.gz")),
+            Err(CopyProblem::Unreadable),
+            "an archive Ardia can't look at yet stays eligible for a retry"
+        );
+    }
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_stricter_store_never_reuses_a_looser_stores_verified_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = good_archive("kit");
+    let entry = pin_entry("kit", &archive);
+    fetch_from(dir.path(), &entry, &archive).unwrap();
+    let loose = Store::new(dir.path().join("OfficialPlugins"));
+    assert!(loose.verified_copy("kit", &entry.sha256, true).is_ok());
+    assert!(loose.verified_copy("kit", &entry.sha256, false).is_ok());
+    let mut strict = Store::new(dir.path().join("OfficialPlugins"));
+    strict.limits = Limits {
+        download: 16,
+        ..Limits::default()
+    };
+    assert!(
+        strict.verified_copy("kit", &entry.sha256, false).is_err(),
+        "a pin verified under looser limits never stands for a stricter store"
+    );
+    assert!(loose.verified_copy("kit", &entry.sha256, true).is_ok());
 }

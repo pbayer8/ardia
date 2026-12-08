@@ -2,7 +2,7 @@
   "series": "engine/patches/series",
   "series_win": "scripts/windows/engine/series-win",
   "win_patches": "scripts/windows/engine/patches",
-  "series_tags": ["all", "mac", "win"],
+  "series_tags": ["all", "win"],
   "trees": [
     "engine/chromium/src",
     "engine/ardiacore-desktop/src",
@@ -17,6 +17,7 @@
     "engine/ardiacore/src/ardia/core/ac_hooks.h",
     "engine/ardiacore/src/ardia/core/ac_content_hooks.h",
     "engine/ardiacore/src/ardia/core/ac_host_visibility.h",
+    "engine/ardiacore/src/ardia/core/ardia_page_snapshot.h",
     "engine/ardiacore/src/ardia/core/ac_launch_switches.cc",
     "engine/ardiacore/src/ardia/core/ac_launch_switches.h",
     "engine/ardiacore-linux/src/ardia/linux/ac_linux_document_reducer.cc",

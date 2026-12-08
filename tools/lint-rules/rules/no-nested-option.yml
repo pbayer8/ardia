@@ -1,0 +1,19 @@
+id: no-nested-option
+language: rust
+severity: warning
+message: "Option<Option<T>> encodes three unnamed states; use a named discriminated union enum instead"
+note: "Replace Option<Option<T>> with an explicit enum (for example Unset | Cleared | Set(T) or Uncached | Missing | Found(T)) so every branch reads clearly."
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/**/tests/**
+  - crates/**/tests.rs
+  - crates/**/*_tests.rs
+  - crates/**/*_test.rs
+  - third_party/**
+rule:
+  all:
+    - kind: generic_type
+    - regex: "^(?:(?:core|std)::option::)?Option\\s*<\\s*(?:(?:core|std)::option::)?Option\\s*<"
+    - not:
+        matches: in-test-code

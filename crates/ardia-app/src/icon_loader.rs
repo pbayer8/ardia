@@ -61,7 +61,7 @@ impl AppCoordinator {
         theme
     }
 
-    pub(crate) fn custom_icon_theme(&self, tab: &Tab) -> Option<Option<IconTheme>> {
+    pub(crate) fn custom_icon_theme(&self, tab: &Tab) -> Option<IconTheme> {
         let custom = tab
             .custom_icon
             .as_deref()
@@ -69,17 +69,15 @@ impl AppCoordinator {
             .filter(|icon| !icon.is_empty())?;
         match ardia_ui::primitives::favicon::favicon_of("", None, Some(custom), "") {
             ardia_ui::primitives::favicon::Favicon::Symbol(_)
-            | ardia_ui::primitives::favicon::Favicon::Emoji(_) => Some(Some(IconTheme::Default)),
-            ardia_ui::primitives::favicon::Favicon::Image(_) => {
-                Some(Some(self.data_icon_theme(custom)))
-            }
+            | ardia_ui::primitives::favicon::Favicon::Emoji(_) => Some(IconTheme::Default),
+            ardia_ui::primitives::favicon::Favicon::Image(_) => Some(self.data_icon_theme(custom)),
             _ => None,
         }
     }
 
     pub(crate) fn resting_icon_theme(&self, tab: &Tab) -> Option<IconTheme> {
         if let Some(theme) = self.custom_icon_theme(tab) {
-            return theme;
+            return Some(theme);
         }
         use ardia_ui::primitives::favicon::{Favicon, tab_favicon_of};
         match tab_favicon_of(tab) {

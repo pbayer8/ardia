@@ -1,3 +1,4 @@
+use ardia_state::omnibox::site_search::SearchScope;
 use ardia_theme::RgbaColor;
 use ardia_theme::color::{hsl_to_rgb, rgb_to_hsl};
 
@@ -62,6 +63,14 @@ pub fn brand_color_for(host: &str) -> Option<RgbaColor> {
         h = &h[h.find('.').map_or(h.len(), |at| at + 1)..];
     }
     None
+}
+
+pub fn scope_brand_color(scope: &SearchScope) -> Option<RgbaColor> {
+    scope
+        .brand_color
+        .as_deref()
+        .and_then(RgbaColor::parse_hex_rgb)
+        .or_else(|| brand_color_for(&scope.host))
 }
 
 fn at_lightness(h: f64, s: f64, l: f64) -> RgbaColor {
@@ -133,5 +142,30 @@ mod tests {
         assert_eq!(pulse_ink(None, true, neutral, fallback), fallback);
         let lifted = pulse_ink(RgbaColor::parse("#2932E1"), true, neutral, fallback);
         assert!(lifted.luminance() >= 0.15);
+    }
+
+    #[test]
+    fn scope_brand_color_prefers_custom_color_over_built_in_host_color() {
+        use ardia_state::omnibox::site_search::ScopeKind;
+        let custom = SearchScope {
+            kind: ScopeKind::Site,
+            name: "Prshv".into(),
+            host: "prshv.com".into(),
+            url: "https://prshv.com/search?q=%s".into(),
+            engine_id: None,
+            provider_id: None,
+            custom_site_id: None,
+            brand_color: Some("#6366F1".into()),
+        };
+        assert_eq!(scope_brand_color(&custom), RgbaColor::parse("#6366F1"));
+        let fallback_host = SearchScope {
+            brand_color: None,
+            host: "claude.ai".into(),
+            ..custom
+        };
+        assert_eq!(
+            scope_brand_color(&fallback_host),
+            RgbaColor::parse("#D97757")
+        );
     }
 }

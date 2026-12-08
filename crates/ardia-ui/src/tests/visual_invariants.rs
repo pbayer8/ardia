@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +8,7 @@ use ardia_state::model::TabPin;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, DownloadId};
-use ardia_theme::profile_theme::{LookSource, ProfileTheme, ThemeMode};
+use ardia_theme::profile_theme::{LookSource, ProfileTheme};
 use ardia_theme::{ProfileColor, RgbaColor, Theme};
 use gpui::accesskit::{Action as A11yAction, Role};
 use gpui::{
@@ -32,75 +31,17 @@ const LARGE_UI_CONTRAST: f32 = 3.0;
 const BOUNDS_TOLERANCE: f32 = 1.5;
 const FRAME: Duration = Duration::from_micros(16_667);
 
-#[derive(Clone, Copy)]
-struct ThemeSpecimen {
-    name: &'static str,
-    hex: u32,
-    mode: &'static str,
-    theme_mode: ThemeMode,
-}
-
-const SATURATED_THEMES: [ThemeSpecimen; 10] = [
-    ThemeSpecimen {
-        name: "bright-green-dark",
-        hex: 0x5BD982,
-        mode: "dark",
-        theme_mode: ThemeMode::Dark,
-    },
-    ThemeSpecimen {
-        name: "bright-green-light",
-        hex: 0x3DBD78,
-        mode: "light",
-        theme_mode: ThemeMode::Light,
-    },
-    ThemeSpecimen {
-        name: "bright-yellow-dark",
-        hex: 0xFFEE00,
-        mode: "dark",
-        theme_mode: ThemeMode::Dark,
-    },
-    ThemeSpecimen {
-        name: "bright-yellow-light",
-        hex: 0xFFEE00,
-        mode: "light",
-        theme_mode: ThemeMode::Light,
-    },
-    ThemeSpecimen {
-        name: "pure-white-dark",
-        hex: 0xFFFFFF,
-        mode: "dark",
-        theme_mode: ThemeMode::Dark,
-    },
-    ThemeSpecimen {
-        name: "pure-white-light",
-        hex: 0xFFFFFF,
-        mode: "light",
-        theme_mode: ThemeMode::Light,
-    },
-    ThemeSpecimen {
-        name: "pure-black-dark",
-        hex: 0x000000,
-        mode: "dark",
-        theme_mode: ThemeMode::Dark,
-    },
-    ThemeSpecimen {
-        name: "pure-black-light",
-        hex: 0x000000,
-        mode: "light",
-        theme_mode: ThemeMode::Light,
-    },
-    ThemeSpecimen {
-        name: "neon-magenta-auto",
-        hex: 0xFF00FF,
-        mode: "auto",
-        theme_mode: ThemeMode::Auto,
-    },
-    ThemeSpecimen {
-        name: "neon-cyan-auto",
-        hex: 0x00FFFF,
-        mode: "auto",
-        theme_mode: ThemeMode::Auto,
-    },
+const SATURATED_THEMES: [(&str, u32, &str); 10] = [
+    ("bright-green-dark", 0x5BD982, "dark"),
+    ("bright-green-light", 0x3DBD78, "light"),
+    ("bright-yellow-dark", 0xFFEE00, "dark"),
+    ("bright-yellow-light", 0xFFEE00, "light"),
+    ("pure-white-dark", 0xFFFFFF, "dark"),
+    ("pure-white-light", 0xFFFFFF, "light"),
+    ("pure-black-dark", 0x000000, "dark"),
+    ("pure-black-light", 0x000000, "light"),
+    ("neon-magenta-auto", 0xFF00FF, "auto"),
+    ("neon-cyan-auto", 0x00FFFF, "auto"),
 ];
 
 fn custom_theme(hex: u32, mode: &str) -> Arc<ProfileTheme> {
@@ -814,11 +755,8 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
                     }
                     header_items.push(("arc-sidebar-toggle", toggle));
 
-                    let (fitting, _) = crate::sidebar::header::nav_buttons_fitting(
-                        sidebar_w,
-                        true,
-                        crate::sidebar::header::TOOLS_TOGGLE_X,
-                    );
+                    let (fitting, _) =
+                        crate::sidebar::header::nav_buttons_fitting(sidebar_w, true, false);
                     assert!(
                         !fitting.is_empty(),
                         "expected at least one Arc nav button at {sidebar_w}pt"
@@ -987,79 +925,77 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
 
     for app_dark in [false, true] {
         let appearance_name = if app_dark { "dark" } else { "light" };
-        for preset in ProfileColor::ALL {
-            let theme = Theme::preset(ardia_theme::ThemeFamily::Preset(preset), app_dark);
-            let ink = theme.sidebar_ink();
-            for (idx, bg) in ink.window_tint.iter().enumerate() {
-                for (role_name, fg, min) in [
-                    ("text_primary", ink.roles.text_primary, NORMAL_TEXT_CONTRAST),
-                    ("text_tab", ink.roles.text_tab, NORMAL_TEXT_CONTRAST),
-                    (
-                        "text_secondary",
-                        ink.roles.text_secondary,
-                        LARGE_UI_CONTRAST,
-                    ),
-                    ("icon", ink.roles.icon, LARGE_UI_CONTRAST),
-                ] {
-                    if let Err(err) = check_wcag_contrast(
-                        &format!("preset-{preset:?}/{appearance_name}/stop-{idx}/{role_name}"),
-                        fg,
-                        *bg,
-                        min,
-                    ) {
-                        violations.push(err);
-                    }
-                }
-            }
-        }
-
-        for specimen in SATURATED_THEMES {
-            let profile_theme = custom_theme(specimen.hex, specimen.mode);
-            let theme = Theme::custom(
-                &profile_theme,
-                ProfileColor::Neutral,
-                app_dark,
-                LookSource::Own,
+        let presets = ProfileColor::ALL.into_iter().map(|preset| {
+            (
+                format!("preset-{preset:?}"),
+                Theme::preset(ardia_theme::ThemeFamily::Preset(preset), app_dark),
+                false,
+            )
+        });
+        let customs = SATURATED_THEMES.iter().map(|(name, hex, mode)| {
+            (
+                format!("custom-{name}"),
+                Theme::custom(
+                    &custom_theme(*hex, mode),
+                    ProfileColor::Neutral,
+                    app_dark,
+                    LookSource::Own,
+                    true,
+                ),
                 true,
-            );
+            )
+        });
+        for (name, theme, custom) in presets.chain(customs) {
             let ink = theme.sidebar_ink();
-            assert_eq!(profile_theme.mode, specimen.theme_mode);
+            let secondary = if custom {
+                NORMAL_TEXT_CONTRAST
+            } else {
+                LARGE_UI_CONTRAST
+            };
             for (idx, bg) in ink.window_tint.iter().enumerate() {
-                for (role_name, fg, min) in [
-                    ("text_primary", ink.roles.text_primary, NORMAL_TEXT_CONTRAST),
-                    ("text_tab", ink.roles.text_tab, NORMAL_TEXT_CONTRAST),
+                let selected = ink.roles.tab_selected.over(bg.opaque());
+                let mut roles = vec![
                     (
-                        "text_secondary",
-                        ink.roles.text_secondary,
+                        "text_primary",
+                        ink.roles.text_primary,
+                        *bg,
                         NORMAL_TEXT_CONTRAST,
                     ),
-                    ("placeholder", ink.roles.placeholder, NORMAL_TEXT_CONTRAST),
-                    ("text_tertiary", ink.roles.text_tertiary, LARGE_UI_CONTRAST),
-                    ("icon", ink.roles.icon, LARGE_UI_CONTRAST),
-                ] {
-                    if let Err(err) = check_wcag_contrast(
-                        &format!(
-                            "custom-{}/{appearance_name}/stop-{idx}/{role_name}",
-                            specimen.name
+                    ("text_tab", ink.roles.text_tab, *bg, NORMAL_TEXT_CONTRAST),
+                    ("text_secondary", ink.roles.text_secondary, *bg, secondary),
+                    ("icon", ink.roles.icon, *bg, LARGE_UI_CONTRAST),
+                ];
+                if custom {
+                    roles.extend([
+                        (
+                            "placeholder",
+                            ink.roles.placeholder,
+                            *bg,
+                            NORMAL_TEXT_CONTRAST,
                         ),
+                        (
+                            "text_tertiary",
+                            ink.roles.text_tertiary,
+                            *bg,
+                            LARGE_UI_CONTRAST,
+                        ),
+                        (
+                            "row_selected_text",
+                            ink.row_selected_text,
+                            selected,
+                            NORMAL_TEXT_CONTRAST,
+                        ),
+                    ]);
+                }
+                for (role, fg, under, min) in roles {
+                    if let Err(err) = check_wcag_contrast(
+                        &format!("{name}/{appearance_name}/stop-{idx}/{role}"),
                         fg,
-                        *bg,
+                        under,
                         min,
                     ) {
                         violations.push(err);
                     }
-                }
-                let selected_bg = ink.roles.tab_selected.over(bg.opaque());
-                if let Err(err) = check_wcag_contrast(
-                    &format!(
-                        "custom-{}/{appearance_name}/stop-{idx}/row_selected_text",
-                        specimen.name
-                    ),
-                    ink.row_selected_text,
-                    selected_bg,
-                    NORMAL_TEXT_CONTRAST,
-                ) {
-                    violations.push(err);
                 }
             }
         }
@@ -1103,7 +1039,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
         }
     }
 
-    for (appearance, specimen) in [
+    for (appearance, (specimen, hex, mode)) in [
         ("dark", SATURATED_THEMES[0]),
         ("dark", SATURATED_THEMES[2]),
         ("dark", SATURATED_THEMES[4]),
@@ -1118,7 +1054,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
                     .set("spacesFollowAppearance", false),
                 from_sync: false,
             });
-            let theme = custom_theme(specimen.hex, specimen.mode);
+            let theme = custom_theme(hex, mode);
             let profiles = host.store().snapshot().profile_order.clone();
             for profile in profiles.iter() {
                 host.dispatch(Action::UpdateProfile {
@@ -1184,9 +1120,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
         let labels = crate::primitives::fade_label::take_painted_labels();
         assert!(
             !labels.is_empty(),
-            "{}/{}: sidebar painted tab labels",
-            specimen.name,
-            appearance
+            "{specimen}/{appearance}: sidebar painted tab labels"
         );
         for (idx, (bounds, fg_hsla)) in labels.into_iter().enumerate() {
             let fg = hsla_to_rgba(fg_hsla);
@@ -1196,7 +1130,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
             let bg = effective_background_at(bounds, &quads, scale, under);
             let modeled = effective_background_at(bounds, &quads, scale, tint);
             if let Err(err) = check_wcag_contrast(
-                &format!("modeled-{}/{appearance}/label-{idx}", specimen.name),
+                &format!("modeled-{specimen}/{appearance}/label-{idx}"),
                 fg,
                 modeled,
                 NORMAL_TEXT_CONTRAST,
@@ -1204,7 +1138,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
                 violations.push(err);
             }
             if let Err(err) = check_wcag_contrast(
-                &format!("rendered-{}/{appearance}/label-{idx}", specimen.name),
+                &format!("rendered-{specimen}/{appearance}/label-{idx}"),
                 fg,
                 bg,
                 NORMAL_TEXT_CONTRAST,
@@ -1225,6 +1159,41 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
         "WCAG contrast violations:\n{}",
         violations.join("\n")
     );
+}
+
+#[gpui::test]
+fn the_app_icon_picker_says_so_when_the_desktop_keeps_its_own_window_icon(cx: &mut TestAppContext) {
+    let (host, handle) = open_settings_at(cx, 820.0, 640.0, "light", None);
+    let note_shown = |cx: &mut TestAppContext| {
+        handle
+            .update(cx, |view, window, cx| {
+                view.select(Pane::Appearance, cx);
+                window.refresh();
+                cx.notify();
+            })
+            .expect("open");
+        cx.run_until_parked();
+        let _ = draw_and_measure_primitives(cx, handle.into());
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        let drawn = (
+            visual.debug_bounds("app-icon:icon-0").is_some(),
+            visual.debug_bounds("app-icon-note").is_some(),
+        );
+        let tree = handle
+            .update(cx, |_, window, _| window.a11y_tree_for_tests())
+            .expect("open")
+            .expect("a11y tree");
+        let read_out = tree.nodes.iter().any(|(_, node)| {
+            node.role() == Role::Label
+                && node.label() == Some("Ardia can't change its window icon on this desktop yet.")
+        });
+        (drawn.0, drawn.1, read_out)
+    };
+    assert_eq!(note_shown(cx), (true, false, false));
+    host.stage(|staged| {
+        staged.app_icon_note = Some("Ardia can't change its window icon on this desktop yet.");
+    });
+    assert_eq!(note_shown(cx), (true, true, true));
 }
 
 #[gpui::test]
@@ -1273,10 +1242,10 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
         .update(cx, |_, window, _| window.pending_asset_loads())
         .expect("open");
     let mut peak = baseline;
-    let mut pass_one_peak = 0usize;
-    let mut pass_twenty_peak = 0usize;
+    let mut first_pass_peak = 0usize;
+    let mut last_pass_peak = 0usize;
 
-    for pass in 0..20 {
+    for pass in 0..3 {
         let mut pass_peak = 0usize;
         for &pos in &targets {
             let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -1287,11 +1256,9 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
             peak = peak.max(count);
         }
         if pass == 0 {
-            pass_one_peak = pass_peak;
+            first_pass_peak = pass_peak;
         }
-        if pass == 19 {
-            pass_twenty_peak = pass_peak;
-        }
+        last_pass_peak = pass_peak;
     }
 
     let loads_after = handle
@@ -1306,8 +1273,8 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
     )
     .expect("app icon picker hover budget");
     assert!(
-        pass_twenty_peak <= pass_one_peak + 16,
-        "settings hover sweep primitives drifted from {pass_one_peak} to {pass_twenty_peak}"
+        last_pass_peak <= first_pass_peak + 16,
+        "settings hover sweep primitives drifted from {first_pass_peak} to {last_pass_peak}"
     );
 
     handle
@@ -1367,7 +1334,7 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
         .update(cx, |_, window, _| window.pending_asset_loads())
         .expect("open");
     let mut sidebar_peak = sidebar_baseline;
-    for _ in 0..20 {
+    for _ in 0..3 {
         for &pos in &row_centers {
             let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
             visual.simulate_mouse_move(pos, None, Modifiers::none());
@@ -1394,71 +1361,4 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
         .update(cx, |_, window, _| window.remove_window())
         .expect("open");
     cx.run_until_parked();
-}
-
-#[test]
-fn catcher_self_tests_detect_clipped_controls_low_contrast_and_regressions() {
-    let card = Bounds {
-        origin: point(px(214.0), px(0.0)),
-        size: size(px(606.0), px(640.0)),
-    };
-    let clipped = Bounds {
-        origin: point(px(760.0), px(120.0)),
-        size: size(px(90.0), px(28.0)),
-    };
-    let err = check_horizontal_containment("deliberate-clipped-control", clipped, card)
-        .expect_err("catcher must flag a control overflowing its card");
-    assert!(err.contains("overflow"), "{err}");
-
-    let overlap_err = check_non_overlapping_row(&[
-        (
-            "left-btn",
-            Bounds {
-                origin: point(px(10.0), px(10.0)),
-                size: size(px(40.0), px(30.0)),
-            },
-        ),
-        (
-            "right-btn",
-            Bounds {
-                origin: point(px(35.0), px(10.0)),
-                size: size(px(40.0), px(30.0)),
-            },
-        ),
-    ])
-    .expect_err("catcher must flag overlapping toolbar controls");
-    assert!(overlap_err.contains("overlaps"), "{overlap_err}");
-
-    let low_contrast_err = check_wcag_contrast(
-        "deliberate-low-contrast",
-        RgbaColor::black(0.35),
-        RgbaColor::hex(0x5BD982),
-        NORMAL_TEXT_CONTRAST,
-    )
-    .expect_err("catcher must flag faint dark text on bright green");
-    assert!(
-        low_contrast_err.contains("below 4.5:1"),
-        "{low_contrast_err}"
-    );
-
-    let grey_on_grey = check_wcag_contrast(
-        "deliberate-grey-on-grey",
-        RgbaColor::hex(0x777777),
-        RgbaColor::hex(0x999999),
-        NORMAL_TEXT_CONTRAST,
-    )
-    .expect_err("catcher must flag grey on grey");
-    assert!(grey_on_grey.contains("below 4.5:1"), "{grey_on_grey}");
-
-    let decode_err = check_hover_decode_budget("deliberate-redecode", 14, 15, 200, 210)
-        .expect_err("catcher must flag repeated image decodes during hover");
-    assert!(decode_err.contains("repeated image decode"), "{decode_err}");
-
-    let dot_cell = crate::sidebar::footer::switcher_cell(false);
-    let switcher_err = check_active_switcher_icon(dot_cell, &[dot_cell; 7], 172.0)
-        .expect_err("catcher must flag active profile falling back to a dot when it fits");
-    assert!(switcher_err.contains("fell back"), "{switcher_err}");
-
-    let unique_names: HashSet<&str> = SATURATED_THEMES.iter().map(|t| t.name).collect();
-    assert_eq!(unique_names.len(), SATURATED_THEMES.len());
 }

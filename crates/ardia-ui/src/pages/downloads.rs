@@ -48,13 +48,7 @@ pub const TRASH: &str = if cfg!(target_os = "windows") {
     "Trash"
 };
 
-pub const FILE_MANAGER: &str = if cfg!(target_os = "macos") {
-    "Finder"
-} else if cfg!(target_os = "windows") {
-    "File Explorer"
-} else {
-    "Files"
-};
+pub const FILE_MANAGER: &str = crate::platform_copy::FILE_MANAGER;
 
 pub fn awaits_keep(download: &Download) -> bool {
     download.state == DownloadState::Downloading && download.dangerous == Some(true)
@@ -238,8 +232,17 @@ pub fn downloads_in(state: &BrowserState, window: &WindowId) -> Rc<[Download]> {
     shown_downloads(state, window).items
 }
 
+pub fn newest_draggable_download(state: &BrowserState, window: &WindowId) -> Option<Download> {
+    shown_downloads(state, window)
+        .items
+        .first()
+        .filter(|download| crate::primitives::file_drag::draggable_download(download))
+        .cloned()
+}
+
 pub fn recheck_files() {
     EXISTS.with(|cell| cell.borrow_mut().clear());
+    crate::primitives::file_drag::forget_verdicts();
 }
 
 fn recheck_when_finished_changed(list: &DownloadList) {
@@ -264,6 +267,7 @@ fn recheck_when_finished_changed(list: &DownloadList) {
 
 pub fn recheck_file(path: &str) {
     EXISTS.with(|cell| cell.borrow_mut().remove(path));
+    crate::primitives::file_drag::forget_verdict(std::path::Path::new(path));
 }
 
 pub fn file_exists(download: &Download) -> bool {
@@ -763,7 +767,7 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
         .a11y(crate::primitives::a11y::Role::Group, name.clone())
         .debug_selector(|| "download-card".into())
         .when(done, |this| {
-            crate::primitives::file_drag::drags_file(this, &path, drag_icon)
+            crate::primitives::file_drag::drags_file(this, &path, download.file, drag_icon)
         })
         .w_full()
         .flex_none()
@@ -970,7 +974,7 @@ fn download_menu_popover(ctx: &Ctx, download: &Download, at: Point<Pixels>) -> A
     super::shell::page_menu_layer(
         "download-menu-dismiss",
         at,
-        popover("download-menu", false, MENU_WIDTH, &p)
+        popover("download-menu", p.glass, MENU_WIDTH, &p)
             .debug_selector(|| "download-menu".into())
             .occlude()
             .children(rows)

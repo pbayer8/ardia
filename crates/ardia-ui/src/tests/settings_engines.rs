@@ -117,20 +117,17 @@ fn the_engine_footer_and_mode_follow_the_old_row(cx: &mut TestAppContext) {
         "Opens every page in Chromium (no FairPlay video)."
     );
     send(cx, handle, "settings:sub:engines:mode:webkit");
-    assert!(
-        host.calls()
-            .contains(&HostCall::SetEngineMode(EngineMode::Webkit))
-    );
+    assert!(host.calls().contains(&HostCall::PageEngine(
+        crate::host::PageEngineCommand::SetMode(EngineMode::Webkit)
+    )));
     host.set_webkit(true, true, false);
     assert_eq!(footer(cx), "Switching…");
     host.take_calls();
     send(cx, handle, "settings:sub:engines:mode:automatic");
-    assert!(
-        !host
-            .calls()
-            .iter()
-            .any(|call| matches!(call, HostCall::SetEngineMode(_)))
-    );
+    assert!(!host.calls().iter().any(|call| matches!(
+        call,
+        HostCall::PageEngine(crate::host::PageEngineCommand::SetMode(_))
+    )));
 }
 
 #[gpui::test]
@@ -288,10 +285,90 @@ fn the_tab_menu_and_command_toggle_the_page_engine(cx: &mut TestAppContext) {
         })
         .expect("open");
     cx.run_until_parked();
-    assert!(
-        browser
-            .host
-            .calls()
-            .contains(&HostCall::TogglePageEngine(tab.clone()))
-    );
+    assert!(browser.host.calls().contains(&HostCall::PageEngine(
+        crate::host::PageEngineCommand::Toggle(tab.clone())
+    )));
+}
+
+fn typed_search_hits(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<SettingsWindowView>,
+    query: &str,
+) -> Vec<&'static str> {
+    click(cx, handle.into(), "settings-search");
+    cx.simulate_input(handle.into(), query);
+    cx.run_until_parked();
+    handle
+        .read_with(cx, |view, _| {
+            crate::settings::panes::result_rows(view)
+                .iter()
+                .map(|row| row.id)
+                .collect()
+        })
+        .expect("open")
+}
+
+#[gpui::test]
+fn settings_search_only_offers_webkit_rows_where_webkit_is_offered(cx: &mut TestAppContext) {
+    let webkit_rows = [
+        "general.engineMode",
+        "advanced.pageEngine",
+        "advanced.websiteEngines",
+        "advanced.offerWebKitForProtectedVideo",
+        "advanced.webKitFraudWarnings",
+        "advanced.enginesDiffer",
+    ];
+    let (_, without) = settings_with(cx, false);
+    let hits = typed_search_hits(cx, without, "webkit");
+    for id in webkit_rows {
+        assert!(!hits.contains(&id), "{id} leaked into {hits:?}");
+    }
+    let (_, with) = settings_with(cx, true);
+    let hits = typed_search_hits(cx, with, "webkit");
+    for id in webkit_rows {
+        assert!(hits.contains(&id), "{id} missing from {hits:?}");
+    }
+}
+
+#[gpui::test]
+fn every_settings_search_hit_is_a_row_this_machine_can_show(cx: &mut TestAppContext) {
+    for webkit in [false, true] {
+        let (_, handle) = settings_with(cx, webkit);
+        handle
+            .read_with(cx, |view, _| {
+                for row in crate::settings::rows::ROWS {
+                    let hits = crate::settings::rows::search_in(
+                        row.title,
+                        &view.state.settings,
+                        &view.system,
+                    );
+                    let found = hits.iter().any(|hit| hit.id == row.id);
+                    assert_eq!(
+                        found,
+                        row.searchable_in(&view.state.settings, &view.system),
+                        "{}",
+                        row.id
+                    );
+                    if found {
+                        assert!(row.available_in(&view.system), "{} webkit={webkit}", row.id);
+                    }
+                    if row.shown_in(&view.state.settings, &view.system)
+                        && row.pane != Pane::Automations
+                    {
+                        assert!(
+                            crate::settings::panes::block_index(
+                                &view.state.settings,
+                                &view.system,
+                                row.pane,
+                                row.id,
+                            )
+                            .is_some(),
+                            "{} webkit={webkit}",
+                            row.id
+                        );
+                    }
+                }
+            })
+            .expect("open");
+    }
 }

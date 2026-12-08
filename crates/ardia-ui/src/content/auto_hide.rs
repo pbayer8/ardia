@@ -288,8 +288,10 @@ pub fn collapsed_bar(
                 ),
         )
         .children((!peek).then(|| {
+            let show_incognito = p >= 0.6
+                && crate::content::toolbar::incognito_cue_placement(c)
+                    == crate::content::toolbar::IncognitoCuePlacement::ToolbarLeadingPane;
             div()
-                .id("toolbar-collapsed-label")
                 .absolute()
                 .left_0()
                 .top_0()
@@ -299,28 +301,60 @@ pub fn collapsed_bar(
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(4.))
                 .opacity(label_fade(p))
-                .cursor_pointer()
-                .on_hover(move |hovered, window, _| {
-                    with_motion(&enter, |m| {
-                        if *hovered && m.collapsed {
-                            m.hover_since = Some(crate::sidebar::motion_clock::now());
-                        } else {
-                            m.hover_since = None;
-                        }
-                    });
-                    window.refresh();
+                .child(
+                    div()
+                        .id("toolbar-collapsed-label")
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .w_full()
+                        .h(px(STRIP_HEIGHT))
+                        .cursor_pointer()
+                        .on_hover(move |hovered, window, _| {
+                            with_motion(&enter, |m| {
+                                if *hovered && m.collapsed {
+                                    m.hover_since = Some(crate::sidebar::motion_clock::now());
+                                } else {
+                                    m.hover_since = None;
+                                }
+                            });
+                            window.refresh();
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, _| {
+                            with_motion(&click_window, |m| m.hover_since = None);
+                            host.reveal_toolbar(&reveal);
+                            window.refresh();
+                        })
+                        .tooltip(crate::primitives::controls::tooltip(
+                            "Show Toolbar".into(),
+                            c.p,
+                        )),
+                )
+                .when(show_incognito, |this| {
+                    use crate::primitives::a11y::Accessible;
+                    this.child(
+                        div()
+                            .id("auto-hide-incognito")
+                            .a11y(crate::primitives::a11y::Role::Group, "Incognito")
+                            .debug_selector(|| "auto-hide-incognito".into())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(crate::primitives::controls::tooltip(
+                                "Incognito".into(),
+                                c.p,
+                            ))
+                            .child(crate::primitives::icons::icon(
+                                crate::primitives::icons::Icon::Incognito,
+                                11.,
+                                ink.secondary,
+                            )),
+                    )
                 })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, _| {
-                    with_motion(&click_window, |m| m.hover_since = None);
-                    host.reveal_toolbar(&reveal);
-                    window.refresh();
-                })
-                .tooltip(crate::primitives::controls::tooltip(
-                    "Show Toolbar".into(),
-                    c.p,
-                ))
                 .child(
                     div()
                         .min_w_0()

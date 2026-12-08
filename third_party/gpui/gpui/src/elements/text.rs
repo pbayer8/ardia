@@ -1,9 +1,9 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextRun,
+    TextStyle, TooltipId, Window, WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers,
+    set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -276,7 +276,7 @@ impl Element for &'static str {
         _window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        crate::fast::text::prepaint_text(text_layout, bounds, self, _window, _cx)
     }
 
     fn paint(
@@ -342,7 +342,7 @@ impl Element for SharedString {
         _window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        crate::fast::text::prepaint_text(text_layout, bounds, self.as_ref(), _window, _cx)
     }
 
     fn paint(
@@ -560,7 +560,7 @@ impl Element for StyledText {
         _window: &mut Window,
         _cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        crate::fast::text::prepaint_text(&self.layout, bounds, &self.text, _window, _cx)
     }
 
     fn paint(
@@ -579,7 +579,7 @@ impl Element for StyledText {
 
 /// The Layout for TextElement. This can be used to map indices to pixels and vice versa.
 #[derive(Default, Clone)]
-pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);
+pub struct TextLayout(pub(crate) Rc<RefCell<Option<TextLayoutInner>>>);
 
 #[derive(Clone, Copy)]
 enum TextPaintPass {
@@ -588,224 +588,14 @@ enum TextPaintPass {
     Foreground,
 }
 
-struct TextLayoutInner {
-    len: usize,
-    lines: SmallVec<[WrappedLine; 1]>,
-    line_height: Pixels,
-    wrap_width: Option<Pixels>,
-    truncate_width: Option<Pixels>,
-    size: Option<Size<Pixels>>,
-    bounds: Option<Bounds<Pixels>>,
-}
-
-/// What a text element's size depends on, and where its measurement is stored for
-/// painting.
-pub(crate) struct TextMeasure {
-    text: SharedString,
-    runs: Vec<TextRun>,
-    text_style: TextStyle,
-    font_size: Pixels,
-    line_height: Pixels,
-    scale_factor: f32,
-    font_generation: usize,
-    element_state: TextLayout,
-}
-
-impl TextMeasure {
-    /// Takes over the lines `previous` measured, so a text element that hasn't changed
-    /// since the last frame can paint without being measured again.
-    fn reuse_measurement(&mut self, previous: &mut TextMeasure) -> bool {
-        if self.text != previous.text
-            || self.font_size != previous.font_size
-            || self.line_height != previous.line_height
-            || self.scale_factor != previous.scale_factor
-            || self.font_generation != previous.font_generation
-            || self.runs != previous.runs
-            || self.text_style != previous.text_style
-        {
-            return false;
-        }
-        // Whoever holds the previous frame's layout, such as an element reading it in an
-        // event handler, keeps it; otherwise it is moved rather than copied.
-        let measured = if Rc::strong_count(&previous.element_state.0) == 1 {
-            previous.element_state.0.borrow_mut().take()
-        } else {
-            previous
-                .element_state
-                .0
-                .borrow()
-                .as_ref()
-                .map(TextLayoutInner::clone_measurement)
-        };
-        let Some(mut measured) = measured else {
-            return false;
-        };
-        measured.bounds = None;
-        *self.element_state.0.borrow_mut() = Some(measured);
-        true
-    }
-
-    /// Measures the text. The size only depends on the measure's inputs and the space
-    /// given, never on what was measured before.
-    ///
-    /// The final measurement's lines (`final_layout`, made after any sizing probes) are
-    /// kept for painting, since Taffy may serve that measurement from its cache instead
-    /// of measuring again, and a probe's lines would be painted in bounds that weren't
-    /// computed from them.
-    fn measure(
-        &self,
-        known_dimensions: Size<Option<Pixels>>,
-        available_space: Size<crate::AvailableSpace>,
-        final_layout: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Size<Pixels> {
-        let Self {
-            text,
-            runs,
-            text_style,
-            font_size,
-            line_height,
-            element_state,
-            ..
-        } = self;
-        let font_size = *font_size;
-        let line_height = *line_height;
-        let wrap_width = if text_style.white_space == WhiteSpace::Normal {
-            known_dimensions.width.or(match available_space.width {
-                crate::AvailableSpace::Definite(x) => Some(x),
-                _ => None,
-            })
-        } else {
-            None
-        };
-
-        let (truncate_width, truncation_affix, truncate_from) =
-            if let Some(text_overflow) = text_style.text_overflow.clone() {
-                let width = known_dimensions.width.or(match available_space.width {
-                    crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
-                        Some(max_lines) => Some(x * max_lines),
-                        None => Some(x),
-                    },
-                    _ => None,
-                });
-
-                match text_overflow {
-                    TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
-                    TextOverflow::TruncateStart(s) => (width, s, TruncateFrom::Start),
-                    TextOverflow::TruncateMiddle(s) => (width, s, TruncateFrom::Middle),
-                }
-            } else {
-                (None, "".into(), TruncateFrom::End)
-            };
-
-        if let Some(text_layout) = element_state.0.borrow().as_ref()
-            && let Some(size) = text_layout.size
-            && wrap_width == text_layout.wrap_width
-            && truncate_width == text_layout.truncate_width
-        {
-            return size;
-        }
-
-        let (text, runs) = if let Some(truncate_width) = truncate_width {
-            // Taking a wrapper from the pool locks it twice and moves its
-            // character width cache around, so only do it when truncating.
-            let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-            if let Some(max_lines) = text_style.line_clamp
-                && let Some(wrap_width) = wrap_width
-            {
-                line_wrapper.truncate_wrapped_line(
-                    text.clone(),
-                    wrap_width,
-                    max_lines,
-                    &truncation_affix,
-                    &runs,
-                    truncate_from,
-                )
-            } else if let Some(unclipped) = window
-                .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
-                .log_err()
-                && unclipped
-                    .iter()
-                    .all(|line| line.size(line_height).width <= truncate_width)
-            {
-                // The truncation decision below sums per-character advances,
-                // which overestimates the shaped width (no kerning), truncating
-                // text that fits exactly in its measured width. Skip truncation
-                // whenever the honestly-shaped text fits; the shaping result
-                // comes from the line layout cache when the same text was
-                // already measured untruncated this frame.
-                (text.clone(), Cow::Borrowed(runs.as_slice()))
-            } else {
-                line_wrapper.truncate_line(
-                    text.clone(),
-                    truncate_width,
-                    &truncation_affix,
-                    &runs,
-                    truncate_from,
-                )
-            }
-        } else {
-            (text.clone(), Cow::Borrowed(runs.as_slice()))
-        };
-        let len = text.len();
-
-        // Text that fails to shape is measured as empty.
-        let (lines, len) = window
-            .text_system()
-            .shape_text(
-                text,
-                font_size,
-                &runs,
-                wrap_width,            // Wrap if we know the width.
-                text_style.line_clamp, // Limit the number of lines if line_clamp is set.
-            )
-            .log_err()
-            .map(|lines| (lines, len))
-            .unwrap_or_default();
-
-        let mut size: Size<Pixels> = Size::default();
-        for line in &lines {
-            let line_size = line.size(line_height);
-            size.height += line_size.height;
-            size.width = size.width.max(line_size.width).ceil();
-        }
-        if final_layout || element_state.0.borrow().is_none() {
-            element_state.0.borrow_mut().replace(TextLayoutInner {
-                lines,
-                len,
-                line_height,
-                wrap_width,
-                truncate_width,
-                size: Some(size),
-                bounds: None,
-            });
-        }
-        size
-    }
-}
-
-impl TextLayoutInner {
-    fn clone_measurement(&self) -> Self {
-        Self {
-            len: self.len,
-            lines: self
-                .lines
-                .iter()
-                .map(|line| WrappedLine {
-                    layout: line.layout.clone(),
-                    text: line.text.clone(),
-                    decoration_runs: line.decoration_runs.clone(),
-                })
-                .collect(),
-            line_height: self.line_height,
-            wrap_width: self.wrap_width,
-            truncate_width: self.truncate_width,
-            size: self.size,
-            bounds: None,
-        }
-    }
+pub(crate) struct TextLayoutInner {
+    pub(crate) len: usize,
+    pub(crate) lines: SmallVec<[WrappedLine; 1]>,
+    pub(crate) line_height: Pixels,
+    pub(crate) wrap_width: Option<Pixels>,
+    pub(crate) truncate_width: Option<Pixels>,
+    pub(crate) size: Option<Size<Pixels>>,
+    pub(crate) bounds: Option<Bounds<Pixels>>,
 }
 
 impl TextLayout {
@@ -814,57 +604,15 @@ impl TextLayout {
         text: SharedString,
         runs: Option<Vec<TextRun>>,
         window: &mut Window,
-        _: &mut App,
+        fast_cx: &mut App,
     ) -> LayoutId {
-        window.request_keyed_measure(
-            &crate::Style::default(),
-            self.measurement(text, runs, window),
-            TextMeasure::reuse_measurement,
-            TextMeasure::measure,
-        )
-    }
-
-    fn measurement(
-        &self,
-        text: SharedString,
-        runs: Option<Vec<TextRun>>,
-        window: &Window,
-    ) -> TextMeasure {
-        let text_style = window.text_style();
-        let font_size = text_style.font_size.to_pixels(window.current_rem_size());
-        let line_height = window.pixel_snap(
-            text_style
-                .line_height
-                .to_pixels(font_size.into(), window.current_rem_size()),
-        );
-
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
-        };
-        TextMeasure {
-            text,
-            runs,
-            text_style,
-            font_size,
-            line_height,
-            scale_factor: window.scale_factor(),
-            font_generation: window.text_system().font_generation(),
-            element_state: self.clone(),
-        }
-    }
-
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
-        let mut element_state = self.0.borrow_mut();
-        let element_state = element_state
-            .as_mut()
-            .with_context(|| format!("measurement has not been performed on {text}"))
-            .unwrap();
-        element_state.bounds = Some(bounds);
+        crate::fast::text::layout_text(self, text, runs, window, fast_cx)
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+        if !crate::fast::text::paintable(self, text) {
+            return;
+        }
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
             .unwrap();
@@ -898,7 +646,7 @@ impl TextLayout {
 
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;
-        let text_style = window.text_style();
+        let text_style = crate::fast::text_style::text_paint_style(window);
         for line in &element_state.lines {
             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
                 line.paint_background(
@@ -1088,6 +836,7 @@ pub struct InteractiveText {
     tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
     tooltip_id: Option<TooltipId>,
     clickable_ranges: Vec<Range<usize>>,
+    fast_clickable_hitboxes: crate::fast::interactive_text::ClickableHitboxes,
 }
 
 struct InteractiveTextClickEvent {
@@ -1116,6 +865,7 @@ impl InteractiveText {
             tooltip_builder: None,
             tooltip_id: None,
             clickable_ranges: Vec::new(),
+            fast_clickable_hitboxes: crate::fast::interactive_text::ClickableHitboxes::default(),
         }
     }
 
@@ -1217,6 +967,12 @@ impl Element for InteractiveText {
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                crate::fast::interactive_text::insert_clickable_hitboxes(
+                    &mut self.fast_clickable_hitboxes,
+                    self.text.layout(),
+                    &self.clickable_ranges,
+                    window,
+                );
                 (hitbox, interactive_state)
             },
         )
@@ -1239,15 +995,10 @@ impl Element for InteractiveText {
             |interactive_state, window| {
                 let interactive_state = interactive_state.unwrap_or_default();
                 if let Some(click_listener) = self.click_listener.take() {
-                    let mouse_position = window.mouse_position();
-                    if let Ok(ix) = text_layout.index_for_position(mouse_position)
-                        && self
-                            .clickable_ranges
-                            .iter()
-                            .any(|range| range.contains(&ix))
-                    {
-                        window.set_cursor_style(crate::CursorStyle::PointingHand, hitbox)
-                    }
+                    crate::fast::interactive_text::set_clickable_cursor(
+                        &self.fast_clickable_hitboxes,
+                        window,
+                    );
 
                     let text_layout = text_layout.clone();
                     let mouse_down = interactive_state.mouse_down_index.clone();
@@ -1305,7 +1056,11 @@ impl Element for InteractiveText {
                                 if let Some(hover_listener) = hover_listener.as_ref() {
                                     hover_listener(updated, event.clone(), window, cx);
                                 }
-                                cx.notify(current_view);
+                                crate::fast::interactive_text::notify_hovered_index(
+                                    hover_listener.is_some(),
+                                    current_view,
+                                    cx,
+                                );
                             }
                         }
                     }
@@ -1331,9 +1086,10 @@ impl Element for InteractiveText {
                         let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
+                            !window.pointer_exited()
+                                && text_layout
+                                    .index_for_position(window.mouse_position())
+                                    .is_ok()
                                 && source_bounds.contains(&window.mouse_position())
                                 && pending_mouse_down.get().is_none()
                         }
@@ -1376,77 +1132,6 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[crate::test]
-    fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
-        let cx = cx.add_empty_window();
-        cx.update(|window, cx| {
-            let text = SharedString::from("Several words that wrap in a narrow parent");
-            let narrow = Size {
-                width: crate::AvailableSpace::Definite(crate::px(60.)),
-                height: crate::AvailableSpace::MaxContent,
-            };
-            let wide = Size {
-                width: crate::AvailableSpace::Definite(crate::px(2000.)),
-                ..narrow
-            };
-            let unconstrained = Size {
-                width: crate::AvailableSpace::MaxContent,
-                ..narrow
-            };
-            // The height of the lines a layout would paint.
-            let painted_height = |layout: &TextLayout| {
-                layout.0.borrow().as_ref().map(|measured| {
-                    measured
-                        .lines
-                        .iter()
-                        .map(|line| line.size(measured.line_height).height)
-                        .sum::<Pixels>()
-                })
-            };
-            let fresh_size =
-                |space: Size<crate::AvailableSpace>, window: &mut Window, cx: &mut App| {
-                    TextLayout::default()
-                        .measurement(text.clone(), None, window)
-                        .measure(Size::default(), space, false, window, cx)
-                };
-
-            let layout = TextLayout::default();
-            let mut measure = layout.measurement(text.clone(), None, window);
-            let narrow_size = measure.measure(Size::default(), narrow, true, window, cx);
-            // An unconstrained probe measures the unwrapped text, rather than answering
-            // with the size of whatever was measured before it.
-            let unconstrained_size =
-                measure.measure(Size::default(), unconstrained, false, window, cx);
-            assert_eq!(unconstrained_size, fresh_size(unconstrained, window, cx));
-            assert!(unconstrained_size.width > narrow_size.width);
-            assert!(unconstrained_size.height < narrow_size.height);
-
-            // Probes don't replace the lines kept for painting; the final measurement does.
-            assert_eq!(painted_height(&layout), Some(narrow_size.height));
-            let wide_size = measure.measure(Size::default(), wide, false, window, cx);
-            assert!(wide_size.height < narrow_size.height);
-            assert_eq!(painted_height(&layout), Some(narrow_size.height));
-            measure.measure(Size::default(), wide, true, window, cx);
-            assert_eq!(painted_height(&layout), Some(wide_size.height));
-
-            // A measure with the same inputs takes over the lines, and measures the same
-            // as one measuring from scratch.
-            let next_layout = TextLayout::default();
-            let mut next = next_layout.measurement(text.clone(), None, window);
-            assert!(next.reuse_measurement(&mut measure));
-            assert_eq!(painted_height(&next_layout), Some(wide_size.height));
-            for space in [narrow, wide, unconstrained] {
-                assert_eq!(
-                    next.measure(Size::default(), space, false, window, cx),
-                    fresh_size(space, window, cx)
-                );
-            }
-
-            let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
-            assert!(!changed.reuse_measurement(&mut next));
-        });
-    }
 
     #[test]
     fn test_into_element_for() {

@@ -40,7 +40,9 @@ final class ResearchSession: Identifiable {
   private(set) var answer = ""
   private(set) var writer: Writer?
   private(set) var chatGPTFellBack = false
+  private(set) var stoppedEarly = false
   private(set) var refusedPrivateAddress = false
+  @ObservationIgnored private var settledOnce = false
   var onSettled: ((ResearchSession) -> Void)?
 
   @ObservationIgnored private var task: Task<Void, Never>?
@@ -73,6 +75,9 @@ final class ResearchSession: Identifiable {
     sources = []
     answer = ""
     writer = nil
+    chatGPTFellBack = false
+    stoppedEarly = false
+    settledOnce = false
     start()
   }
 
@@ -83,6 +88,8 @@ final class ResearchSession: Identifiable {
     refusedPrivateAddress = false
     answer = ""
     writer = nil
+    chatGPTFellBack = false
+    stoppedEarly = false
     phase = .writing
     task = Task {
       do {
@@ -92,6 +99,16 @@ final class ResearchSession: Identifiable {
         settle(includeRefusals: false)
       } catch {}
     }
+  }
+
+  func stopEarly() {
+    guard phase == .writing else { return }
+    task?.cancel()
+    task = nil
+    loader.finish()
+    stoppedEarly = true
+    phase = .done
+    settle(includeRefusals: !settledOnce)
   }
 
   func cancel() {
@@ -136,6 +153,7 @@ final class ResearchSession: Identifiable {
 
   private func settle(includeRefusals: Bool = true) {
     guard isFinished, !Task.isCancelled else { return }
+    settledOnce = true
     refusedPrivateAddress = includeRefusals ? loader.takeRefusedPrivateAddress() : false
     onSettled?(self)
   }
@@ -198,14 +216,24 @@ final class ResearchSession: Identifiable {
     if let chatGPT, chatGPT.isConnected {
       do {
         let prompt = ResearchDigest.prompt(query: query, sources: sources, characterBudget: Self.chatGPTCharacterBudget)
-        try await chatGPT.streamAnswer(instructions: ResearchDigest.instructions, prompt: prompt) { answer = $0 }
+        try await chatGPT.streamAnswer(instructions: ResearchDigest.instructions, prompt: prompt) {
+          guard !self.stoppedEarly else { return }
+          if !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.writer = .chatGPT
+          }
+          self.answer = $0
+        }
+        try Task.checkCancellation()
+        guard !stoppedEarly else { return }
         writer = .chatGPT
         return
       } catch is CancellationError {
         throw CancellationError()
       } catch {
         try Task.checkCancellation()
+        guard !stoppedEarly else { return }
         answer = ""
+        writer = nil
         chatGPTFellBack = true
         problem = (error as? ChatGPTFailure ?? .network).message
       }
@@ -218,15 +246,21 @@ final class ResearchSession: Identifiable {
     for share in [budget, budget / 2] {
       do {
         try await stream(model: model, characterBudget: share)
+        try Task.checkCancellation()
+        guard !stoppedEarly else { return }
         guard answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
           writer = .onDevice
           return
         }
         answer = ""
+        writer = nil
       } catch is CancellationError {
         throw CancellationError()
       } catch {
+        try Task.checkCancellation()
+        guard !stoppedEarly else { return }
         answer = ""
+        writer = nil
       }
     }
     unanswered(problem: problem, note: String(localized: "Apple Intelligence couldn’t answer this one."), isMomentary: true)
@@ -238,11 +272,16 @@ final class ResearchSession: Identifiable {
     let options = GenerationOptions(temperature: 0.3, maximumResponseTokens: Self.responseTokens)
     for try await snapshot in session.streamResponse(to: prompt, options: options) {
       try Task.checkCancellation()
+      guard !stoppedEarly else { return }
+      if !snapshot.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        writer = .onDevice
+      }
       answer = snapshot.content
     }
   }
 
   private func unanswered(problem: String?, note: String?, isMomentary: Bool) {
+    guard !stoppedEarly else { return }
     let tryAgain = String(localized: "Try again.")
     if chatGPT?.isConnected == true {
       phase = .failed(problem ?? [note, tryAgain].compactMap(\.self).joined(separator: " "))

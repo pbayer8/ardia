@@ -266,6 +266,10 @@ public final class PageViewModule: Module {
       WebMedia.pictureInPictureSupported || PhoneTestBuild.flag("ArdiaSettingsShowPictureInPicture")
     }
 
+    AsyncFunction("pictureInPictureShown") { (automatic: Bool, promise: Promise) in
+      Self.main(promise) { await PhonePages.shared.media?.pictureInPictureShown(automatic: automatic) ?? false }
+    }.runOnQueue(.main)
+
     AsyncFunction("mediaCommand") { (pageID: String, command: String, seconds: Double?, promise: Promise) in
       Self.main(promise) { await PhonePages.shared.media?.command(pageID, command, seconds: seconds) ?? false }
     }.runOnQueue(.main)
@@ -496,6 +500,10 @@ public final class PageViewModule: Module {
         } else {
           view.obscuredInsets = .zero
         }
+      }
+
+      Prop("fittedBottomInset") { (view: PageView, inset: Double?) in
+        view.setFittedBottomInset(max(CGFloat(inset ?? 0), 0))
       }
 
       Prop("topClearance") { (view: PageView, clearance: Double?) in

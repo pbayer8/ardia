@@ -181,6 +181,7 @@ extension PageView {
   @MainActor
   func pinchTaken() {
     guard summaryStage == nil, let webView = hostedWebView else { return }
+    clearPasswordOffer()
     lastHold = nil
     pinchNavigation = page?.navigationGeneration
     shootPage()
@@ -277,9 +278,13 @@ extension PageView {
   func summarize(_ trigger: PageSummarySession.Trigger) -> Bool {
     guard PageSummarySwitch.shared.isOn, registeredPageID != nil, let page, let moment = pinchMoment(), moment.isVisible, !moment.isLoading, window != nil else { return false }
     if let current = summarySession, current.isCurrent(for: page) {
-      if case .failed = current.phase {} else { return true }
+      switch current.phase {
+      case .failed, .interrupted: break
+      default: return true
+      }
     }
     endPinchNow()
+    clearPasswordOffer()
     guard let webView = hostedWebView else { return false }
     let navigation = page.navigationGeneration
     let revision = PageSummarySwitch.shared.revision

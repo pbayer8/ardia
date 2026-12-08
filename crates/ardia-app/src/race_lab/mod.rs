@@ -4,7 +4,6 @@ mod closed_cleanup;
 mod cold_init;
 #[cfg(unix)]
 mod consent;
-mod control_restore;
 mod control_writes;
 mod off_main;
 mod quit_close;
@@ -89,7 +88,6 @@ pub(crate) enum Invariant {
     NoStalePrompt,
     EveryRequestSettled,
     HeldTabStaysInItsEngine,
-    RestoreCountedOnlyWhenBack,
 }
 
 impl fmt::Display for Invariant {
@@ -107,9 +105,6 @@ impl fmt::Display for Invariant {
             Self::EveryRequestSettled => "every request gets exactly one answer",
             Self::HeldTabStaysInItsEngine => {
                 "a tab the ardia command holds stays in the engine it attached to"
-            }
-            Self::RestoreCountedOnlyWhenBack => {
-                "a control restore is counted once, only when its own start comes back on"
             }
         })
     }

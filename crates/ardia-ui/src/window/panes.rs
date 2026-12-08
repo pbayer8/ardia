@@ -14,7 +14,6 @@ use gpui::{
 use crate::host::UiHost;
 use crate::look::Look;
 use crate::msg::Emit;
-use crate::plugins::model::PageBarMatch;
 use crate::primitives::text_input::TextInput;
 use crate::scale::px;
 use crate::sidebar::model::Sections;
@@ -460,7 +459,6 @@ pub struct CardSpec {
     pub bookmarks_bar: f32,
     pub share_bar: f32,
     pub developer_bar: bool,
-    pub page_bar: Option<PageBarMatch>,
     pub collapsed_toolbar: bool,
     pub share_tab: Option<TabId>,
 }
@@ -481,11 +479,10 @@ pub fn draw_card(c: &Chrome, spec: &CardSpec, window: &mut Window, cx: &mut App)
         .rounded(px(c.layout.frame.radius))
         .map(|this| crate::content::split_view::card_fill(this, c, card, c.p.card))
         .when(toolbar_row > 0.0 && !spec.collapsed_toolbar, |this| {
-            this.child(match (c.active, &spec.page_bar) {
-                (Some(tab), _) if spec.developer_bar => {
+            this.child(match c.active {
+                Some(tab) if spec.developer_bar => {
                     crate::content::developer_bar::developer_bar(c, tab, card.w)
                 }
-                (Some(tab), Some(bar)) => crate::plugins::page_bar::page_bar(c, tab, bar, card.w),
                 _ => crate::content::toolbar::toolbar(c, card, None),
             })
         })

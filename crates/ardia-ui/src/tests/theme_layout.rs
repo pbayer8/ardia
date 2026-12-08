@@ -19,12 +19,14 @@ struct ThreadLook;
 
 impl Drop for ThreadLook {
     fn drop(&mut self) {
-        ardia_theme::theme_look::set_thread_look(None);
+        ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::Inherit);
     }
 }
 
 fn wear(doc: serde_json::Value) -> ThreadLook {
-    ardia_theme::theme_look::set_thread_look(Some(look(doc)));
+    ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::from_override(
+        look(doc),
+    ));
     ThreadLook
 }
 

@@ -1,4 +1,6 @@
+import { Platform } from "react-native";
 import Svg, { Path } from "react-native-svg";
+import { IncognitoMark } from "./IncognitoMark";
 import { isDarkColor } from "../../lib/color";
 
 const SIDE = 24;
@@ -33,6 +35,7 @@ export const incognitoPupils = () => EYE_CENTERS.map((cx) => ellipse(cx + PUPIL.
 export const incognitoShines = () => EYE_CENTERS.map((cx) => ellipse(cx + PUPIL.dx + SHINE.dx, SIDE / 2 + PUPIL.dy + SHINE.dy, SHINE.r, SHINE.r)).join("");
 
 export function IncognitoEyes({ size, color, incognito = false, testID }: { size: number; color: string; incognito?: boolean; testID?: string }) {
+  if (Platform.OS === "android") return <IncognitoMark size={size} color={color} closed={incognito} testID={testID} />;
   const box = { testID, width: size, height: size, viewBox: `0 0 ${SIDE} ${SIDE}`, pointerEvents: "none" as const };
   if (incognito) {
     return (
