@@ -26,6 +26,7 @@ use std::sync::Arc;
 pub(super) struct Selection {
     day: Rc<TimelineSlice>,
     pub(super) at: i64,
+    moment: u64,
     window: String,
 }
 
@@ -35,8 +36,22 @@ impl Selection {
         Some(Self {
             day: ui.slice.clone()?,
             at: ui.playhead,
+            moment: ui.moment,
             window: recorded_window.to_owned(),
         })
+    }
+
+    pub(super) fn follow(&mut self, ui: &TimelineUi) -> bool {
+        if self.moment != ui.moment {
+            return false;
+        }
+        if self.at != ui.playhead
+            && let Some(day) = ui.slice.clone()
+        {
+            self.at = ui.playhead;
+            self.day = day;
+        }
+        true
     }
 
     pub(super) fn restorable_rows<'a>(

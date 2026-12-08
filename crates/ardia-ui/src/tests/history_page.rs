@@ -415,6 +415,58 @@ fn putting_back_a_snapshot_tab_keeps_the_page_and_snapshot_in_place(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_minute_passing_at_the_present_keeps_a_snapshot_hover_card_usable(cx: &mut TestAppContext) {
+    use crate::sidebar::motion_clock;
+    use std::time::Duration;
+
+    let browser = time_machine(cx, "sidebar", "left", false);
+    let tab = browser.active();
+    let generation = browser.state().tabs[&tab].profile_generation;
+    let source_selector: &'static str =
+        Box::leak(format!("history-snapshot-tab-face:tab:{tab}:{generation}").into_boxed_str());
+    browser.act(
+        cx,
+        Action::RecordTabVisit {
+            tab,
+            engine: ardia_state::model::PageEngine::Chromium,
+            profile: profile(&browser),
+            url: "https://old.example/".into(),
+            title: "Recorded page".into(),
+            favicon: None,
+        },
+    );
+    motion_clock::step_by_hand();
+    open_time_machine(&browser, cx);
+    motion_clock::advance(Duration::from_millis(350));
+    browser.redraw(cx);
+    let history = browser.active();
+    let count = browser.tab_count();
+    hover(&browser, cx, source_selector);
+    cx.executor().advance_clock(Duration::from_millis(
+        ardia_theme::motion::HOVER_CARD_DELAY_MS + 1,
+    ));
+    browser.redraw(cx);
+    shown(&browser, cx, "hover-card-put-back");
+    let into_next_minute =
+        Duration::from_millis((60_000 - motion_clock::now_ms().rem_euclid(60_000) + 10) as u64);
+    motion_clock::advance(into_next_minute);
+    cx.executor().advance_clock(into_next_minute);
+    browser.redraw(cx);
+    browser.click(cx, "hover-card-put-back");
+    motion_clock::advance(Duration::from_millis(50));
+    cx.executor().advance_clock(Duration::from_millis(50));
+    browser.redraw(cx);
+    assert_eq!(browser.active(), history);
+    assert_eq!(browser.tab_count(), count + 1);
+    motion_clock::run_freely();
+    browser
+        .handle
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("open");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 fn history_lists_days_and_opens_rows_in_the_tab(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     visit(&browser, cx, "https://one.example/", "One");

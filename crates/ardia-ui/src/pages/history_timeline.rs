@@ -50,6 +50,8 @@ struct TimelineUi {
     viewport: Option<(i64, i64)>,
     dates: Rc<Vec<i64>>,
     playhead: i64,
+    moment: u64,
+    present_clock: i64,
     clock_at: i64,
     clock: Option<gpui::Task<()>>,
     selected: Option<String>,
@@ -89,7 +91,7 @@ impl TimelineUi {
         self.closed = state.closed.clone();
         self.profiles = state.profiles.clone();
         self.profile = profile.clone();
-        self.clock_at = ardia_state::store::now_ms();
+        self.clock_at = crate::sidebar::motion_clock::now_ms();
         self.model = Rc::new(Timeline::build(state, profile, window, self.clock_at));
         self.dates = Rc::new(self.model.days.clone());
         self.hits = Rc::new(self.model.search(&self.query));
@@ -143,6 +145,11 @@ impl TimelineUi {
         }
     }
 
+    fn stays_at_present(&self, center: i64) -> bool {
+        self.playhead >= self.present_clock.saturating_sub(1)
+            && center >= self.clock_at.saturating_sub(1)
+    }
+
     fn update_viewport(&mut self, visible: (i64, i64), center: i64) {
         let (start, end) = visible;
         if self
@@ -157,11 +164,13 @@ impl TimelineUi {
                 self.clock_at,
             )));
         }
-        if self.playhead != center {
+        if self.playhead != center && !self.stays_at_present(center) {
+            self.moment += 1;
             self.context_card = None;
             self.reveal_snapshot_lane = None;
         }
         self.playhead = center;
+        self.present_clock = self.clock_at;
         if self.viewport != Some(visible) || self.slice.is_none() {
             self.summary = summary(self.model.counts(start, end));
         }
@@ -364,7 +373,9 @@ impl TimelineSession {
                     viewport: None,
                     dates: Rc::default(),
                     playhead: 0,
-                    clock_at: ardia_state::store::now_ms(),
+                    moment: 0,
+                    present_clock: 0,
+                    clock_at: crate::sidebar::motion_clock::now_ms(),
                     clock: None,
                     selected: None,
                     query: String::new(),
@@ -406,7 +417,7 @@ impl TimelineSession {
     }
 
     fn sync_playhead(ui: &Entity<TimelineUi>, window: &mut Window, cx: &mut App) {
-        let now = ardia_state::store::now_ms();
+        let now = crate::sidebar::motion_clock::now_ms();
         let current = ui.read(cx);
         let at_present = current
             .viewport
@@ -852,7 +863,7 @@ fn toolbar(
             .glass(look)
             .on_click(move |_, _, cx| {
                 ui.update(cx, |ui, cx| {
-                    let now = ardia_state::store::now_ms();
+                    let now = crate::sidebar::motion_clock::now_ms();
                     let oldest = ui.model.activity.first().copied().unwrap_or(now);
                     ui.clock_at = now;
                     ui.graph.update(cx, |graph, _| {

@@ -248,7 +248,7 @@ fn render(
         && ui
             .put_back_pulse
             .as_ref()
-            .is_some_and(|pulse| pulse.at == ui.playhead)
+            .is_some_and(|pulse| pulse.moment == ui.moment)
     {
         window.request_animation_frame();
     }

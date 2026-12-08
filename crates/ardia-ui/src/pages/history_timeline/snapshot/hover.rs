@@ -24,7 +24,7 @@ enum Target {
 
 pub(in crate::pages::history_timeline) struct PutBackPulse {
     target: Target,
-    pub(super) at: i64,
+    pub(super) moment: u64,
     started: Instant,
     from: f32,
     _expiry: gpui::Task<()>,
@@ -37,7 +37,7 @@ impl PutBackPulse {
             let from = ui
                 .put_back_pulse
                 .as_ref()
-                .filter(|pulse| pulse.target == card.target && pulse.at == ui.playhead)
+                .filter(|pulse| pulse.target == card.target && pulse.moment == ui.moment)
                 .map_or(1., |pulse| pulse.scale(started));
             let expiry = cx.spawn(async move |ui, cx| {
                 cx.background_executor().timer(duration::SLOW).await;
@@ -48,7 +48,7 @@ impl PutBackPulse {
             });
             ui.put_back_pulse = Some(Self {
                 target: card.target.clone(),
-                at: ui.playhead,
+                moment: ui.moment,
                 started,
                 from,
                 _expiry: expiry,
@@ -154,7 +154,7 @@ fn attach_card(
     let face = face.when_some(
         ui.put_back_pulse
             .as_ref()
-            .filter(|pulse| pulse.target == target && pulse.at == ui.playhead),
+            .filter(|pulse| pulse.target == target && pulse.moment == ui.moment),
         |face, pulse| {
             if cx.reduce_motion() {
                 face.child(
@@ -291,7 +291,7 @@ struct Card {
 impl Render for Card {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = self.view.ui.read(cx);
-        if self.dismissed || ui.pending_restore.is_some() || ui.playhead != self.selection.at {
+        if self.dismissed || ui.pending_restore.is_some() || !self.selection.follow(ui) {
             return div();
         }
         let (favicon, title, url, key, label, can_restore, inferred) = match &self.target {
