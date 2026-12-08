@@ -662,7 +662,7 @@ pub mod socket {
         wake: Option<UnixStream>,
         thread: Option<JoinHandle<()>>,
         open: Open,
-        _lock: std::fs::File,
+        _lock: SocketLock,
     }
 
     fn only_owner_can_connect(path: &Path) -> bool {
@@ -913,7 +913,18 @@ pub mod socket {
         false
     }
 
-    fn take_lock(socket: &Path) -> io::Result<std::fs::File> {
+    #[derive(Debug)]
+    struct SocketLock {
+        file: std::fs::File,
+    }
+
+    impl Drop for SocketLock {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+
+    fn take_lock(socket: &Path) -> io::Result<SocketLock> {
         let path = lock_path(socket);
         let lock = match open_lock_file(&path) {
             Ok(lock) => Ok(lock),
@@ -945,10 +956,10 @@ pub mod socket {
                 "Another Ardia is serving this data folder.",
             ));
         }
-        Ok(lock)
+        Ok(SocketLock { file: lock })
     }
 
-    fn claim(path: &Path) -> io::Result<(UnixListener, std::fs::File)> {
+    fn claim(path: &Path) -> io::Result<(UnixListener, SocketLock)> {
         if path.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1941,17 +1952,19 @@ pub mod socket {
                 std::fs::symlink_metadata(&lock).expect("lock").mode() & 0o7777,
                 0o600
             );
+            let inherited_lock = first.1.file.try_clone().expect("duplicate lock descriptor");
             drop(first);
             std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))
                 .expect("loosened");
             #[cfg(target_os = "macos")]
             add_acl(&lock, "everyone allow read");
             let again = claim(&socket).expect("the lock is free once the first stops");
+            drop(inherited_lock);
             assert_eq!(
                 std::fs::symlink_metadata(&lock).expect("lock").mode() & 0o7777,
                 0o600
             );
-            assert_eq!(extended_access(again.1.as_raw_fd()), Access::None);
+            assert_eq!(extended_access(again.1.file.as_raw_fd()), Access::None);
             drop(again);
             std::fs::remove_file(&lock).expect("lock");
             std::os::unix::fs::symlink(folder.join("elsewhere"), &lock).expect("link");
